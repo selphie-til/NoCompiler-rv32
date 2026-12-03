@@ -90,3 +90,4 @@ import NoCompiler.RV32.Machine
 import NoCompiler.RV32.Step
 import NoCompiler.RV32.Run
 import NoCompiler.RV32.Spec
+import NoCompiler.RV32.Sem
