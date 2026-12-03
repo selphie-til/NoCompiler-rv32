@@ -1,0 +1,268 @@
+//! One RV32 function of an ELF32 file, as the Lean `NoCompiler.RV32.Code` the
+//! proofs use (`lean/NoCompiler/RV32/Step.lean`: a base address and the 16-bit
+//! parcels from there).
+//!
+//! The target is a firmware image built by ESP-IDF's `riscv32-esp-elf` toolchain:
+//! ELFCLASS32, little-endian, `EM_RISCV`, `ET_EXEC`, code in sections such as
+//! `.flash.text` and `.iram0.text` (there is no `.text`), with 16- and 32-bit
+//! instructions mixed. A relocatable object (`ET_REL`) is read the same way, with
+//! the symbol value as an offset into its section and addresses starting at 0.
+//!
+//! What the file may say about itself is limited to what the Lean model and the
+//! trust document cover. `e_flags` follows the RISC-V ELF psABI,
+//! <https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc>,
+//! section "File Header" (Processor-specific `e_flags`):
+//!
+//! | bit(s)     | name                         | here                         |
+//! | ---------- | ---------------------------- | ---------------------------- |
+//! | `0x0001`   | `EF_RISCV_RVC`               | allowed; set or not          |
+//! | `0x0006`   | `EF_RISCV_FLOAT_ABI`         | must be `0` (soft float)     |
+//! | `0x0008`   | `EF_RISCV_RVE`               | rejected (RV32E, `ilp32e`)   |
+//! | `0x0010`   | `EF_RISCV_TSO`               | allowed (memory ordering only) |
+//! | the rest   | reserved                     | rejected                     |
+//!
+//! `EF_RISCV_FLOAT_ABI` is `0x0` soft, `0x2` single, `0x4` double, `0x6` quad. The
+//! machine model has no floating-point registers, so only the soft ABI, where
+//! values travel in integer registers, describes code it can step through.
+//! Whether the instructions inside are in the profile is the decoder's business,
+//! not this module's.
+
+use crate::elf::{
+    Class, EM_RISCV, ET_EXEC, ET_REL, Elf, SHF_ALLOC, SHF_COMPRESSED, SHF_EXECINSTR, SHT_PROGBITS,
+    STT_FUNC, Section,
+};
+use crate::rv32::{Decoded, decode_at};
+
+use crate::EF_RISCV_RVC;
+const EF_RISCV_FLOAT_ABI: u32 = 0x0006;
+const EF_RISCV_RVE: u32 = 0x0008;
+const EF_RISCV_TSO: u32 = 0x0010;
+const SHN_LORESERVE: u16 = 0xff00;
+
+/// The bytes of one function: `NoCompiler.RV32.Code`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Code {
+    /// The address of the first parcel.
+    pub base: u32,
+    /// The function's bytes as little-endian 16-bit parcels.
+    pub halves: Vec<u16>,
+}
+
+impl Code {
+    /// The Lean term for this code, with its type, e.g.
+    /// `({ base := 0x42000000#32, halves := #[0x1141#16, ...] } : NoCompiler.RV32.Code)`.
+    pub fn lean(&self) -> String {
+        let mut s = format!("({{ base := 0x{:08x}#32, halves := #[", self.base);
+        for (i, h) in self.halves.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            if i % 8 == 0 {
+                s.push_str("\n    ");
+            } else {
+                s.push(' ');
+            }
+            s.push_str(&format!("0x{h:04x}#16"));
+        }
+        s.push_str("] } : NoCompiler.RV32.Code)");
+        s
+    }
+
+    /// The instructions from the first parcel on, each with its address, the way
+    /// `Code.fetch` finds them: a 16-bit parcel with low bits other than `11` is
+    /// one instruction, otherwise two parcels are. The walk ends at the end of the
+    /// code, or just after the first place that does not decode (that entry has
+    /// `None`; nothing after it is listed, because its length is unknown).
+    pub fn instructions(&self) -> Vec<(u32, Option<Decoded>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.halves.len() {
+            let pc = self.base.wrapping_add(2 * i as u32);
+            match decode_at(self.halves[i], self.halves.get(i + 1).copied()) {
+                Some(d) => {
+                    i += usize::from(d.len) / 2;
+                    out.push((pc, Some(d)));
+                }
+                None => {
+                    out.push((pc, None));
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The `e_flags` rules of the module documentation.
+fn check_flags(flags: u32) -> Result<(), String> {
+    match flags & EF_RISCV_FLOAT_ABI {
+        0 => {}
+        0x2 => {
+            return Err(
+                "e_flags: single-float ABI (ilp32f); only the soft-float ABI is supported".into(),
+            );
+        }
+        0x4 => {
+            return Err(
+                "e_flags: double-float ABI (ilp32d); only the soft-float ABI is supported".into(),
+            );
+        }
+        _ => return Err("e_flags: quad-float ABI; only the soft-float ABI is supported".into()),
+    }
+    if flags & EF_RISCV_RVE != 0 {
+        return Err("e_flags: RVE (ilp32e); only the ilp32 ABI is supported".into());
+    }
+    let known = EF_RISCV_RVC | EF_RISCV_FLOAT_ABI | EF_RISCV_RVE | EF_RISCV_TSO;
+    if flags & !known != 0 {
+        return Err(format!(
+            "e_flags {flags:#x} has reserved bits {:#x} set",
+            flags & !known
+        ));
+    }
+    Ok(())
+}
+
+/// The executable section that holds the bytes `[value, value + size)` of the
+/// function symbol, and the offset of its first byte in that section. For
+/// `ET_REL` the symbol's section is `shndx` and `value` is the offset; for
+/// `ET_EXEC` it is the one allocated, executable `PROGBITS` section whose
+/// address range holds the symbol's, whatever it is called.
+fn holder<'e>(
+    elf: &'e Elf,
+    shndx: u16,
+    value: u64,
+    size: u64,
+) -> Result<(&'e Section, u64), String> {
+    let code = |s: &Section| {
+        s.kind == SHT_PROGBITS
+            && s.flags & (SHF_ALLOC | SHF_EXECINSTR) == (SHF_ALLOC | SHF_EXECINSTR)
+    };
+    let (sec, off) = if elf.e_type == ET_REL {
+        let s = elf
+            .sections
+            .get(usize::from(shndx))
+            .ok_or_else(|| format!("symbol section index {shndx} is out of range"))?;
+        if !code(s) {
+            return Err(format!(
+                "section {} is not an allocated, executable PROGBITS section",
+                s.name
+            ));
+        }
+        if value + size > s.size {
+            return Err(format!(
+                "the function [{value:#x}, {:#x}) runs past the end of section {} ({:#x} bytes)",
+                value + size,
+                s.name,
+                s.size
+            ));
+        }
+        (s, value)
+    } else {
+        let holders: Vec<&Section> = elf
+            .sections
+            .iter()
+            .filter(|s| code(s) && s.addr <= value && value + size <= s.addr + s.size)
+            .collect();
+        match holders.as_slice() {
+            [s] => (*s, value - s.addr),
+            [] => {
+                return Err(format!(
+                    "no allocated, executable PROGBITS section holds [{value:#x}, {:#x})",
+                    value + size
+                ));
+            }
+            many => {
+                let names: Vec<&str> = many.iter().map(|s| s.name.as_str()).collect();
+                return Err(format!(
+                    "[{value:#x}, {:#x}) is in more than one executable section: {}",
+                    value + size,
+                    names.join(", ")
+                ));
+            }
+        }
+    };
+    if sec.flags & SHF_COMPRESSED != 0 {
+        return Err(format!("section {} is compressed", sec.name));
+    }
+    Ok((sec, off))
+}
+
+/// The function `name` of an RV32 ELF32 file (an `ET_EXEC` image or an `ET_REL`
+/// object), as the `Code` of exactly its bytes.
+///
+/// Errors: not ELFCLASS32, little-endian RISC-V; `e_type` other than `ET_EXEC`
+/// and `ET_REL`; `e_flags` outside the module's rules; no `STT_FUNC` symbol of
+/// that name, or more than one; a symbol of size 0, odd address or odd size, or
+/// not defined in a section; no executable section that holds its bytes.
+pub fn function(elf_bytes: &[u8], name: &str) -> Result<Code, String> {
+    let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
+    if elf.class != Class::Elf32 {
+        return Err("not ELFCLASS32; RV32 code is in a 32-bit ELF file".into());
+    }
+    if elf.machine != EM_RISCV {
+        return Err(format!(
+            "e_machine {} is not RISC-V ({EM_RISCV})",
+            elf.machine
+        ));
+    }
+    if elf.e_type != ET_EXEC && elf.e_type != ET_REL {
+        return Err(format!(
+            "e_type {} is neither ET_EXEC ({ET_EXEC}) nor ET_REL ({ET_REL})",
+            elf.e_type
+        ));
+    }
+    check_flags(elf.flags)?;
+
+    let named: Vec<_> = elf.symbols.iter().filter(|s| s.name == name).collect();
+    let funcs: Vec<_> = named.iter().filter(|s| s.kind == STT_FUNC).collect();
+    let sym = match funcs.as_slice() {
+        [s] => **s,
+        [] => {
+            return Err(match named.first() {
+                None => format!("no symbol named {name}"),
+                Some(s) => format!(
+                    "the symbol {name} is not a function (symbol type {}, not {STT_FUNC})",
+                    s.kind
+                ),
+            });
+        }
+        many => {
+            let at: Vec<String> = many.iter().map(|s| format!("{:#x}", s.value)).collect();
+            return Err(format!(
+                "{} function symbols are named {name}, at {}",
+                many.len(),
+                at.join(", ")
+            ));
+        }
+    };
+    if sym.size == 0 {
+        return Err(format!("function {name} has size 0"));
+    }
+    if sym.value % 2 != 0 || sym.size % 2 != 0 {
+        return Err(format!(
+            "function {name} (address {:#x}, size {}) is not a whole number of 16-bit parcels",
+            sym.value, sym.size
+        ));
+    }
+    if sym.shndx == 0 || sym.shndx >= SHN_LORESERVE {
+        return Err(format!(
+            "function {name} is not defined in a section (section index {:#x})",
+            sym.shndx
+        ));
+    }
+    if sym.value + sym.size > 1 << 32 {
+        return Err(format!(
+            "function {name} does not fit in the 32-bit address space"
+        ));
+    }
+    let (sec, off) = holder(&elf, sym.shndx, sym.value, sym.size)?;
+    let start = usize::try_from(off).map_err(|e| e.to_string())?;
+    let bytes = &elf.bytes(sec)[start..start + sym.size as usize];
+    Ok(Code {
+        base: sym.value as u32,
+        halves: bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect(),
+    })
+}

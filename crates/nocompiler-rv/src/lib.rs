@@ -8,12 +8,14 @@
 //! `rv32` is the RV32IMC counterpart for the ESP32-C61 port. It does not use `isa`.
 //! `tests/rv32_decode.rs` checks it against the Lean decoders in
 //! `lean/NoCompiler/RV32`.
+//! `rv32_elf` cuts one function out of an ELF32 file as the Lean `Code` value.
 //! `elf` reads both ELF classes; the RV64 tooling uses `Elf::parse64`, which rejects
 //! ELF32.
 
 pub mod elf;
 pub mod isa;
 pub mod rv32;
+pub mod rv32_elf;
 
 /// ELF `e_flags` bit for the C extension.
 pub const EF_RISCV_RVC: u32 = 1;
