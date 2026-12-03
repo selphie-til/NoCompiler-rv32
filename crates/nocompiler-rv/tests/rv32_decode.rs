@@ -7,9 +7,11 @@
 //! compressed form, its expansion, the base instruction and the length, as Lean
 //! terms. Instruction semantics are not involved.
 //!
-//! Unlike the RV64 oracle tests, this one does not skip. If `lake` or the built
-//! Lean project (`lake build NoCompiler.RV32.Compressed`) is missing, it fails.
-//! LAKE overrides the `lake` command.
+//! Without `lake` and the built Lean project (`lake build NoCompiler.RV32.Compressed`) the
+//! Lean test prints `SKIPPED rv32 ...` and passes, unless NOCOMPILER_REQUIRE_RV32_ORACLES=1,
+//! which makes it fail (tests/common). LAKE overrides the `lake` command.
+
+mod common;
 
 use nocompiler_rv::rv32::*;
 use std::collections::BTreeMap;
@@ -152,7 +154,7 @@ fn build_cases() -> Vec<Case> {
 fn lean_answers(cases: &[Case]) -> Vec<String> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../..").canonicalize().unwrap();
-    let lake = std::env::var("LAKE").unwrap_or_else(|_| "lake".to_string());
+    let lake = common::lake().expect("checked by the caller");
     let mut child = Command::new(&lake)
         .args(["env", "lean", "--run"])
         .arg(root.join("scripts/rv32/DumpTerm.lean"))
@@ -162,9 +164,7 @@ fn lean_answers(cases: &[Case]) -> Vec<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap_or_else(|e| {
-            panic!("cannot run `{lake}` (set LAKE): {e}; this test does not skip without lake")
-        });
+        .unwrap_or_else(|e| panic!("cannot run `{lake}` (set LAKE): {e}"));
     let mut input = String::new();
     for c in cases {
         input.push_str(&c.line);
@@ -199,6 +199,9 @@ fn lean_answers(cases: &[Case]) -> Vec<String> {
 
 #[test]
 fn rust_decoder_agrees_with_lean() {
+    if common::lake_or_skip("rust_decoder_agrees_with_lean").is_none() {
+        return;
+    }
     let cases = build_cases();
     let answers = lean_answers(&cases);
 

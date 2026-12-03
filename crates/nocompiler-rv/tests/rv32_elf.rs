@@ -7,8 +7,10 @@
 //! those same bytes at flash and IRAM addresses. The Lean rendering is checked by
 //! Lean itself, through `lake env lean` from `lean/` (after `lake build NoCompiler.RV32.Step`).
 //!
-//! This test does not skip. If clang, llvm-objdump or lake is missing, it fails.
-//! CLANG, LLVM_OBJDUMP and LAKE override the commands.
+//! The tests that only need clang and llvm-objdump do not skip: if one is missing they fail.
+//! The tests that also run Lean print `SKIPPED rv32 ...` and pass without `lake`, unless
+//! NOCOMPILER_REQUIRE_RV32_ORACLES=1 (tests/common). CLANG, LLVM_OBJDUMP and LAKE override
+//! the commands.
 
 mod common;
 mod elfbuild;
@@ -279,18 +281,39 @@ fn rendering_is_a_lean_term() {
     );
 }
 
-#[test]
-fn lean_accepts_the_rendering_and_fetches_what_rust_decodes() {
-    let (img, _, _) = image();
-    let code = function(&img, "sum_flash").unwrap();
+/// Runs a Lean file with `lake env lean` from `lean/` (build `NoCompiler.RV32.Step` first) and
+/// returns its output.
+fn lean_eval(lake: &str, file: &std::path::Path) -> String {
+    let out = Command::new(lake)
+        .args(["env", "lean"])
+        .arg(file)
+        .current_dir(common::root().join("lean"))
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run `{lake}` (set LAKE): {e}"));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "lean rejected the file ({}; build NoCompiler.RV32.Step with lake first):\n{stdout}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+/// Lean accepts `code.lean()` and `Code.fetch` finds, at every instruction address Rust
+/// decoded, an instruction of the length Rust says (and the halves are the ones given).
+fn lean_fetches_what_rust_decodes(lake: &str, tag: &str, code: &Code) {
     let insns = code.instructions();
-    assert!(insns.len() > 10 && insns.iter().all(|(_, d)| d.is_some()));
+    assert!(
+        insns.len() > 5 && insns.iter().all(|(_, d)| d.is_some()),
+        "{tag}"
+    );
     let pcs: Vec<String> = insns.iter().map(|(pc, _)| pc.to_string()).collect();
     let lens: Vec<String> = insns
         .iter()
         .map(|(_, d)| format!("(some {})", d.unwrap().len))
         .collect();
-    let dir = scratch("lean");
+    let dir = scratch(&format!("lean-{tag}"));
     let file = dir.join("Code.lean");
     std::fs::write(
         &file,
@@ -305,25 +328,7 @@ fn lean_accepts_the_rendering_and_fetches_what_rust_decodes() {
         ),
     )
     .unwrap();
-    // Not `need`: `lake --version` fails outside lean/, where elan has no default
-    // toolchain, so only running it from there tells whether it works.
-    let lake = std::env::var("LAKE").unwrap_or_else(|_| "lake".to_string());
-    let lean = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean");
-    let out = Command::new(&lake)
-        .args(["env", "lean"])
-        .arg(&file)
-        .current_dir(lean)
-        .output()
-        .unwrap_or_else(|e| {
-            panic!("cannot run `{lake}` (set LAKE): {e}; this test does not skip without lake")
-        });
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "lean rejected the rendering ({}; build NoCompiler.RV32.Step with lake first):\n{stdout}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stdout = lean_eval(lake, &file);
     let halves: Vec<u32> = code.halves.iter().map(|&h| u32::from(h)).collect();
     let answers: Vec<&str> = stdout
         .lines()
@@ -337,8 +342,149 @@ fn lean_accepts_the_rendering_and_fetches_what_rust_decodes() {
             format!("{halves:?}"),
             format!("[{}]", lens.join(", ")),
         ],
-        "what Lean evaluated"
+        "what Lean evaluated for {tag}"
     );
+}
+
+#[test]
+fn lean_accepts_the_rendering_and_fetches_what_rust_decodes() {
+    let Some(lake) =
+        common::lake_or_skip("lean_accepts_the_rendering_and_fetches_what_rust_decodes")
+    else {
+        return;
+    };
+    let (img, _, _) = image();
+    let code = function(&img, "sum_flash").unwrap();
+    assert!(code.instructions().len() > 10);
+    lean_fetches_what_rust_decodes(&lake, "sum_flash", &code);
+}
+
+// --- The committed ESP-IDF firmware fixture ----------------------------------
+
+const FIXTURE_FUNCTIONS: [&str; 3] = ["nc_sum", "nc_qmul", "nc_pixel_index"];
+
+fn fixture_elf() -> Vec<u8> {
+    let p = common::root().join("tests/rv32/fixtures/esp32c61.elf");
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// What GNU objdump (the ESP-IDF toolchain's own) recorded in `esp32c61.txt` for `name`: each
+/// instruction's address, length in bytes, and encoding as the value objdump prints (a 16-bit
+/// parcel, or a 32-bit word), in order.
+fn recorded_objdump(name: &str) -> Vec<(u32, u8, u32)> {
+    let p = common::root().join("tests/rv32/fixtures/esp32c61.txt");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let header = format!("== objdump -M no-aliases --disassemble={name} ==");
+    let mut in_section = false;
+    let mut out = Vec::new();
+    for l in text.lines() {
+        if l.starts_with("== ") {
+            in_section = l == header;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        // "42006254:\t4781                \tc.li\ta5,0"; "<nc_sum>:" lines have no tab.
+        let mut cols = l.split('\t');
+        let (Some(addr), Some(enc), Some(_mnemonic)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let (Some(addr), enc) = (addr.strip_suffix(':'), enc.trim()) else {
+            continue;
+        };
+        let (Ok(addr), Ok(value)) = (u32::from_str_radix(addr, 16), u32::from_str_radix(enc, 16))
+        else {
+            continue;
+        };
+        assert!(enc.len() == 4 || enc.len() == 8, "{l}");
+        out.push((addr, (enc.len() / 2) as u8, value));
+    }
+    assert!(
+        !out.is_empty(),
+        "no objdump lines for {name} in esp32c61.txt"
+    );
+    out
+}
+
+/// The instruction counts the recorded `== gate ==` section states.
+fn recorded_gate_count(name: &str) -> usize {
+    let p = common::root().join("tests/rv32/fixtures/esp32c61.txt");
+    let text = std::fs::read_to_string(p).unwrap();
+    let prefix = format!("{name}: ");
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with(&prefix) && l.contains(" instructions"))
+        .unwrap_or_else(|| panic!("no gate line for {name}"));
+    line[prefix.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn fixture_functions_match_the_toolchains_disassembly() {
+    let elf = fixture_elf();
+    for name in FIXTURE_FUNCTIONS {
+        let code = function(&elf, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // Where ESP-IDF puts code: flash-mapped `.flash.text`, or IRAM.
+        let region = match name {
+            "nc_pixel_index" => code.base >> 20 == 0x408,
+            _ => code.base >> 24 == 0x42,
+        };
+        assert!(region, "{name} is at {:#x}", code.base);
+
+        let mine = code.instructions();
+        let want = recorded_objdump(name);
+        assert_eq!(want.len(), recorded_gate_count(name), "{name}: gate count");
+        assert!(
+            mine.iter().all(|(_, d)| d.is_some()),
+            "{name}: an instruction does not decode: {mine:?}"
+        );
+        assert_eq!(mine.len(), want.len(), "{name}: instruction count");
+        let mut end = code.base;
+        for ((pc, d), (addr, len, value)) in mine.iter().zip(&want) {
+            let d = d.unwrap();
+            assert_eq!(pc, addr, "{name}: address");
+            assert_eq!(d.len, *len, "{name} {pc:#x}: length");
+            let i = ((pc - code.base) / 2) as usize;
+            let enc = if d.len == 2 {
+                u32::from(code.halves[i])
+            } else {
+                u32::from(code.halves[i]) | u32::from(code.halves[i + 1]) << 16
+            };
+            assert_eq!(enc, *value, "{name} {pc:#x}: encoding");
+            end = pc + u32::from(d.len);
+        }
+        // The symbol's bytes are exactly those instructions.
+        assert_eq!(
+            end,
+            code.base + 2 * code.halves.len() as u32,
+            "{name}: size"
+        );
+        assert!(
+            mine.iter().any(|(_, d)| d.unwrap().len == 2)
+                && mine.iter().any(|(_, d)| d.unwrap().len == 4),
+            "{name}: expected both 16- and 32-bit instructions"
+        );
+    }
+}
+
+#[test]
+fn lean_fetches_what_rust_decodes_in_the_firmware_fixture() {
+    let Some(lake) = common::lake_or_skip("lean_fetches_what_rust_decodes_in_the_firmware_fixture")
+    else {
+        return;
+    };
+    let elf = fixture_elf();
+    for name in FIXTURE_FUNCTIONS {
+        let code = function(&elf, name).unwrap();
+        lean_fetches_what_rust_decodes(&lake, name, &code);
+    }
 }
 
 // --- Inputs that must be refused -------------------------------------------
