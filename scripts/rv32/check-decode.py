@@ -7,12 +7,22 @@
   3. a seeded sample of 32-bit words: decode against llvm-mc with C off.
 
 Run from anywhere after `lake build NoCompiler`. LLVM_MC and LAKE override the tools.
+
+The differences are the point of the script, so every group prints its count, a tally by
+(Lean, llvm-mc) mnemonic pair and the first examples, and the llvm-mc version is printed up
+front: a run on another LLVM than the one the exceptions below were chosen under (LLVM 23)
+shows where they differ without a second run. The exceptions are the instructions llvm-mc
+knows and the profile excludes (C.EBREAK, the all-zero parcel c.unimp, the base opcodes outside
+RV32IM), the Zicbop prefetch hints, and the one equivalence in `same_effect`. Nothing else is
+ignored.
 """
-import os, random, re, shutil, subprocess, sys
+import collections, os, random, re, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MC = os.environ.get("LLVM_MC") or shutil.which("llvm-mc") or "/opt/homebrew/opt/llvm/bin/llvm-mc"
+MC = (os.environ.get("LLVM_MC")
+      or next((p for n in ("llvm-mc", "llvm-mc-20", "llvm-mc-19", "llvm-mc-18") if (p := shutil.which(n))), None)
+      or "/opt/homebrew/opt/llvm/bin/llvm-mc")
 LAKE = os.environ.get("LAKE", "lake")
 BASE = ("lui auipc jal jalr beq bne blt bge bltu bgeu lb lh lw lbu lhu sb sh sw addi slti sltiu "
         "xori ori andi slli srli srai add sub sll slt sltu xor srl sra or and mul mulh mulhsu "
@@ -58,15 +68,26 @@ def lean(kind, words):
         sys.exit(f"lean answered {len(lines)} of {len(words)}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
     return lines
 
+def kind(text):
+    """The mnemonic of an `a b c` answer, or the answer itself when it is not one."""
+    return "none" if text is None else text.split()[0]
+
 def report(name, diffs, n):
+    """`diffs` are (line, lean answer, llvm-mc answer) or plain strings."""
     print(f"{name}: {n} checked, {len(diffs)} differ")
+    pairs = collections.Counter(
+        (kind(d[1]), kind(d[2])) for d in diffs if isinstance(d, tuple))
+    for (a, b), k in pairs.most_common(15):
+        print(f"    {k:6d} x lean {a}, llvm-mc {b}")
     for d in diffs[:25]:
-        print("   ", d)
+        print("   ", d[0] if isinstance(d, tuple) else d)
     return bool(diffs)
 
 def main():
     os.chdir(ROOT / "lean")
     bad = False
+    v = subprocess.run([MC, "--version"], capture_output=True, text=True)
+    print(f"llvm-mc: {MC}: {' | '.join(l.strip() for l in v.stdout.splitlines()[:2])}")
 
     parcels = [h for h in range(1 << 16) if h & 3 != 3]
     mine = lean("c", parcels)
@@ -79,7 +100,7 @@ def main():
             want = None
         got = None if a == "-" else a.split("|")[0]
         if got != want:
-            diffs.append(f"{h:#06x}: lean {got!r}, llvm {want!r}")
+            diffs.append((f"{h:#06x}: lean {got!r}, llvm {want!r}", got, want))
         if a != "-" and "|" in a:
             expansions.append((h, a.split("|")[1]))
     bad |= report("compressed decode", diffs, len(parcels))
@@ -138,7 +159,7 @@ def main():
             prefetches += 1
             continue
         if got != want:
-            diffs.append(f"{w:#010x}: lean {got!r}, llvm {want!r}")
+            diffs.append((f"{w:#010x}: lean {got!r}, llvm {want!r}", got, want))
     bad |= report("32-bit decode", diffs, len(words))
     print(f"    in the profile: {sum(a != '-' for a in mine)}; prefetch hints read as ORI x0: {prefetches}")
     sys.exit(1 if bad else 0)
