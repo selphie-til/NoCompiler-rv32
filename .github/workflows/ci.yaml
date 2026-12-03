@@ -54,8 +54,12 @@ jobs:
         run: lake build
       # The RV32 decoders (Lean) against llvm-mc: every 16-bit parcel and 100,000 words. Needs the
       # built lean/ from the step above. Prints what differs, by mnemonic pair, before it fails.
+      # llvm-mc older than 20 (Ubuntu 24.04 has 18) decodes spec-reserved shifts and c.lui; the
+      # script excuses exactly those classes for those versions and prints the count of each.
       - name: RV32 decoders against llvm-mc
-        run: python3 scripts/rv32/check-decode.py
+        run: |
+          python3 scripts/rv32/check-decode.py --self-test
+          python3 scripts/rv32/check-decode.py
       - name: RV64 and AArch64 safety proof oracles
         run: |
           cargo test --locked --release -p nocompiler-typed --lib partial_leaf_audit

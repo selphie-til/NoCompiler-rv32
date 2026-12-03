@@ -44,6 +44,89 @@ def encoding(line):
     bs = bytes(int(b, 16) for b in m.group(1).split(","))
     return int.from_bytes(bs, "little"), norm(line.split("#")[0])
 
+def canonical(want):
+    """Spelling only. llvm-mc (up to at least 20) names the shift-by-zero HINTs c.slli64,
+    c.srli64 and c.srai64 and prints them with one operand; the Lean decoder, and llvm-mc 23,
+    print `c.slli rd, 0` (zca.adoc, norm:c-slli_hint, norm:c-srli_hint: shamt=0 is a HINT; the
+    mnemonic is the same instruction)."""
+    return re.sub(r"^(c\.(?:slli|srli|srai))64 (x\d+)$", r"\1 \2, 0", want) if want else want
+
+# Encodings the spec reserves, which an older llvm-mc nevertheless decodes. Each entry is
+# (name, first llvm major that rejects or prints it as Lean does, citation, matcher). The matcher
+# gets the parcel or word, Lean's answer and llvm-mc's answer, and says yes only when the
+# encoding is in the class AND llvm-mc's text is exactly what the old decoder is known to print.
+# The old behaviour was read from the LLVM sources at the release tags
+# (llvm/lib/Target/RISCV/{Disassembler/RISCVDisassembler.cpp,RISCVInstrInfo.td,RISCVInstrInfoC.td}):
+#   llvmorg-18.1.3 and llvmorg-19.1.0: `uimmlog2xlen` and `uimmlog2xlennonzero` decode with
+#     decodeUImmOperand<6> / decodeUImmNonZeroOperand<6> and a "TODO: should ensure invalid shamt is
+#     rejected when decoding"; llvmorg-20.1.0 decodes them with decodeUImmLog2XLen(NonZero)Operand,
+#     which fails for shamt >= 32 without Feature64Bit.
+#   llvmorg-18.1.3 .. 20.1.0: decodeCLUIImmOperand has no zero check, and C_LUI_HINT decodes its
+#     immediate with decodeRVCInstrRdSImm (signed); llvmorg-21.1.0 rejects zero in
+#     decodeCLUIImmOperand and decodes the hint with decodeRVCInstrRdCLUIImm.
+# Which release a given Lean-vs-llvm difference needs is not guessed: a parcel or word counts only if
+# its text is the one the old source produces.
+def _c_shift_text(h):
+    sh = 32 + ((h >> 2) & 31)
+    if h & 3 == 2 and h >> 13 == 0:
+        return "c.slli x%d, %d" % ((h >> 7) & 31, sh)
+    if h & 3 == 1 and h >> 13 == 4 and (h >> 10) & 3 in (0, 1):
+        return "c.%s x%d, %d" % (("srli", "srai")[(h >> 10) & 3], 8 + ((h >> 7) & 7), sh)
+    return None
+
+def _c_lui_fields(h):
+    if h & 3 == 1 and h >> 13 == 3:
+        return (h >> 7) & 31, ((h >> 12) & 1) << 5 | (h >> 2) & 31
+    return None
+
+def _c_lui_zero(h, got, want):
+    f = _c_lui_fields(h)
+    return bool(f and f[1] == 0 and f[0] != 2 and got is None and want == f"c.lui x{f[0]}, 0")
+
+def _c_lui_hint_negative(h, got, want):
+    f = _c_lui_fields(h)
+    return bool(f and f[0] == 0 and f[1] >= 32
+                and want == f"c.lui x0, {f[1] - 64}" and got == f"c.lui x0, {(1 << 20) + f[1] - 64}")
+
+def _w_shift(w, got, want):
+    f3, f6 = (w >> 12) & 7, w >> 26
+    m = {(1, 0): "slli", (5, 0): "srli", (5, 16): "srai"}.get((f3, f6))
+    return bool(m and w & 0x7f == 0x13 and (w >> 25) & 1 and got is None
+                and want == f"{m} x{(w >> 7) & 31}, x{(w >> 15) & 31}, {(w >> 20) & 63}")
+
+SHIFT20 = ("RV32 shift with shamt[5]=1: RV32I leaves imm[11:5] at 0000000/0100000 "
+           "(rv32.adoc int-comp-slli-srli-srai: imm[11:5] = 0, 0, 32), so bit 25 set is no "
+           "RV32I shift and decoding it is UNSPECIFIED (rv32.adoc:124); the C forms say "
+           "shamt[5] must be zero, shamt[5]=1 is designated for custom extensions "
+           "(zca.adoc norm:c-slli_shamt5, norm:c-srli_shamt5). Lean rejects it. llvm-mc < 20")
+LEGACY = {
+    "compressed": [
+        ("c.slli/c.srli/c.srai shamt[5]=1", 20, SHIFT20,
+         lambda h, got, want: got is None and want is not None and want == _c_shift_text(h)),
+        ("c.lui nzimm=0, rd != x2 (rd=x0 included)", 21,
+         "c.lui with imm=0 is reserved, rd=x2 is c.addi16sp (zca.adoc norm:c-lui_rsv). Lean "
+         "rejects it. llvm-mc < 21", _c_lui_zero),
+        ("c.lui x0, imm<0 HINT printed signed", 21,
+         "c.lui with rd=x0 and imm!=0 is a HINT (zca.adoc norm:c-lui_hint), which Lean "
+         "decodes; llvm-mc < 21 prints a negative immediate as -N where Lean and newer llvm-mc "
+         "print the 20-bit value 1048576-N, the same lui operand", _c_lui_hint_negative),
+    ],
+    "32-bit": [
+        ("slli/srli/srai shamt[5]=1", 20, SHIFT20, _w_shift),
+    ],
+}
+
+def legacy_class(table, x, got, want, major):
+    """The name of the LEGACY class that excuses this difference, or None."""
+    for name, fixed, _, match in table:
+        if major is not None and major < fixed and match(x, got, want):
+            return name
+    return None
+
+def llvm_major(version_text):
+    m = re.search(r"LLVM version (\d+)", version_text)
+    return int(m.group(1)) if m else None
+
 def same_effect(e):
     """`addi r, r, 0` (the C.ADDI hint) and `add r, x0, r` (C.MV r, r) both leave r alone;
     llvm-mc assembles the former to the latter."""
@@ -83,27 +166,109 @@ def report(name, diffs, n):
         print("   ", d[0] if isinstance(d, tuple) else d)
     return bool(diffs)
 
+def accepted_report(name, counts, major):
+    """Print how many differences each LEGACY class excused, so a reviewer sees them."""
+    print(f"{name}: accepted as known older-llvm-mc behaviour (llvm-mc major {major}):")
+    for cname, fixed, _, _ in LEGACY[name]:
+        print(f"    {counts.get(cname, 0):6d} x {cname} (llvm-mc < {fixed})")
+
+# The 18 words CI's 32-bit sample (seed 61) got differently from Ubuntu's llvm-mc 18.1.3, as logged.
+CI18_WORDS = {
+    0x02a45693: "srli x13, x8, 42", 0x02c3d493: "srli x9, x7, 44", 0x02ce5293: "srli x5, x28, 44",
+    0x02d3d093: "srli x1, x7, 45", 0x030a1c93: "slli x25, x20, 48", 0x03331693: "slli x13, x6, 51",
+    0x03395393: "srli x7, x18, 51", 0x03e19c13: "slli x24, x3, 62", 0x03f9dc13: "srli x24, x19, 63",
+    0x4236d813: "srai x16, x13, 35", 0x425b5393: "srai x7, x22, 37", 0x42e7d313: "srai x6, x15, 46",
+    0x4318d693: "srai x13, x17, 49", 0x4319dd93: "srai x27, x19, 49", 0x4322db13: "srai x22, x5, 50",
+    0x43a1d393: "srai x7, x3, 58", 0x43c55393: "srai x7, x10, 60", 0x43d85993: "srai x19, x16, 61",
+}
+
+def self_test():
+    """The LEGACY classes against a model of llvm-mc 18's answers, made from the encodings.
+    Needs no llvm-mc and no Lean. The counts must be the ones CI logged for LLVM 18.1.3:
+    compressed 1024 c.slli, 256 c.srli, 256 c.srai, 32 c.slli64, 32 c.lui text, 31 c.lui
+    zero, 8 c.srli64, 8 c.srai64; 32-bit 9 srai, 6 srli, 3 slli."""
+    table, n = LEGACY["compressed"], collections.Counter()
+    for h in range(1 << 16):
+        if h & 3 == 3:
+            continue
+        shift, f = _c_shift_text(h), _c_lui_fields(h)
+        got = want = None
+        if shift and (h >> 12) & 1:
+            want = shift                                    # reserved, old llvm-mc decodes it
+        elif f and f[1] == 0 and f[0] != 2:
+            want = f"c.lui x{f[0]}, 0"                      # reserved, old llvm-mc decodes it
+        elif f and f[0] == 0 and f[1] >= 32:                # a HINT both decode, spelt differently
+            got, want = f"c.lui x0, {(1 << 20) + f[1] - 64}", f"c.lui x0, {f[1] - 64}"
+        else:
+            continue
+        cls = legacy_class(table, h, got, want, 18)
+        assert cls, f"{h:#06x} {got!r} {want!r} is in no class"
+        assert legacy_class(table, h, got, want, 23) is None
+        n[(cls, kind(want))] += 1
+        # a decoder that answers differently than the old llvm-mc does is not excused
+        assert legacy_class(table, h, got, want + "0", 18) is None
+    for (cls, m), k in sorted(n.items()):
+        print(f"    {k:6d} x {cls} ({m})")
+    by = collections.Counter(c for (c, _), k in n.items() for _ in range(k))
+    assert by["c.slli/c.srli/c.srai shamt[5]=1"] == 1536, by
+    assert by["c.lui nzimm=0, rd != x2 (rd=x0 included)"] == 31, by
+    assert by["c.lui x0, imm<0 HINT printed signed"] == 32, by
+    # llvm-mc 20 has the shift fix and not the c.lui fix; 21 has both
+    assert legacy_class(table, 0x1002, None, "c.slli x0, 32", 20) is None
+    assert legacy_class(table, 0x6001, None, "c.lui x0, 0", 20) == table[1][0]
+    assert legacy_class(table, 0x6001, None, "c.lui x0, 0", 21) is None
+    assert legacy_class(table, 0x6101, None, "c.lui x2, 0", 18) is None      # rd=x2 is c.addi16sp
+    assert legacy_class(table, 0x1002, None, None, 18) is None
+    assert canonical("c.slli64 x5") == "c.slli x5, 0" and canonical("c.srai64 x9") == "c.srai x9, 0"
+    assert canonical("c.slli x5, 3") == "c.slli x5, 3" and canonical(None) is None
+    for w, text in CI18_WORDS.items():
+        assert legacy_class(LEGACY["32-bit"], w, None, text, 18) == "slli/srli/srai shamt[5]=1", hex(w)
+        assert legacy_class(LEGACY["32-bit"], w, None, text, 20) is None
+        assert legacy_class(LEGACY["32-bit"], w, "other", text, 18) is None
+    m = collections.Counter(t.split()[0] for t in CI18_WORDS.values())
+    assert m == {"srai": 9, "srli": 6, "slli": 3}, m
+    # the C shift classes: 1024 c.slli, 256 + 256 c.srli/c.srai, as in CI
+    assert (n[("c.slli/c.srli/c.srai shamt[5]=1", "c.slli")], n[("c.slli/c.srli/c.srai shamt[5]=1", "c.srli")],
+            n[("c.slli/c.srli/c.srai shamt[5]=1", "c.srai")]) == (1024, 256, 256)
+    print("self-test ok")
+
 def main():
+    if "--self-test" in sys.argv:
+        return self_test()
     os.chdir(ROOT / "lean")
     bad = False
     v = subprocess.run([MC, "--version"], capture_output=True, text=True)
+    version_text = v.stdout
+    major = llvm_major(version_text)
     print(f"llvm-mc: {MC}: {' | '.join(l.strip() for l in v.stdout.splitlines()[:2])}")
+    if major is None:
+        print("llvm-mc major version not recognised: no older-llvm-mc class is accepted")
 
     parcels = [h for h in range(1 << 16) if h & 3 != 3]
     mine = lean("c", parcels)
     theirs = disassemble(parcels, 2, "+m,+c")
     diffs, expansions = [], []
+    accepted, renamed = collections.Counter(), 0
     for h, a in zip(parcels, mine):
         want = theirs.get(h)
         # C.EBREAK and the all-zero parcel (c.unimp) are known to llvm and outside the profile
         if want in ("c.ebreak", "c.unimp"):
             want = None
+        if canonical(want) != want:
+            renamed += 1
+            want = canonical(want)
         got = None if a == "-" else a.split("|")[0]
         if got != want:
-            diffs.append((f"{h:#06x}: lean {got!r}, llvm {want!r}", got, want))
+            cls = legacy_class(LEGACY["compressed"], h, got, want, major)
+            if cls:
+                accepted[cls] += 1
+            else:
+                diffs.append((f"{h:#06x}: lean {got!r}, llvm {want!r}", got, want))
         if a != "-" and "|" in a:
             expansions.append((h, a.split("|")[1]))
     bad |= report("compressed decode", diffs, len(parcels))
+    print(f"    spelling normalised (c.slli64/c.srli64/c.srai64 = shamt 0): {renamed}")
+    accepted_report("compressed", accepted, major)
 
     # llvm-mc compresses a base instruction when it can; where it does, the parcel must
     # expand to that same base instruction.
@@ -147,7 +312,7 @@ def main():
     words = sorted(words)
     mine = lean("w", words)
     theirs = disassemble(words, 4, "+m")
-    diffs, prefetches = [], 0
+    diffs, prefetches, accepted = [], 0, collections.Counter()
     for w, a in zip(words, mine):
         want = theirs.get(w)
         if want is not None and want.split()[0] not in BASE:
@@ -159,8 +324,13 @@ def main():
             prefetches += 1
             continue
         if got != want:
-            diffs.append((f"{w:#010x}: lean {got!r}, llvm {want!r}", got, want))
+            cls = legacy_class(LEGACY["32-bit"], w, got, want, major)
+            if cls:
+                accepted[cls] += 1
+            else:
+                diffs.append((f"{w:#010x}: lean {got!r}, llvm {want!r}", got, want))
     bad |= report("32-bit decode", diffs, len(words))
+    accepted_report("32-bit", accepted, major)
     print(f"    in the profile: {sum(a != '-' for a in mine)}; prefetch hints read as ORI x0: {prefetches}")
     sys.exit(1 if bad else 0)
 
