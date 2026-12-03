@@ -1,0 +1,325 @@
+import NoCompiler.RV32.Sem
+import NoCompiler.Typed.CheckBase
+
+/-
+The Lean checker for typed RV32 (ILP32), first profile: registers and forward branches
+(phase4-design.md, unit U3).
+
+The record and the edge discipline are those of the RISC-V checker (NoCompiler/Typed/Check.lean) and
+the AArch64 one (NoCompiler/A64/Check.lean): a type before every instruction, each instruction's rule
+computes the type after it, and every edge is checked against the target's recorded type by
+entailment (`STy.ent`, certificates and all) under an instantiation θ that the heuristic proposes and
+`sub` re-checks. The record is a hint and is not trusted: `Fn.check_sound` (RV32/Sound/Main.lean)
+proves that an accepted function meets its signature.
+
+The data shape:
+
+* `Ty`: the type of a point, the registers' value types (a register not listed is any word; x0 is
+  always `0`) and facts. No flags (RISC-V compares inside the branch) and no capabilities yet.
+* `Fn`: the record. The points are parcel indices, `pcOf k = entry + 2k` (so a function may start at
+  an address that is 2 mod 4, as nc_qmul does), `size` is the number of 16-bit parcels, and `types`
+  has an entry for the first parcel of each instruction and for no other.
+* `Instr.effect`: the rule table, one `Effect` per instruction of the profile; every instruction it
+  does not name is rejected.
+
+The profile: `addi`, `add` and `slli`, whose result the type tracks as a linear form; `srli`, `sltiu`,
+`mul` and `mulh`, whose result is an unknown word; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu`
+(the first two give facts); `jal x0`; and the return `jalr x0, 0(ra)`. Every edge goes forward (to a
+later point), so a run is shorter by every step and needs no measure. No loads or stores, no loops, no
+calls, no frame, and a signature that borrows, takes and gives nothing.
+
+Not trusted: nothing here is read to believe a result; the soundness theorem is.
+-/
+namespace NoCompiler.RV32
+open NoCompiler.Typed
+
+/-! ## Types -/
+
+/-- The type of a program point: the value type of some registers (a register not listed is any
+    word, and x0 is `0`), facts about the index variables, and where the entailments get their
+    certificates. -/
+structure Ty where
+  regs : List (Reg × IExpr)
+  facts : List Constr
+  certs : CertMode := .search
+  deriving DecidableEq, Repr
+
+namespace Ty
+def reg (S : Ty) (r : Reg) : Option IExpr := if r = 0 then some (.lit 0) else S.regs.lookup r
+
+/-- `rd` is `e` afterwards; a write to x0 changes nothing. -/
+def setReg (S : Ty) (rd : Reg) (e : IExpr) : Ty :=
+  if rd = 0 then S else { S with regs := (rd, e) :: S.regs.filter (·.1 != rd) }
+
+def addFacts (S : Ty) (ps : List Constr) : Ty := { S with facts := ps ++ S.facts }
+
+/-- `rd` is the unknown word `x`: `0 ≤ x < 2^32`. -/
+def setAny (S : Ty) (rd : Reg) (x : Var) : Ty :=
+  (S.setReg rd (.var x)).addFacts [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32))]
+
+def maxVar (S : Ty) : Nat :=
+  max (S.regs.foldr (fun p m => max p.2.maxVar m) 0) (S.facts.foldr (fun p m => max p.maxVar m) 0)
+end Ty
+
+/-- `a ≡ b (mod 2^32)`. -/
+def eqMod32 (a b : IExpr) : Constr := .dvd (2 ^ 32) (a.sub b)
+
+namespace Ty
+/-- The type as the entailment procedure reads it: the facts only (no capabilities yet), so the
+    hypotheses of every query are exactly the facts. -/
+def sty (S : Ty) : STy := { regs := [], facts := S.facts, caps := [], certs := S.certs }
+
+/-- `Ψ ⊢ ψ`. -/
+def ent (S : Ty) (ψ : Constr) : Bool := S.sty.ent ψ
+
+/-- `a ≡ b (mod 2^32)` under Ψ. -/
+def entEq (S : Ty) (a b : IExpr) : Bool := a.same b || S.ent (eqMod32 a b)
+
+/-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
+def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
+  S'.facts.all (fun p => S.ent (p.subst θ)) &&
+  S'.regs.all (fun (r, e') => match S.reg r with
+    | some e => S.entEq e (e'.subst θ)
+    | none => false)
+end Ty
+
+/-! ## The rule table -/
+
+/-- How the value an instruction writes is typed: as a linear form of the operands' types, or as
+    an unknown word. `Form.Sat` (RV32/Sound/Values.lean) says what each means of the word. -/
+inductive Form
+  /-- `rs1 + sext(imm)`. -/
+  | addi (rs1 : Reg) (imm : BitVec 12)
+  /-- `rs1 + rs2`. -/
+  | add (rs1 rs2 : Reg)
+  /-- `rs1 << sh`. -/
+  | slli (rs1 : Reg) (sh : BitVec 5)
+  /-- No linear form: an unknown word. -/
+  | any
+  deriving DecidableEq, Repr
+
+/-- What an instruction does, as far as the checker is concerned. -/
+inductive Effect
+  /-- Write `rd`, and continue at the next instruction. -/
+  | write (rd : Reg) (form : Form)
+  /-- A conditional branch by `off` bytes from its own address. -/
+  | branch (op : BrOp) (rs1 rs2 : Reg) (off : Word)
+  /-- `jal x0, off`: continue `off` bytes from the instruction's address. -/
+  | jump (off : Word)
+  /-- `jalr x0, 0(ra)`: return. -/
+  | ret
+  /-- Outside the profile. -/
+  | reject
+  deriving DecidableEq, Repr
+
+/-- The rule table. -/
+def Instr.effect : Instr → Effect
+  | .iop .addi rd rs1 imm => .write rd (.addi rs1 imm)
+  | .rop .add rd rs1 rs2 => .write rd (.add rs1 rs2)
+  | .shift .slli rd rs1 sh => .write rd (.slli rs1 sh)
+  | .shift .srli rd _ _ => .write rd .any
+  | .iop .sltiu rd _ _ => .write rd .any
+  | .rop .mul rd _ _ => .write rd .any
+  | .rop .mulh rd _ _ => .write rd .any
+  | .branch op rs1 rs2 off => .branch op rs1 rs2 (off.signExtend 32)
+  | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else .reject
+  | .jalr rd rs1 off => if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else .reject
+  | _ => .reject
+
+/-- The type of the written value, if it is a linear form of types the point has. -/
+def Form.ty (S : Ty) : Form → Option IExpr
+  | .addi rs1 imm => (S.reg rs1).map fun a => a.add (.lit imm.toInt)
+  | .add rs1 rs2 =>
+    match S.reg rs1, S.reg rs2 with
+    | some a, some b => some (a.add b)
+    | _, _ => none
+  | .slli rs1 sh => (S.reg rs1).map fun a => a.smul (2 ^ sh.toNat)
+  | .any => none
+
+/-- What a branch tells the two successors: `beq` and `bne` between registers whose types are
+    known say that the two are, or are not, equal modulo 2^32. The others tell nothing. -/
+def brFacts (S : Ty) (op : BrOp) (rs1 rs2 : Reg) : List Constr × List Constr :=
+  match op, S.reg rs1, S.reg rs2 with
+  | .beq, some a, some b => ([eqMod32 a b], [.not (eqMod32 a b)])
+  | .bne, some a, some b => ([.not (eqMod32 a b)], [eqMod32 a b])
+  | _, _, _ => ([], [])
+
+/-! ## The function record -/
+
+/-- What the checker needs about one function. -/
+structure Fn where
+  sig : Sig
+  /-- Entry address (2-aligned) and the number of 16-bit parcels. -/
+  entry : Word
+  size : Nat
+  /-- The variable standing for the entry value of each kept register: `ra`, then
+      `preservedRegs` (sp, gp, tp, s0 to s11). -/
+  regVar : List (Reg × Var)
+  /-- The record: the type before the instruction that starts at each parcel index. -/
+  types : List (Nat × Ty)
+  /-- Fresh variables are allocated from here up. -/
+  fresh : Nat
+  entryCerts : CertMode := .search
+  deriving Repr
+
+/-- The registers the return check compares with their entry values. -/
+def keptRegs : List Reg := Reg.ra :: preservedRegs
+
+namespace Fn
+variable (f : Fn)
+
+def pcOf (k : Nat) : Word := f.entry + BitVec.ofNat 32 (2 * k)
+def tyAt (k : Nat) : Option Ty := f.types.lookup k
+
+/-- The code region: the function's own parcels. -/
+def dom : Dom := [(f.entry, 2 * f.size)]
+
+/-- Parameters and entry values: never rebound. -/
+def protectedVars : List Var := f.sig.params ++ f.regVar.map (·.2)
+
+/-- The type at the entry, from the signature. -/
+def initTy : Ty where
+  regs := f.sig.inRegs ++ f.regVar.map (fun p => (p.1, .var p.2))
+  facts := [f.sig.pre]
+  certs := f.entryCerts
+
+/-! ### Edges -/
+
+/-- Check the edge from instruction `k` (or the entry, `k = none`) to `k'`, the type after the
+    instruction being `S`: to a point of the function, forward, binding no protected variable. -/
+def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+  decide (k' < f.size) &&
+  (match k with | some k => decide (k < k') | none => true) &&
+  θ.all (fun p => !f.protectedVars.contains p.1) &&
+  S.sub θ S'
+
+/-- The type as the instantiation heuristic reads it (`STy` keeps `0` as the zero register, as `Ty`
+    does). -/
+def heur (S : Ty) : STy := { regs := S.regs, facts := S.facts }
+
+/-- Check the edge; the instantiation is found heuristically (untrusted, `edgeOk` re-checks). A
+    target without a recorded type is rejected. -/
+def edge (k : Option Nat) (S : Ty) (k' : Nat) : Bool :=
+  match f.tyAt k' with
+  | none => false
+  | some S' =>
+    let sv := (heur S).vars
+    -- a register whose type is a bare variable that the source does not have there
+    let changed := S'.regs.filterMap fun (r, e') =>
+      match e'.asVar with
+      | some y => if S.reg r == some e' then none else some y
+      | none => none
+    let nv := ((heur S').vars.filter (fun x => !sv.contains x)).eraseDups ++
+      (changed.filter (fun x => !f.protectedVars.contains x)).eraseDups
+    f.edgeOk k S S' k' ((heur S).instantiate (heur S') nv)
+
+/-! ### The rules -/
+
+/-- A fresh variable for the instruction at a point of type `S`. -/
+def freshAt (S : Ty) : Var := max f.fresh (S.maxVar + 1)
+
+/-- The index of the parcel at `pcOf k + off`, if it is one of the function's. -/
+def target (k : Nat) (off : Word) : Option Nat :=
+  let t := f.pcOf k + off
+  let j := (t - f.entry).toNat / 2
+  if f.pcOf j = t ∧ j < f.size then some j else none
+
+/-- The type after writing `rd` by `form`. -/
+def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
+  match form.ty S with
+  | some e => S.setReg rd e
+  | none => S.setAny rd (f.freshAt S)
+
+/-- The successors of the instruction `d` at point `k` (type `S`) with the types after it; `none`
+    rejects it. The next instruction is `d.len / 2` parcels on. -/
+def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
+  match d.instr.effect with
+  | .write rd form => some [(k + d.len / 2, f.writeTy S rd form)]
+  | .branch op rs1 rs2 off =>
+    (f.target k off).map fun j =>
+      let p := brFacts S op rs1 rs2
+      [(j, S.addFacts p.1), (k + d.len / 2, S.addFacts p.2)]
+  | .jump off => (f.target k off).map fun j => [(j, S)]
+  | .ret => none
+  | .reject => none
+
+/-- The exit, as the instantiation heuristic reads it. -/
+def outHeur : STy := { regs := f.sig.outRegs, facts := [f.sig.post] }
+
+/-- The return check: the kept registers hold their entry values, and the `out` registers and the
+    exit constraint hold under an instantiation of the `out` variables. -/
+def retOk (S : Ty) : Bool :=
+  f.regVar.all (fun (r, x) => match S.reg r with
+    | some e => S.entEq e (.var x)
+    | none => false) &&
+  let θ := (heur S).instantiate f.outHeur f.sig.outVars
+  θ.all (fun p => f.sig.outVars.contains p.1) &&
+  f.sig.outRegs.all (fun (r, e) => match S.reg r with
+    | some v => S.entEq v (e.subst θ)
+    | none => false) &&
+  S.ent (f.sig.post.subst θ)
+
+/-- Check instruction `d` at point `k`, of type `S`. -/
+def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
+  match d.instr.effect with
+  | .ret => f.retOk S
+  | _ =>
+    match f.succs k S d with
+    | some outs => outs.all fun (k', S') => f.edge (some k) S' k'
+    | none => false
+
+/-- Check the instruction at point `k` of the image. A point is a parcel index from the entry; the
+    image may be larger than the function. -/
+def instr (c : Code) (k : Nat) : Bool :=
+  match f.tyAt k with
+  | none => true
+  | some S =>
+    match c.fetch (f.pcOf k) with
+    | some d => f.ruleAt k S d
+    | none => false
+
+/-! ### Structure -/
+
+/-- The signature stays inside this profile: nothing borrowed, taken or given, not `partial`,
+    and every variable in scope. -/
+def sigOk : Bool :=
+  let σ := f.sig
+  σ.borrow.isEmpty && σ.take.isEmpty && σ.give.isEmpty && !σ.isPartial &&
+  (σ.inRegs.all fun p => p.2.vars.all σ.params.contains) &&
+  σ.pre.vars.all σ.params.contains &&
+  (σ.outRegs.all fun p => p.2.vars.all (fun y => σ.params.contains y || σ.outVars.contains y)) &&
+  σ.post.vars.all (fun y => σ.params.contains y || σ.outVars.contains y) &&
+  decide σ.outVars.Nodup && (σ.outVars.all fun y => !σ.params.contains y)
+
+/-- The conditions on the record and the entry: variables apart and below `fresh`, the kept
+    registers, an even entry (so that every point is 2-aligned) and a size in range. -/
+def structOk : Bool :=
+  f.sigOk &&
+  f.regVar.map (·.1) == keptRegs &&
+  decide f.protectedVars.Nodup &&
+  (f.protectedVars.all (· < f.fresh)) &&
+  (f.sig.outVars.all fun y => !f.protectedVars.contains y) &&
+  decide (f.entry.toNat % 2 = 0) && decide (2 * f.size < 2 ^ 32)
+
+/-- The parcel indices at which the instructions of the function start, found by decoding from
+    parcel 0 (`fuel` parcels at most): `none` if a parcel does not decode, an instruction would
+    run past `size`, or the decoding does not end exactly at `size`. -/
+def starts (c : Code) : Nat → Nat → Option (List Nat)
+  | 0, k => if k = f.size then some [] else none
+  | fuel + 1, k =>
+    if k = f.size then some [] else
+    match c.fetch (f.pcOf k) with
+    | some d => if k + d.len / 2 ≤ f.size then (starts c fuel (k + d.len / 2)).map (k :: ·) else none
+    | none => none
+
+/-- The recorded points are exactly the starts of the decoded instructions, so no branch can land in
+    the middle of a 32-bit instruction. -/
+def pointsOk (c : Code) : Bool := f.starts c f.size 0 == some (f.types.map (·.1))
+
+/-- The whole function. -/
+def check (c : Code) : Bool :=
+  f.structOk && f.pointsOk c && f.edge none f.initTy 0 && (List.range f.size).all (f.instr c)
+
+end Fn
+
+end NoCompiler.RV32

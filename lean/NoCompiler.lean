@@ -92,3 +92,4 @@ import NoCompiler.RV32.Run
 import NoCompiler.RV32.Spec
 import NoCompiler.RV32.Sem
 import NoCompiler.RV32.Adequacy
+import NoCompiler.RV32.Check
