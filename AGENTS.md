@@ -22,10 +22,14 @@ NoCompiler はコンパイル後の機械語を対象にする検証ツールで
 M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シングルコア）向けに、ESP-IDF の `riscv32-esp-elf` でコンパイルした関数を検査・証明できるようにする。
 
 - 対象：`--target riscv32` での ELF32 読み込み、型検査器によるメモリ安全性検査と Lean の健全性証明、Phase 6 の実証手順の文書化。
-- Phase 1 の決定待ち：`equiv` を含めるか、C 拡張と A 拡張の扱い、ILP32 の対応範囲、語長の扱い。
+- 命令：RV32IMC。C は可変長フェッチとしてモデル化する。A、Zicsr、Zifencei、`fence`、`ecall` は未対応として拒否する。Zb、Zcb、Zcmp、Zcmt は第一期の対象外で、ビルド側は `CONFIG_COMPILER_ENABLE_RISCV_ZCMP=n` を前提にする。
+- ABI：ILP32 の整数とポインタ。レジスタ対で渡る 64 ビット値の専用対応、浮動小数点、可変長引数は対象外。
+- 構成：RV64 に触れない RV32 サブツリー。
+- 証明の対象：ESP-IDF のファームウェア ELF から切り出した関数のバイト列。
+- 後回し：`equiv`（第一期の後。方式は Phase 4 の後に決める）。
 - 対象外（現時点）：実機ファームウェアへの組み込み（着手前に人間に相談する）。
 
-ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハードウェアは Zb と Zcb/Zcmp/Zcmt も持つ。第一期の対象は RV32IM を推奨（Phase 1 で決定）。詳細は [`docs/rv32/phase0.md`](docs/rv32/phase0.md)。
+ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハードウェアは Zb と Zcb/Zcmp/Zcmt も持つ。第一期の対象は RV32IMC（Phase 1 で決定）。詳細は [`docs/rv32/phase0.md`](docs/rv32/phase0.md)。
 
 ## ディレクトリ地図
 
@@ -117,11 +121,11 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 | --- | --- | --- |
 | 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03）。CI でのベースラインは未実行 |
 | 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 完了（2026-12-03、[`docs/rv32/phase0.md`](docs/rv32/phase0.md)） |
-| 1 | 設計判断（人間の承認が必須） | 人間の決定待ち |
-| 2 | RV32 の Lean 意味論とデコーダ | 未着手 |
+| 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
+| 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 未着手。CI のベースライン（draft PR #1）が出るまでコードを push しない |
 | 3 | Rust 側（ELF32、`--target riscv32`） | 未着手 |
 | 4 | 型検査器と健全性証明 | 未着手 |
-| 5 | 関係検査器（Phase 1 で含めた場合） | 未着手 |
+| 5 | 関係検査器 | 第一期の対象外（Phase 1） |
 | 6 | ESP-IDF 製の関数で end-to-end 実証 | 未着手 |
 
 ### ベースライン（2026-12-03、macOS arm64、無改造）
@@ -154,3 +158,8 @@ Rust 1.96.1、Lean 4.35.0。
 | 2026-12-03 | リポジトリの公開範囲 | private ミラー `selphie-til/NoCompiler-rv32` に移す | 公開フォークは private にできない |
 | 2026-12-03 | 検証環境 | GitHub Actions を使う。`lld`、Linux VM、ESP-IDF はローカルに導入しない（必要になれば改めて相談） | |
 | 2026-12-03 | CLAUDE.md | `@AGENTS.md` だけの CLAUDE.md を置く | 後続セッションが AGENTS.md から始めるため |
+| 2026-12-03 | 語長 | RV64 に触れない RV32 サブツリーを新設 | AArch64 の前例。64 ビット上への埋め込みは RV64 の信頼の根拠への変更が必要 |
+| 2026-12-03 | C 拡張 | C 命令もモデル化する（推奨案「対象は C なし」は不採用） | コンパイラの既定出力をそのまま検査するため |
+| 2026-12-03 | 対象範囲と対象バイナリ | `safe` を先行し、実ファームウェア ELF の関数を証明する | 実機で動くバイト列についての定理にする |
+| 2026-12-03 | 環境モデル | 割り込み、他タスク、DMA の仮定を `trust.md` に明記。`ecall` と周辺レジスタは未対応 | 健全性証明の範囲を保つ |
+| 2026-12-03 | A 拡張、ABI | 推奨の既定（A は未対応、ILP32 の整数とポインタ）で進め、異議なし | |
