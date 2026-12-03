@@ -1,0 +1,281 @@
+//! A witness that the precondition of an accepted record can hold: a state that is an entry
+//! state with the signature's precondition, so that `Meets` says something.
+//!
+//! `Meets` quantifies over the entry states with the precondition; if none exists (a constraint
+//! such as `0 < 0`) it holds for any code. The generated module therefore also states `pre_sat`
+//! (`lean.rs`, `lean/NoCompiler/RV32/Sound/Sat.lean`): some state is an entry state with the
+//! precondition. Its proof is `Fn.pre_sat` applied to the witness found here, and the kernel
+//! decides `Fn.satOk` on it. Nothing in this file is trusted: a wrong witness makes the Lean
+//! module fail.
+//!
+//! The witness is a valuation of the parameters, an sp and an ra.
+//!
+//! * The valuation satisfies [`Fn::glob_facts`] (the entry constraint and the borrowed ranges
+//!   lying in the address space). The Presburger procedure answers satisfiability but gives no
+//!   model, so the variables are fixed one at a time: a short list of small values, then, for a
+//!   variable that none of them fits, the least (or greatest) value the procedure allows, by
+//!   bisection. Each choice keeps the rest satisfiable, so the last one is a model.
+//! * ra is `entry + 2 * size`: outside the code and 2-aligned.
+//! * sp is 16-aligned, at least `stack`, and the stack region below it meets no borrowed range;
+//!   the first of a few candidates that does.
+//!
+//! [`check`] is `Fn.satOk` in Rust, so a witness that Lean would refuse is found here first.
+
+use super::check::{Fn, TWO32};
+use crate::formula::Formula;
+use crate::lin::{Lin, Var};
+use crate::presburger::{self, Verdict};
+use crate::sig::CapKind;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What `safe prove` says when no witness exists (the rule is `[sig]`).
+pub const NONE_FOUND: &str = "the precondition has no satisfying assignment found";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Witness {
+    /// The value of each variable of the valuation (every other variable is 0).
+    pub vals: Vec<(u32, i128)>,
+    pub sp: u32,
+    pub ra: u32,
+}
+
+type Val = BTreeMap<u32, i128>;
+
+fn eval_lin(l: &Lin, v: &Val) -> Option<i128> {
+    let mut sum = l.konst;
+    for (x, c) in &l.terms {
+        sum = sum.checked_add(c.checked_mul(v.get(&x.0).copied().unwrap_or(0))?)?;
+    }
+    Some(sum)
+}
+
+fn holds(f: &Formula, v: &Val) -> Option<bool> {
+    Some(match f {
+        Formula::True => true,
+        Formula::False => false,
+        Formula::Ge(e) => eval_lin(e, v)? >= 0,
+        Formula::Eq(e) => eval_lin(e, v)? == 0,
+        Formula::Dvd(c, e) => eval_lin(e, v)?.rem_euclid(*c) == 0,
+        Formula::And(fs) => {
+            let mut all = true;
+            for g in fs {
+                all &= holds(g, v)?;
+            }
+            all
+        }
+        Formula::Or(fs) => {
+            let mut any = false;
+            for g in fs {
+                any |= holds(g, v)?;
+            }
+            any
+        }
+        Formula::Not(g) => !holds(g, v)?,
+    })
+}
+
+fn sat(hyps: &[Formula]) -> bool {
+    presburger::prove(hyps, &Formula::False) == Verdict::Refuted
+}
+
+fn is(x: Var, c: i128) -> Option<Formula> {
+    Some(Formula::Eq(Lin::var(x).add_const(c.checked_neg()?)?))
+}
+
+/// `x ≤ m`.
+fn at_most(x: Var, m: i128) -> Option<Formula> {
+    Some(Formula::Ge(Lin::konst(m).sub(&Lin::var(x))?))
+}
+
+/// `x ≥ m`.
+fn at_least(x: Var, m: i128) -> Option<Formula> {
+    Some(Formula::Ge(Lin::var(x).add_const(m.checked_neg()?)?))
+}
+
+const SMALL: [i128; 22] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    12,
+    16,
+    32,
+    64,
+    100,
+    128,
+    256,
+    1000,
+    1024,
+    4096,
+    1 << 16,
+    1 << 24,
+    1 << 31,
+];
+
+/// A value for `x` that keeps `fixed` satisfiable.
+fn pick(fixed: &[Formula], x: Var) -> Option<i128> {
+    let with = |extra: Option<Formula>| -> Option<bool> {
+        let mut h = fixed.to_vec();
+        h.push(extra?);
+        Some(sat(&h))
+    };
+    for c in SMALL {
+        if with(is(x, c))? {
+            return Some(c);
+        }
+    }
+    const B: i128 = 1 << 40;
+    if !with(at_most(x, -B))? {
+        // bounded below: the least value is the one `x ≤ m` first allows
+        if !with(at_most(x, B))? {
+            return None;
+        }
+        let (mut lo, mut hi) = (-B, B);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if with(at_most(x, mid))? {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return Some(hi);
+    }
+    if !with(at_least(x, B))? {
+        // bounded above: the greatest value `x ≥ m` still allows
+        let (mut lo, mut hi) = (-B, B);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if with(at_least(x, mid))? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return Some(lo);
+    }
+    None
+}
+
+/// A valuation satisfying `facts`, if one is found.
+fn model(facts: &[Formula], vars: &[Var]) -> Option<Val> {
+    let mut fixed = facts.to_vec();
+    if !sat(&fixed) {
+        return None;
+    }
+    let mut v = Val::new();
+    for &x in vars {
+        let c = pick(&fixed, x)?;
+        fixed.push(is(x, c)?);
+        v.insert(x.0, c);
+    }
+    Some(v)
+}
+
+/// `Fn.satOk` of the Lean file, for the valuation `v`, sp and ra.
+pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32) -> Result<(), String> {
+    let ev = |l: &Lin| eval_lin(l, v).ok_or_else(|| "overflow".to_string());
+    // the entry registers: ra, sp, then the first `in` of a register, else 0
+    let reg = |r: u8| -> Option<u32> {
+        Some(match r {
+            0 => 0,
+            1 => ra,
+            2 => sp,
+            _ => match f.sig.ins.iter().find(|(q, _)| q.0 == r) {
+                Some((_, e)) => eval_lin(e, v)?.rem_euclid(TWO32) as u32,
+                None => 0,
+            },
+        })
+    };
+    for (r, e) in &f.sig.ins {
+        let have = reg(r.0).ok_or("overflow")? as i128;
+        if have != ev(e)?.rem_euclid(TWO32) {
+            return Err(format!(
+                "the entry registers contradict each other (x{} is not its `in` value)",
+                r.0
+            ));
+        }
+    }
+    for p in &f.sig.pre {
+        if !holds(p, v).ok_or("overflow")? {
+            return Err("the entry constraint fails".into());
+        }
+    }
+    let stack = f.sig.stack;
+    if stack > sp as i128 {
+        return Err("the stack does not fit below sp".into());
+    }
+    for c in f.sig.borrow.iter().chain(&f.sig.take) {
+        let CapKind::Bytes { base, len, .. } = &c.kind else {
+            return Err("a token capability".into());
+        };
+        let (b, n) = (ev(base)?, ev(len)?);
+        if b < 0 || n < 0 || b + n > TWO32 {
+            return Err("a borrowed range leaves the address space".into());
+        }
+        let clear = stack == 0 || n == 0 || b + n <= sp as i128 - stack || sp as i128 <= b;
+        if !clear {
+            return Err("a borrowed range meets the stack region".into());
+        }
+    }
+    if sp % 16 != 0 || ra % 2 != 0 {
+        return Err("sp or ra misaligned".into());
+    }
+    let off = ra.wrapping_sub(f.entry) as i128;
+    if off < 2 * f.size as i128 {
+        return Err("ra is inside the code".into());
+    }
+    Ok(())
+}
+
+/// Find a witness for the accepted record `f`, or say why not (`Err` starts with [`NONE_FOUND`]).
+pub fn find(f: &Fn) -> Result<Witness, String> {
+    let none = |why: &str| format!("{NONE_FOUND} ({why})");
+    let facts = f.glob_facts();
+    if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
+        return Err(none(
+            "the entry constraint and the borrowed ranges contradict each other",
+        ));
+    }
+    let mut vars: BTreeSet<Var> = f.sig.params.iter().copied().collect();
+    for g in &facts {
+        g.vars(&mut vars);
+    }
+    let vars: Vec<Var> = vars.into_iter().collect();
+    let v = model(&facts, &vars).ok_or_else(|| none("no value found for the parameters"))?;
+    let ra = f.entry.wrapping_add(2 * f.size as u32);
+    let mut sps: Vec<u32> = vec![0x4082_0000];
+    let stack = f.sig.stack.max(0);
+    let mut ends = vec![];
+    for c in f.sig.borrow.iter().chain(&f.sig.take) {
+        if let CapKind::Bytes { base, len, .. } = &c.kind
+            && let (Some(b), Some(n)) = (eval_lin(base, &v), eval_lin(len, &v))
+        {
+            ends.push(b + n);
+        }
+    }
+    let up = |x: i128| x.div_euclid(16) * 16 + if x.rem_euclid(16) == 0 { 0 } else { 16 };
+    sps.push(u32::try_from(up(stack)).unwrap_or(0));
+    for e in ends {
+        if let Ok(s) = u32::try_from(up(e + stack)) {
+            sps.push(s);
+        }
+    }
+    sps.push(0xffff_fff0);
+    let mut last = String::new();
+    for sp in sps {
+        match check(f, &v, sp, ra) {
+            Ok(()) => {
+                let vals = v.iter().map(|(x, c)| (*x, *c)).collect();
+                return Ok(Witness { vals, sp, ra });
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(none(&last))
+}

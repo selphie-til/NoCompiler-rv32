@@ -6,7 +6,9 @@
 //! (`decide +kernel`):
 //!
 //! * where Rust says `checked`, the module states `fn.check code = true` and `Meets` by
-//!   `Fn.check_sound`, and `#print axioms` must show only the standard three;
+//!   `Fn.check_sound`, and that some entry state satisfies the precondition (`pre_sat`, from the
+//!   witness Rust found), and `#print axioms` must show only the standard three for each;
+//!   a witness Lean refuses (a misaligned sp) makes the module fail;
 //! * where Rust rejects, it states `fn.check code = false`, and that the conjuncts of `check`
 //!   before the one Rust names hold and that one does not (the shape of the Lean negative tests
 //!   in `lean/TypedTests/RV32Sum.lean`).
@@ -21,7 +23,7 @@
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
 mod common;
 
-use nocompiler_typed::rv32::{check_function, lean};
+use nocompiler_typed::rv32::{check_function, lean, witness};
 use std::path::Path;
 use std::process::Command;
 
@@ -68,6 +70,29 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
         ("nc_sum", "accepted", sum.clone(), true),
         ("nc_qmul", "accepted", qmul.clone(), true),
         ("nc_pixel_index", "accepted", pixel.clone(), true),
+        // accepted, with a witness that is not the all-zero valuation and a sp that is not the first
+        (
+            "nc_sum",
+            "p and n fixed",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 123456 ∧ n = 77"),
+            true,
+        ),
+        (
+            "nc_sum",
+            "p in the top of memory",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 4000000000 ≤ p"),
+            true,
+        ),
+        (
+            "nc_sum",
+            "stack meets the first sp",
+            mutate(
+                &mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 1082261000 ∧ n = 1000"),
+                "stack  0",
+                "stack  16",
+            ),
+            true,
+        ),
         // nc_sum, the variants of lean/TypedTests/RV32Sum.lean and of the Rust tests
         (
             "nc_sum",
@@ -182,13 +207,24 @@ fn lean_decides_what_rust_decides() {
             "{name} ({label}): Rust said {rust}, expected {want}"
         );
         let module = format!("Agree{i}");
-        let text = lean::module(&checked.record, &checked.code, &checked.outcome, &module);
+        let wit = rust.then(|| {
+            witness::find(&checked.record)
+                .unwrap_or_else(|e| panic!("{name} ({label}): no witness: {e}"))
+        });
+        let text = lean::module(
+            &checked.record,
+            &checked.code,
+            &checked.outcome,
+            wit.as_ref(),
+            &module,
+        );
         let file = dir.path().join(format!("{module}.lean"));
         std::fs::write(&file, &text).unwrap();
         let run = lean_check(&lake, &file);
-        let axioms_ok = run
-            .output
-            .contains("depends on axioms: [propext, Classical.choice, Quot.sound]");
+        let std = "depends on axioms: [propext, Classical.choice, Quot.sound]";
+        let axioms_ok = ["meets", "pre_sat", "proved"]
+            .iter()
+            .all(|t| run.output.contains(&format!("{module}.{t}' {std}")));
         let agrees = run.ok && (axioms_ok == rust);
         eprintln!(
             "{name} ({label}): rust {}, lean {}",
@@ -197,6 +233,20 @@ fn lean_decides_what_rust_decides() {
         );
         if rust {
             accepted += 1;
+            // a witness Lean refuses is not a proof of `pre_sat`
+            let w = wit.as_ref().unwrap();
+            let sp = format!("sp := 0x{:08x}#32", w.sp);
+            assert!(text.contains(&sp), "{name} ({label})");
+            let skewed = text.replacen(&sp, &format!("sp := 0x{:08x}#32", w.sp | 1), 1);
+            let file = dir.path().join(format!("{module}_skewed.lean"));
+            std::fs::write(&file, skewed).unwrap();
+            let bad = lean_check(&lake, &file);
+            if bad.ok || !bad.output.contains("fn.satOk wit = true") {
+                failures.push(format!(
+                    "{name} ({label}): Lean accepted a witness with a misaligned sp:\n{}",
+                    bad.output.lines().take(10).collect::<Vec<_>>().join("\n")
+                ));
+            }
         } else {
             rejected += 1;
         }
@@ -212,12 +262,42 @@ fn lean_decides_what_rust_decides() {
             ));
         }
     }
+    // an unsatisfiable precondition: Rust accepts the record, no witness exists, and Lean refuses
+    // a forged one (the entry constraint is false under every valuation), so `pre_sat` cannot be
+    // proved and the module is not accepted
+    let contradiction = fixture("nc_sum_contradiction");
+    let checked = check_function(&elf, "nc_sum", &contradiction).unwrap();
+    assert!(checked.outcome.accepted());
+    assert!(witness::find(&checked.record).is_err());
+    let forged = witness::Witness {
+        vals: vec![(0, 0), (1, 0)],
+        sp: 0x4082_0000,
+        ra: checked
+            .code
+            .base
+            .wrapping_add(2 * checked.record.size as u32),
+    };
+    let text = lean::module(
+        &checked.record,
+        &checked.code,
+        &checked.outcome,
+        Some(&forged),
+        "Contradiction",
+    );
+    let file = dir.path().join("Contradiction.lean");
+    std::fs::write(&file, &text).unwrap();
+    let run = lean_check(&lake, &file);
+    assert!(
+        !run.ok && run.output.contains("fn.satOk wit = true"),
+        "Lean accepted pre_sat for `0 < 0`:\n{}",
+        run.output
+    );
     assert!(
         failures.is_empty(),
         "Lean and Rust differ:\n{}",
         failures.join("\n\n")
     );
     // not vacuous: the three functions and the variants were all run
-    assert_eq!(accepted, 3);
+    assert_eq!(accepted, 6);
     assert!(rejected >= 10, "{rejected}");
 }

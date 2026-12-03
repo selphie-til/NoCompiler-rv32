@@ -104,7 +104,27 @@ pub fn run(req: &Request) -> ExitCode {
     let micros = started.elapsed().as_micros();
     if let Some(out) = req.export_lean {
         let module = format!("RV32Export.{}", ident(req.function));
-        let text = super::lean::module(&checked.record, &checked.code, &checked.outcome, &module);
+        let witness = if checked.outcome.accepted() {
+            match super::witness::find(&checked.record) {
+                Ok(w) => Some(w),
+                Err(why) => {
+                    eprintln!(
+                        "{}: [sig] {why}; the exported module has no pre_sat",
+                        req.function
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let text = super::lean::module(
+            &checked.record,
+            &checked.code,
+            &checked.outcome,
+            witness.as_ref(),
+            &module,
+        );
         if let Err(e) = std::fs::write(out, text) {
             return invalid(format!("{out}: {e}"));
         }

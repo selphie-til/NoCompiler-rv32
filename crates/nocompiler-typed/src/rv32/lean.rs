@@ -9,6 +9,7 @@
 //! `TypedTests/RV32Sum.lean`). Nothing in the module is trusted: the kernel checks it.
 
 use super::check::{First, Fn, Loop, Outcome, Ty};
+use super::witness::Witness;
 use crate::formula::Formula;
 use crate::lin::Lin;
 use crate::sig::{CapKind, SigCap};
@@ -23,6 +24,23 @@ pub const CHK_THEOREM: &str = "theorem chk : fn.check code = true := by decide +
 /// whose bytes are `code` meets its signature `fn.sig`, for every meaning `T` of its tokens,
 /// with the code region `[(entry, 2 * size)]`, by `Fn.check_sound` from `chk`.
 pub const MEETS_THEOREM: &str = "theorem meets (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig :=\n  fn.check_sound code T chk";
+
+/// The statement that `meets` is not vacuous: for every meaning `T` of tokens, some state is an
+/// entry state of the function (in the code region `meets` uses) and satisfies the precondition
+/// of `fn.sig`, so the `Meets` quantifier over entry states is over a non-empty set. Proved by
+/// `Fn.pre_sat` (`lean/NoCompiler/RV32/Sound/Sat.lean`) from the witness `wit`.
+pub const PRE_SAT_THEOREM: &str = "theorem pre_sat (T : NoCompiler.RV32.TokEnv) :\n    ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n      NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n        (NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=\n  fn.pre_sat code T chk wit (by decide +kernel)";
+
+/// What `proved` is: both, in one theorem, so that the axioms Lean reports for it cover both.
+pub const PROVED_THEOREM: &str = "theorem proved (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧\n      ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n        NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n          (NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=\n  ⟨meets T, pre_sat T⟩";
+
+/// The theorems of an accepted module with a witness, in the order the module states them.
+const THEOREMS: [(&str, &str); 4] = [
+    ("chk", CHK_THEOREM),
+    ("meets", MEETS_THEOREM),
+    ("pre_sat", PRE_SAT_THEOREM),
+    ("proved", PROVED_THEOREM),
+];
 
 /// Words that must not occur in a module `safe prove` hands to the kernel (the audit of the
 /// text; the audit of the result is `#print axioms`, which no word list can replace). `unsafe`,
@@ -58,20 +76,24 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// Check the text of an accepted module before Lean sees it: nothing banned, and the two
-/// theorems are there exactly as `module` writes them (the statement is `Meets` on the code
-/// the module defines, proved by `Fn.check_sound` from the kernel's decision).
+/// Check the text of an accepted module before Lean sees it: nothing banned, and the four
+/// theorems are there exactly as `module` writes them (`chk`: the kernel decides the checker;
+/// `meets`: `Meets` on the code the module defines, by `Fn.check_sound`; `pre_sat`: some entry
+/// state satisfies the precondition, by `Fn.pre_sat` from a witness the kernel checks; `proved`:
+/// both). A module without `pre_sat` is not `proved`.
 pub fn audit(text: &str) -> Result<(), String> {
     if let Some(w) = BANNED.iter().find(|w| has_word(text, w)) {
         return Err(format!("the generated module contains `{w}`"));
     }
-    for (what, theorem) in [("chk", CHK_THEOREM), ("meets", MEETS_THEOREM)] {
+    for (what, theorem) in THEOREMS {
         if text.matches(theorem).count() != 1 {
             return Err(format!("the generated module lacks its `{what}` theorem"));
         }
     }
-    if text.matches("theorem ").count() != 2 {
-        return Err("the generated module states other theorems than chk and meets".into());
+    if text.matches("theorem ").count() != THEOREMS.len() {
+        return Err(
+            "the generated module states other theorems than chk, meets, pre_sat and proved".into(),
+        );
     }
     Ok(())
 }
@@ -224,10 +246,30 @@ fn comment_safe(name: &str) -> String {
         .collect()
 }
 
+/// The witness as a Lean `Wit`: the valuation, sp and ra.
+fn wit(w: &Witness) -> String {
+    let vals: Vec<String> = w.vals.iter().map(|(x, c)| format!("({x}, {c})")).collect();
+    format!(
+        "def wit : NoCompiler.RV32.Wit :=\n  {{ vals := [{}], sp := 0x{:08x}#32, ra := 0x{:08x}#32 }}",
+        vals.join(", "),
+        w.sp,
+        w.ra
+    )
+}
+
 /// The Lean module for the record `f` of the code `code`, whose verdict is `outcome`.
 ///
-/// `module` names the Lean namespace it opens (it must not collide with the library's).
-pub fn module(f: &Fn, code: &Code, outcome: &Outcome, module: &str) -> String {
+/// An accepted record with a witness (`witness::find`) gets all four theorems of [`audit`]. An
+/// accepted one without a witness gets `chk` and `meets` only: that is not what `safe prove`
+/// reports as proved. `module` names the Lean namespace it opens (it must not collide with the
+/// library's).
+pub fn module(
+    f: &Fn,
+    code: &Code,
+    outcome: &Outcome,
+    witness: Option<&Witness>,
+    module: &str,
+) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -269,8 +311,20 @@ pub fn module(f: &Fn, code: &Code, outcome: &Outcome, module: &str) -> String {
         None => {
             let _ = writeln!(
                 s,
-                "{CHK_THEOREM}\n\n/-- The function meets its signature, for every meaning of tokens. -/\n{MEETS_THEOREM}\n\n#print axioms meets"
+                "{CHK_THEOREM}\n\n/-- The function meets its signature, for every meaning of tokens. -/\n{MEETS_THEOREM}\n"
             );
+            match witness {
+                Some(w) => {
+                    let _ = writeln!(
+                        s,
+                        "/-- The witness: a valuation of the parameters, an sp and an ra. -/\n{}\n\n/-- `meets` is not vacuous: some entry state satisfies the precondition. -/\n{PRE_SAT_THEOREM}\n\n/-- Both. -/\n{PROVED_THEOREM}\n\n#print axioms meets\n#print axioms pre_sat\n#print axioms proved",
+                        wit(w)
+                    );
+                }
+                None => {
+                    let _ = writeln!(s, "#print axioms meets");
+                }
+            }
         }
         Some(first) => {
             let _ = writeln!(

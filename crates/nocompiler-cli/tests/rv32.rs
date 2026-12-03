@@ -773,7 +773,7 @@ fn safe_prove_proves_firmware_functions() {
         ]);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(0), "{name}: {text}{}", stderr(&out));
-        let theorem = format!("RV32Prove.fn_{name}.meets");
+        let theorem = format!("RV32Prove.fn_{name}.proved");
         assert!(
             text.starts_with(&format!(
                 "{name}: proved (theorem {theorem}; axioms propext, Classical.choice, Quot.sound; "
@@ -791,6 +791,15 @@ fn safe_prove_proves_firmware_functions() {
         assert!(
             module
                 .contains("NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig"),
+            "{name}"
+        );
+        // and that `Meets` is not vacuous: some entry state satisfies the precondition
+        assert!(
+            module.contains("theorem pre_sat (T : NoCompiler.RV32.TokEnv)"),
+            "{name}"
+        );
+        assert!(
+            module.contains("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s"),
             "{name}"
         );
         assert!(!module.contains("sorry") && !module.contains("native_decide"));
@@ -839,6 +848,84 @@ fn safe_prove_proves_firmware_functions() {
     );
     assert!(
         stdout(&out).starts_with("nc_qmul: proved ("),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// A signature whose precondition no state satisfies would make `Meets` hold for any code. The
+/// Rust checker accepts such an `.ann` (`safe check` says `checked`), but `safe prove` finds no
+/// entry state, says so (`[sig]`), does not run Lean and does not say `proved`. Needs no Lean.
+#[test]
+fn safe_prove_riscv32_refuses_an_unsatisfiable_precondition() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-unsat");
+    let good = std::fs::read_to_string(fixture_ann("nc_sum")).unwrap();
+    let fixture = fixture_ann("nc_sum_contradiction");
+    // the negative fixture is nc_sum.ann with `0 < 0` added to the entry constraint
+    assert_eq!(
+        std::fs::read_to_string(&fixture).unwrap(),
+        good.replacen("where  4 ∣ p", "where  4 ∣ p ∧ 0 < 0", 1)
+    );
+    let mut cases = vec![("0 < 0 (the fixture)", fixture)];
+    // other contradictions: with the borrowed range, and between conjuncts
+    for (what, extra) in [
+        (
+            "the range leaves the address space",
+            "4 * n + p > 4294967296",
+        ),
+        ("two values for n", "n = 3 ∧ n = 4"),
+        ("p negative", "p < 0"),
+    ] {
+        let ann = dir.path(&format!("{}.ann", cases.len()));
+        std::fs::write(&ann, good.replacen("4 ∣ p", &format!("4 ∣ p ∧ {extra}"), 1)).unwrap();
+        cases.push((what, ann));
+    }
+    for (what, ann) in cases {
+        let ledger = dir.path("unsat.ledger.json");
+        let out = nc(&[
+            "safe",
+            "prove",
+            &elf,
+            "--function",
+            "nc_sum",
+            "--ann",
+            &ann,
+            "--ledger",
+            &ledger,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+        assert!(
+            all.contains(
+                "nc_sum: REJECTED [sig] the precondition has no satisfying assignment found"
+            ),
+            "{what}: {all}"
+        );
+        assert!(all.contains("not proved"), "{what}: {all}");
+        assert!(
+            !all.contains(": proved") && !all.contains("NOT PROVED"),
+            "{what}: {all}"
+        );
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let f = &led["files"][0]["functions"][0];
+        assert_eq!(f["status"], "rejected", "{what}: {f}");
+        assert!(f.get("evidence").is_none(), "{what}: {f}");
+    }
+    // `safe check` is the Rust checker alone: it still says `checked`
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        &fixture_ann("nc_sum_contradiction"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("nc_sum: checked ("),
         "{}",
         stdout(&out)
     );

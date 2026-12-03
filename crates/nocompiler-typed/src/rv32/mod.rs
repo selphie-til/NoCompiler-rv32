@@ -16,6 +16,7 @@ pub mod check;
 pub mod cli;
 pub mod infer;
 pub mod lean;
+pub mod witness;
 
 use nocompiler_rv::rv32_elf::Code;
 

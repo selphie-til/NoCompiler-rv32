@@ -296,13 +296,29 @@ fn not_a_function_of_the_image() {
 /// what could make a module claim more than the kernel proved does not.
 #[test]
 fn the_text_audit_of_a_proof_module() {
-    use nocompiler_typed::rv32::lean;
+    use nocompiler_typed::rv32::{lean, witness};
     for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
         let c = accepted(name);
-        let text = lean::module(&c.record, &c.code, &c.outcome, "RV32Prove.fn");
+        let w = witness::find(&c.record).unwrap();
+        let module =
+            |c: &Checked| lean::module(&c.record, &c.code, &c.outcome, Some(&w), "RV32Prove.fn");
+        let text = module(&c);
         assert_eq!(lean::audit(&text), Ok(()), "{name}");
-        // the real statement is there
-        assert!(text.contains(lean::MEETS_THEOREM) && text.contains(lean::CHK_THEOREM));
+        // the real statements are there
+        for t in [
+            lean::MEETS_THEOREM,
+            lean::CHK_THEOREM,
+            lean::PRE_SAT_THEOREM,
+            lean::PROVED_THEOREM,
+        ] {
+            assert!(text.contains(t), "{name}: {t}");
+        }
+        // a module without a witness has no `pre_sat`, so it is not one `safe prove` accepts
+        let no_witness = lean::module(&c.record, &c.code, &c.outcome, None, "RV32Prove.fn");
+        assert!(
+            lean::audit(&no_witness).unwrap_err().contains("pre_sat"),
+            "{name}"
+        );
         let bad = |from: &str, to: &str| {
             assert!(text.contains(from), "{from:?}");
             lean::audit(&text.replacen(from, to, 1)).unwrap_err()
@@ -324,12 +340,105 @@ fn the_text_audit_of_a_proof_module() {
             .contains("other theorems")
         );
         assert!(bad("fn.entry T fn.sig", "fn.entry T Sig.empty").contains("meets"));
+        // `pre_sat` weakened or dropped: another region, `True`, no theorem, another proof
+        assert!(
+            bad(
+                "NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s",
+                "NoCompiler.RV32.Entry [] fn.entry s"
+            )
+            .contains("pre_sat")
+        );
+        assert!(
+            bad("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=", "True :=").contains("pre_sat")
+        );
+        assert!(
+            bad("theorem pre_sat", "theorem pre_sat_other").contains("pre_sat"),
+            "{name}"
+        );
+        assert!(bad("fn.pre_sat code T chk wit", "sorry").contains("sorry"));
+        assert!(bad("fn.pre_sat code T chk wit", "fn.pre_sat code T chk wit2").contains("pre_sat"));
+        assert!(bad("⟨meets T, pre_sat T⟩", "⟨meets T, sorry⟩").contains("sorry"));
+        assert!(
+            bad(
+                "Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧",
+                "True ∧"
+            )
+            .contains("proved")
+        );
         assert!(bad("fn.check code = true", "fn.check code = false").contains("chk"));
         // a name that closes the comment cannot add text: the module names it only sanitized
         let mut c2 = accepted(name);
         c2.record.name = "x -/ axiom bad : False /- y".into();
-        let t2 = lean::module(&c2.record, &c2.code, &c2.outcome, "RV32Prove.fn");
+        let t2 = module(&c2);
         assert_eq!(lean::audit(&t2), Ok(()), "{name}: {t2}");
         assert!(!t2.contains("axiom bad"));
+    }
+}
+
+/// The witness behind `pre_sat`: found for the three functions and for variants whose
+/// entry constraint needs a value other than 0 or a stack position other than the first one tried
+/// (`witness::check` is `Fn.satOk` in Rust); none for a precondition that cannot hold.
+#[test]
+fn a_witness_for_the_precondition() {
+    use nocompiler_typed::rv32::witness;
+    let sum = ann("nc_sum");
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let c = accepted(name);
+        let w = witness::find(&c.record).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            w.ra,
+            c.code.base.wrapping_add(2 * c.record.size as u32),
+            "{name}"
+        );
+    }
+    // a value no small number gives (found by bisection), a large one, a stack that the first
+    // sp would hit
+    for (what, text, vals, sp) in [
+        (
+            "p and n fixed",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 123456 ∧ n = 77"),
+            vec![(0, 123456), (1, 77)],
+            None,
+        ),
+        (
+            "p in the top of memory",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 4000000000 ≤ p"),
+            vec![(0, 4_000_000_000), (1, 0)],
+            None,
+        ),
+        (
+            "the stack meets the first sp",
+            mutate(
+                &mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 1082261000 ∧ n = 1000"),
+                "stack  0",
+                "stack  16",
+            ),
+            vec![(0, 1_082_261_000), (1, 1000)],
+            Some(16),
+        ),
+    ] {
+        let c = run("nc_sum", &text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(c.outcome.accepted(), "{what}");
+        let w = witness::find(&c.record).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(w.vals, vals, "{what}");
+        if let Some(sp) = sp {
+            assert_eq!(w.sp, sp, "{what}");
+        }
+    }
+    // no witness: the Rust checker may accept the record, `pre_sat` cannot be stated for it
+    let contradiction = ann("nc_sum_contradiction");
+    assert!(contradiction.contains("0 < 0"));
+    for (what, text) in [
+        ("0 < 0", contradiction),
+        (
+            "range past the end",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 4 * n + p > 4294967296"),
+        ),
+        ("two values", mutate(&sum, "4 ∣ p", "4 ∣ p ∧ n = 3 ∧ n = 4")),
+        ("p < 0", mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p < 0")),
+    ] {
+        let c = run("nc_sum", &text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let e = witness::find(&c.record).unwrap_err();
+        assert!(e.starts_with(witness::NONE_FOUND), "{what}: {e}");
     }
 }

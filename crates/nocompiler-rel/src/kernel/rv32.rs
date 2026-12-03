@@ -2,24 +2,32 @@
 //! that one function of an ESP32-C61 (RV32IMC) image is memory safe.
 //!
 //! The Rust checker (`nocompiler_typed::rv32`) decides the function first and is only a filter:
-//! a function it rejects is not sent to Lean. For an accepted one the module of
-//! `rv32::lean::module` is written: `def code` holds the function's parcels as read from the
-//! ELF, the record is the `Fn` the checker decided, and the theorem
+//! a function it rejects is not sent to Lean. For an accepted one a witness is looked for
+//! (`rv32::witness::find`: an entry state satisfying the precondition); none means `REJECTED
+//! [sig] the precondition has no satisfying assignment found` and Lean is not run, because
+//! `Meets` would hold vacuously. Otherwise the module of `rv32::lean::module` is written: `def
+//! code` holds the function's parcels as read from the ELF, the record is the `Fn` the checker
+//! decided, and the theorems
 //!
 //! ```text
 //! theorem meets (T : TokEnv) :
 //!     Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig := fn.check_sound code T chk
+//! theorem pre_sat (T : TokEnv) :
+//!     ∃ a s, Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧ (Sig.spec fn.sig T).pre a s
+//! theorem proved (T : TokEnv) : Meets ... ∧ ∃ a s, ... := ⟨meets T, pre_sat T⟩
 //! ```
 //!
-//! follows from `theorem chk : fn.check code = true := by decide +kernel`. The kernel checks it
-//! with `kernel.rs`'s one Lean job (`run_job`: memory limit, timeout, `lake env lean`), and the
-//! result is `proved` only when
+//! follow from `theorem chk : fn.check code = true := by decide +kernel` and the witness (`pre_sat`
+//! is `Fn.pre_sat` with `decide +kernel` on the witness). The kernel checks it with `kernel.rs`'s
+//! one Lean job (`run_job`: memory limit, timeout, `lake env lean`), and the result is `proved`
+//! only when
 //!
 //! * the text passed `lean::audit` (no `sorry`, `native_decide`, `axiom` or the other banned
-//!   words; exactly the theorems `chk` and `meets`, as the generator writes them), and
+//!   words; exactly the theorems `chk`, `meets`, `pre_sat` and `proved`, as the generator writes
+//!   them), and
 //! * Lean accepted it without an error line, and
-//! * `Lean.collectAxioms` on `RV32Prove.fn_<sym>.meets` is a subset of `propext`,
-//!   `Classical.choice` and `Quot.sound`.
+//! * `Lean.collectAxioms` on `RV32Prove.fn_<sym>.proved` (which uses `meets` and `pre_sat`) is a
+//!   subset of `propext`, `Classical.choice` and `Quot.sound`.
 //!
 //! `checked` (the Rust checker alone) and `proved` are different words on purpose.
 //!
@@ -32,7 +40,7 @@ use super::{Args, Opts, ident, rel, run_job};
 use nocompiler_typed::{
     lean_runtime,
     prove::{AxiomPolicy, Evidence},
-    rv32::{cli, lean},
+    rv32::{cli, lean, witness},
     target::Target,
 };
 use serde_json::{Map, Value, json};
@@ -93,15 +101,26 @@ fn prove(a: &Args, o: &Opts, file: &str, function: &str, ann: &str) -> ExitCode 
         Ok(c) => c,
         Err(code) => return code,
     };
-    let (status, row) = if checked.outcome.accepted() {
+    let witness = checked
+        .outcome
+        .accepted()
+        .then(|| witness::find(&checked.record));
+    let (status, row) = if let Some(Err(why)) = &witness {
+        // the Rust checker accepts, but no entry state satisfies the precondition: whatever Lean
+        // proved would hold vacuously, so it is not run
+        println!("{function}: REJECTED [sig] {why}");
+        println!("{function}: not proved (the precondition cannot hold; Lean was not run)");
+        ("rejected", rejected_row(file, function))
+    } else if let Some(Ok(w)) = &witness {
         let id = format!("fn_{}", ident(function));
         let text = lean::module(
             &checked.record,
             &checked.code,
             &checked.outcome,
+            Some(w),
             &format!("RV32Prove.{id}"),
         );
-        let theorem = format!("RV32Prove.{id}.meets");
+        let theorem = format!("RV32Prove.{id}.proved");
         let mut row = Map::from_iter([
             ("file".into(), json!(rel(file))),
             ("function".into(), json!(function)),
@@ -114,15 +133,7 @@ fn prove(a: &Args, o: &Opts, file: &str, function: &str, ann: &str) -> ExitCode 
     } else {
         cli::print_rejects(function, &checked);
         println!("{function}: not proved (the Rust checker rejects it; Lean was not run)");
-        (
-            "rejected",
-            Map::from_iter([
-                ("file".into(), json!(rel(file))),
-                ("function".into(), json!(function)),
-                ("target".into(), json!("riscv32")),
-                ("result".into(), json!("rejected")),
-            ]),
-        )
+        ("rejected", rejected_row(file, function))
     };
     let proved = row.get("result").and_then(Value::as_str) == Some("proved");
     if proved {
@@ -174,6 +185,16 @@ fn prove(a: &Args, o: &Opts, file: &str, function: &str, ann: &str) -> ExitCode 
     } else {
         ExitCode::from(1)
     }
+}
+
+/// The row of a function that is not sent to Lean.
+fn rejected_row(file: &str, function: &str) -> Map<String, Value> {
+    Map::from_iter([
+        ("file".into(), json!(rel(file))),
+        ("function".into(), json!(function)),
+        ("target".into(), json!("riscv32")),
+        ("result".into(), json!("rejected")),
+    ])
 }
 
 /// Audit the text, run it in Lean as `kernel.rs` runs every proof, and classify the result:
@@ -235,7 +256,7 @@ fn write_ledger(path: &str, status: &str, row: &Map<String, Value>) -> Result<()
             json!({
                 "lean_module": "nocompiler safe prove --target riscv32 (the function's bytes from the ELF)",
                 "theorem": format!(
-                    "{} : Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig",
+                    "{} : Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧ ∃ a s, Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧ (Sig.spec fn.sig T).pre a s",
                     row["theorem"].as_str().unwrap_or("")
                 ),
                 "axioms": row.get("axioms"),
@@ -245,7 +266,7 @@ fn write_ledger(path: &str, status: &str, row: &Map<String, Value>) -> Result<()
     }
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Fn.check_sound with a kernel proof of fn.check on the function's bytes (standard axioms only), stating Meets for every token meaning; checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it",
+        "meaning": "proved: Fn.check_sound with a kernel proof of fn.check on the function's bytes (standard axioms only), stating Meets for every token meaning, together with a kernel proof that some entry state satisfies the precondition (so Meets is not vacuous); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
         "files": [{ "file": row.get("file"), "target": "riscv32", "functions": [Value::Object(e)] }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;
