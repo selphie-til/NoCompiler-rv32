@@ -192,47 +192,72 @@ fn parse_listing(text: &str) -> Vec<(u32, usize, String, String)> {
         .collect()
 }
 
-#[test]
-fn disasm_lists_a_flash_text_function() {
-    let obj = object();
+/// `safe disasm` of `sym` in `obj`, checked against llvm-objdump (addresses, lengths and
+/// encodings); returns the listing, the objdump rows and the raw text.
+fn disasm_agrees_with_objdump(obj: &str, sym: &str) -> (Vec<(u32, usize, String, String)>, String) {
     let out = nc(&[
         "safe",
         "disasm",
         obj,
         "--function",
-        "sum",
+        sym,
         "--target",
         "riscv32",
     ]);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let listing = parse_listing(&stdout(&out));
-    let want = objdump_function(obj, "sum");
-    assert!(want.len() > 4, "objdump found {want:?}");
+    assert_eq!(out.status.code(), Some(0), "{sym}: {}", stderr(&out));
+    let text = stdout(&out);
+    let listing = parse_listing(&text);
+    let want = objdump_function(obj, sym);
+    assert!(!want.is_empty(), "objdump found nothing for {sym}");
     assert_eq!(
         listing
             .iter()
             .map(|(a, n, e, _)| (*a, *n, e.clone()))
             .collect::<Vec<_>>(),
-        want
+        want,
+        "{sym}"
     );
-    // a mix of 2- and 4-byte instructions, and the function ends in `ret` (jalr zero, 0(ra))
-    assert!(listing.iter().any(|i| i.1 == 2) && listing.iter().any(|i| i.1 == 4));
-    assert_eq!(listing.last().unwrap().3, "jalr zero, 0(ra)");
-    // a branch target is an absolute address inside the function
-    let end = listing.last().unwrap().0;
-    assert!(listing.iter().any(|i| {
-        i.3.starts_with("bne ")
+    // the header names the function, its address and its size
+    let last = want.last().unwrap();
+    let size = last.0 + last.1 as u32 - want[0].0;
+    assert!(text.starts_with(&format!("{sym}: {:#010x}, {size} bytes\n", want[0].0)));
+    assert!(!text.contains("NoCompiler.RV32.Code"));
+    // every function ends in `ret` (jalr zero, 0(ra))
+    assert_eq!(listing.last().unwrap().3, "jalr zero, 0(ra)", "{sym}");
+    (listing, text)
+}
+
+/// Which instruction lengths a compiler picks is its business (clang 18 emits only 16-bit
+/// instructions for `sum`, clang 23 a 32-bit `bne`), so the mix is asserted over the object's
+/// functions: `ret` is `c.jr ra` for every compiler, and `mix` cannot be done without a 32-bit
+/// `mul`/`mulhu`/`rem` (RV32IMC has no compressed form of them) for `% 11`.
+#[test]
+fn disasm_lists_a_flash_text_function() {
+    let obj = object();
+    let (sum, text) = disasm_agrees_with_objdump(obj, "sum");
+    assert!(sum.len() > 4, "{text}");
+    // a loop: some conditional branch targets an absolute address inside the function (a
+    // compressed `c.bnez` is listed as `bne rs, zero, target`)
+    let end = sum.last().unwrap().0;
+    assert!(sum.iter().any(|i| {
+        let m = i.3.split_whitespace().next().unwrap_or("");
+        ["beq", "bne", "blt", "bge", "bltu", "bgeu"].contains(&m)
             && i.3
                 .rsplit(", ")
                 .next()
                 .and_then(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).ok())
                 .is_some_and(|t| t <= end)
     }));
-    // the header names the function, its address and its size
-    let last = want.last().unwrap();
-    let size = last.0 + last.1 as u32 - want[0].0;
-    assert!(stdout(&out).starts_with(&format!("sum: {:#010x}, {size} bytes\n", want[0].0)));
-    assert!(!stdout(&out).contains("NoCompiler.RV32.Code"));
+    let (mix, _) = disasm_agrees_with_objdump(obj, "mix");
+    let both = |l: &[(u32, usize, String, String)], n| l.iter().any(|i| i.1 == n);
+    assert!(
+        both(&sum, 2) || both(&mix, 2),
+        "no 16-bit instruction in {sum:?} {mix:?}"
+    );
+    assert!(
+        both(&sum, 4) || both(&mix, 4),
+        "no 32-bit instruction in {sum:?} {mix:?}"
+    );
 }
 
 #[test]
