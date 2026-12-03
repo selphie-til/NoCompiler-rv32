@@ -198,7 +198,7 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
   obtain ⟨⟨⟨hk', hθ⟩, hsub⟩, hback⟩ := he
   have hθp : ∀ p ∈ θ, p.1 ∉ f.protectedVars := fun p hp => by
     have := hθ p hp
-    simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_iff_mem] at this
+    simp only [Bool.not_eq_true'] at this
     simpa using this.1
   refine ⟨hk', sub_sound h hθp hgv hsub, fun k₀ hk₀ K hK hin hin' hlt => ?_,
     fun k₀ hk₀ hle => ?_⟩
@@ -209,9 +209,7 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     intro x hx
     apply Typed.upd_of_not_mem
     intro p hp e
-    have := hθ p hp
-    simp only [Bool.and_eq_true, List.all_eq_true] at this
-    have h2 := this.2 L hL
+    have h2 := (hθ p hp).2 L hL
     have hik : inLoop L k₀ = true := by simp [inLoop]; omega
     have hik' : inLoop L k' = true := by simp [inLoop]; omega
     have hnb : (decide (k' ≤ k₀) && L.head == k') = false := by
