@@ -557,3 +557,40 @@ end RV32Prove.fn_nc_sum
 - Lean が受理して Rust が拒否する、あるいは逆の例は 3 関数と変種にはないが、「Rust が受理して Lean が拒否」の経路（`NOT PROVED (not-proved)`）は、CLI からは再現する入力がなく、テストしていない（文面の監査と `run_job` の分類は RV64 と共通）。
 - peak メモリは Linux でだけ報告される（`/usr/bin/time`）。
 - 次の段階（Phase 6 の実証、ストア、フレーム、呼び出し）は別に判断する。
+
+## pre_sat の完了（2026-12-04）
+
+前提を満たす入口状態が存在することの証拠を、`safe prove` が生成するモジュールに加えた。`proved` は、この証拠がなければ出ない。`AGENTS.md` の 2026-12-04「前提が矛盾した署名」の判断を実施したもの。
+
+### 述べること
+
+`Meets` は「前提を満たす入口状態のすべてについて」の形なので、そのような状態がなければ任意のコードで成り立つ。モジュールは `meets` の隣に次の定理を置く。
+
+```lean
+theorem pre_sat (T : NoCompiler.RV32.TokEnv) :
+    ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),
+      NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧
+        (NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=
+  fn.pre_sat code T chk wit (by decide +kernel)
+```
+
+- `meets` の `VerifiedImg` の仮定部分（`Entry D entry s` と `(Sig.spec σ T).pre a s`）と同じ `D`、同じ `entry`、同じ `T` を使う。`meets` が `∀ T` なので `pre_sat` も `∀ T`。`Cap.valid` は `T` をトークンとヒープの容量でしか読まず、`sigOk` がそれらを排除するので、証拠は `T` に依らない。具体的な `TokDef` を作る必要もない。
+- `a = (valuation, fun _ => [])`、状態のメモリはすべて 0。メモリの項目（`fields`）は第一期にないので、メモリの内容は前提に効かない。
+- `theorem proved` は `meets` と `pre_sat` の連言で、`Lean.collectAxioms` の報告はこの 1 つについて取る（`Evidence` は報告を 1 行しか受けないため。推移的に両方の公理を含む）。定理の数は `chk`、`meets`、`pre_sat`、`proved` の 4 つ。`lean::audit` は 4 つの文面を固定する。
+
+### Lean（`lean/NoCompiler/RV32/Sound/Sat.lean`）
+
+`structure Wit`（パラメータの値、sp、ra）と、そこから作る入口状態 `Wit.state`（`pc = entry`、ra と sp、`in` のレジスタはその式の値、他は 0）。`Fn.satOk w : Bool` は有限・整数の検査だけで、`decide +kernel` が具体的な証拠で評価する。`Fn.pre_sat` は `check = true` と `satOk = true` から `Entry` と `Sig.Pre` を導く。アドレス全体への量化（スタック領域との分離）は `mem_nat`（ラップアラウンドなし）で整数の区間の交わりに落とし、`satOk` が検査する。借用は読み取り専用で排他的でないので `Separated` は自明。
+
+### Rust（`crates/nocompiler-typed/src/rv32/witness.rs`）
+
+- `Fn::glob_facts`（入口の制約と借用範囲のアドレス空間内の事実）が充足可能かを Presburger の手続き（`prove(hyps, False)` が `Refuted` なら充足可能）で調べる。`Proved`（充足不能）なら `[sig] the precondition has no satisfying assignment found (…)` で拒否する。
+- 手続きはモデルを返さない。変数を 1 つずつ決める。小さい数のリスト（0、1、2、…）の中で、他が充足可能なまま残る最初の値を取り、どれも合わなければ二分探索で最小値（なければ最大値）を取る。決めるたびに充足可能性が保たれるので、最後の割り当てがモデルになる。
+- ra は `entry + 2 * size`（コードの外で偶数）、sp は 16 の倍数で `stack` 以上かつスタック領域が借用範囲と交わらない最初の候補。`witness::check` は `Fn.satOk` の Rust 版で、Lean が拒否する証拠は出力する前に Rust が見つける。
+- `safe check` は証拠を探さないので、矛盾した `.ann` でも `checked` と言う（`Fn::check` は Lean の `Fn.check` と一致させる対象なので変えない）。`safe check --export-lean` は証拠があれば `pre_sat` と `proved` を書き、なければ stderr に警告して `chk` と `meets` だけを書く。
+
+### 検査
+
+- 3 関数は `proved`（公理は `propext`、`Classical.choice`、`Quot.sound`）。`tests/rv32/fixtures/nc_sum_contradiction.ann`（`nc_sum.ann` に `∧ 0 < 0` を足したもの）は `nc_sum: REJECTED [sig] the precondition has no satisfying assignment found (the entry constraint and the borrowed ranges contradict each other)` と `not proved`、終了 1、Lean は走らない。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：13 件（新しい 1 件が矛盾した前提の拒否 4 通りと `safe check` の `checked`。Lean 不要）。`-p nocompiler-typed`：`rv32_check` に証拠の探索と監査の変種、`rv32_lean` に値が 0 でない証拠（`p = 123456`、`4000000000 ≤ p`）と最初の sp に当たるスタックの 3 件、sp を奇数にした証拠を Lean が拒否すること、`0 < 0` の偽造した証拠を Lean が拒否することを足した。
+

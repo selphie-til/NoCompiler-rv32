@@ -59,16 +59,24 @@ verdicts trust `crates/nocompiler-typed/src/a64`.
 
 The RV32IMC model for the ESP32-C61 (`lean/NoCompiler/RV32/`, [phase0.md](../rv32/phase0.md)).
 
-A `proved` result is `nocompiler safe prove ELF --function SYM --ann FILE.ann` for one function of an ELF32 image ([cli.md](../typed/cli.md)). It is the Lean theorem
+A `proved` result is `nocompiler safe prove ELF --function SYM --ann FILE.ann` for one function of an ELF32 image ([cli.md](../typed/cli.md)). It is two Lean theorems about the same `code`, `fn` and `fn.sig`, bundled in one:
 
 ```lean
 theorem meets (T : NoCompiler.RV32.TokEnv) :
     NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig := fn.check_sound code T chk
+
+theorem pre_sat (T : NoCompiler.RV32.TokEnv) :
+    ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),
+      NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧
+        (NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=
+  fn.pre_sat code T chk wit (by decide +kernel)
+
+theorem proved (T : NoCompiler.RV32.TokEnv) : Meets ... ∧ ∃ a s, ... := ⟨meets T, pre_sat T⟩
 ```
 
-where `code` is the function's parcels as the ELF holds them, `chk : fn.check code = true` is decided by `decide +kernel`, and `fn.sig` is the signature printed in the module. The command checks the module in the Lean kernel and reads the theorem's axioms with `Lean.collectAxioms`: `proved` needs a subset of `propext`, `Classical.choice` and `Quot.sound`, and a module text without `sorry`, `native_decide` or a new `axiom`. `checked` (the Rust checker alone, `safe check`) is not a proof and is a different word on purpose.
+where `code` is the function's parcels as the ELF holds them, `chk : fn.check code = true` is decided by `decide +kernel`, and `fn.sig` is the signature printed in the module. `meets` quantifies over the entry states with the precondition; `pre_sat` says that there is one: some state is an entry state of the function (`Entry`: `pc` at the entry, `ra` 2-aligned and outside the code, `sp` 16-aligned) with `Sig.spec fn.sig T`'s precondition, for every meaning `T` of tokens (the profile has no tokens, so `T` does not occur in the witness). So `meets` is never vacuous: an `.ann` whose `where` clause cannot hold (for example `0 < 0`, which used to give `proved`) is refused. `pre_sat` follows from `Fn.pre_sat` (`RV32/Sound/Sat.lean`) and a witness `wit`, a valuation of the parameters, an `sp` and an `ra`, which `safe prove` finds (`crates/nocompiler-typed/src/rv32/witness.rs`: the Presburger procedure answers satisfiability and the values are fixed one at a time) and the kernel checks: `decide +kernel` evaluates `Fn.satOk wit`, which tests the `in` registers, the entry constraint, every borrowed range in the address space and clear of the stack region, the stack below `sp`, `sp` 16-aligned, `ra` 2-aligned and outside the code. The witness is not trusted; a wrong one makes Lean fail. When Rust finds none, `safe prove` prints `REJECTED [sig] the precondition has no satisfying assignment found` and does not run Lean. The command checks the module in the Lean kernel and reads the axioms of `proved` with `Lean.collectAxioms` (it uses `meets` and `pre_sat`): `proved` needs a subset of `propext`, `Classical.choice` and `Quot.sound`, a module text with exactly the theorems `chk`, `meets`, `pre_sat` and `proved` as the generator writes them, and no `sorry`, `native_decide` or new `axiom`. `checked` (the Rust checker alone, `safe check`) is not a proof and is a different word on purpose; it does not look for a witness, so it still says `checked` for an `.ann` that `safe prove` refuses.
 
-What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the checker's acceptance implies `Meets`, including termination by `Core.Rank`), the adequacy theorems (`RV32/Adequacy.lean`: `Exec.hw_safe`, `hw_final`, `hw_terminates`, `VerifiedImg.hw`) with `Code.Loaded` and `Protected` as hypotheses as for RV64, and the Presburger certificate check the Lean checker runs. What `Meets` says is what a signature says: from every entry state with the precondition (called with a 2-aligned `ra` outside the code and a 16-aligned `sp`), every run stays in the function, never gets stuck, touches only the borrowed ranges (read-only for now) and the stack below `sp`, terminates, and returns with `sp`, `gp`, `tp` and `s0` to `s11` unchanged and the postcondition (so far always `tt`). It says nothing about the values computed. Like every signature result, it holds vacuously when no entry state satisfies the precondition: an `.ann` whose `where` clause is unsatisfiable (for example `0 < 0`) still gives `proved` for a function that reads out of range (checked 2026-12-03 on `nc_sum`). Neither the Rust checker nor the generated module checks that the precondition is satisfiable, so a reader has to read `fn.sig` in the module and confirm it. This lists what the result rests on.
+What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the checker's acceptance implies `Meets`, including termination by `Core.Rank`), the adequacy theorems (`RV32/Adequacy.lean`: `Exec.hw_safe`, `hw_final`, `hw_terminates`, `VerifiedImg.hw`) with `Code.Loaded` and `Protected` as hypotheses as for RV64, and the Presburger certificate check the Lean checker runs. What `Meets` says is what a signature says: from every entry state with the precondition (called with a 2-aligned `ra` outside the code and a 16-aligned `sp`), every run stays in the function, never gets stuck, touches only the borrowed ranges (read-only for now) and the stack below `sp`, terminates, and returns with `sp`, `gp`, `tp` and `s0` to `s11` unchanged and the postcondition (so far always `tt`). It says nothing about the values computed. That an entry state with the precondition exists is the theorem `pre_sat` above, so the statement is not vacuous (before 2026-12-04 an unsatisfiable `where` clause such as `0 < 0` still gave `proved` for a function that reads out of range, checked on `nc_sum`). `pre_sat` is about `Sig.spec`'s precondition and `Entry`, the definitions listed below; whether the precondition is the one a reader means is still read from `fn.sig` in the module. This lists what the result rests on.
 
 | What | Where | How it is checked |
 | --- | --- | --- |
@@ -101,7 +109,7 @@ is part of a theorem:
   `Cert.check`, which is proved sound.
 - The program logic and adequacy theorems: proved from the definitions.
 - The binary analysis toolkit: nothing it computes is an input to a guarantee.
-- For RV32, the Rust checker (`crates/nocompiler-typed/src/rv32/check.rs`) and its inference of types: `safe prove` runs Lean on what they produce and the kernel decides it again; a Rust error can make a proof fail, not succeed. (`lean::audit` and the axiom report are second checks on the text and the theorem; the kernel is the check.)
+- For RV32, the Rust checker (`crates/nocompiler-typed/src/rv32/check.rs`) and its inference of types: `safe prove` runs Lean on what they produce and the kernel decides it again; a Rust error can make a proof fail, not succeed. (`lean::audit` and the axiom report are second checks on the text and the theorem; the kernel is the check. The witness for `pre_sat` is found in Rust and checked by the kernel in the same way.)
 
 ## RV64 partial correctness
 
@@ -129,6 +137,6 @@ behavior and fidelity to physical hardware remain outside the theorem.
 - RV64 partial proofs are exported for leaf functions. The Lean theorem `Fn.check_soundP` also supports calls when their required `MeetsP` hypotheses hold.
 - AArch64: no exceptions, interrupts or MMIO. The checker does not check natural alignment of
   `ldr`/`str` (see [environment.md](environment.md)).
-- There is no automated axiom audit over every declaration. `safe prove` for RV32 audits the one theorem it states, transitively (`Lean.collectAxioms`).
+- There is no automated axiom audit over every declaration. `safe prove` for RV32 audits the one theorem it reports, `proved`, transitively (`Lean.collectAxioms`); it uses `meets` and `pre_sat`.
 - RV32: the profile is a leaf function with loads from borrowed read-only byte ranges (docs/rv32/phase4-design.md); stores, a stack frame, calls, fields and tokens are rejected, and the Lean `Meets` has no memory frame (see the table above).
 - RV32: that a `proved` function is the code the board runs is the assumption `Code.Loaded` and the environment assumptions above; neither is checked against the ESP32-C61 TRM or by running on the board.
