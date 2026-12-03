@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Check
+import NoCompiler.RV32.Sound.Main
 
 /-
 The RV32 checker (NoCompiler/RV32/Check.lean) on two leaf functions cut from the ESP32-C61
@@ -69,6 +69,15 @@ def qmul : Fn :=
   { sig := sig, entry := 0x4200626e, size := 8, regVar := keptVars, types := qmulTypes, fresh := 30 }
 
 theorem qmul_check : qmul.check qmulCode = true := by decide +kernel
+
+/-- `nc_qmul` meets its signature (safety only), for every meaning of tokens: the soundness theorem
+    applied to the record. The code region is the 16 bytes from `0x4200626e`. -/
+theorem qmul_meets (T : TokEnv) : Meets qmulCode [(0x4200626e, 16)] 0x4200626e T sig :=
+  qmul.check_sound qmulCode T qmul_check
+
+/-- info: 'TypedTests.RV32Check.qmul_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms qmul_meets
 
 /-! ### Negative variants of nc_qmul -/
 
@@ -167,6 +176,14 @@ def pixel : Fn :=
   { sig := sig, entry := 0x40801888, size := 13, regVar := keptVars, types := pixelTypes, fresh := 30 }
 
 theorem pixel_check : pixel.check pixelCode = true := by decide +kernel
+
+/-- `nc_pixel_index` meets its signature (safety only), for every meaning of tokens. -/
+theorem pixel_meets (T : TokEnv) : Meets pixelCode [(0x40801888, 26)] 0x40801888 T sig :=
+  pixel.check_sound pixelCode T pixel_check
+
+/-- info: 'TypedTests.RV32Check.pixel_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms pixel_meets
 
 /-! ### Negative variants of nc_pixel_index -/
 
