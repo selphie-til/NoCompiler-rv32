@@ -53,6 +53,31 @@ The soundness of the AArch64 checker (`A64.Fn.check_sound`) and the adequacy the
 (`Exec.hw_safe`, `hw_final`, `hw_terminates`, `VerifiedImg.hw`) are proved. Checker-only AArch64
 verdicts trust `crates/nocompiler-typed/src/a64`.
 
+## Trusted (RV32)
+
+The RV32IMC model for the ESP32-C61 (`lean/NoCompiler/RV32/`, [phase0.md](../rv32/phase0.md)).
+There is no checker and no result theorem for it yet; this lists what one will rest on.
+
+| What | Where | How it is checked |
+| --- | --- | --- |
+| Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words. Not proved, and not yet run in CI. |
+| Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Not yet compared with an emulator. |
+| The step relations | `RV32/Step.lean` (`Step`, `HwStep`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). |
+| The environment | assumed | See below. |
+| The hardware implements RV32I, M and C | | Outside nocompiler. |
+
+Environment assumptions for the ESP32-C61 under ESP-IDF (decided 2026-12-03). None of them
+is part of a theorem:
+
+- Interrupt handlers write only below the current `sp` of the interrupted code (ESP-IDF saves
+  registers there, `components/riscv/vectors.S`) and to memory the verified function holds no
+  permission for, and they restore every register. Only the save macro was read.
+- No other FreeRTOS task, no interrupt handler and no DMA transfer writes or, for buffers the
+  function writes, reads the function's buffers or live stack while it runs.
+- Nothing writable holds the code, and the code is not changed while it runs.
+- No peripheral register is given as a capability: the model has ordinary memory only.
+- ECALL, atomics, CSR instructions and fences are not in the model.
+
 ## Not trusted
 
 - Compilers and assemblers: results are about the instructions in the image.

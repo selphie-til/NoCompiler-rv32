@@ -41,6 +41,7 @@ ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハード�
 | `lean/NoCompiler/Typed/` | 型言語、型の意味、Presburger 判定、Lean 検査器と健全性（`Sound/`） |
 | `lean/NoCompiler/Rel/` | 関係検査器（等価性）。RV64 の本体と、`Gen/` のアーキテクチャ共通部分 |
 | `lean/NoCompiler/A64/` | AArch64 の並行サブツリー（`Machine`、`Sem`、`Check`、`Sound/`、`Rel/`、`Ext/`） |
+| `lean/NoCompiler/RV32/` | ESP32-C61 向け RV32IMC（`Isa`、`Compressed`、`Machine`、`Step`、テスト用の `Run`）。RV64 の定義を import しない |
 | `lean/Arm64/` | 外部から取り込んだ AArch64 意味論（変更しない） |
 | `lean/TypedTests/`、`lean/RelTests/` | カーネル検査されるテスト |
 | `crates/nocompiler-typed` | 型検査器（Rust）。`src/target.rs` が対象 ISA の分岐、`src/a64/` が AArch64、`src/isa.rs` が RISC-V |
@@ -49,7 +50,7 @@ ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハード�
 | `crates/nocompiler-frontend` | `nocompiler compile`（C / C++ / Rust から RV64） |
 | `crates/nocompiler-cli` | `nocompiler` バイナリ |
 | `crates/nocompiler-{arch,asm,sleigh,sla,format,core,ir,analysis,decomp,diff,db,types,api}` | 解析ツールキット。`nocompiler-arch` は x86 / AArch64 / ARM の命令デコーダで、`typed` と `rel` も依存している |
-| `docs/rv32/` | このフォークの RV32 対応の調査と設計 |
+| `docs/rv32/`、`scripts/rv32/` | RV32 対応の調査と設計、デコーダと `llvm-mc` の照合 |
 | `examples/` | `typed/`、`rel/`、`c-typed/`、`rust-typed/`、`musl/` など |
 | `tests/typed/corpus/` | 両検査器が共有する型付きプログラムと期待判定 |
 | `docs/typed/`、`docs/isa/` | 注釈構文・検査器・CLI の仕様と、機械モデル・信頼範囲 |
@@ -86,6 +87,12 @@ target/release/nocompiler safe prove --mem 4G --timeout 600 FILE.s[:fn]
 ```
 
 macOS では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。
+
+RV32 のデコーダの照合（`lake build NoCompiler` の後。`llvm-mc` が必要で、CI には未組み込み）：
+
+```sh
+scripts/rv32/check-decode.py
+```
 
 ## 証明の規律
 
