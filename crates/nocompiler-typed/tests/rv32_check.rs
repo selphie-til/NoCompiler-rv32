@@ -291,3 +291,45 @@ fn not_a_function_of_the_image() {
         Err(Failure::Elf(_))
     ));
 }
+
+/// The text audit `safe prove` runs before Lean sees the module: the accepted module passes, and
+/// what could make a module claim more than the kernel proved does not.
+#[test]
+fn the_text_audit_of_a_proof_module() {
+    use nocompiler_typed::rv32::lean;
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let c = accepted(name);
+        let text = lean::module(&c.record, &c.code, &c.outcome, "RV32Prove.fn");
+        assert_eq!(lean::audit(&text), Ok(()), "{name}");
+        // the real statement is there
+        assert!(text.contains(lean::MEETS_THEOREM) && text.contains(lean::CHK_THEOREM));
+        let bad = |from: &str, to: &str| {
+            assert!(text.contains(from), "{from:?}");
+            lean::audit(&text.replacen(from, to, 1)).unwrap_err()
+        };
+        assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
+        assert!(bad("fn.check_sound code T chk", "sorry").contains("sorry"));
+        assert!(bad("fn.check_sound code T chk", "by admit").contains("admit"));
+        assert!(bad("\ntheorem chk", "\naxiom bad : False\ntheorem chk").contains("axiom"));
+        assert!(
+            bad("\ntheorem chk", "\nunsafe def x := 1\ntheorem chk").contains("unsafe"),
+            "{name}"
+        );
+        // another theorem, a weaker statement, a missing proof of chk
+        assert!(
+            bad(
+                "\ntheorem chk",
+                "\ntheorem extra : True := trivial\ntheorem chk"
+            )
+            .contains("other theorems")
+        );
+        assert!(bad("fn.entry T fn.sig", "fn.entry T Sig.empty").contains("meets"));
+        assert!(bad("fn.check code = true", "fn.check code = false").contains("chk"));
+        // a name that closes the comment cannot add text: the module names it only sanitized
+        let mut c2 = accepted(name);
+        c2.record.name = "x -/ axiom bad : False /- y".into();
+        let t2 = lean::module(&c2.record, &c2.code, &c2.outcome, "RV32Prove.fn");
+        assert_eq!(lean::audit(&t2), Ok(()), "{name}: {t2}");
+        assert!(!t2.contains("axiom bad"));
+    }
+}

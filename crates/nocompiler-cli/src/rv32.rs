@@ -3,8 +3,8 @@
 //!
 //! This reads and prints. It checks nothing and proves nothing: the RV32 checker is
 //! `safe check ELF --function SYM --ann FILE` (nocompiler-typed, `rv32/`) and its Lean proof is
-//! Phase 4's unit U6. The code comes from `nocompiler_rv::rv32_elf::function`, the same
-//! bytes the Lean `NoCompiler.RV32.Code` will hold, and each instruction is decoded by the
+//! `safe prove` with the same arguments. The code comes from `nocompiler_rv::rv32_elf::function`,
+//! the same bytes the Lean `NoCompiler.RV32.Code` holds, and each instruction is decoded by the
 //! decoder that mirrors `lean/NoCompiler/RV32`.
 
 use clap::Args;
@@ -26,7 +26,7 @@ no-aliases syntax, with branch and jump targets as absolute addresses. A compres
 is shown as the 32-bit instruction it expands to. With --lean the Lean term for the function's \
 bytes (`NoCompiler.RV32.Code`) follows.\n\n\
 This only reads: `safe check ELF --function SYM --ann FILE` checks the function, and the Lean \
-proof (`safe prove`) is not implemented for riscv32 yet (Phase 4).\n\n\
+proof is `safe prove ELF --function SYM --ann FILE`.\n\n\
 Exit codes: 0 ok; 2 bad usage; 3 bad input (not an RV32 ELF32 file, no such function); 1 an \
 instruction outside RV32IMC (the lines before it are printed)."
 )]

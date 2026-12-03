@@ -81,7 +81,7 @@ jobs:
           # each test binary would otherwise go through a thin-LTO link: optimized code, quick links
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
-      - name: RV32 CLI (safe disasm on objects and the ESP32-C61 fixture, riscv32 refusals)
+      - name: RV32 CLI (safe disasm, safe check and safe prove on the ESP32-C61 fixture, riscv32 refusals)
         run: cargo test --locked --release -p nocompiler-cli --test rv32 -- --nocapture
         env:
           NOCOMPILER_REQUIRE_RV32_ORACLES: "1"

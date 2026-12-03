@@ -1,8 +1,9 @@
 //! The CLI and RISC-V 32 (ESP32-C61, RV32IMC): `nocompiler safe disasm` lists a function of an
 //! ELF32 file, `nocompiler safe check ELF --target riscv32 --function SYM --ann FILE` checks one
-//! (and refuses everything else riscv32 that `safe check` takes), every other command that
-//! checks or proves refuses riscv32 with the Phase 4 message and a non-zero status, and
-//! `--target riscv` still means riscv64.
+//! (and refuses everything else riscv32 that `safe check` takes), `nocompiler safe prove ELF
+//! --function SYM --ann FILE` proves one in Lean (`proved`, which `checked` is not), every other
+//! command that checks or proves refuses riscv32 with the Phase 4 message and a non-zero status,
+//! and `--target riscv` still means riscv64.
 //!
 //! The objects are built by clang (`--target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32`).
 //! Missing clang or llvm-objdump fails the test; it does not skip. CLANG and LLVM_OBJDUMP name
@@ -11,6 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
+
+#[path = "../../nocompiler-rv/tests/common/mod.rs"]
+mod common;
 
 const REFUSAL: &str =
     "riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)";
@@ -387,7 +391,8 @@ fn safe_check_refuses_what_it_cannot_check_for_riscv32() {
 }
 
 /// Every other command that checks or proves refuses riscv32 before it reads further: the
-/// Phase 4 message, status 3, and never a verdict. (`safe prove` stays refused until unit U6.)
+/// Phase 4 message, status 3, and never a verdict. (`safe prove` of a riscv32 typed assembly text is
+/// one of them; of an ELF32 function it proves, `safe_prove_proves_firmware_functions`.)
 #[test]
 fn other_checking_commands_refuse_riscv32() {
     let obj = object();
@@ -712,5 +717,255 @@ fn disasm_reads_the_esp32c61_firmware_fixture() {
                 "{name}: objdump recorded nothing like {line:?} (length {len})"
             );
         }
+    }
+}
+
+/// `safe prove` on the three functions of the firmware fixture: the Lean kernel proves
+/// `Meets` for the bytes of the ELF (`proved`, the theorem and its axioms named, status 0), a
+/// JSON row and a ledger are written on request, and the module is kept with `--log-dir`.
+/// Needs Lean (`lake` and a built `lean/`): skipped without, a failure with
+/// NOCOMPILER_REQUIRE_RV32_ORACLES=1 (CI's `core` job).
+#[test]
+fn safe_prove_proves_firmware_functions() {
+    const TEST: &str = "safe_prove_proves_firmware_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-fw");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Main\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let rows = dir.path("rows.jsonl");
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let ann = fixture_ann(name);
+        let ledger = dir.path(&format!("{name}.ledger.json"));
+        let logs = dir.path(&format!("{name}-logs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        let out = nc(&[
+            "safe",
+            "prove",
+            &elf,
+            "--target",
+            "riscv32",
+            "--function",
+            name,
+            "--ann",
+            &ann,
+            "--out",
+            &rows,
+            "--ledger",
+            &ledger,
+            "--log-dir",
+            &logs,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{name}: {text}{}", stderr(&out));
+        let theorem = format!("RV32Prove.fn_{name}.meets");
+        assert!(
+            text.starts_with(&format!(
+                "{name}: proved (theorem {theorem}; axioms propext, Classical.choice, Quot.sound; "
+            )),
+            "{name}: {text}"
+        );
+        assert!(
+            !text.contains("checked") && !text.contains("NOT PROVED"),
+            "{text}"
+        );
+        // the module the kernel checked: the function's bytes and the statement of `Meets`
+        let module =
+            std::fs::read_to_string(Path::new(&logs).join(format!("rv32_fn_{name}.lean"))).unwrap();
+        assert!(module.contains("def code : NoCompiler.RV32.Code"), "{name}");
+        assert!(
+            module
+                .contains("NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig"),
+            "{name}"
+        );
+        assert!(!module.contains("sorry") && !module.contains("native_decide"));
+        // the ledger marks it proved, with the theorem and the axioms
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let f = &led["files"][0]["functions"][0];
+        assert_eq!(f["name"], name);
+        assert_eq!(f["status"], "proved");
+        assert_eq!(f["kernel"]["result"], "proved");
+        assert_eq!(f["evidence"]["axioms"].as_array().unwrap().len(), 3);
+        assert!(
+            f["evidence"]["theorem"]
+                .as_str()
+                .unwrap()
+                .starts_with(&theorem),
+            "{f}"
+        );
+    }
+    let rows = std::fs::read_to_string(&rows).unwrap();
+    let rows: Vec<serde_json::Value> = rows
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|r| r["result"] == "proved" && r["target"] == "riscv32")
+    );
+    // the target is read from the image: `--target` may be left out
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "nc_qmul",
+        "--ann",
+        &fixture_ann("nc_qmul"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).starts_with("nc_qmul: proved ("),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// Nothing is proved that the checker rejects (a wrong `.ann`: status 1, the rejection, no
+/// `proved`, no Lean), and the arguments `safe prove` does not take for riscv32 are errors.
+#[test]
+fn safe_prove_riscv32_does_not_prove_a_wrong_annotation_or_a_misuse() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-bad");
+    let good = fixture_ann("nc_sum");
+    let text = std::fs::read_to_string(&good).unwrap();
+    for (what, from, to) in [
+        ("buffer 4 bytes short", "bytes[4n]", "bytes[4n - 4]"),
+        ("no alignment", "where  4 ∣ p", "where  2 ∣ p"),
+    ] {
+        assert!(text.contains(from), "{what}");
+        let ann = dir.path("wrong.ann");
+        std::fs::write(&ann, text.replacen(from, to, 1)).unwrap();
+        let out = nc(&["safe", "prove", &elf, "--function", "nc_sum", "--ann", &ann]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+        assert!(
+            all.contains("nc_sum: REJECTED nc_sum+0x12"),
+            "{what}: {all}"
+        );
+        assert!(all.contains("not proved"), "{what}: {all}");
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{what}: {all}"
+        );
+    }
+    // an annotation that does not parse: invalid input, status 3
+    let bad = dir.path("bad.ann");
+    std::fs::write(&bad, text.replace("inv [i]", "inv [i")).unwrap();
+    let out = nc(&["safe", "prove", &elf, "--function", "nc_sum", "--ann", &bad]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("bad.ann:17: [annotation] "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("proved"));
+    // misuse
+    let sum_s = root().join("examples/typed/sum.s");
+    let sum_s = sum_s.to_str().unwrap();
+    let cases: Vec<(&str, Vec<&str>, i32, &str)> = vec![
+        (
+            "no --function and --ann",
+            vec!["safe", "prove", &elf],
+            3,
+            "give --function SYM and --ann FILE.ann",
+        ),
+        (
+            "no --ann",
+            vec!["safe", "prove", &elf, "--function", "nc_sum"],
+            3,
+            "give --function SYM and --ann FILE.ann",
+        ),
+        (
+            "another target",
+            vec![
+                "safe",
+                "prove",
+                &elf,
+                "--function",
+                "nc_sum",
+                "--ann",
+                &good,
+                "--target",
+                "aarch64",
+            ],
+            3,
+            "expected aarch64, found riscv32",
+        ),
+        (
+            "no such function",
+            vec!["safe", "prove", &elf, "--function", "nope", "--ann", &good],
+            3,
+            "no symbol named nope",
+        ),
+        (
+            "--ledger-from",
+            vec![
+                "safe",
+                "prove",
+                &elf,
+                "--function",
+                "nc_sum",
+                "--ann",
+                &good,
+                "--ledger-from",
+                "x.jsonl",
+                "--ledger",
+                "l.json",
+            ],
+            3,
+            "--ledger-from",
+        ),
+        (
+            "two files",
+            vec![
+                "safe",
+                "prove",
+                &elf,
+                &elf,
+                "--function",
+                "nc_sum",
+                "--ann",
+                &good,
+            ],
+            2,
+            "one riscv32 ELF32 image at a time",
+        ),
+        (
+            "--function for another target",
+            vec!["safe", "prove", sum_s, "--function", "sum"],
+            2,
+            "riscv32 ELF32 image",
+        ),
+    ];
+    for (name, args, code, message) in cases {
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(code), "{name}: {args:?}\n{all}");
+        assert!(all.contains(message), "{name}: {all}");
+        assert!(!all.contains(": proved"), "{name}: {all}");
     }
 }

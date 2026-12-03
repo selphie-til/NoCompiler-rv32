@@ -311,7 +311,7 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
     ];
     if let Some((flag, _)) = ignored.iter().find(|(_, set)| *set) {
         return Some(input_error(format!(
-            "riscv32: {flag} is not available for riscv32 (safe prove for riscv32 is not implemented yet: Phase 4, unit U6)"
+            "riscv32: {flag} is not available for riscv32 (the Lean proof is `safe prove ELF --function SYM --ann FILE.ann`)"
         )));
     }
     Some(crate::rv32::cli::run(&crate::rv32::cli::Request {

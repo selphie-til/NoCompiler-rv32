@@ -6,8 +6,8 @@
 //! text; an ELF image's from its header (machine and class).
 //!
 //! `Riscv32` (ESP32-C61, RV32IMC) has a checker for one function of an ELF32 image (`rv32/`,
-//! `safe check ELF --function SYM --ann FILE`) and no Lean proof command yet (Phase 4, unit U6):
-//! every other command that checks or proves refuses it with [`RISCV32_UNSUPPORTED`] through
+//! `safe check ELF --function SYM --ann FILE`) and its Lean proof (`safe prove`, the same
+//! arguments; `nocompiler-rel`'s `kernel/rv32.rs`): every other command that checks or proves refuses it with [`RISCV32_UNSUPPORTED`] through
 //! [`Target::unsupported`], and none falls back to the RV64 checker.
 
 use crate::isa::Reg;

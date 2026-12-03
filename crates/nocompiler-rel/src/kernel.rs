@@ -22,10 +22,15 @@
 //!
 //! One JSON line per function: file, function, result (proved | not-proved | out-of-memory |
 //! timeout | heartbeats | lean-error), seconds, peak KB, axioms, return code, first error line.
+//!
+//! For riscv32 the input is one function of an ELF32 image and its annotations (`rv32.rs`).
+//!
 //! `--ledger` also writes a compact ledger: per file, the Rust checker's statuses, with every
 //! kernel-proved function marked proved. `--ledger-from` builds the ledger from earlier results
 //! without running Lean. The limits default to `KERNEL_MEM` (4G), `KERNEL_TIMEOUT` (3600 s) and
 //! `KERNEL_LOGDIR`.
+
+mod rv32;
 
 use crate::prove::{
     cflags_for, clang, env_or, lean_dir, link, refuse_unsupported, root, run, typed_command,
@@ -63,6 +68,15 @@ pub struct Args {
     log_dir: Option<String>,
     #[arg(long, hide = true)]
     checker: Option<String>,
+    /// riscv32: the function of the ELF32 image to prove (FILE is the image).
+    #[arg(long, value_name = "SYM")]
+    function: Option<String>,
+    /// riscv32: the function's annotations (`safe annotate` format, as for `safe check`).
+    #[arg(long, value_name = "FILE.ann")]
+    ann: Option<String>,
+    /// riscv32: the target, checked against the image's (it is read from the image).
+    #[arg(long, value_parser = |v: &str| nocompiler_typed::target::Target::parse(v).ok_or("expected riscv64, aarch64 or riscv32"))]
+    target: Option<nocompiler_typed::target::Target>,
     #[arg(required = true, value_name = "FILE.s[:FUNCTIONS]")]
     files: Vec<String>,
 }
@@ -247,11 +261,25 @@ fn prove(o: &Opts, head: &str, name: &str, tmp: &Path) -> Map<String, Value> {
         row.insert("error".into(), json!(e.to_string()));
         return row;
     }
+    run_job(o, &f, &evidence, &id, row)
+}
+
+/// Run the Lean module `f` under the limits of `o` and classify the outcome into `row`'s
+/// `result` (proved | not-proved | out-of-memory | timeout | heartbeats | lean-error), with the
+/// seconds, the peak memory, the audited axioms of `evidence.theorem` and the first error line.
+/// `id` names the log file and the memory scope. The riscv32 path (`rv32.rs`) uses it too.
+fn run_job(
+    o: &Opts,
+    f: &Path,
+    evidence: &Evidence,
+    id: &str,
+    mut row: Map<String, Value>,
+) -> Map<String, Value> {
     wait_for_memory(&o.mem);
     let scope = format!("kernelcheck-{id}");
     let job = lean_runtime::run(
         &lean_dir(),
-        &f,
+        f,
         Mode::Env,
         Limits {
             wall_secs: (o.timeout != 0).then_some(o.timeout),
@@ -448,6 +476,10 @@ impl Args {
                 .clone()
                 .or_else(|| std::env::var("KERNEL_LOGDIR").ok()),
         };
+        // one function of an ELF32 image for riscv32: its own front end, the same Lean job
+        if let Some(code) = rv32::run(&self, &o) {
+            return code;
+        }
         let mut srcs: Vec<String> = self
             .files
             .iter()

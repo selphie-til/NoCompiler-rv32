@@ -8,7 +8,8 @@
 //! (`tests/rv32_lean.rs`) and, when accepted, turns into `Meets` with `Fn.check_sound`.
 //!
 //! `checked` here means this crate's checker accepts; it is not a proof. The proof is the Lean
-//! module (`--export-lean`), and `safe prove` for riscv32 (unit U6) will run it.
+//! module (`--export-lean`), and `safe prove` for riscv32 (`nocompiler-rel`'s `kernel/rv32.rs`)
+//! has the kernel check it and audits the axioms; only that is `proved`.
 
 pub mod ann;
 pub mod check;

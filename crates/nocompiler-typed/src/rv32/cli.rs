@@ -29,12 +29,12 @@ pub struct Request<'a> {
     pub export_lean: Option<&'a str>,
 }
 
-fn invalid(msg: impl std::fmt::Display) -> ExitCode {
+pub fn invalid(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("{msg}");
     ExitCode::from(3)
 }
 
-fn ident(sym: &str) -> String {
+pub fn ident(sym: &str) -> String {
     sym.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
@@ -52,22 +52,22 @@ fn print_reject(name: &str, entry: u32, r: &check::Reject) {
     }
 }
 
-pub fn run(req: &Request) -> ExitCode {
-    let elf = match std::fs::read(req.file) {
+/// The function of an ELF32 image and its `.ann`, read and checked by the Rust checker; `Err`
+/// is the status to exit with (3 for an input that makes no record, 1 for rejections the
+/// checker found while building the record; the message is already printed).
+pub fn load(file: &str, function: &str, ann: &str) -> Result<super::Checked, ExitCode> {
+    let elf = match std::fs::read(file) {
         Ok(b) => b,
-        Err(e) => return invalid(format!("{}: {e}", req.file)),
+        Err(e) => return Err(invalid(format!("{file}: {e}"))),
     };
-    let ann_text = match std::fs::read_to_string(req.ann) {
+    let ann_text = match std::fs::read_to_string(ann) {
         Ok(t) => t,
-        Err(e) => return invalid(format!("{}: {e}", req.ann)),
+        Err(e) => return Err(invalid(format!("{ann}: {e}"))),
     };
-    let started = std::time::Instant::now();
-    let checked = match super::check_function(&elf, req.function, &ann_text) {
-        Ok(c) => c,
-        Err(Failure::Elf(e)) => return invalid(format!("{}: {}: {e}", req.file, req.function)),
-        Err(Failure::Ann(e)) => {
-            return invalid(format!("{}:{}: [annotation] {}", req.ann, e.line, e.msg));
-        }
+    match super::check_function(&elf, function, &ann_text) {
+        Ok(c) => Ok(c),
+        Err(Failure::Elf(e)) => Err(invalid(format!("{file}: {function}: {e}"))),
+        Err(Failure::Ann(e)) => Err(invalid(format!("{ann}:{}: [annotation] {}", e.line, e.msg))),
         Err(Failure::Record { entry, rejects: rs }) => {
             let mut syntax = false;
             for r in &rs {
@@ -76,15 +76,30 @@ pub fn run(req: &Request) -> ExitCode {
                         syntax = true;
                         let at = r
                             .offset
-                            .map(|o| format!(" (at {}+{o:#x})", req.function))
+                            .map(|o| format!(" (at {function}+{o:#x})"))
                             .unwrap_or_default();
-                        eprintln!("{}:{line}: [{}] {}{at}", req.ann, r.rule.as_str(), r.msg);
+                        eprintln!("{ann}:{line}: [{}] {}{at}", r.rule.as_str(), r.msg);
                     }
-                    None => print_reject(req.function, entry, r),
+                    None => print_reject(function, entry, r),
                 }
             }
-            return ExitCode::from(if syntax { 3 } else { 1 });
+            Err(ExitCode::from(if syntax { 3 } else { 1 }))
         }
+    }
+}
+
+/// Print the rejections of a checked function, one line each.
+pub fn print_rejects(function: &str, checked: &super::Checked) {
+    for r in &checked.outcome.rejects {
+        print_reject(function, checked.code.base, r);
+    }
+}
+
+pub fn run(req: &Request) -> ExitCode {
+    let started = std::time::Instant::now();
+    let checked = match load(req.file, req.function, req.ann) {
+        Ok(c) => c,
+        Err(code) => return code,
     };
     let micros = started.elapsed().as_micros();
     if let Some(out) = req.export_lean {
@@ -102,9 +117,7 @@ pub fn run(req: &Request) -> ExitCode {
         );
         ExitCode::SUCCESS
     } else {
-        for r in &checked.outcome.rejects {
-            print_reject(req.function, checked.code.base, r);
-        }
+        print_rejects(req.function, &checked);
         ExitCode::from(1)
     }
 }
