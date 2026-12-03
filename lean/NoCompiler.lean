@@ -84,3 +84,4 @@ import NoCompiler.A64.Rel.Main
 import NoCompiler.A64.Rel.SigPre
 import NoCompiler.A64.Rel.DagRun
 import NoCompiler.A64.Rel.Infer
+import NoCompiler.RV32.Isa
