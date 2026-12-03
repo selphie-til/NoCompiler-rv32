@@ -1,0 +1,242 @@
+import NoCompiler.RV32.Sound.Basic
+
+/-
+Lemma 2 for RV32, instruction by instruction: from a state the point's type describes, the
+instruction the rule table names is allowed by the permission, does not fault, and lands at one of
+the rule's successors with the successor's type describing the new state.
+-/
+namespace NoCompiler.RV32
+open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
+
+/-! ### The rule table, inverted -/
+
+theorem effect_jal (rd : Reg) (off : BitVec 21) :
+    (Instr.jal rd off).effect = if rd = 0 then .jump (off.signExtend 32) else .reject := rfl
+
+theorem effect_jalr (rd rs1 : Reg) (off : BitVec 12) :
+    (Instr.jalr rd rs1 off).effect = if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else .reject := rfl
+
+theorem effect_branch {i : Instr} {op : BrOp} {rs1 rs2 : Reg} {off : Word}
+    (h : i.effect = .branch op rs1 rs2 off) : ∃ off', i = .branch op rs1 rs2 off' ∧ off = off'.signExtend 32 := by
+  cases i with
+  | branch op' rs1' rs2' off' =>
+    simp only [Instr.effect, Effect.branch.injEq] at h
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+    exact ⟨_, rfl, rfl⟩
+  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+  | lui rd imm => simp [Instr.effect] at h
+  | auipc rd imm => simp [Instr.effect] at h
+  | load op' rd rs1' imm => simp [Instr.effect] at h
+  | store op' rs1' rs2' imm => simp [Instr.effect] at h
+  | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
+
+theorem effect_jump {i : Instr} {off : Word}
+    (h : i.effect = .jump off) : ∃ off', i = .jal 0 off' ∧ off = off'.signExtend 32 := by
+  cases i with
+  | branch op' rs1' rs2' off' => simp [Instr.effect] at h
+  | jal rd off' =>
+    rw [effect_jal] at h
+    split at h
+    · rename_i hr; subst hr; cases h; exact ⟨_, rfl, rfl⟩
+    · cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+  | lui rd imm => simp [Instr.effect] at h
+  | auipc rd imm => simp [Instr.effect] at h
+  | load op' rd rs1' imm => simp [Instr.effect] at h
+  | store op' rs1' rs2' imm => simp [Instr.effect] at h
+  | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
+
+theorem effect_ret {i : Instr} (h : i.effect = .ret) : i = .jalr 0 1 0 := by
+  cases i with
+  | branch op' rs1' rs2' off' => simp [Instr.effect] at h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
+  | jalr rd rs1' off' =>
+    rw [effect_jalr] at h
+    split at h
+    · rename_i hr; obtain ⟨rfl, rfl, rfl⟩ := hr; rfl
+    · cases h
+  | lui rd imm => simp [Instr.effect] at h
+  | auipc rd imm => simp [Instr.effect] at h
+  | load op' rd rs1' imm => simp [Instr.effect] at h
+  | store op' rs1' rs2' imm => simp [Instr.effect] at h
+  | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
+
+
+/-! ### Writes -/
+
+theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm}
+    (h : Holds f ι0 S s ι) {i : Instr} {rd : Reg} {form : Form} (he : i.effect = .write rd form)
+    (len : Nat) :
+    InstrOk P i s ∧ ∃ v, exec i len s = some ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 len)) ∧
+      ∀ e, form.ty S = some e → HasInt ι v e := by
+  cases i with
+  | iop op rd' rs1 imm =>
+    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;>
+      first
+      | (obtain ⟨rfl, rfl⟩ := he
+         exact ⟨trivial, _, rfl, fun e hty => by
+           simp only [Form.ty, Option.map_eq_some_iff] at hty
+           obtain ⟨a, ha, rfl⟩ := hty
+           exact hasInt_add (h.reg ha) (hasInt_signExtend ι imm)⟩)
+      | (obtain ⟨rfl, rfl⟩ := he
+         exact ⟨trivial, _, rfl, fun e hty => by simp [Form.ty] at hty⟩)
+      | (cases he)
+  | shift op rd' rs1 sh =>
+    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;>
+      first
+      | (obtain ⟨rfl, rfl⟩ := he
+         exact ⟨trivial, _, rfl, fun e hty => by
+           simp only [Form.ty, Option.map_eq_some_iff] at hty
+           obtain ⟨a, ha, rfl⟩ := hty
+           exact hasInt_shl (h.reg ha) _⟩)
+      | (obtain ⟨rfl, rfl⟩ := he
+         exact ⟨trivial, _, rfl, fun e hty => by simp [Form.ty] at hty⟩)
+      | (cases he)
+  | rop op rd' rs1 rs2 =>
+    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;>
+      first
+      | (obtain ⟨rfl, rfl⟩ := he
+         exact ⟨trivial, _, rfl, fun e hty => by
+           simp only [Form.ty] at hty
+           split at hty
+           · rename_i a b ha hb
+             cases hty
+             exact hasInt_add (h.reg ha) (h.reg hb)
+           · cases hty⟩)
+      | (obtain ⟨rfl, rfl⟩ := he
+         exact ⟨trivial, _, rfl, fun e hty => by simp [Form.ty] at hty⟩)
+      | (cases he)
+  | lui rd imm => simp [Instr.effect] at he
+  | auipc rd imm => simp [Instr.effect] at he
+  | jal rd off => rw [effect_jal] at he; split at he <;> cases he
+  | jalr rd rs1 off => rw [effect_jalr] at he; split at he <;> cases he
+  | branch op rs1 rs2 off => simp [Instr.effect] at he
+  | load op rd rs1 imm => simp [Instr.effect] at he
+  | store op rs1 rs2 imm => simp [Instr.effect] at he
+
+
+/-! ### Landing at a successor -/
+
+/-- The state after the instruction is at one of the successors, described by its type. -/
+def Lands (f : Fn) (ι0 : Val) (s' : State) (outs : List (Nat × Ty)) : Prop :=
+  ∃ p ∈ outs, s'.pc = f.pcOf p.1 ∧ ∃ ι', Holds f ι0 p.2 s' ι'
+
+theorem writeTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh) (h : Holds f ι0 S s ι) (rd : Reg) {form : Form}
+    {v : Word} (hv : ∀ e, form.ty S = some e → HasInt ι v e) :
+    ∃ ι', Holds f ι0 (f.writeTy S rd form) (s.setReg rd v) ι' := by
+  unfold Fn.writeTy
+  split
+  · rename_i e he
+    exact ⟨ι, h.setReg rd (hv e he)⟩
+  · have h' := h.fresh (x := f.freshAt S) (by unfold Fn.freshAt; omega) (by unfold Fn.freshAt; omega)
+      hpf v.toNat
+    exact ⟨_, h'.setAny rd (by simp [setVal])⟩
+
+/-- `x = y` exactly when their types are congruent modulo 2^32. -/
+theorem eqMod32_holds {ι : Val} {x y : Word} {a b : IExpr} (hx : HasInt ι x a) (hy : HasInt ι y b) :
+    (eqMod32 a b).holds ι ↔ x = y := by
+  unfold HasInt at hx hy
+  have := x.isLt; have := y.isLt
+  simp only [Constr.holds, eqMod32, Constr.eval, decide_eq_true_eq, IExpr.eval_sub, c32]
+  constructor
+  · intro hd
+    apply BitVec.eq_of_toNat_eq
+    omega
+  · intro hxy
+    subst hxy
+    omega
+
+theorem brFacts_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
+    (op : BrOp) (rs1 rs2 : Reg) :
+    (evalBr op (s.reg rs1) (s.reg rs2) = true → ∀ p ∈ (brFacts S op rs1 rs2).1, p.holds ι) ∧
+    (evalBr op (s.reg rs1) (s.reg rs2) = false → ∀ p ∈ (brFacts S op rs1 rs2).2, p.holds ι) := by
+  unfold brFacts
+  split
+  · rename_i a b ha hb
+    have hi := eqMod32_holds (h.reg ha) (h.reg hb)
+    refine ⟨fun hc p hp => ?_, fun hc p hp => ?_⟩
+    · simp only [evalBr, beq_iff_eq] at hc
+      simp only [List.mem_singleton] at hp; subst hp
+      exact hi.2 hc
+    · simp only [evalBr, beq_eq_false_iff_ne, ne_eq] at hc
+      simp only [List.mem_singleton] at hp; subst hp
+      simp only [Constr.holds, Constr.eval, Bool.not_eq_true']
+      exact (Bool.eq_false_iff.2 fun hh => hc (hi.1 hh))
+  · rename_i a b ha hb
+    have hi := eqMod32_holds (h.reg ha) (h.reg hb)
+    refine ⟨fun hc p hp => ?_, fun hc p hp => ?_⟩
+    · simp only [evalBr, bne_iff_ne, ne_eq] at hc
+      simp only [List.mem_singleton] at hp; subst hp
+      simp only [Constr.holds, Constr.eval, Bool.not_eq_true']
+      exact (Bool.eq_false_iff.2 fun hh => hc (hi.1 hh))
+    · simp only [evalBr, bne_eq_false_iff_eq] at hc
+      simp only [List.mem_singleton] at hp; subst hp
+      exact hi.2 hc
+  · simp
+
+/-- `s` with the pc changed is still described by the same type. -/
+theorem Holds.setPc {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
+    (p : Word) : Holds f ι0 S (s.setPc p) ι := h.of_regs (fun _ => rfl)
+
+/-! ### Each rule -/
+
+theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm} {k : Nat}
+    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh) (hev : f.entry.toNat % 2 = 0)
+    (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
+    {outs : List (Nat × Ty)} (hs : f.succs k S d = some outs) :
+    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ Lands f ι0 s1 outs := by
+  unfold Fn.succs at hs
+  cases he : d.instr.effect with
+  | write rd form =>
+    rw [he] at hs
+    cases hs
+    obtain ⟨hok, v, hex, hty⟩ := write_sound (P := P) h he d.len
+    obtain ⟨ι', h'⟩ := writeTy_holds hpf h rd hty
+    refine ⟨hok, _, hex, _, List.mem_singleton_self _, ?_, ι', h'.setPc _⟩
+    simp only [State.setPc, hpc]
+    exact Fn.pcOf_len k hlen
+  | branch op rs1 rs2 off =>
+    rw [he] at hs
+    obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
+    obtain ⟨off', hi, rfl⟩ := effect_branch he
+    obtain ⟨htj, hjlt⟩ := Fn.target_sound hj
+    have hfb := brFacts_sound h op rs1 rs2
+    rw [hi]
+    refine ⟨trivial, ?_⟩
+    by_cases hb : evalBr op (s.reg rs1) (s.reg rs2) = true
+    · have hal : aligned (s.pc + off'.signExtend 32) 2 := by
+        rw [hpc, htj]; exact Fn.pcOf_aligned hev j
+      refine ⟨s.setPc (s.pc + off'.signExtend 32), ?_, _, List.mem_cons_self .., ?_, _,
+        ((h.addFacts (hfb.1 hb)).setPc _)⟩
+      · simp [exec, hb, jumpTo, hal]
+      · simp only [State.setPc, hpc, htj]
+    · have hb' : evalBr op (s.reg rs1) (s.reg rs2) = false := by simpa using hb
+      refine ⟨s.setPc (s.pc + BitVec.ofNat 32 d.len), ?_, _,
+        List.mem_cons_of_mem _ (List.mem_singleton_self _), ?_, _,
+        ((h.addFacts (hfb.2 hb')).setPc _)⟩
+      · simp [exec, hb']
+      · simp only [State.setPc, hpc]; exact Fn.pcOf_len k hlen
+  | jump off =>
+    rw [he] at hs
+    obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
+    obtain ⟨off', hi, rfl⟩ := effect_jump he
+    obtain ⟨htj, hjlt⟩ := Fn.target_sound hj
+    have hal : aligned (s.pc + off'.signExtend 32) 2 := by
+      rw [hpc, htj]; exact Fn.pcOf_aligned hev j
+    rw [hi]
+    refine ⟨trivial, s.setPc (s.pc + off'.signExtend 32), ?_, _, List.mem_singleton_self _, ?_, _,
+      h.setPc _⟩
+    · simp [exec, State.setReg, jumpTo, hal]
+    · simp only [State.setPc, hpc, htj]
+  | ret => rw [he] at hs; cases hs
+  | reject => rw [he] at hs; cases hs
+
+end NoCompiler.RV32
