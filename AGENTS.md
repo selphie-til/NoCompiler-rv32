@@ -1,0 +1,155 @@
+# AGENTS.md
+
+このフォークで作業する人と AI は、最初にこのファイル、次に [`skills/nocompiler/SKILL.md`](skills/nocompiler/SKILL.md) を読む。
+フォーク元の指示書は `instructions.md`（未追跡ファイル）。
+
+## プロジェクト概要
+
+NoCompiler はコンパイル後の機械語を対象にする検証ツールで、コマンドは `nocompiler` ひとつ。
+
+- `nocompiler safe`：型付きアセンブリ（`#:` コメントの注釈）によるメモリ安全性の検査。RV64 と AArch64。
+- `nocompiler equiv`：2 つの関数の機能等価性。`equiv prove` は RV64 と AArch64（[`docs/typed/relational.md`](docs/typed/relational.md) の AArch64 節）。`equiv check`、`infer` などは RV64 のみ。
+- `nocompiler verify`：安全性と置換の証明。RV64 のみ。
+
+指示書 §2 と SKILL.md は等価性検証を RISC-V のみとしているが、現行のソースと文書は AArch64 の `equiv prove` を含む。
+
+役割分担は次のとおり。Rust の検査器は速い診断用で、`prove` と `verify` が Lean モジュールを生成してカーネルに検査させた結果が最終判定になる。結果は `checked`（Rust のみ）、`proved`（Lean）、`proved_assuming`（外部 callee の契約を仮定）を区別して報告する。いずれも関数の入口契約が前提。信頼の根拠は [`docs/isa/trust.md`](docs/isa/trust.md) にある。
+
+解析ツールキット（`info`、`disasm`、`decompile` など）の出力は、保証の入力にならない。
+
+## このフォークの目的
+
+M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シングルコア）向けに、ESP-IDF の `riscv32-esp-elf` でコンパイルした関数を検査・証明できるようにする。
+
+- 対象：`--target riscv32` での ELF32 読み込み、型検査器によるメモリ安全性検査と Lean の健全性証明、Phase 6 の実証手順の文書化。
+- Phase 1 の決定待ち：`equiv` を含めるか、C 拡張と A 拡張の扱い、ILP32 の対応範囲、語長の扱い。
+- 対象外（現時点）：実機ファームウェアへの組み込み（着手前に人間に相談する）。
+
+対象命令セットは Phase 0 で一次資料から確定する。指示書の「RV32IMAC」は未確認の出発点として扱う。
+
+## ディレクトリ地図
+
+| パス | 内容 |
+| --- | --- |
+| `lean/NoCompiler/{Isa,Machine,Step,Env,Mem,Run}.lean` | RV64 の命令・機械状態・実行 |
+| `lean/NoCompiler/{Spec,Adequacy,Lemmas,Arith}.lean` | RV64 の仕様定義と妥当性定理 |
+| `lean/NoCompiler/Core/` | アーキテクチャ共通の定義（`Reach`、`Equiv`、`Rank`） |
+| `lean/NoCompiler/Typed/` | 型言語、型の意味、Presburger 判定、Lean 検査器と健全性（`Sound/`） |
+| `lean/NoCompiler/Rel/` | 関係検査器（等価性）。RV64 の本体と、`Gen/` のアーキテクチャ共通部分 |
+| `lean/NoCompiler/A64/` | AArch64 の並行サブツリー（`Machine`、`Sem`、`Check`、`Sound/`、`Rel/`、`Ext/`） |
+| `lean/Arm64/` | 外部から取り込んだ AArch64 意味論（変更しない） |
+| `lean/TypedTests/`、`lean/RelTests/` | カーネル検査されるテスト |
+| `crates/nocompiler-typed` | 型検査器（Rust）。`src/target.rs` が対象 ISA の分岐、`src/a64/` が AArch64、`src/isa.rs` が RISC-V |
+| `crates/nocompiler-rel` | 関係検査器と Lean ドライバ。`src/kernel.rs` が `safe prove` のカーネル検査、`src/a64.rs` と `a64_infer.rs` が AArch64 |
+| `crates/nocompiler-rv` | RV64IM + Zba + Zbb のデコーダと ELF 読み込み、Lean モデルとの差分テスト |
+| `crates/nocompiler-frontend` | `nocompiler compile`（C / C++ / Rust から RV64） |
+| `crates/nocompiler-cli` | `nocompiler` バイナリ |
+| `crates/nocompiler-{arch,asm,sleigh,sla,format,core,ir,analysis,decomp,diff,db,types,api}` | 解析ツールキット。`nocompiler-arch` は x86 / AArch64 / ARM の命令デコーダで、`typed` と `rel` も依存している |
+| `examples/` | `typed/`、`rel/`、`c-typed/`、`rust-typed/`、`musl/` など |
+| `tests/typed/corpus/` | 両検査器が共有する型付きプログラムと期待判定 |
+| `docs/typed/`、`docs/isa/` | 注釈構文・検査器・CLI の仕様と、機械モデル・信頼範囲 |
+
+指示書 §2 は AArch64 の Rust 側前例として `nocompiler-arch` を挙げているが、検査経路の分岐は `nocompiler-typed`（`target.rs`、`a64/`）と `nocompiler-rel`（`a64*.rs`）にある。Phase 0 で詳しく確認する。
+
+## ビルド・テスト・証明チェック
+
+Cargo は常に `--release` を使う（dev プロファイルの `target/debug` はこのリポジトリで禁止）。開発機は RAM 8GB なので、Cargo と Lake を同時に走らせない。
+
+```sh
+cargo build --locked --release -p nocompiler-cli
+(cd lean && lake build)            # NoCompiler, TypedTests, RelTests
+```
+
+テスト（CI と同じ設定）：
+
+```sh
+export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+cargo test --locked --release --workspace --lib --bins --no-fail-fast   # CI の macos ジョブ相当
+cargo test --release -p nocompiler-rv -p nocompiler-typed --no-fail-fast  # 要 llvm-mc, ld.lld, qemu-riscv64, Sail
+crates/nocompiler-rel/tests/verify.sh                                    # RV64 の置換証明の回帰
+cargo fmt --all --check
+cargo clippy --release --workspace --all-targets -- -D warnings
+```
+
+オラクル（`llvm-mc`、`ld.lld`、`qemu-riscv64`、Sail）がないと一部のテストは何も測らずに通る。その結果は「未実行」と記録し、合格に数えない。CI の全体像は `.github/workflows/ci.yaml`、Linux での再現は `scripts/ci/local.sh`（systemd と Docker が前提）。
+
+証明のカーネル検査（指示書の `lean/scripts/kernelcheck.py` は Rust へ移植されて存在しない）：
+
+```sh
+target/release/nocompiler safe prove --mem 4G --timeout 600 FILE.s[:fn]
+```
+
+macOS では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。
+
+## 証明の規律
+
+- `sorry`、`admit`、新しい `axiom`、`native_decide` を追加しない。許される公理は `propext`、`Classical.choice`、`Quot.sound`。
+- 混入確認は次のコマンドで行う。2026-12-03 の基準値は、コメント中の英単語 `admit` が 4 件、それ以外は 0 件。
+
+  ```sh
+  grep -rnwE "sorry|admit|axiom|native_decide" lean --include='*.lean' --exclude-dir=.lake
+  ```
+
+- 各フェーズのゲートは、既存の RV64 / AArch64 のビルドとテストが通ること。直せない破壊は報告して止まる。
+- 未対応の命令は明示的に失敗させる。意味を推測で与えない。
+- 証明が詰まったら、詰まった補題と試した方針を記録して人間に報告する。
+- ISA の事実は ESP32-C61 の公式文書、NoCompiler の仕様は `docs/` とソースで確認する。分からないことは分からないと書く。
+- 解釈、範囲の拡大、破壊的変更は、選択肢と推奨案を示して人間の決定を待つ。
+- コミットは小さく、1 コミットに 1 つの関心事。メッセージにフェーズを含める。`instructions.md` はコミットしない。
+
+## 移植計画と進捗
+
+作業ブランチは `feat/rv32-esp32c61`（`h5i-dev/NoCompiler` の `ac0df4d1` から分岐）。
+
+| remote | 先 | 用途 |
+| --- | --- | --- |
+| `origin` | `selphie-til/NoCompiler-rv32`（private） | 作業先。push と CI はここ |
+| `upstream` | `h5i-dev/NoCompiler` | 本家の取り込み（fetch のみ） |
+| `public-fork` | `selphie-til/NoCompiler`（公開フォーク） | 使わない（push を無効化） |
+
+`v*` タグを push すると `release.yaml` がリリースを作るので、タグは push しない。
+
+CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`）で動く。private リポジトリでは GitHub Actions の実行時間が課金枠を消費し、手動実行は macOS を含む全ジョブを走らせるため、実行前に人間に確認する。
+
+| フェーズ | 内容 | 状態 |
+| --- | --- | --- |
+| 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03）。CI でのベースラインは未実行 |
+| 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 実施中 |
+| 1 | 設計判断（人間の承認が必須） | 未着手 |
+| 2 | RV32 の Lean 意味論とデコーダ | 未着手 |
+| 3 | Rust 側（ELF32、`--target riscv32`） | 未着手 |
+| 4 | 型検査器と健全性証明 | 未着手 |
+| 5 | 関係検査器（Phase 1 で含めた場合） | 未着手 |
+| 6 | ESP-IDF 製の関数で end-to-end 実証 | 未着手 |
+
+### ベースライン（2026-12-03、macOS arm64、無改造）
+
+Rust 1.96.1、Lean 4.35.0。
+
+| 項目 | 結果 |
+| --- | --- |
+| `cargo build --locked --release -p nocompiler-cli` | 成功 |
+| `lake build`（既定ターゲット、576 jobs） | 成功。deprecation などの警告あり。既存の `lean/.lake` キャッシュがある状態で実行 |
+| `cargo test --workspace --lib --bins` | 22 スイートで 542 件成功、1 件失敗（下記） |
+| `nocompiler safe check examples/typed/sum.s` | 3 関数とも `checked` |
+| `nocompiler safe prove examples/typed/sum.s` | `link failed`。`ld.lld` がないため |
+| `cargo test -p nocompiler-rv -p nocompiler-typed`（CI `core` の一部） | 16 スイートで 53 件成功、1 件失敗、1 件 ignored。成功のうち一部はオラクル不足で `SKIPPED` を出力しただけ |
+| `verify.sh`、`safety_oracles_`、`a64-rust-infer.sh`、他クレートの結合テスト、fmt、clippy | 未実行 |
+
+- 単体テストの失敗は `nocompiler-db` の `work::tests`（解析ツールキット側）で、失敗するテストは実行ごとに変わる。原因は推定で、テストが時刻とプロセス ID から一時ディレクトリ名を作り、macOS の時刻がマイクロ秒精度（失敗時の名前の末尾が `000`）なので並列テストが衝突する。`--test-threads=1` では 10 回すべて 49 件成功。
+- 結合テストの失敗は `nocompiler-rv` の `decoder_agrees_with_llvm_mc`。原因は推定で、手元の LLVM 23.1.7 は無効な命令語を 2 バイト単位で読み飛ばすため、テストの 1 語 1 行の対応がずれる。CI は Ubuntu 24.04 の LLVM を使う。
+- オラクル：`llvm-mc`、`clang`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`z3`、`jq` はある。`ld.lld`、`qemu-riscv64`、Sail エミュレータ、Docker はない。
+- ESP-IDF と `riscv32-esp-elf` は未導入。
+- したがって、RV64 / AArch64 の Lean 証明経路を CI の `core` ジョブと同じ範囲で確認できていない。Lean を変更する Phase 2 より前にオラクルを揃える必要がある。
+
+## 判断ポイントの記録
+
+人間が下した判断と理由を追記する。覆す場合は元の行を残し、経緯を書き足す。
+
+| 日付 | 論点 | 決定 | 理由 |
+| --- | --- | --- | --- |
+| 2026-12-03 | AGENTS.md の初版 | 承認し Phase 0 へ進む | |
+| 2026-12-03 | リポジトリの公開範囲 | private ミラー `selphie-til/NoCompiler-rv32` に移す | 公開フォークは private にできない |
+| 2026-12-03 | 検証環境 | GitHub Actions を使う。`lld`、Linux VM、ESP-IDF はローカルに導入しない（必要になれば改めて相談） | |
+| 2026-12-03 | CLAUDE.md | `@AGENTS.md` だけの CLAUDE.md を置く | 後続セッションが AGENTS.md から始めるため |
