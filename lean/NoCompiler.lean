@@ -27,6 +27,7 @@ import NoCompiler.Typed.Sound.Arith
 import NoCompiler.Typed.Sound.Branch
 import NoCompiler.Typed.Sound.Mem
 import NoCompiler.Typed.Sound.Edge
+import NoCompiler.Typed.Sound.Ret
 import NoCompiler.Typed.Sound.Frame
 import NoCompiler.Typed.Sound.Call
 import NoCompiler.Typed.Sound.Ecall
@@ -94,3 +95,4 @@ import NoCompiler.RV32.Sound.Word
 import NoCompiler.RV32.Sound.Basic
 import NoCompiler.RV32.Sound.Rules
 import NoCompiler.RV32.Sound.Entry
+import NoCompiler.RV32.Sound.Ret
