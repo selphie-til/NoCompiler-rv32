@@ -119,10 +119,10 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 
 | フェーズ | 内容 | 状態 |
 | --- | --- | --- |
-| 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03）。CI でのベースラインは未実行 |
+| 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03） |
 | 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 完了（2026-12-03、[`docs/rv32/phase0.md`](docs/rv32/phase0.md)） |
 | 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
-| 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 未着手。CI のベースライン（draft PR #1）が出るまでコードを push しない |
+| 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 実施中 |
 | 3 | Rust 側（ELF32、`--target riscv32`） | 未着手 |
 | 4 | 型検査器と健全性証明 | 未着手 |
 | 5 | 関係検査器 | 第一期の対象外（Phase 1） |
@@ -147,6 +147,13 @@ Rust 1.96.1、Lean 4.35.0。
 - オラクル：`llvm-mc`、`clang`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`z3`、`jq` はある。`ld.lld`、`qemu-riscv64`、Sail エミュレータ、Docker はない。
 - ESP-IDF と `riscv32-esp-elf` は未導入。
 - したがって、RV64 / AArch64 の Lean 証明経路を CI の `core` ジョブと同じ範囲で確認できていない。Lean を変更する Phase 2 より前にオラクルを揃える必要がある。
+
+### CI のベースライン（2026-12-03、`32db3ea2`、draft PR #1、コード変更なし）
+
+`check`、`core`（約 21 分）、`test`、`macos`、`determinism`、`recall`、`installer`、`typed-plan`、`rust-typed` が成功。`typed-smoke` と全回帰の 3 シャードは差分が文書だけのためスキップ。ローカルで失敗した 2 件は CI では成功した。
+
+- `core` の `nocompiler-rv` では、qemu と Sail の意味論照合が `SKIPPED` を出力して `ok` になる。必要なツールは導入されているので、原因は推定で、elan が `--default-toolchain none` のため、`lean-toolchain` のないクレートのディレクトリで `lake --version` が失敗する。RV64 の意味論は CI で照合されていない前提で扱う。
+- RV32 の意味論照合は、ツール不足を失敗として扱う形で Phase 3 に追加し、Phase 4 に入る前のゲートにする。
 
 ## 判断ポイントの記録
 
