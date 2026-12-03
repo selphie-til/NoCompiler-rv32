@@ -1,0 +1,327 @@
+# Phase 4 設計案：RV32 の型検査器と健全性証明
+
+2026-12-03 時点。対象はブランチ `feat/rv32-esp32c61` の `057fbe26`。これは設計案で、コードは変更していない。実装は人間の承認の後に始める。
+
+行数は `wc -l`、語長や命令長への依存の件数は正規表現による数え上げ（`2 ^ 64`、`BitVec 64`、`ofNat 64`、`read64` など、および `4 * `、`pcOf`、`aligned … 4`）で、目安にとどまる。見積もりはすべて AArch64 の実績からの外挿で、測ったものではない。
+
+## 目的と、すでに決まっていること
+
+目的は、ESP-IDF のファームウェア ELF から切り出した RV32IMC 関数のバイト列について `nocompiler safe check|prove --target riscv32` が動き、`prove` が Lean のカーネル検査を通った定理を出すことである。Phase 6 の最初の対象は、`examples/rv32/esp-idf/main/nc_targets.c` の `nc_sum`、`nc_qmul`、`nc_pixel_index` の 3 関数である。
+
+設計の前提になる判断は `AGENTS.md` の記録にある。RV64 に触れない RV32 サブツリーを作る。C 命令もモデル化する。`safe` を先に進める。証明はファームウェア ELF の関数のバイト列を対象にする。割り込み、DMA、他タスクについての仮定は定理の外に置く（`docs/isa/trust.md:69-79`）。A 拡張は扱わず、ABI は ILP32 の整数とポインタに限る。
+
+## 現状
+
+### RV64 の検査器と健全性証明
+
+Lean の検査器は、デコードしたコードイメージに対して、命令ごとの状態型の記録（record）を命令単位・辺単位で検査し直す（`lean/NoCompiler/Typed/CheckBase.lean:4-33`）。記録は Rust の検査器が書き出すヒントで、信頼しない。
+
+- 関数の記述は `Fn`（`CheckBase.lean:750-778`）。点は命令の番号 `k` で、番地は `pcOf k = entry + 4k`（`CheckBase.lean:792`）。
+- 健全性定理は `Fn.check_sound`（`Typed/Sound/Main.lean:607-628`）。`f.check c = true` と、各 callee が自分の領域で `Meets` を満たすことを仮定して、`Meets c D f.entry T f.sig` を結論する。呼び出しのない関数には `Fn.check_sound_leaf`（`Main.lean:630-636`）があり、領域は `[(f.entry, 4 * f.size)]` である。
+- `Meets` の中身は `VerifiedImg`（`Typed/Sem.lean:166-167`、`Spec.lean:100-101`）。入口条件 `Entry` は pc、`exit = none`、`ra ∉ D`、`ra` の 4 バイト境界、`sp` の 16 バイト境界を要求する（`Spec.lean:93-98`）。戻り時に保存されるレジスタは sp、gp、tp、s0〜s11 である（`Spec.lean:27`）。
+- 機械との対応は `VerifiedImg.hw`（`Spec.lean:157-166`）で、`Code.Loaded`、`Protected`、`aligned c.base 4` を仮定する。
+
+`safe prove` は `crates/nocompiler-rel/src/kernel.rs` にある。アセンブリを clang でアセンブルして ld.lld でリンクし（`kernel.rs:166-176`）、Rust の検査器に記録を書き出させ、リンク後の `.text` を 4 バイト語の列にして `def code` を作る（`kernel.rs:188-213`）。証明する定理は次の 1 行だけである（`kernel.rs:241`）。
+
+```lean
+theorem chk_<f> : fn_<f>.check code = true := by decide +kernel
+```
+
+`Meets` は生成されるモジュールには書かれない。`Fn.check_sound` を当てはめれば `Meets` になる、という読み方を台帳が記録している（`kernel.rs:429`）。
+
+### 語長と命令長への依存
+
+| ディレクトリ | ファイル | 行 | 64 ビット依存の件数（該当ファイル） | 4 バイト命令依存の件数 | theorem |
+| --- | --- | --- | --- | --- | --- |
+| `NoCompiler/` 直下 | 10 | 1,714 | 106（9） | 15 | 112 |
+| `Typed/` | 18 | 4,475 | 149（13） | 10 | 120 |
+| `Typed/Sound/` | 47 | 10,495 | 422（28） | 226 | 398 |
+
+64 ビットと 4 バイト命令の前提は、次の場所で定義に入っている。
+
+- 値の型：`HasInt` は「64 ビット語が e mod 2^64」（`Typed/Lang.lean:99-101`）。語のフィールドは 8 バイト（`Lang.lean:106-115`）。`Lang.lean` 自体が RV64 の `NoCompiler.Spec` を import している（`Lang.lean:1`）。
+- 署名の意味：`BytesCap.region` は `BitVec.ofInt 64`（`Sem.lean:47-48`）、フィールドは 8 バイト境界の `read64`（`Sem.lean:76-77`）、能力の妥当性は `b + n ≤ 2^64`（`Sem.lean:85`）。
+- 検査器：`eqMod` は 2^64 を法とする（`CheckBase.lean:119-120`）。`STy.hyps` が能力から `b + n ≤ 2^64` を仮定に足す（`CheckBase.lean:272-279`）。フレームの退避スロットは 8 バイト（`CheckBase.lean:741-747`）。入口の sp の事実に 2^64 を使う（`CheckBase.lean:813-819`）。
+- 構造検査：`structOk` は `entry` の 4 バイト境界と `4 * size < 2^64` を要求する（`Typed/Check.lean:711`）。`nc_qmul` の入口 `0x4200626e` は 4 で割って 2 余るので、この検査を通らない。
+
+`Typed/Sound/` を機能で分けると次のようになる（ファイル名による分類）。
+
+| 区分 | ファイル | 行 |
+| --- | --- | --- |
+| 論理（不変条件、含意、改名、合同、順位、辺） | `Inv` `Congr` `Rename` `Rank` `Edge` `Runner` `Step` `Values` | 2,010 |
+| 算術の規則と語の補題 | `Arith*` 9 本、`Word`、`WordFacts` | 2,427 |
+| メモリアクセス | `Addr` `Mem` `MemAccess` `MemLoad` `MemStore` | 709 |
+| 分岐 | `Branch` | 154 |
+| フレーム | `Frame*` 5 本 | 547 |
+| 戻り | `Ret` | 362 |
+| 呼び出し | `Call*` 10 本 | 1,641 |
+| システムコール | `Ecall` | 276 |
+| バイト内容の追跡 | `Track*` 3 本 | 1,628 |
+| 本体と複数関数 | `Main` `Prog` | 741 |
+
+語長に依存しないのは、`Lin`、`Presburger`、`Search`（計 815 行）、`Lang.lean` の `IExpr` と `Constr` と署名の構文、`Core/Reach.lean`、`Core/Rank.lean` である。含意判定の健全性 `STy.ent_sound`（`Typed/Sound/Inv.lean:512-519`）は、評価と仮定の成立だけに言及する。語長が影響するのは完全性で、健全性ではない。ただし仮定の成立を与える `STy.hyps_holds`（`Inv.lean:199`）は 64 ビットの `Cap.valid` を要求する。
+
+### AArch64 の前例
+
+AArch64 は検査器と健全性証明を自前で持ち、共有層は import で使っている。
+
+- 共有したもの：`A64/Check.lean:2` が `Typed.Check` を、`A64/Sem.lean:2` が `Typed.Sem` を import する。健全性証明は `Typed/Sound/` の `Inv`、`Congr`（`A64/Sound/Basic.lean:2-4`）、`Word`（`Values.lean:2`）、`FrameGeom`、`Addr`（`Ret.lean:2-3`）、`CallSpec`、`Addr`、`MemStore`、`CallStep`（`Call.lean:3-6`）を import する。機械は RV64 の `Step.lean` から `Region`、`Perm`、`Code`、`Dom` を使う（`A64/Machine.lean:4`）。
+- 共有できた理由は語長が同じことである。`A64/Sem.lean:4-8` は、能力の意味をそのまま使い、レジスタとメモリの読み方だけを差し替えると述べている。
+- 共有の量：import の推移閉包には `Typed/Sound/` の 39 ファイル 7,660 行が入る。ただし A64 側の本文が名前で参照する `Typed/Sound/` の定義は、448 個中 43 個（名前の照合による数え上げで、同名の別定義を含む）で、多くは `hasInt_*`、`Congr`、`Rename`、`Addr`、`Inv` の補題である。閉包の数字は共有を大きく見せる。
+- 自前で書いたもの：`A64/Check.lean` 1,460 行（独自の `Ty`、`Fn`、規則）、`A64/Sound/` 24 ファイル 10,070 行、`A64/` 直下 2,598 行、`A64/Ext/` 177 行。`safe` 側の合計は約 12,800 行。Rust は `crates/nocompiler-typed/src/a64/` が 7,389 行。
+- 一般化したもの：`Core/Reach.lean`（a94a9df3 で 70 行）と `Core/Rank.lean`（fbe4ba57 で 153 行）。
+
+AArch64 は狭い範囲から始めた。最初の 3 コミット（a94a9df3、fbe4ba57、767164d4、いずれも 2026-12-01）で、`sum` が `A64.Fn.check_sound` によって `Meets` を満たすところまで進んだ。この時点の命令は `movz`、`mov`、`add`/`sub`/`subs`、`cbz`/`cbnz`、`b`、`b.eq`/`b.ne`、64 ビットの `ldr`、`ret` で、ストアはなく、ループは入れ子なしの区間だった（767164d4 の `A64/Check.lean` 冒頭）。Lean の規模は `A64/` が 2,070 行（うち `Sound/` 1,426 行、`Check.lean` 376 行）、`Core/` が 223 行。記録は手書きで、`TypedTests/A64Sum.lean` が `decide` で受理を確かめ、5 つの誤った変種が拒否されることも確かめた。Rust の最初のコミット（5225994d）は 2,388 行の追加で、うち `a64/parse.rs` が 805 行、`a64/check.rs` が 926 行だった。コミットの時刻は作業量の目安にならない。
+
+### Rust の検査器
+
+- 入力はアセンブリのテキストである。`check.rs` は `asm::Program`（`asm.rs` が `#:` 注釈付きのテキストから作る）を受け取る（`crates/nocompiler-typed/src/check.rs:8`、`276`）。ELF から切り出した関数には、新しい入力経路が要る。
+- 命令は RV64IM + Zba + Zbb で、C を含まない（`isa.rs:1-3`）。
+- 2^64 は `lin.rs:21` の `TWO64` で、`check.rs` に 21 件、`a64/check.rs` に 14 件、`sig.rs` に 3 件、`export.rs` に 1 件ある。注釈の `u64`/`i64` は `sig.rs:127-131`、語のフィールドの 8 バイトは `sig.rs:162` で決まる。
+- レジスタ名と、`in` で型を付けられないレジスタ（x0、ra、sp）は、すでに RV32 と RV64 で共通である（`target.rs:64-78`、`79-84`、`87-95`）。
+- 注釈の付き方：`inv` と `join` はラベルに、`with` は次の命令に付く（`docs/typed/syntax.md:47-48`）。
+- AArch64 は `syntax.rs`、`sig.rs`、`lin.rs`、`presburger.rs`、`formula.rs` と書き出しの補助を共有し、構文解析、検査器、書き出しを `a64/` に持つ（`a64/check.rs:10-19`、`a64/export.rs:8-9`）。
+
+### Phase 2 と Phase 3 で作った RV32 の部分
+
+- 状態は `regs`、`pc`、`mem` だけで、終了状態を持たない（`lean/NoCompiler/RV32/Machine.lean:25-28`）。分岐先は 2 バイト境界（`Machine.lean:141-143`）。誤整列のロードとストアは後続を持たない（`Machine.lean:160-168`）。`exec i len s` は命令長を受け取り、次の pc とリンク値に使う（`Machine.lean:147-171`）。
+- コードは 16 ビットの parcel の配列（`RV32/Step.lean:63-83`）。奇数オフセット、デコード不能、末尾をはみ出す 32 ビット命令は `fetch` が `none` を返す。`Step c P` はイメージから命令を取り、アクセスが権限内であることを要求する（`Step.lean:98-100`）。`HwStep` はメモリから命令を取り、pc の 2 バイト境界を要求する（`Step.lean:93-95`）。イメージを載せたメモリが同じ命令を返すことは証明済み（`Code.fetchMem_eq`、`Step.lean:119`）。
+- C 命令はデコード時に基本命令へ展開される（`RV32/Compressed.lean:201-213`）。検査器が見る命令は `Instr` の 10 個の構成子と長さ 2 または 4 である（`RV32/Isa.lean:49-59`）。
+- Rust：デコーダ `crates/nocompiler-rv/src/rv32.rs`、ELF32 からシンボルの範囲を切り出して `NoCompiler.RV32.Code` にする `rv32_elf::function`（`rv32_elf.rs:197`）、`nocompiler safe disasm FILE --function SYM --lean`。検査と証明のコマンドは `Target::unsupported` で終了コード 3 を返す（`crates/nocompiler-typed/src/target.rs:14-16`、`54-59`）。
+
+最初の対象 3 関数は、コミット済みのフィクスチャ（`tests/rv32/fixtures/esp32c61.txt:3441-3504`）では次のとおりである。
+
+| 関数 | 番地（mod 4） | バイト数 | 命令（展開後） | メモリ | ループ |
+| --- | --- | --- | --- | --- | --- |
+| `nc_sum` | `0x42006254`（0） | 26 | `addi`（`c.li`）、`add`（`c.mv`、`c.add`）、`bne`、`slli`、`lw`（`c.lw`）、`addi`（`c.addi`）、`jal x0`（`c.j`）、`jalr x0, 0(ra)`（`c.jr`） | 4 バイトのロードのみ | 1 つ。頭はオフセット 4、後ろ向きの辺は 0x18 から。出口（オフセット 8 と 0xa）がループ区間の中にある |
+| `nc_qmul` | `0x4200626e`（2） | 16 | `mul`、`mulh`、`srli`、`slli`、`add`、`jalr` | なし | なし |
+| `nc_pixel_index` | `0x40801888`（0） | 26 | `sltiu`、`beq`（`c.beqz`）、`addi`、`mul`、`add`、`jalr` | なし | なし |
+
+3 関数とも呼び出し、ストア、スタックフレームを持たない。
+
+### 足りないもの
+
+1. ILP32 の関数仕様：`Entry`（`ra` の境界、`sp` の 16 バイト境界）、`Preserved`、`Spec`、`Done`（終了の分岐がない）、`VerifiedImg`。32 ビットの `Dom`。`Core.Reach` を RV32 の `Step` で具体化した `Reach`/`Exec`。
+2. 32 ビットの署名の意味：D1〜D5 を 32 ビットで述べ直したもの（`HasInt` を 2^32 で、領域を `BitVec 32` で、妥当性を `b + n ≤ 2^32` で）。
+3. 妥当性定理：`Step` と `HwStep` の対応と `Exec.hw_safe`、`hw_final`、`hw_terminates` に相当するもの。
+4. 可変長命令に合わせた点の番号付けと構造検査。
+5. Lean の検査器と健全性定理。
+6. Rust の検査器、記録の書き出し、注釈の読み込み、`safe prove` の RV32 経路。
+7. `trust.md` の RV32 節の更新（署名の意味のファイル、`Code.Loaded` の読み方）。
+
+## 全体方式の選択肢
+
+どの案でも、点の番号付け（下の「共通の設計項目」1）と、32 ビットの署名の意味（同 2）は新しく書く必要がある。RV64 と AArch64 はどちらも 4 バイト固定命令なので、この部分の前例はない。
+
+Phase 1 の案 C（64 ビット上への埋め込み）は、Phase 1 の判断（RV32 サブツリーの新設）で除外されているので、ここでは扱わない。
+
+### (a) 共有層を語長と命令長でパラメータ化する
+
+`Word`、`HasInt`、`Region`、`Field` の幅、`pcOf`、`Entry.retAligned` を ISA の構造で受け取るように、`Typed/` と `Typed/Sound/` と RV64 の `Step`、`Spec`、`Lemmas`、`Mem` を書き換え、RV64、AArch64、RV32 で具体化する。
+
+- Lean：64 ビット依存のある 50 ファイル（直下 9、`Typed/` 13、`Typed/Sound/` 28）と、命令長依存の 251 件を書き換える。`omega` と `bv_omega` が具体的な 2^64 を前提にした証明は、幅を変数にすると通らなくなるものが出る。その割合は分からない。
+- Rust：`check.rs`（4,137 行）、`sig.rs`、`lin.rs` の `TWO64` を幅でパラメータ化する。
+- 既存への影響：RV64 の信頼の根拠（`Lang.lean` の `HasInt`、`Sem.lean`、`Spec.lean` の `Entry`、`Step.lean` の `Region`）が変わる。AArch64 も `Typed/Sound/Word`、`Addr` などを使うので作り直しになる。各段階で RV64 と AArch64 の全ゲートを通し直す必要があり、本家の取り込みは難しくなる。
+- 規模：既存の約 1.7 万行への改修。新しく書く量は少ないが、改修範囲が最も広い。
+- 呼び出しと環境：RV64 の呼び出し規則と `MeetsP` がそのまま使える。ただし下の「呼び出し」の問題（イメージに callee のバイトがない）は残る。環境の仮定は `trust.md` のまま定理の外に置くが、フレームの規則も最初から RV32 に入るので、割り込みの仮定（現在の sp より下だけを書く）と検査器の関係は最初に決める必要がある。
+- 最初の到達点：パラメータ化が全体で通るまで RV32 の証明は出ない。
+- Phase 1 の判断（RV64 に触れない）を覆す必要がある。
+
+### (b) RV64 の検査器と証明を RV32 サブツリーに丸ごと写す
+
+`Typed/` の語長依存部分と `Typed/Sound/` 全体、RV64 の `Lemmas`、`Mem`、`Arith`、`Adequacy`、`Spec` を `RV32/` 以下に写し、32 ビットと可変長命令に書き換える。
+
+- Lean：写す量は約 1.48 万行（`Typed/` から汎用の 815 行を除いた 3,660 行、`Typed/Sound/` 10,495 行、直下の約 700 行）。そのうえで 64 ビット依存の 677 件と命令長依存の 251 件を書き換え、`Ecall`、`Env` と RV64 だけの命令（`*w`、Zba、Zbb）を除く。機械的な写しにはならない。`pcOf k = entry + 4k` を前提にした本体の帰納（`Main.lean`、`TrackStep.lean` に命令長依存がそれぞれ 58 件と 46 件）を可変長に直す必要がある。
+- Rust：`check.rs` 4,137 行、`export.rs` 1,558 行、`isa.rs` 807 行（テキスト入力を残すなら `asm.rs` 1,430 行も）を写して直す。
+- 既存への影響：RV64 と AArch64 のファイルは変えない。
+- 規模：最も大きい。AArch64 の `safe` 側全体（約 12,800 行）を上回る見込み。
+- 呼び出しと環境：呼び出し、フレーム、トークン、`take`/`give`、`partial` が最初から揃う。ただし `nc_*` はどれも使わない。呼び出し規則は、関数 1 つを切り出したイメージでは callee の仮定が成り立たないので、イメージの形を決めるまで `proved_assuming` の結果は空虚になる（共通の設計項目 6）。フレームも最初から入るので、割り込みの仮定（現在の sp より下だけを書く）が最初の単位から関わる。
+- 最初の到達点：全体を写し終えて証明が通るまで、`nc_*` の証明は出ない。
+
+### (c) AArch64 と同じ形で狭い RV32 検査器を新設し、順に広げる
+
+RV32 サブツリーに独自の型、`Fn`、規則、健全性証明を書く。語長に依存しない共有層（`IExpr`、`Constr`、`Sig` の構文、`Lin`、`Presburger`、`Search`、`STy` の含意判定と代入、`Loop`、`Core.Reach`、`Core.Rank`）は import して使う。最初は呼び出し、ストア、フレームのない葉関数に限り、`nc_*` の証明の後に範囲を広げる。
+
+- Lean：新しいファイル（名前は案）。`RV32/Spec.lean`（`Entry`、`Preserved`、`Spec`、`Done`、`VerifiedImg`、`Dom`、`Reach`/`Exec`）、`RV32/Sem.lean`（32 ビットの D1〜D5）、`RV32/Adequacy.lean`、`RV32/Lemmas.lean`、`RV32/Check.lean`、`RV32/Sound/`。テストは `TypedTests/RV32*.lean`。
+- 含意判定の再利用：`STy` を `caps := []` で作り、32 ビットの能力の事実（`0 ≤ b`、`0 ≤ n`、`b + n ≤ 2^32`）を `facts` に入れる。そうすれば `STy.hyps` は `facts` だけになり、`STy.ent_sound` がそのまま使える。AArch64 は `caps` を渡している（`A64/Check.lean:442`）ので、この点は前例と違う。`STy.entEqMod` は 2^64 を法とするので使わず、2^32 の `dvd` を `STy.ent` に直接渡す。
+- Rust：`crates/nocompiler-typed/src/rv32/`（検査器、記録の書き出し、注釈の読み込み、CLI）を新設する。注釈の構文解析（`syntax.rs`）、署名（`sig.rs`）、`lin.rs`、`presburger.rs`、`formula.rs`、書き出しの補助（`export.rs` の `lean_formula`、`lean_sig` など）は共有する。命令は `nocompiler-rv` の `rv32_elf::function` から取る。
+- 既存への影響：変更するのは登録や分岐の箇所に限られる見込み。`lean/NoCompiler.lean` の import 行、`target.rs` の `unsupported`、`cli.rs` と `lib.rs` の分岐、`kernel.rs` の RV32 経路。RV64 と AArch64 の定義と証明は変えない。
+- 規模（外挿）：最初の到達点までの Lean は約 2,700〜4,200 行。内訳の目安は、`Spec` 約 110 行（`A64/Spec.lean` 112）、`Sem` 約 170 行（`Typed/Sem.lean` 169）、`Reach` と `Dom` 約 60 行、メモリとレジスタの補題 150〜300 行（RV64 の `Lemmas` 192、`Mem` 103）、32 ビットの語の補題 100〜300 行（`Sound/Word` 96、`WordFacts` 229）、アドレスと領域の補題約 150 行（`Sound/Addr` 151）、妥当性定理 180〜550 行（RV64 178、A64 551）、検査器 400〜600 行（A64 の初版 376）、健全性 1,400〜2,000 行（A64 の初版 1,426）。AArch64 の初版より多いのは、語、アドレス、署名の意味の 64 ビット版を AArch64 が無償で使えたからである。Rust は約 1,500〜2,000 行（A64 の初版 2,388 行からアセンブリ構文解析 805 行を引き、注釈の読み込みを足す）。
+- 呼び出しと環境：最初の範囲には呼び出しがない。広げるときの問題は下の「呼び出し」に書く。環境の仮定は `trust.md` のまま定理の外に置く。
+- 最初の到達点：下の作業単位 U1〜U6 で `nc_*` の 3 関数が `proved` になる。
+
+### 比較
+
+| | (a) パラメータ化 | (b) 丸ごと写す | (c) 狭く新設して広げる |
+| --- | --- | --- | --- |
+| RV64 / AArch64 のファイルの変更 | 定義と証明の大部分 | なし | 登録と分岐だけ |
+| Phase 1 の判断との関係 | 覆す必要がある | 合う | 合う |
+| 新しく書く Lean | 少ない（改修は約 1.7 万行） | 約 1.48 万行を写して直す | 最初の到達点まで約 2,700〜4,200 行 |
+| `nc_*` が証明できる時期 | 改修が全部通った後 | 写し終えた後 | U6 |
+| 最初から使える機能 | RV64 と同じ | RV64 と同じ | 葉関数、ロード、ループ |
+| 前例 | なし | なし | AArch64 |
+
+## 共通の設計項目
+
+### 1. 点の番号付けと構造検査
+
+RV32 の点は parcel の番号 `k` にし、番地を `pcOf k = entry + 2k`、領域を `[(entry, 2 * size)]`（`size` は parcel の数）とする。記録は命令の先頭の番号にだけ型を持つ。構造検査は次を確かめる。
+
+- 記録の点が、オフセット 0 から `decodeAt` の長さでたどった命令の先頭とちょうど一致する。
+- 分岐先、ジャンプ先、次の命令 `k + len/2` が、すべて記録の点である。32 ビット命令の 2 番目の parcel への分岐は拒否する。
+- `entry` は 2 バイト境界（`nc_qmul` のため）、`2 * size < 2^32`。
+
+`nc_sum` の点は 0、1、2、4、5、6、8、9、10、11、12 で、3 と 7 は 32 ビット命令の途中なので型を持たない。
+
+代わりに命令の先頭オフセットの一覧を `Fn` に持たせる方法もある。parcel の番号は RV64 の `pos`、`τ`、`Loop` の扱いをそのまま写せるので、こちらを推奨する。
+
+### 2. 32 ビットの署名の意味
+
+`RV32/Sem.lean` に、`Typed/Sem.lean` と同じ構成で 32 ビット版を書く。信頼の根拠になるファイルが 1 つ増える。
+
+- `HasInt`：語が e mod 2^32。
+- `BytesCap.region`：`BitVec.ofInt 32`。妥当性は `0 ≤ b`、`0 ≤ n`、`b + n ≤ 2^32`。
+- トークン（`TokDef`、`TokEnv`）は 32 ビットのメモリについて定義し直す。最初の範囲ではトークンを使う関数を拒否する。
+- 語のフィールドは `Lang.lean` で 8 バイトと定義されている（`Lang.lean:115`）。最初の範囲ではフィールドを持つ能力を拒否する。4 バイトの語のフィールドの扱いは広げるときに決める（質問 8）。
+- 構文は `Typed.Sig` をそのまま使う。`Sig.inRegs` の `Reg` は RV64 の `Fin 32` で、RV32 の `Reg` も `Fin 32` なので、同じ型として扱える。
+
+### 3. ILP32 の入口と出口
+
+- `Entry`：pc が入口、`ra ∉ D`、`ra` は 2 バイト境界、`sp` は 16 バイト境界。2 バイト境界は Phase 2 の `jumpTo`（`Machine.lean:141-143`）と同じ IALIGN=16 に合わせたもので、C 有効の呼び出し元が渡す戻り番地を含む。
+- `Preserved`：sp、gp、tp、s0〜s11（RV64 の `preservedRegs` と同じ番号、`Spec.lean:27`）を推奨する（質問 4）。psABI の callee-saved は sp と s0〜s11 だが、gp と tp も保つことを要求すれば呼び出し元への約束が強くなり、`nc_*` の証明には影響しない。
+- `Done`：`pc = ra`、`Preserved`、事後条件。RV32 の状態は終了を持たないので、RV64 の `onExit` の分岐はない。
+
+### 4. 妥当性定理
+
+`RV32/Adequacy.lean` で、`Code.Loaded`、`Protected`、`aligned c.base 2` のもとで、`Exec` が成り立つ状態からの `HwStep` の実行が `Step` の実行と一致し、領域内で止まらず、終わりで `Done` が成り立ち、無限に続かないことを示す。`Code.fetchMem_eq` は証明済みなので、残るのはストアがコードを書き換えないこと（`Protected`）と、`exec` が決定的であることの利用である。
+
+`Code.Loaded` は「ELF の関数のバイトがその番地から読める」という仮定である。`.flash.text` の関数は外部フラッシュをキャッシュと MMU で `0x42000000` 以降に写して実行し、`.iram0.text` の関数はブートローダが SRAM にコピーする。どちらの場合も、この仮定は定理の外にあるローダとハードウェアの設定についての仮定として `trust.md` に書く。
+
+### 5. 生成するモジュールの定理
+
+RV64 は `check = true` だけを証明する。RV32 では、同じモジュールに次の形の定理も書くことを推奨する（質問 6）。
+
+```lean
+theorem chk : fn.check code = true := by decide +kernel
+theorem meets (T : TokEnv) : Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig :=
+  Fn.check_sound_leaf fn code T chk
+```
+
+こうすると、結果の主張がモジュールの中で読める。`#print axioms` の確認も `meets` に対して行う。
+
+### 6. 呼び出し（最初の範囲の外）
+
+RV64 と AArch64 の呼び出し規則は、callee が同じコードイメージ `c` の上で `Meets` を満たすことを仮定する（`Fn.check_sound` の `hcall`、`A64/Sound/Prog.lean:28` の `Lib.Ok`）。関数 1 つだけを切り出したイメージでは、callee の番地で `Step` が命令を取れないので、この仮定は成り立たない。成り立たない仮定のもとでは、呼び出し元の定理は空虚に真になる。`proved_assuming` と報告しても意味のない結果になる。
+
+ESP-IDF のファームウェアでは、`.flash.text`（`0x42…`）と `.iram0.text`（`0x408…`）が離れており、ROM の関数（`0x4000_0000` 以降）のバイトは ELF にない。呼び出しを扱うには、複数の区間からなるコードイメージにするか、callee の契約を別の形で述べる必要がある。どちらにするかは、葉関数の証明の後に改めて決める（質問 7）。
+
+## 注釈の渡し方
+
+ファームウェアから切り出した関数にはアセンブリのソースがない。注釈は信頼しない（`trust.md:84`）ので、置き場所が間違っていれば検査が拒否するだけで、健全性には影響しない。
+
+| 案 | 内容 | 利点 | 欠点 |
+| --- | --- | --- | --- |
+| N1. 関数ごとの `.ann` ファイル | `safe annotate` と同じ書式（`docs/typed/cli.md:118-130`）。先頭が署名、`[at .L<sym>_<offset>]` がその点の `inv`/`join`/`with`。ラベル名は `safe skeleton` の RISC-V の規則（`cli.md:108`）と同じにする。Rust の検査器は `rv32_elf::function` のデコード結果を直接読み、再アセンブルしない | 新しい部品は `.ann` の読み込みだけ。バイト列はファームウェアのものだけを使う | オフセットはビルドごとに変わりうる。変わったら注釈を書き直す（検査が拒否するので気づける） |
+| N2. RV32 の `skeleton` と `annotate` | ELF から `#! target riscv32` の注釈付きアセンブリを作り、それを検査する。`verify-text` でバイト列と照合する | 既存の手順と同じで、人が読みやすい | RV32 のアセンブリ構文解析（C の綴りを含む）と、clang による再アセンブルの照合が要る。clang が選ぶ圧縮形は GCC と一致するとは限らない。Lean はバイト列を検査し直すので、テキストは冗長な運び手になる |
+| N3. C ソースに書いてファームウェアに埋め込む | 注釈を文字列のセクションとして ELF に入れる | 注釈がファームウェアと一緒に動く | ループの頭のオフセットはソースからは分からない。ファームウェアのビルドを変える |
+| N4. 推論 | 署名だけを書き、ループ不変条件を推論する | 書く量が少ない | 第一期の範囲を超える |
+
+推奨は **N1**。`.ann` のラベルは関数先頭からのバイトオフセット（16 進）を名前に含み、Lean の記録の点はその半分の parcel 番号になる。変換は Rust 側で行う。N1 の `.ann` ファイルは N2 のラベル規則と同じ名前を使うので、後で N2 を表示用に足しても書き直さずに済む。`safe disasm --function` はすでにオフセットを表示する。
+
+`nc_sum` の `.ann` は、たとえば次のようになる（未検査の例で、構文は既存の注釈言語のまま）。
+
+```text
+#: fn nc_sum [p, n]
+#:   in     a0: int(p), a1: int(n)
+#:   borrow p ↦ bytes[4n] ro
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  0
+[at .Lnc_sum_4]
+#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i
+```
+
+コマンドの形は、たとえば `nocompiler safe check --target riscv32 esp32c61.elf --function nc_sum --ann nc_sum.ann` とし、`safe prove` も同じ引数を取る。注釈言語の `u64`/`i64`（`sig.rs:127-131`）に相当する `u32`/`i32` は今はない。最初の到達点では `where 0 ≤ x < 2^32` と書けば足りるので、構文の追加（共有の `syntax.rs` と `sig.rs` の変更）は後で決める（質問 8）。
+
+## 推奨
+
+全体方式は **(c)**、共有層は import して使い（質問 2 の (i)）、注釈は **N1**。
+
+理由は次のとおり。
+
+- (c) だけが、RV64 と AArch64 に触れずに、最初の作業単位から `nc_*` に向かって検査できる成果を出せる。AArch64 は同じ順序で、最初の 3 コミット（Lean 約 2,300 行）で `sum` の健全性証明まで進んだ。
+- (b) は RV32 の第一期に使わない機能（呼び出し 1,641 行、追跡 1,628 行、システムコール 276 行、フレーム 547 行）まで写して直すことになり、`nc_*` の証明が最後まで出ない。
+- (a) は RV64 の信頼の根拠を変え、Phase 1 の判断を覆す。
+
+(c) の弱点は、広げるたびに RV64 にある規則を RV32 用に書き直すことである。AArch64 は同じ道で 12,800 行まで育った。RV32 で呼び出しとフレームまで広げると、同程度の量になる見込みがある。
+
+## 推奨案の作業単位
+
+各単位は、終わりに確認を 1 つ持つ。Lean の単位では、毎回 `lake build`（既定ターゲット。`TypedTests` を含む）と、`AGENTS.md` の混入確認（`sorry|admit|axiom|native_decide` の件数が基準値のまま）を行う。Cargo と Lake は同時に走らせない。
+
+| 単位 | 内容 | 終わりの確認 |
+| --- | --- | --- |
+| U1 | `RV32/Spec.lean`（`Dom`、`Reach`/`Exec` を `Core.Reach` で具体化、`Entry`、`Preserved`、`Spec`、`Done`、`VerifiedImg`）と `RV32/Sem.lean`（32 ビットの D1〜D5、`Meets`）。手で書いた証明で、`c.jr ra` だけの 2 バイトの関数が空の署名の `Meets` を満たすことを示す | `TypedTests/RV32Spec.lean` がカーネルで通る。RV64 と AArch64 のビルドが変わらない |
+| U2 | `RV32/Adequacy.lean`（`Step` と `HwStep` の対応、`Exec.hw_safe`/`hw_final`/`hw_terminates`、`VerifiedImg.hw`） | U1 の関数に `VerifiedImg.hw` を当てはめた例がカーネルで通る |
+| U3 | `RV32/Check.lean` の最初の範囲（parcel 番号の構造検査、整数レジスタの型、`addi`/`add`/`slli`/`srli`/`sltiu`/`mul`/`mulh`、分岐、`jal x0`、`jalr x0, 0(ra)` の戻り）と、その健全性 `Fn.check_sound_leaf` | `TypedTests/RV32Qmul.lean` と `RV32PixelIndex.lean`：フィクスチャ ELF のバイト列（`safe disasm --lean` の出力）と手書きの記録で `check = true` が `decide` で通り、`Meets` が得られる。誤った変種（2 番目の parcel への分岐、戻り先が `ra` でない、`s0` を書き換える）が `false` になる |
+| U4 | `ro` 能力からのロード（`lw`、`lh`、`lhu`、`lb`、`lbu`、境界と整列の検査）と、ループ（不変条件、減少量、`Core.Rank`） | `TypedTests/RV32Sum.lean`：`nc_sum` が `Meets` を満たす。バッファが 4 バイト短い、`4 ∣ p` がない、減少しない測度、の変種が拒否される。ループ区間の中にある出口（オフセット 8）がこの規律で受理されるかもここで確かめる |
+| U5 | Rust の RV32 検査器（`nocompiler-typed/src/rv32/`）：ELF の関数と `.ann` を読み、`checked` を報告し、記録を Lean に書き出す。`safe check --target riscv32` の拒否を外す | `cargo test`（`nocompiler-typed`）でフィクスチャの 3 関数が `checked`、誤った `.ann` が拒否される。書き出した記録を Lean が受理する照合テスト（CI の `core` で lake を使う） |
+| U6 | `safe prove --target riscv32`：ELF のバイト列から `def code` を作り、`chk` と `meets` を証明し、公理を確認し、台帳に書く。clang と ld.lld は使わない | CI で 3 関数が `proved`（標準の公理だけ）。手元では `safe prove --mem 4G` で同じ結果。`trust.md` の RV32 節を更新する |
+
+U6 の後に Phase 6 の文書化に進むか、範囲を広げるかを人間が決める。広げる候補は次の順を想定する。それぞれの前に方式を相談する。
+
+- U7：`rw` 能力へのストア（`sw`、`sh`、`sb`）と、事後条件のフレーム。
+- U8：スタックフレーム（`addi sp, sp, -n`、4 バイトの退避スロット、`c.swsp`/`c.lwsp`）。割り込みの仮定（現在の sp より下だけを書く）と、検査器が現在の sp より下に触れないことを定理にするかどうかも、ここで決める。
+- U9：呼び出し（共通の設計項目 6）。
+- その後：`partial`、4 バイトの語のフィールド、`u32`/`i32` の構文、トークン。
+
+## 人間が決めること
+
+1. 全体方式
+   - (a) 共有層を語長と命令長でパラメータ化する
+   - (b) RV64 の検査器と証明を RV32 サブツリーに丸ごと写す
+   - (c) AArch64 と同じ形で狭い検査器を新設し、順に広げる（推奨）
+2. RV32 の検査器が共有の `Typed` 層を import してよいか
+   - (i) よい。AArch64 と同じ。`RV32/` の機械モデル（`Isa`、`Compressed`、`Machine`、`Step`）は今後も RV64 を import しないが、検査器と証明の層は `Typed/CheckBase.lean` などを通して RV64 の定義を推移的に import する（推奨）
+   - (ii) よくない。汎用部分（`Lin`、`Presburger`、`Search`、`IExpr`、`Constr`、`Sig`、`STy` の含意判定、約 2,000 行）を `RV32/` に写す
+   - (iii) よくない。本家のファイルを分割し、汎用部分を RV64 に依存しないモジュールに移す（本家のファイルの変更になる）
+3. 注釈の渡し方
+   - N1 関数ごとの `.ann` ファイル（推奨）
+   - N2 RV32 の `skeleton`/`annotate`/`verify-text`
+   - N3 ファームウェアへの埋め込み
+4. ILP32 の入口と保存レジスタ
+   - (i) `ra` は 2 バイト境界、`sp` は 16 バイト境界、保存は sp、gp、tp、s0〜s11（推奨）
+   - (ii) 同じ境界で、保存は sp と s0〜s11 だけ（psABI の callee-saved）
+5. 最初の到達点の署名の強さ
+   - (i) 安全性だけ。`nc_qmul` と `nc_pixel_index` は `out a0: int`、`nc_sum` はバッファの能力と整列（推奨）
+   - (ii) 線形で書ける範囲の機能的な事後条件も含める（`nc_pixel_index` の 0〜24 と −1 など）
+6. 生成するモジュールの定理
+   - (i) `check = true` に加えて `Meets` を明示する（推奨）
+   - (ii) RV64 と同じく `check = true` だけ
+7. Phase 4 の範囲
+   - (i) U1〜U6（葉関数）で区切り、ストア、フレーム、呼び出しはそれぞれ改めて相談する（推奨）
+   - (ii) Phase 6 の前にフレームと呼び出しまで含める
+8. 後で決めること（今は決めなくてよい）：4 バイトの語のフィールドを `Lang.lean` の `Field` に幅を足して表すか、RV32 の意味のファイルで読み替えるか。`u32`/`i32` を共有の注釈構文に足すか。
+
+## このコミットで変えない文書への提案
+
+- `docs/isa/trust.md` の「Trusted (RV32)」に、署名の意味（`RV32/Sem.lean` と `Typed/Lang.lean` の構文）、関数仕様（`RV32/Spec.lean`）、`Code.Loaded` の読み方（フラッシュの XIP 写像と IRAM へのコピー）、`Protected` の行を足す。U1、U2、U6 で行う。
+- `AGENTS.md` の進捗表と判断の記録は、人間の決定の後に更新する。
+
+## 分からないこと
+
+- 件数は正規表現による数え上げで、`Word` を通した間接的な依存（`Rename.lean` や `Ret.lean` のように明示的な 64 を含まないが RV64 の `State` を使うファイル）は数えていない。
+- 見積もりは AArch64 の行数からの外挿である。32 ビットの補題で `omega` と `bv_omega` がどこまで自動で通るかは試していない。
+- `decide +kernel` が RV32 の記録（`Array Half` からのデコードを含む）をどれだけの時間とメモリで検査するかは測っていない。
+- `nc_sum` の出口がループ区間の中にある形を、RV64 と同じループの規律で受理できるか。`Typed/Sound/Rank.lean:1-6` によれば、区間内の前向きの辺は「終わりまでの距離」で減り、戻りは辺ではないので受理できると読めるが、確かめていない（U4 で確かめる）。
+- ESP-IDF のコードが gp や tp を関数の中で書き換えるか。ESP-IDF のソースは確認していない。質問 4 の (i) を選び、書き換える関数があれば、その関数は拒否される。
+- ROM の関数や別の区間の関数を呼ぶ関数について、callee の契約をどう述べれば空虚にならないか。案はまだない。
+- 割り込みの仮定が ESP-IDF のすべての割り込み経路で成り立つか（Phase 0 からの持ち越し）。
+- 構造検査で「シンボルの範囲をオフセット 0 から線形にデコードし切れる」ことを要求するのが、実際のファームウェアの関数に厳しすぎないか（関数内のデータやパディングがあれば拒否される）。`nc_*` の 3 関数は満たす。必要になれば設計を見直す。
+
+## 出典
+
+- RV64：`lean/NoCompiler/{Spec,Adequacy,Step,Lemmas,Mem}.lean`、`lean/NoCompiler/Typed/{Lang,Sem,CheckBase,Check}.lean`、`lean/NoCompiler/Typed/Sound/{Main,Inv,Rank}.lean`、`crates/nocompiler-rel/src/kernel.rs`、`crates/nocompiler-typed/src/{target,sig,lin}.rs`
+- AArch64：`lean/NoCompiler/A64/{Check,Sem,Spec,Machine}.lean`、`lean/NoCompiler/A64/Sound/{Basic,Values,Ret,Call,Prog}.lean`、`crates/nocompiler-typed/src/a64/`、コミット a94a9df3、fbe4ba57、767164d4、5225994d
+- RV32：`lean/NoCompiler/RV32/{Isa,Compressed,Machine,Step}.lean`、`crates/nocompiler-rv/src/{rv32,rv32_elf}.rs`、`tests/rv32/fixtures/esp32c61.txt`
+- 文書：`docs/rv32/phase0.md`、`docs/isa/trust.md`、`docs/typed/{syntax,cli}.md`、`AGENTS.md`
