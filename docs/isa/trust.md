@@ -56,13 +56,16 @@ verdicts trust `crates/nocompiler-typed/src/a64`.
 ## Trusted (RV32)
 
 The RV32IMC model for the ESP32-C61 (`lean/NoCompiler/RV32/`, [phase0.md](../rv32/phase0.md)).
-There is no checker and no result theorem for it yet; this lists what one will rest on.
+There is no checker and no adequacy theorem for it yet (`Code.Loaded` and `Protected` will be
+hypotheses of the machine-level statement, as for RV64); this lists what a result will rest on.
 
 | What | Where | How it is checked |
 | --- | --- | --- |
 | Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words, in CI's `core` job (LLVM 18; the encodings older llvm-mc decodes against the spec are accepted by class and counted). The Rust mirror (`crates/nocompiler-rv/src/rv32.rs`) is compared with Lean on 1,085,584 inputs (`tests/rv32_decode.rs`). Not proved. |
 | Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Compared with qemu-riscv32 on 48 seeded random programs over the whole profile, compressed forms included, in CI (`crates/nocompiler-rv/tests/rv32_semantics.rs`). Misaligned accesses are not compared: the model has no step for them. |
 | The step relations | `RV32/Step.lean` (`Step`, `HwStep`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). |
+| Result definitions | `RV32/Spec.lean` (`Dom`, `Reach`, `Exec`, `Entry`, `Preserved`, `Spec`, `Done`, `VerifiedImg`), `Core/Reach.lean` | By reading. A run returns to the entry `ra` (2-aligned, outside the code) with sp, gp, tp and s0 to s11 as on entry (sp 16-aligned at entry); no exit status, so no `onExit`. Not yet stated: the memory frame and the machine-level theorems. |
+| The meaning of a signature | `RV32/Sem.lean` (`Meets`) with `Typed/Lang.lean` and the machine-free definitions of `Typed/Sem.lean` | By reading against D1–D5 of the soundness proof at 32 bits: `int(e)` modulo 2^32, capability ranges in `[0, 2^32]`, a word field is a 4-byte aligned word (the syntax says 8 bytes; the 32-bit reading was decided in U1 and the first checker rejects fields and tokens). A hand-written proof (`TypedTests/RV32Spec.lean`) shows `c.jr ra` meets the empty signature. |
 | The environment | assumed | See below. |
 | The hardware implements RV32I, M and C | | Outside nocompiler. |
 
