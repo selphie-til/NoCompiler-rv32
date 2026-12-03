@@ -50,7 +50,9 @@ ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハード�
 | `crates/nocompiler-frontend` | `nocompiler compile`（C / C++ / Rust から RV64） |
 | `crates/nocompiler-cli` | `nocompiler` バイナリ |
 | `crates/nocompiler-{arch,asm,sleigh,sla,format,core,ir,analysis,decomp,diff,db,types,api}` | 解析ツールキット。`nocompiler-arch` は x86 / AArch64 / ARM の命令デコーダで、`typed` と `rel` も依存している |
-| `docs/rv32/`、`scripts/rv32/` | RV32 対応の調査と設計、デコーダと `llvm-mc` の照合 |
+| `docs/rv32/`、`scripts/rv32/` | RV32 対応の調査と設計、デコーダと `llvm-mc` の照合、Lean の出力用ドライバ |
+| `crates/nocompiler-rv/src/{rv32,rv32_elf}.rs` | RV32IMC のデコーダ（Lean の写し）と、ELF32 から関数を Lean の `Code` として切り出す処理 |
+| `examples/rv32/esp-idf/`、`tests/rv32/fixtures/` | ESP-IDF v6.1.1 の小さなプロジェクトと、CI（`rv32-fixture.yaml`）でビルドしたファームウェア ELF |
 | `examples/` | `typed/`、`rel/`、`c-typed/`、`rust-typed/`、`musl/` など |
 | `tests/typed/corpus/` | 両検査器が共有する型付きプログラムと期待判定 |
 | `docs/typed/`、`docs/isa/` | 注釈構文・検査器・CLI の仕様と、機械モデル・信頼範囲 |
@@ -88,7 +90,7 @@ target/release/nocompiler safe prove --mem 4G --timeout 600 FILE.s[:fn]
 
 macOS では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。
 
-RV32 のデコーダの照合（`lake build NoCompiler` の後。`llvm-mc` が必要で、CI には未組み込み）：
+RV32 のデコーダの照合（`lake build NoCompiler` の後。`llvm-mc` が必要。CI の `core` でも実行）：
 
 ```sh
 scripts/rv32/check-decode.py
@@ -130,7 +132,7 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 | 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 完了（2026-12-03、[`docs/rv32/phase0.md`](docs/rv32/phase0.md)） |
 | 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
 | 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 完了（2026-12-03、CI run `47049951368` で全ジョブ成功、`typed-smoke` を含む） |
-| 3 | Rust 側（ELF32、`--target riscv32`） | 実施中 |
+| 3 | Rust 側（ELF32、`--target riscv32`） | 完了（2026-12-03、CI run `47061898051` で全ジョブ成功。qemu-riscv32 との照合を含む） |
 | 4 | 型検査器と健全性証明 | 未着手 |
 | 5 | 関係検査器 | 第一期の対象外（Phase 1） |
 | 6 | ESP-IDF 製の関数で end-to-end 実証 | 未着手 |
@@ -161,6 +163,15 @@ Rust 1.96.1、Lean 4.35.0。
 
 - `core` の `nocompiler-rv` では、qemu と Sail の意味論照合が `SKIPPED` を出力して `ok` になる。必要なツールは導入されているので、原因は推定で、elan が `--default-toolchain none` のため、`lean-toolchain` のないクレートのディレクトリで `lake --version` が失敗する。RV64 の意味論は CI で照合されていない前提で扱う。
 - RV32 の意味論照合は、ツール不足を失敗として扱う形で Phase 3 に追加し、Phase 4 に入る前のゲートにする。
+  - 実装済み：`core` では `NOCOMPILER_REQUIRE_RV32_ORACLES=1` により、lake、clang、ld.lld、qemu-riscv32 が欠けると RV32 のテストが失敗する。この変数のない環境（`test` ジョブや手元）では `SKIPPED rv32 ...` を出して通る。
+
+### Phase 3 で分かったこと
+
+- 手元の Rust は 2026-12-03 に 1.100.1 へ更新した（CI と同じ版）。1.96.1 で出ていたワークスペースの clippy エラー 8 件は、1.100.1 では出ない。
+- `.gitignore` に `*.elf` があるので、ELF のテスト用ファイルは `git add -f` で追加する。
+- CI の LLVM は 18.1.3。`check-decode.py` は、古い llvm-mc が仕様と違って逆アセンブルする符号（RV32 のシフト量 32 以上、`c.lui` の予約と HINT）を、版とクラスを限って受け入れ、件数を表示する。
+- `rv32-fixture.yaml` は、そのファイルか `examples/rv32/esp-idf/` を変えたコミットを push したときだけ走る（ESP-IDF のコンテナは約 4GB）。
+- `safe check` / `prove` / `verify` / `equiv` は riscv32 を終了コード 3 で拒否する（Phase 4 まで）。読み出し専用の `nocompiler safe disasm FILE --function SYM [--lean]` だけが動く。
 
 ## 本家の記述と実態の食い違い
 
