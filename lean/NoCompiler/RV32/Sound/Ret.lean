@@ -35,7 +35,7 @@ theorem separated_nil (ι : Val) (F : TokFp) : Separated ι F [] := by
 theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S : Ty} {s : State}
     {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι)
     (hk : f.regVar.all (fun (r, x) => match S.reg r with
-      | some e => S.entEq e (.var x)
+      | some e => f.entEq S e (.var x)
       | none => false) = true) :
     ∀ r ∈ keptRegs, s.reg r = s0.reg r := by
   obtain ⟨-, hrv, hn, -⟩ := structOk_spec hst

@@ -5,8 +5,8 @@ import NoCompiler.RV32.Sound.Ret
 image it was checked against (`RV32.Meets`, total: it terminates, never gets stuck, touches only
 what the signature allows, and returns to the entry ra with sp, gp, tp and s0 to s11 as on entry).
 
-Every edge goes to a later point, so the run is by `Core.Reach.wf` on the number of parcels left
-(`size - k`): every point steps to the return or to a point with fewer left.
+The run is by `Core.Reach.wf` on the rank of `Core.Rank` (loops as intervals of the points, nested
+or apart, each with a measure): every point steps to the return or to a point of smaller rank.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -15,8 +15,22 @@ open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 def At (f : Fn) (ι0 : Val) (a : Nat × Val) (s : State) : Prop :=
   a.1 < f.size ∧ s.pc = f.pcOf a.1 ∧ ∃ S, f.tyAt a.1 = some S ∧ Holds f ι0 S s a.2
 
-/-- The rank: the parcels left. -/
-def Fn.rk (f : Fn) (a : Nat × Val) : Nat := f.size - a.1
+/-- The rank of a point with its valuation (`Core.rank`; the points are in the order of their
+    indices). -/
+def Fn.rk (f : Fn) (a : Nat × Val) : List Nat := Core.rank f.spans f.size a.1 a.2
+
+theorem spans_before {f : Fn} (hst : f.structOk = true) : f.spans.Pairwise Core.Span.Before := by
+  obtain ⟨-, -, -, -, -, -, hpw, -⟩ := structOk_spec hst
+  unfold Fn.spans
+  exact List.pairwise_map.2 (hpw.imp fun h => by simpa [Core.Span.Before] using h)
+
+/-- The measures read variables below `fresh` only. -/
+theorem spans_meas {f : Fn} (hst : f.structOk = true) {ι ι' : Val}
+    (h : ∀ x < f.fresh, ι' x = ι x) : ∀ K ∈ f.spans, K.meas ι' = K.meas ι := by
+  obtain ⟨-, -, -, -, -, hl, -⟩ := structOk_spec hst
+  intro K hK
+  obtain ⟨L, hL, rfl⟩ := List.mem_map.1 hK
+  exact IExpr.eval_congr _ (fun x hx => h x ((hl L hL).2.2 x hx))
 
 theorem step_det {c : Code} {P : Perm} {s s' : State} {d : Decoded} (hf : c.fetch s.pc = some d)
     (h : Step c P s s') : exec d.instr d.len s = some s' := by
@@ -30,11 +44,12 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
     (hat : At f (f.entryVal ιp s0) a s) :
     Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) f.dom
       (fun s' => (¬ InD f.dom s' ∧ (Sig.spec f.sig T).Done (ιp, F) s0 s') ∨
-        ∃ a', At f (f.entryVal ιp s0) a' s' ∧ f.rk a' < f.rk a) s := by
+        ∃ a', At f (f.entryVal ιp s0) a' s' ∧ Core.RankLt (f.rk a') (f.rk a)) s := by
   obtain ⟨k, ι⟩ := a
   obtain ⟨hk, hpc, S, hS, h⟩ := hat
   dsimp only at hk hpc hS h
-  obtain ⟨hs, -, -, hpf, -, hev, hsz⟩ := structOk_spec hst
+  obtain ⟨hs, -, -, hpf, -, -, -, hev, hsz⟩ := structOk_spec hst
+  have hgv := globFacts_vars hs
   have hd : InD f.dom s := by unfold InD; rw [hpc]; exact Fn.pcOf_mem hsz hk
   have hi0 := hck k hk
   unfold Fn.instr at hi0
@@ -67,18 +82,23 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
       | some outs =>
         rw [hsu] at hi0
         simp only [List.all_eq_true] at hi0
-        obtain ⟨hok, s1, hex, p, hp, hpc', ι', h'⟩ := succs_sound hpf hev h hpc hlen hsu
+        obtain ⟨hok, s1, hex, p, hp, hpc', ι', h', hlow⟩ := succs_sound hpf hgv hev h hpc hlen hsu
         refine Core.Reach.one hd ⟨s1, .exec hf' hok hex⟩ ?_
         intro s' hst'
         have := step_det hf' hst'
         rw [hex] at this; cases this
         obtain ⟨S'', θ, hS'', hok'⟩ := edge_sound (hi0 p hp)
-        obtain ⟨hk', hfw, h''⟩ := edgeOk_sound h' hok'
+        obtain ⟨hk', h'', hfwd, hback⟩ := edgeOk_sound hgv h' hok'
+        have hm := spans_meas hst hlow
         refine .inr ⟨(p.1, IExpr.upd ι' θ), ⟨hk', hpc', S'', hS'', h''⟩, ?_⟩
-        have := hfw k rfl
-        unfold Fn.rk
-        simp only
-        omega
+        apply Core.rank_lt (spans_before hst) hk hk'
+        · intro K hK hin hin' hlt
+          rw [hfwd k rfl K hK hin hin' hlt, hm K hK]
+        · intro hle
+          obtain ⟨K, hK, hh, hin, h0, hlt⟩ := hback k rfl hle
+          have hmK := hm K hK
+          exact ⟨K, hK, hh, hin, show 0 ≤ K.meas ι by omega,
+            show K.meas (IExpr.upd ι' θ) < K.meas ι by omega⟩
 
 /-- **Soundness of the RV32 checker**: an accepted function meets its signature, for every
     meaning of tokens, on its own code. -/
@@ -90,10 +110,10 @@ theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true) :
   intro ⟨ιp, F⟩ s0 he hpre
   have h0 := init_holds hst hpre
   obtain ⟨S0, θ, hS0, hok⟩ := edge_sound hentry
-  obtain ⟨hk0, -, h1⟩ := edgeOk_sound h0 hok
+  obtain ⟨hk0, h1, -⟩ := edgeOk_sound (globFacts_vars (structOk_spec hst).1) h0 hok
   have hat : At f (f.entryVal ιp s0) (0, IExpr.upd (f.entryVal ιp s0) θ) s0 :=
     ⟨hk0, by simp [Fn.pcOf, he.pc], S0, hS0, h1⟩
-  have hwf : WellFounded (InvImage (· < ·) f.rk) := InvImage.wf f.rk Nat.lt_wfRel.wf
+  have hwf : WellFounded (InvImage Core.RankLt f.rk) := InvImage.wf f.rk Core.rankLt_wf
   exact Core.Reach.wf hwf (fun a s => At f (f.entryVal ιp s0) a s)
     (fun a s hat => point_sound hst hinstr he a s hat) _ s0 hat
 

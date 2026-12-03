@@ -64,25 +64,6 @@ end Ty
 /-- `a ≡ b (mod 2^32)`. -/
 def eqMod32 (a b : IExpr) : Constr := .dvd (2 ^ 32) (a.sub b)
 
-namespace Ty
-/-- The type as the entailment procedure reads it: the facts only (no capabilities yet), so the
-    hypotheses of every query are exactly the facts. -/
-def sty (S : Ty) : STy := { regs := [], facts := S.facts, caps := [], certs := S.certs }
-
-/-- `Ψ ⊢ ψ`. -/
-def ent (S : Ty) (ψ : Constr) : Bool := S.sty.ent ψ
-
-/-- `a ≡ b (mod 2^32)` under Ψ. -/
-def entEq (S : Ty) (a b : IExpr) : Bool := a.same b || S.ent (eqMod32 a b)
-
-/-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
-def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
-  S'.facts.all (fun p => S.ent (p.subst θ)) &&
-  S'.regs.all (fun (r, e') => match S.reg r with
-    | some e => S.entEq e (e'.subst θ)
-    | none => false)
-end Ty
-
 /-! ## The rule table -/
 
 /-- How the value an instruction writes is typed: as a linear form of the operands' types, or as
@@ -155,12 +136,18 @@ structure Fn where
   /-- The variable standing for the entry value of each kept register: `ra`, then
       `preservedRegs` (sp, gp, tp, s0 to s11). -/
   regVar : List (Reg × Var)
+  /-- The loops: intervals of parcel indices, each with the variables its head rebinds and a
+      measure that every backward edge to the head lowers. Nested or apart. -/
+  loops : List Loop := []
   /-- The record: the type before the instruction that starts at each parcel index. -/
   types : List (Nat × Ty)
   /-- Fresh variables are allocated from here up. -/
   fresh : Nat
   entryCerts : CertMode := .search
   deriving Repr
+
+/-- Point `k` lies in the loop's interval. -/
+def inLoop (L : Loop) (k : Nat) : Bool := decide (L.head ≤ k) && decide (k ≤ L.last)
 
 /-- The registers the return check compares with their entry values. -/
 def keptRegs : List Reg := Reg.ra :: preservedRegs
@@ -177,21 +164,59 @@ def dom : Dom := [(f.entry, 2 * f.size)]
 /-- Parameters and entry values: never rebound. -/
 def protectedVars : List Var := f.sig.params ++ f.regVar.map (·.2)
 
+/-- The facts that hold at every point: the entry constraint, which mentions parameters only (and
+    so is never rebound). -/
+def globFacts : List Constr := [f.sig.pre]
+
+/-- The type as the entailment procedure reads it: the facts of the point and the global ones; no
+    capabilities, so the hypotheses of every query are exactly these facts. -/
+def sty (S : Ty) : STy := { regs := [], facts := f.globFacts ++ S.facts, caps := [], certs := S.certs }
+
+/-- `Ψ ⊢ ψ`. -/
+def ent (S : Ty) (ψ : Constr) : Bool := (f.sty S).ent ψ
+
+/-- `a ≡ b (mod 2^32)` under Ψ. -/
+def entEq (S : Ty) (a b : IExpr) : Bool := a.same b || f.ent S (eqMod32 a b)
+
+/-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
+def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
+  S'.facts.all (fun p => f.ent S (p.subst θ)) &&
+  S'.regs.all (fun (r, e') => match S.reg r with
+    | some e => f.entEq S e (e'.subst θ)
+    | none => false)
+
 /-- The type at the entry, from the signature. -/
 def initTy : Ty where
   regs := f.sig.inRegs ++ f.regVar.map (fun p => (p.1, .var p.2))
-  facts := [f.sig.pre]
+  facts := []
   certs := f.entryCerts
+
+/-! ### Loops -/
+
+def loopAt (k : Nat) : Option Loop := f.loops.find? (·.head == k)
 
 /-! ### Edges -/
 
 /-- Check the edge from instruction `k` (or the entry, `k = none`) to `k'`, the type after the
-    instruction being `S`: to a point of the function, forward, binding no protected variable. -/
+    instruction being `S`: to a point of the function, binding no protected variable and, along an
+    edge inside a loop (other than a backward one to its head), no variable of its measure; a
+    backward edge (to an earlier or the same point) goes to the head of a loop holding its source
+    and lowers the loop's non-negative measure. -/
 def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+  let back := match k with | some k => decide (k' ≤ k) | none => false
   decide (k' < f.size) &&
-  (match k with | some k => decide (k < k') | none => true) &&
-  θ.all (fun p => !f.protectedVars.contains p.1) &&
-  S.sub θ S'
+  θ.all (fun p => !f.protectedVars.contains p.1 &&
+    f.loops.all fun K =>
+      (match k with
+       | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
+       | none => true) || !K.meas.vars.contains p.1) &&
+  f.sub S θ S' &&
+  (if back then
+    match f.loopAt k', k with
+    | some L, some k => inLoop L k && f.ent S (.le (.lit 0) L.meas) &&
+        f.ent S (.lt (L.meas.subst θ) L.meas)
+    | _, _ => false
+   else true)
 
 /-- The type as the instantiation heuristic reads it (`STy` keeps `0` as the zero register, as `Ty`
     does). -/
@@ -203,14 +228,22 @@ def edge (k : Option Nat) (S : Ty) (k' : Nat) : Bool :=
   match f.tyAt k' with
   | none => false
   | some S' =>
+    let back := match k with | some k => decide (k' ≤ k) | none => false
     let sv := (heur S).vars
     -- a register whose type is a bare variable that the source does not have there
     let changed := S'.regs.filterMap fun (r, e') =>
       match e'.asVar with
       | some y => if S.reg r == some e' then none else some y
       | none => none
-    let nv := ((heur S').vars.filter (fun x => !sv.contains x)).eraseDups ++
-      (changed.filter (fun x => !f.protectedVars.contains x)).eraseDups
+    let bindable (x : Var) : Bool := !f.protectedVars.contains x &&
+      f.loops.all fun K =>
+        (match k with
+         | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
+         | none => true) || !K.meas.vars.contains x
+    -- a backward edge rebinds the variables of the loop head
+    let nv := (if back then ((f.loopAt k').map (·.vars)).getD [] else []) ++
+      ((heur S').vars.filter (fun x => !sv.contains x)).eraseDups ++
+      (changed.filter bindable).eraseDups
     f.edgeOk k S S' k' ((heur S).instantiate (heur S') nv)
 
 /-! ### The rules -/
@@ -250,14 +283,14 @@ def outHeur : STy := { regs := f.sig.outRegs, facts := [f.sig.post] }
     exit constraint hold under an instantiation of the `out` variables. -/
 def retOk (S : Ty) : Bool :=
   f.regVar.all (fun (r, x) => match S.reg r with
-    | some e => S.entEq e (.var x)
+    | some e => f.entEq S e (.var x)
     | none => false) &&
   let θ := (heur S).instantiate f.outHeur f.sig.outVars
   θ.all (fun p => f.sig.outVars.contains p.1) &&
   f.sig.outRegs.all (fun (r, e) => match S.reg r with
-    | some v => S.entEq v (e.subst θ)
+    | some v => f.entEq S v (e.subst θ)
     | none => false) &&
-  S.ent (f.sig.post.subst θ)
+  f.ent S (f.sig.post.subst θ)
 
 /-- Check instruction `d` at point `k`, of type `S`. -/
 def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
@@ -292,13 +325,18 @@ def sigOk : Bool :=
   decide σ.outVars.Nodup && (σ.outVars.all fun y => !σ.params.contains y)
 
 /-- The conditions on the record and the entry: variables apart and below `fresh`, the kept
-    registers, an even entry (so that every point is 2-aligned) and a size in range. -/
+    registers, loops in range and nested or apart, an even entry (so that every point is
+    2-aligned) and a size in range. -/
 def structOk : Bool :=
   f.sigOk &&
   f.regVar.map (·.1) == keptRegs &&
   decide f.protectedVars.Nodup &&
   (f.protectedVars.all (· < f.fresh)) &&
   (f.sig.outVars.all fun y => !f.protectedVars.contains y) &&
+  (f.loops.all fun L => decide (L.head ≤ L.last) && decide (L.last < f.size) &&
+     L.meas.vars.all (· < f.fresh)) &&
+  -- loops in the order of their heads, each apart from or inside the ones before it
+  decide (f.loops.Pairwise fun K L => K.head < L.head ∧ (K.last < L.head ∨ L.last ≤ K.last)) &&
   decide (f.entry.toNat % 2 = 0) && decide (2 * f.size < 2 ^ 32)
 
 /-- The parcel indices at which the instructions of the function start, found by decoding from

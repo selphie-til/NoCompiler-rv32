@@ -125,20 +125,24 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
 /-! ### Landing at a successor -/
 
 /-- The state after the instruction is at one of the successors, described by its type. -/
-def Lands (f : Fn) (ι0 : Val) (s' : State) (outs : List (Nat × Ty)) : Prop :=
-  ∃ p ∈ outs, s'.pc = f.pcOf p.1 ∧ ∃ ι', Holds f ι0 p.2 s' ι'
+def Lands (f : Fn) (ι0 : Val) (ι : Val) (s' : State) (outs : List (Nat × Ty)) : Prop :=
+  ∃ p ∈ outs, s'.pc = f.pcOf p.1 ∧ ∃ ι', Holds f ι0 p.2 s' ι' ∧ ∀ x < f.fresh, ι' x = ι x
 
 theorem writeTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
-    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh) (h : Holds f ι0 S s ι) (rd : Reg) {form : Form}
+    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
+    (h : Holds f ι0 S s ι) (rd : Reg) {form : Form}
     {v : Word} (hv : ∀ e, form.ty S = some e → HasInt ι v e) :
-    ∃ ι', Holds f ι0 (f.writeTy S rd form) (s.setReg rd v) ι' := by
+    ∃ ι', Holds f ι0 (f.writeTy S rd form) (s.setReg rd v) ι' ∧ ∀ x < f.fresh, ι' x = ι x := by
   unfold Fn.writeTy
   split
   · rename_i e he
-    exact ⟨ι, h.setReg rd (hv e he)⟩
+    exact ⟨ι, h.setReg rd (hv e he), fun _ _ => rfl⟩
   · have h' := h.fresh (x := f.freshAt S) (by unfold Fn.freshAt; omega) (by unfold Fn.freshAt; omega)
-      hpf v.toNat
-    exact ⟨_, h'.setAny rd (by simp [setVal])⟩
+      hpf hgv v.toNat
+    refine ⟨_, h'.setAny rd (by simp [setVal]), fun x hx => ?_⟩
+    have : x ≠ f.freshAt S := by unfold Fn.freshAt; omega
+    simp [setVal, this]
 
 /-- `x = y` exactly when their types are congruent modulo 2^32. -/
 theorem eqMod32_holds {ι : Val} {x y : Word} {a b : IExpr} (hx : HasInt ι x a) (hy : HasInt ι y b) :
@@ -189,18 +193,19 @@ theorem Holds.setPc {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
 /-! ### Each rule -/
 
 theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm} {k : Nat}
-    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh) (hev : f.entry.toNat % 2 = 0)
+    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
     {outs : List (Nat × Ty)} (hs : f.succs k S d = some outs) :
-    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ Lands f ι0 s1 outs := by
+    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ Lands f ι0 ι s1 outs := by
   unfold Fn.succs at hs
   cases he : d.instr.effect with
   | write rd form =>
     rw [he] at hs
     cases hs
     obtain ⟨hok, v, hex, hty⟩ := write_sound (P := P) h he d.len
-    obtain ⟨ι', h'⟩ := writeTy_holds hpf h rd hty
-    refine ⟨hok, _, hex, _, List.mem_singleton_self _, ?_, ι', h'.setPc _⟩
+    obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hty
+    refine ⟨hok, _, hex, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
     simp only [State.setPc, hpc]
     exact Fn.pcOf_len k hlen
   | branch op rs1 rs2 off =>
@@ -215,13 +220,13 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
     · have hal : aligned (s.pc + off'.signExtend 32) 2 := by
         rw [hpc, htj]; exact Fn.pcOf_aligned hev j
       refine ⟨s.setPc (s.pc + off'.signExtend 32), ?_, _, List.mem_cons_self .., ?_, _,
-        ((h.addFacts (hfb.1 hb)).setPc _)⟩
+        ((h.addFacts (hfb.1 hb)).setPc _), fun _ _ => rfl⟩
       · simp [exec, hb, jumpTo, hal]
       · simp only [State.setPc, hpc, htj]
     · have hb' : evalBr op (s.reg rs1) (s.reg rs2) = false := by simpa using hb
       refine ⟨s.setPc (s.pc + BitVec.ofNat 32 d.len), ?_, _,
         List.mem_cons_of_mem _ (List.mem_singleton_self _), ?_, _,
-        ((h.addFacts (hfb.2 hb')).setPc _)⟩
+        ((h.addFacts (hfb.2 hb')).setPc _), fun _ _ => rfl⟩
       · simp [exec, hb']
       · simp only [State.setPc, hpc]; exact Fn.pcOf_len k hlen
   | jump off =>
@@ -233,7 +238,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
       rw [hpc, htj]; exact Fn.pcOf_aligned hev j
     rw [hi]
     refine ⟨trivial, s.setPc (s.pc + off'.signExtend 32), ?_, _, List.mem_singleton_self _, ?_, _,
-      h.setPc _⟩
+      h.setPc _, fun _ _ => rfl⟩
     · simp [exec, State.setReg, jumpTo, hal]
     · simp only [State.setPc, hpc, htj]
   | ret => rw [he] at hs; cases hs

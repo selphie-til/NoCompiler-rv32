@@ -25,15 +25,27 @@ theorem sigOk_spec {f : Fn} (h : f.sigOk = true) :
 theorem structOk_spec {f : Fn} (h : f.structOk = true) :
     f.sigOk = true ∧ f.regVar.map (·.1) = keptRegs ∧ f.protectedVars.Nodup ∧
     (∀ x ∈ f.protectedVars, x < f.fresh) ∧ (∀ y ∈ f.sig.outVars, y ∉ f.protectedVars) ∧
+    (∀ L ∈ f.loops, L.head ≤ L.last ∧ L.last < f.size ∧ ∀ x ∈ L.meas.vars, x < f.fresh) ∧
+    f.loops.Pairwise (fun K L => K.head < L.head ∧ (K.last < L.head ∨ L.last ≤ K.last)) ∧
     f.entry.toNat % 2 = 0 ∧ 2 * f.size < 2 ^ 32 := by
   unfold Fn.structOk at h
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true,
     Bool.not_eq_true', and_assoc] at h
-  obtain ⟨hs, hr, hn, hp, ho, he, hsz⟩ := h
-  exact ⟨hs, hr, hn, hp, fun y hy => by simpa using ho y hy, he, hsz⟩
+  obtain ⟨hs, hr, hn, hp, ho, hl, hpw, he, hsz⟩ := h
+  exact ⟨hs, hr, hn, hp, fun y hy => by simpa using ho y hy, fun L hL => ⟨(hl L hL).1, (hl L hL).2.1,
+    fun x hx => by simpa using (hl L hL).2.2 x hx⟩, hpw, he, hsz⟩
 
 theorem param_protected {f : Fn} {x : Var} (h : x ∈ f.sig.params) : x ∈ f.protectedVars :=
   List.mem_append_left _ h
+
+/-- The global facts mention parameters only. -/
+theorem globFacts_vars {f : Fn} (hs : f.sigOk = true) :
+    ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars := by
+  obtain ⟨-, -, -, -, hpv, -⟩ := sigOk_spec hs
+  intro p hp y hy
+  simp only [Fn.globFacts, List.mem_singleton] at hp
+  subst hp
+  exact param_protected (hpv y hy)
 
 theorem entryCaps_nil {f : Fn} (hs : f.sigOk = true) : f.sig.entryCaps = [] := by
   obtain ⟨hb, ht, -⟩ := sigOk_spec hs
@@ -100,12 +112,13 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
   obtain ⟨hregs, hpr, -, -, -, -⟩ := hpre
   have hpar : ∀ y ∈ f.sig.params, ιp y = f.entryVal ιp s0 y := fun y hy =>
     (entryVal_param hn ιp s0 hy).symm
-  refine ⟨fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl⟩
+  refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl⟩
   · rcases List.mem_append.1 hp with hp | hp
     · exact (hregs p hp).of_eq (eval_params (hi p hp) hpar)
     · obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hp
       simp [HasInt, entryVal_reg hn ιp s0 hq]
-  · simp only [Fn.initTy, List.mem_singleton] at hp
+  · simp [Fn.initTy] at hp
+  · simp only [Fn.globFacts, List.mem_singleton] at hp
     subst hp
     exact (Typed.Constr.eval_congr _ (fun y hy => hpar y (hpv y hy))).symm.trans hpr
 

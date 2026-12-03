@@ -1,6 +1,7 @@
 import NoCompiler.RV32.Sound.Word
 import NoCompiler.Typed.Sound.Inv
 import NoCompiler.Typed.Sound.Congr
+import NoCompiler.Core.Rank
 
 /-
 The invariant of a checked RV32 function at a point (`Holds`), and what carries it: the entailment
@@ -9,6 +10,11 @@ procedure, fresh variables, register writes, and subtyping along an edge.
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 
+/-- A constraint holds under valuations that agree on its variables alike. -/
+theorem holds_congr_vars {ι ι' : Typed.Val} {p : Typed.Constr}
+    (h : ∀ y ∈ p.vars, ι y = ι' y) : p.holds ι ↔ p.holds ι' := by
+  unfold Typed.Constr.holds; rw [Typed.Constr.eval_congr p h]
+
 /-! ### The invariant -/
 
 /-- The type `S` describes state `s` under valuation `ι`; `ι0` is the entry valuation, which the
@@ -16,18 +22,25 @@ open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 structure Holds (f : Fn) (ι0 : Val) (S : Ty) (s : State) (ι : Val) : Prop where
   regs : ∀ p ∈ S.regs, HasInt ι (s.reg p.1) p.2
   facts : ∀ p ∈ S.facts, p.holds ι
+  /-- The facts of every point (`Fn.globFacts`): they mention protected variables only. -/
+  glob : ∀ p ∈ f.globFacts, p.holds ι
   prot : ∀ x ∈ f.protectedVars, ι x = ι0 x
 
 namespace Holds
 variable {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
 
-theorem ent (h : Holds f ι0 S s ι) {ψ : Constr} (he : S.ent ψ = true) : ψ.holds ι :=
-  STy.ent_sound he (by simpa [Ty.sty, STy.hyps] using h.facts)
+theorem ent (h : Holds f ι0 S s ι) {ψ : Constr} (he : f.ent S ψ = true) : ψ.holds ι :=
+  STy.ent_sound he (by
+    intro p hp
+    simp only [Fn.sty, STy.hyps, List.filterMap_nil, List.append_nil, List.mem_append] at hp
+    rcases hp with hp | hp
+    · exact h.glob p hp
+    · exact h.facts p hp)
 
 /-- `a ≡ b (mod 2^32)`. -/
-theorem entEq (h : Holds f ι0 S s ι) {a b : IExpr} (he : S.entEq a b = true) :
+theorem entEq (h : Holds f ι0 S s ι) {a b : IExpr} (he : f.entEq S a b = true) :
     (a.eval ι - b.eval ι) % 2 ^ 32 = 0 := by
-  unfold Ty.entEq at he
+  unfold Fn.entEq at he
   rcases Bool.or_eq_true _ _ ▸ he with he | he
   · simp [IExpr.eval_of_same he ι]
   · have := h.ent he
@@ -62,9 +75,10 @@ def setVal (ι : Val) (x : Var) (v : Int) : Val := fun y => if y = x then v else
 /-- The invariant ignores a variable above the type's and below none of the protected ones. -/
 theorem Holds.fresh {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
     {x : Var} (hx : S.maxVar < x) (hxf : f.fresh ≤ x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (v : Int) : Holds f ι0 S s (setVal ι x v) := by
   refine ⟨fun p hp' => (h.regs p hp').of_eq (Typed.IExpr.eval_congr_max (fun y hy => ?_)),
-    fun p hp' => ?_, fun y hy => ?_⟩
+    fun p hp' => ?_, fun p hp' => ?_, fun y hy => ?_⟩
   · have := Ty.le_maxVar_reg hp'
     have : y ≠ x := by omega
     simp [setVal, this]
@@ -72,6 +86,9 @@ theorem Holds.fresh {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
       have := Ty.le_maxVar_fact hp'
       have : y ≠ x := by omega
       simp [setVal, this])).1 (h.facts p hp')
+  · exact (holds_congr_vars (fun y hy => by
+      have : y ≠ x := Nat.ne_of_lt (Nat.lt_of_lt_of_le (hpf y (hgv p hp' y hy)) hxf)
+      simp [setVal, this])).1 (h.glob p hp')
   · have : y ≠ x := Nat.ne_of_lt (Nat.lt_of_lt_of_le (hpf y hy) hxf)
     simp only [setVal, this, ↓reduceIte]; exact h.prot y hy
 
@@ -100,7 +117,7 @@ theorem setReg (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (hv : 
     Holds f ι0 (S.setReg rd e) (s.setReg rd v) ι := by
   by_cases h0 : rd = 0
   · subst h0; simpa [Ty.setReg, State.setReg] using h
-  refine ⟨fun p hp => ?_, ?_, ?_⟩
+  refine ⟨fun p hp => ?_, ?_, h.glob, ?_⟩
   · simp only [Ty.setReg, h0, ↓reduceIte, List.mem_cons, List.mem_filter, bne_iff_ne, ne_eq] at hp
     rcases hp with rfl | ⟨hp, hne⟩
     · rw [State.reg_setReg_self s h0]; exact hv
@@ -113,11 +130,11 @@ theorem addFacts (h : Holds f ι0 S s ι) {ps : List Constr} (hp : ∀ p ∈ ps,
   ⟨h.regs, fun p hm => by
     rcases List.mem_append.1 hm with hm | hm
     · exact hp p hm
-    · exact h.facts p hm, h.prot⟩
+    · exact h.facts p hm, h.glob, h.prot⟩
 
 /-- The same registers: a state that differs only in its pc. -/
 theorem of_regs (h : Holds f ι0 S s ι) (hr : ∀ r, s'.reg r = s.reg r) : Holds f ι0 S s' ι :=
-  ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.prot⟩
+  ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot⟩
 
 /-- Writing `rd` with an unknown word. -/
 theorem setAny (h : Holds f ι0 S s ι) (rd : Reg) {x : Var} {v : Word} (hv : ι x = v.toNat) :
@@ -135,11 +152,14 @@ end Holds
 
 theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) {θ : Subst} (hθ : ∀ p ∈ θ, p.1 ∉ f.protectedVars)
-    (hsub : S.sub θ S' = true) : Holds f ι0 S' s (IExpr.upd ι θ) := by
-  unfold Ty.sub at hsub
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
+    (hsub : f.sub S θ S' = true) : Holds f ι0 S' s (IExpr.upd ι θ) := by
+  unfold Fn.sub at hsub
   simp only [Bool.and_eq_true, List.all_eq_true] at hsub
   obtain ⟨hf, hr⟩ := hsub
-  refine ⟨fun p hp => ?_, fun p hp => ?_, fun x hx => ?_⟩
+  have hupd : ∀ y ∈ f.protectedVars, IExpr.upd ι θ y = ι y := fun y hy =>
+    Typed.upd_of_not_mem (fun p hp e => hθ p hp (e ▸ hy))
+  refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun x hx => ?_⟩
   · have := hr p hp
     split at this
     · rename_i e he
@@ -147,19 +167,78 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     · cases this
   · have := h.ent (hf p hp)
     simpa [Constr.holds] using this
-  · rw [Typed.upd_of_not_mem (fun p hp e => hθ p hp (e ▸ hx))]; exact h.prot x hx
+  · exact (holds_congr_vars (ι := IExpr.upd ι θ) (ι' := ι) (fun y hy => hupd y (hgv p hp y hy))).2 (h.glob p hp)
+  · rw [hupd x hx]; exact h.prot x hx
 
+/-- The loops as `Core.Span`s, for the rank (the points are in the order of their indices). -/
+def Fn.spans (f : Fn) : List (Core.Span Val) :=
+  f.loops.map fun L => ⟨L.head, L.last, L.meas.eval⟩
+
+theorem loopAt_some {f : Fn} {k : Nat} {L : Typed.Loop} (h : f.loopAt k = some L) :
+    L ∈ f.loops ∧ L.head = k := by
+  unfold Fn.loopAt at h
+  have := List.find?_some h
+  exact ⟨List.mem_of_find?_eq_some h, by simpa using this⟩
+
+/-- An edge carries the invariant to its target's recorded type, and gives what the rank needs:
+    a forward edge keeps the measure of every loop holding both ends (other than at the head, from
+    below), a backward edge goes to the head of a loop holding its source and lowers that loop's
+    (non-negative) measure. -/
 theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f ι0 S s ι) {k : Option Nat} {k' : Nat} {θ : Subst}
     (he : f.edgeOk k S S' k' θ = true) :
-    k' < f.size ∧ (∀ k₀, k = some k₀ → k₀ < k') ∧ Holds f ι0 S' s (IExpr.upd ι θ) := by
+    k' < f.size ∧ Holds f ι0 S' s (IExpr.upd ι θ) ∧
+    (∀ k₀, k = some k₀ → ∀ K ∈ f.spans, K.Inside k₀ → K.Inside k' →
+      (k₀ < k' ∨ K.head ≠ k') → K.meas (IExpr.upd ι θ) = K.meas ι) ∧
+    (∀ k₀, k = some k₀ → k' ≤ k₀ → ∃ K ∈ f.spans,
+      K.head = k' ∧ K.Inside k₀ ∧ 0 ≤ K.meas ι ∧ K.meas (IExpr.upd ι θ) < K.meas ι) := by
   unfold Fn.edgeOk at he
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at he
-  obtain ⟨⟨⟨hk', hfw⟩, hθ⟩, hsub⟩ := he
-  refine ⟨hk', fun k₀ hk₀ => ?_, sub_sound h (fun p hp => ?_) hsub⟩
-  · subst hk₀; simpa using hfw
-  · have := hθ p hp
-    simpa using this
+  obtain ⟨⟨⟨hk', hθ⟩, hsub⟩, hback⟩ := he
+  have hθp : ∀ p ∈ θ, p.1 ∉ f.protectedVars := fun p hp => by
+    have := hθ p hp
+    simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_iff_mem] at this
+    simpa using this.1
+  refine ⟨hk', sub_sound h hθp hgv hsub, fun k₀ hk₀ K hK hin hin' hlt => ?_,
+    fun k₀ hk₀ hle => ?_⟩
+  · subst hk₀
+    obtain ⟨L, hL, rfl⟩ := List.mem_map.1 hK
+    simp only [Core.Span.Inside] at hin hin'
+    apply IExpr.eval_congr
+    intro x hx
+    apply Typed.upd_of_not_mem
+    intro p hp e
+    have := hθ p hp
+    simp only [Bool.and_eq_true, List.all_eq_true] at this
+    have h2 := this.2 L hL
+    have hik : inLoop L k₀ = true := by simp [inLoop]; omega
+    have hik' : inLoop L k' = true := by simp [inLoop]; omega
+    have hnb : (decide (k' ≤ k₀) && L.head == k') = false := by
+      rcases hlt with hlt | hlt
+      · simp; omega
+      · simp; intro _ e; exact hlt (by rw [e])
+    simp only [hnb, hik, hik', Bool.not_false, Bool.and_self, Bool.not_true,
+      Bool.false_or, Bool.not_eq_true'] at h2
+    have hc := List.contains_iff_mem.2 (e ▸ hx)
+    rw [h2] at hc; cases hc
+  · subst hk₀
+    have hb : decide (k' ≤ k₀) = true := by simpa using hle
+    simp only [hb, ↓reduceIte] at hback
+    split at hback
+    · rename_i L k₁ hL hk₁
+      cases hk₁
+      simp only [Bool.and_eq_true] at hback
+      obtain ⟨⟨hin, h0⟩, hlt⟩ := hback
+      obtain ⟨hLm, hLh⟩ := loopAt_some hL
+      have h0' := h.ent h0
+      have hlt' := h.ent hlt
+      simp only [Constr.holds, Constr.eval, Constr.lt, decide_eq_true_eq, IExpr.eval_lit,
+        IExpr.eval_add, IExpr.eval_subst] at h0' hlt'
+      simp only [inLoop, Bool.and_eq_true, decide_eq_true_eq] at hin
+      exact ⟨⟨L.head, L.last, L.meas.eval⟩, List.mem_map.2 ⟨L, hLm, rfl⟩,
+        hLh, hin, h0', by simp only; omega⟩
+    · cases hback
 
 theorem edge_sound {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat}
     (he : f.edge k S k' = true) : ∃ S' θ, f.tyAt k' = some S' ∧ f.edgeOk k S S' k' θ = true := by
