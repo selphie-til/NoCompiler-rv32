@@ -56,16 +56,18 @@ verdicts trust `crates/nocompiler-typed/src/a64`.
 ## Trusted (RV32)
 
 The RV32IMC model for the ESP32-C61 (`lean/NoCompiler/RV32/`, [phase0.md](../rv32/phase0.md)).
-There is no checker and no adequacy theorem for it yet (`Code.Loaded` and `Protected` will be
-hypotheses of the machine-level statement, as for RV64); this lists what a result will rest on.
+There is no checker yet. The adequacy theorems are proved (`RV32/Adequacy.lean`: `Exec.hw_safe`,
+`hw_final`, `hw_terminates`, `VerifiedImg.hw`), with `Code.Loaded` and `Protected` as hypotheses
+as for RV64; this lists what a result rests on.
 
 | What | Where | How it is checked |
 | --- | --- | --- |
 | Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words, in CI's `core` job (LLVM 18; the encodings older llvm-mc decodes against the spec are accepted by class and counted). The Rust mirror (`crates/nocompiler-rv/src/rv32.rs`) is compared with Lean on 1,085,584 inputs (`tests/rv32_decode.rs`). Not proved. |
 | Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Compared with qemu-riscv32 on 48 seeded random programs over the whole profile, compressed forms included, in CI (`crates/nocompiler-rv/tests/rv32_semantics.rs`). Misaligned accesses are not compared: the model has no step for them. |
 | The step relations | `RV32/Step.lean` (`Step`, `HwStep`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). |
-| Result definitions | `RV32/Spec.lean` (`Dom`, `Reach`, `Exec`, `Entry`, `Preserved`, `Spec`, `Done`, `VerifiedImg`), `Core/Reach.lean` | By reading. A run returns to the entry `ra` (2-aligned, outside the code) with sp, gp, tp and s0 to s11 as on entry (sp 16-aligned at entry); no exit status, so no `onExit`. Not yet stated: the memory frame and the machine-level theorems. |
+| Result definitions | `RV32/Spec.lean` (`Dom`, `Reach`, `Exec`, `Entry`, `Preserved`, `Spec`, `Done`, `VerifiedImg`), `Core/Reach.lean` | By reading. A run returns to the entry `ra` (2-aligned, outside the code) with sp, gp, tp and s0 to s11 as on entry (sp 16-aligned at entry); no exit status, so no `onExit`. Not stated in `Spec`: the memory frame (the bytes the permission does not let the run write are unchanged). |
 | The meaning of a signature | `RV32/Sem.lean` (`Meets`) with `Typed/Lang.lean` and the machine-free definitions of `Typed/Sem.lean` | By reading against D1–D5 of the soundness proof at 32 bits: `int(e)` modulo 2^32, capability ranges in `[0, 2^32]`, a word field is read as a 4-byte aligned word (the syntax says 8 bytes; this reading is provisional until question 8 of docs/rv32/phase4-design.md is decided, and the first checker rejects fields and tokens). A hand-written proof (`TypedTests/RV32Spec.lean`) shows `c.jr ra` meets the empty signature. |
+| The image is in memory and nothing writable overlaps it | `Code.Loaded`, `Protected`, `aligned c.base 2` (`RV32/Adequacy.lean`) | Hypotheses of `VerifiedImg.hw`; proved once for every program. Assumptions about the loader and the caller. Flash code run in place (XIP): the cache maps flash read-only, so `Code.Loaded` says that the mapped bytes are the bytes of the ELF image, mapped at `c.base`, and not erased or rewritten during the run; `Protected` says that no capability of the function or its stack covers a code address. IRAM code: the bootloader has copied the whole image before the function is entered; `Protected` keeps the function's own writable regions off its code. Writes to the code by anything else (another task, an interrupt handler, DMA) and an instruction cache that misses a write are outside the theorem. |
 | The environment | assumed | See below. |
 | The hardware implements RV32I, M and C | | Outside nocompiler. |
 
