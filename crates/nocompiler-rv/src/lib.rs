@@ -8,6 +8,8 @@
 //! `rv32` is the RV32IMC counterpart for the ESP32-C61 port. It does not use `isa`.
 //! `tests/rv32_decode.rs` checks it against the Lean decoders in
 //! `lean/NoCompiler/RV32`.
+//! `elf` reads both ELF classes; the RV64 tooling uses `Elf::parse64`, which rejects
+//! ELF32.
 
 pub mod elf;
 pub mod isa;
@@ -24,7 +26,7 @@ pub struct Text {
 
 impl Text {
     pub fn of_elf(bytes: &[u8]) -> Result<Text, String> {
-        let e = elf::Elf::parse(bytes).map_err(|e| e.to_string())?;
+        let e = elf::Elf::parse64(bytes).map_err(|e| e.to_string())?;
         if e.machine != elf::EM_RISCV {
             return Err(format!("e_machine {} is not RISC-V", e.machine));
         }

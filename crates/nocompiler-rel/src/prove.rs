@@ -484,7 +484,7 @@ pub fn side(spec: &str, tag: &str, tmp: &Path) -> Result<Side, String> {
     let elf = tmp.join(format!("{tag}.elf"));
     link(&local_text, &obj, &elf, tmp, tag)?;
     let bytes = std::fs::read(&elf).map_err(|e| e.to_string())?;
-    let e = nocompiler_rv::elf::Elf::parse(&bytes).map_err(|e| e.to_string())?;
+    let e = nocompiler_rv::elf::Elf::parse64(&bytes).map_err(|e| e.to_string())?;
     let text_sec = e
         .sections
         .iter()
@@ -687,7 +687,7 @@ pub(crate) fn link(
         vec!["--entry=0"]
     };
     let ob = std::fs::read(obj).map_err(|e| e.to_string())?;
-    let o = nocompiler_rv::elf::Elf::parse(&ob).map_err(|e| e.to_string())?;
+    let o = nocompiler_rv::elf::Elf::parse64(&ob).map_err(|e| e.to_string())?;
     let mut undef: Vec<String> = o
         .symbols
         .iter()
@@ -2564,7 +2564,7 @@ pub fn prove(o: &Opts) -> Result<(Map<String, Value>, u8), String> {
         res.insert("dir".into(), json!(tmp));
         for side in [&l, &r] {
             let bytes = replacement_image(side)?;
-            let elf = nocompiler_rv::elf::Elf::parse(&bytes).map_err(|e| e.to_string())?;
+            let elf = nocompiler_rv::elf::Elf::parse64(&bytes).map_err(|e| e.to_string())?;
             if elf.machine != nocompiler_rv::elf::EM_RISCV {
                 res.insert("status".into(), json!("unsupported"));
                 res.insert(
