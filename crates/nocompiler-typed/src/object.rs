@@ -57,9 +57,8 @@ impl<'a> Elf<'a> {
         // a linked image is read the same way for either target (its symbols and .text); the
         // object comparison is RISC-V's
         let machine = u16_at(d, 0x12);
-        let known = machine
-            .and_then(crate::target::Target::from_elf_machine)
-            .is_some();
+        // the class byte was checked above: this is an ELF64 file
+        let known = crate::target::Target::of_elf(d).is_some();
         if linked && !known {
             return Err("not a RISC-V or AArch64 image".into());
         }

@@ -35,6 +35,12 @@ pub(crate) fn input_error(error: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(3)
 }
 
+/// The refusal of a target with no checker yet: the message, and exit status 3 (an input the
+/// tool does not take).
+fn refuse(target: Target) -> Option<ExitCode> {
+    target.unsupported().map(input_error)
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum LoopMode {
     Natural,
@@ -75,7 +81,7 @@ impl CheckArgs {
 }
 
 fn parse_target(value: &str) -> Result<crate::target::Target, &'static str> {
-    crate::target::Target::parse(value).ok_or("expected riscv64 or aarch64")
+    crate::target::Target::parse(value).ok_or("expected riscv64, aarch64 or riscv32")
 }
 
 #[derive(Args)]
@@ -134,13 +140,16 @@ pub fn link(args: LinkArgs) -> ExitCode {
     let natural = matches!(args.loops, LoopMode::Natural);
     let mut files = Vec::new();
     for path in args.files {
-        match std::fs::read_to_string(&path) {
+        match read_source(&path) {
             Ok(src) => files.push((path, src)),
-            Err(e) => {
-                eprintln!("{path}: {e}");
-                return ExitCode::from(3);
-            }
+            Err(code) => return code,
         }
+    }
+    if let Some(code) = files
+        .iter()
+        .find_map(|(_, src)| refuse(Target::detect(src)?))
+    {
+        return code;
     }
     let r = crate::link::link(
         &files,
@@ -161,6 +170,9 @@ pub fn link(args: LinkArgs) -> ExitCode {
                 return ExitCode::from(3);
             }
         };
+        if let Some(code) = Target::of_elf(&bytes).and_then(refuse) {
+            return code;
+        }
         if Target::of_elf(&bytes) != Some(Target::Riscv64) {
             return input_error(format!("{img_file}: expected an RV64 linked image"));
         }
@@ -233,14 +245,30 @@ pub fn link(args: LinkArgs) -> ExitCode {
     }
 }
 
+/// A typed assembly file's text. An ELF32 RISC-V file given in its place (a function's code,
+/// not typed assembly) gets the refusal of its target rather than a UTF-8 error.
+fn read_source(file: &str) -> Result<String, ExitCode> {
+    std::fs::read_to_string(file).map_err(|e| {
+        match std::fs::read(file)
+            .ok()
+            .as_deref()
+            .and_then(Target::of_elf)
+            .and_then(refuse)
+        {
+            Some(code) => code,
+            None => {
+                eprintln!("{file}: {e}");
+                ExitCode::from(3)
+            }
+        }
+    })
+}
+
 pub fn check_file(args: CheckArgs) -> ExitCode {
     let file = &args.file;
-    let src = match std::fs::read_to_string(file) {
+    let src = match read_source(file) {
         Ok(src) => src,
-        Err(e) => {
-            eprintln!("{file}: {e}");
-            return ExitCode::from(3);
-        }
+        Err(code) => return code,
     };
     let target = args
         .target
@@ -250,8 +278,12 @@ pub fn check_file(args: CheckArgs) -> ExitCode {
         })
         .or_else(|| crate::target::Target::detect(&src))
         .unwrap_or(crate::target::Target::Riscv64);
-    if target == crate::target::Target::Aarch64 {
-        return crate::a64::cli::check_file(file, &src, &args);
+    match target {
+        Target::Aarch64 => return crate::a64::cli::check_file(file, &src, &args),
+        Target::Riscv32 => {
+            return input_error(crate::target::RISCV32_UNSUPPORTED);
+        }
+        Target::Riscv64 => {}
     }
     let natural = args.natural_loops();
     let CheckArgs {

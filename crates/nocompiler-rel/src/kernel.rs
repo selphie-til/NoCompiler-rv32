@@ -27,7 +27,9 @@
 //! without running Lean. The limits default to `KERNEL_MEM` (4G), `KERNEL_TIMEOUT` (3600 s) and
 //! `KERNEL_LOGDIR`.
 
-use crate::prove::{cflags_for, clang, env_or, lean_dir, link, root, run, typed_command};
+use crate::prove::{
+    cflags_for, clang, env_or, lean_dir, link, refuse_unsupported, root, run, typed_command,
+};
 use nocompiler_typed::{
     lean_runtime::{self, Completion, Limits, Mode},
     prove::{AxiomPolicy, Evidence},
@@ -161,7 +163,7 @@ fn module(src: &str, tmp: &Path) -> Result<(String, Vec<String>), String> {
     let a64 = nocompiler_typed::target::Target::detect(&text)
         == Some(nocompiler_typed::target::Target::Aarch64);
     if !run(Command::new(clang())
-        .args(cflags_for(&text))
+        .args(cflags_for(&text)?)
         .arg(src)
         .arg("-o")
         .arg(&obj))?
@@ -336,13 +338,17 @@ fn ledger_entry(src: &str, results: &BTreeMap<(String, String), Map<String, Valu
         }
         let obj = tmp.path().join("x.o");
         let text = std::fs::read_to_string(src).unwrap_or_default();
-        let ok = run(Command::new(clang())
-            .args(cflags_for(&text))
-            .arg(src)
-            .arg("-o")
-            .arg(&obj))
-        .map(|r| r.status.success())
-        .unwrap_or(false);
+        // `Args::run` has refused a target with no checker before this
+        let ok = cflags_for(&text)
+            .and_then(|flags| {
+                run(Command::new(clang())
+                    .args(flags)
+                    .arg(src)
+                    .arg("-o")
+                    .arg(&obj))
+            })
+            .map(|r| r.status.success())
+            .unwrap_or(false);
         if ok {
             if let Ok(b) = std::fs::read(&obj) {
                 if let Ok(e) = nocompiler_rv::elf::Elf::parse64(&b) {
@@ -449,6 +455,17 @@ impl Args {
             .collect();
         srcs.sort();
         srcs.dedup();
+        // a typed assembly file for a target with no checker yet (riscv32) stops here, before
+        // any assembling, linking or Lean
+        for src in &srcs {
+            if let Some(Err(message)) = std::fs::read_to_string(src)
+                .ok()
+                .map(|text| refuse_unsupported(&text))
+            {
+                eprintln!("{src}: {message}");
+                return ExitCode::from(3);
+            }
+        }
         if let Some(from) = &self.ledger_from {
             let mut results = BTreeMap::new();
             let text = match std::fs::read_to_string(from) {

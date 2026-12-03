@@ -98,6 +98,9 @@ fn side(spec: &LinkedSide) -> Result<Code, String> {
     } = spec;
     let (entry, hi) = (*entry, *hi);
     let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    if let Some(message) = Target::of_elf(&bytes).and_then(Target::unsupported) {
+        return Err(format!("{file}: {message}"));
+    }
     let t = nocompiler_rv::Text::of_elf(&bytes).map_err(|e| format!("{file}: {e}"))?;
     let text_end = u128::from(t.text_addr) + t.text.len() as u128 * 4;
     if entry < t.text_addr || u128::from(hi) > text_end {
@@ -119,7 +122,10 @@ fn load_sig(spec: &str) -> Result<sigpre::SigPre, String> {
     };
     std::fs::read_to_string(f)
         .map_err(|e| e.to_string())
-        .and_then(|t| sigpre::from_asm(&t, name))
+        .and_then(|t| {
+            prove::refuse_unsupported(&t)?;
+            sigpre::from_asm(&t, name)
+        })
 }
 
 /// Who vouches for a lemma, for the verdict.
@@ -442,7 +448,7 @@ fn proof_target(value: &str) -> Result<Target, &'static str> {
     match value {
         "riscv64-unknown-elf" => Ok(Target::Riscv64),
         "aarch64-unknown-elf" => Ok(Target::Aarch64),
-        _ => Target::parse(value).ok_or("expected riscv64 or aarch64"),
+        _ => Target::parse(value).ok_or("expected riscv64, aarch64 or riscv32"),
     }
 }
 
@@ -765,6 +771,13 @@ impl ProveArgs {
             [Err(error), _] | [_, Err(error)] => {
                 (Map::from_iter([("error".into(), json!(error))]), BAD_INPUT)
             }
+            [Ok(target), Ok(_)] | [Ok(_), Ok(target)] if target.unsupported().is_some() => (
+                Map::from_iter([
+                    ("error".into(), json!(target.unsupported())),
+                    ("target".into(), json!(target.as_str())),
+                ]),
+                BAD_INPUT,
+            ),
             [Ok(left), Ok(right)] if left != right => (
                 Map::from_iter([(
                     "error".into(),
@@ -799,6 +812,9 @@ impl ProveArgs {
 }
 
 fn validate_prove_inputs(o: &prove::Opts, target: Target) -> Result<(), String> {
+    if let Some(message) = target.unsupported() {
+        return Err(message.into());
+    }
     if target == Target::Aarch64 {
         let unsupported = [
             (o.bv, "--bv"),
