@@ -2,9 +2,11 @@ name: rv32-fixture
 
 # Builds the ESP32-C61 fixture from examples/rv32/esp-idf and checks that the nc_*
 # functions are plain RV32IMC. See examples/rv32/esp-idf/README.md.
-# Runs only when the fixture project or this file changes, or on demand.
+# Runs only when a pushed commit changes the fixture project or this file, or on demand.
+# A pull_request path filter would match the pull request's whole diff and so rerun the
+# 4 GB container build on every push to it.
 on:
-  pull_request:
+  push:
     paths:
       - 'examples/rv32/esp-idf/**'
       - '.github/workflows/rv32-fixture.yaml'
