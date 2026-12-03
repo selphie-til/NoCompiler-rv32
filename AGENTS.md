@@ -162,6 +162,13 @@ Rust 1.96.1、Lean 4.35.0。
 - `core` の `nocompiler-rv` では、qemu と Sail の意味論照合が `SKIPPED` を出力して `ok` になる。必要なツールは導入されているので、原因は推定で、elan が `--default-toolchain none` のため、`lean-toolchain` のないクレートのディレクトリで `lake --version` が失敗する。RV64 の意味論は CI で照合されていない前提で扱う。
 - RV32 の意味論照合は、ツール不足を失敗として扱う形で Phase 3 に追加し、Phase 4 に入る前のゲートにする。
 
+## 本家の記述と実態の食い違い
+
+このフォークでは修正していない。
+
+- `docs/isa/trust.md` と `lean/NoCompiler/Isa.lean` は `decode_encode` を証明済みの定理として挙げるが、`lean/` にその定理の宣言はない（2026-12-03、全 `.lean` を検索）。RV32 のデコーダの根拠は `llvm-mc` との照合で、この定理に依存しない。
+- `trust.md` は RV64 の意味論を qemu と Sail で照合すると述べるが、このフォークの CI では上記のとおり `SKIPPED` になる。
+
 ## 判断ポイントの記録
 
 人間が下した判断と理由を追記する。覆す場合は元の行を残し、経緯を書き足す。
