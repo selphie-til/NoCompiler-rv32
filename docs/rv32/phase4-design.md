@@ -204,7 +204,7 @@ RV64 は `check = true` だけを証明する。RV32 では、同じモジュー
 ```lean
 theorem chk : fn.check code = true := by decide +kernel
 theorem meets (T : TokEnv) : Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig :=
-  Fn.check_sound_leaf fn code T chk
+  Fn.check_sound fn code T chk
 ```
 
 こうすると、結果の主張がモジュールの中で読める。`#print axioms` の確認も `meets` に対して行う。
@@ -263,7 +263,7 @@ ESP-IDF のファームウェアでは、`.flash.text`（`0x42…`）と `.iram0
 | --- | --- | --- |
 | U1 | `RV32/Spec.lean`（`Dom`、`Reach`/`Exec` を `Core.Reach` で具体化、`Entry`、`Preserved`、`Spec`、`Done`、`VerifiedImg`）と `RV32/Sem.lean`（32 ビットの D1〜D5、`Meets`）。手で書いた証明で、`c.jr ra` だけの 2 バイトの関数が空の署名の `Meets` を満たすことを示す | `TypedTests/RV32Spec.lean` がカーネルで通る。RV64 と AArch64 のビルドが変わらない |
 | U2 | `RV32/Adequacy.lean`（`Step` と `HwStep` の対応、`Exec.hw_safe`/`hw_final`/`hw_terminates`、`VerifiedImg.hw`） | U1 の関数に `VerifiedImg.hw` を当てはめた例がカーネルで通る |
-| U3 | `RV32/Check.lean` の最初の範囲（parcel 番号の構造検査、整数レジスタの型、`addi`/`add`/`slli`/`srli`/`sltiu`/`mul`/`mulh`、分岐、`jal x0`、`jalr x0, 0(ra)` の戻り）と、その健全性 `Fn.check_sound_leaf` | `TypedTests/RV32Qmul.lean` と `RV32PixelIndex.lean`：フィクスチャ ELF のバイト列（`safe disasm --lean` の出力）と手書きの記録で `check = true` が `decide` で通り、`Meets` が得られる。誤った変種（2 番目の parcel への分岐、戻り先が `ra` でない、`s0` を書き換える）が `false` になる |
+| U3 | `RV32/Check.lean` の最初の範囲（parcel 番号の構造検査、整数レジスタの型、`addi`/`add`/`slli`/`srli`/`sltiu`/`mul`/`mulh`、分岐、`jal x0`、`jalr x0, 0(ra)` の戻り）と、その健全性 `Fn.check_sound`（RV32 の最初の範囲には呼び出しがないので、RV64 の `_leaf` の区別は要らない） | `TypedTests/RV32Check.lean`（`RV32Qmul.lean` と `RV32PixelIndex.lean` に分けず 1 ファイル）：フィクスチャ ELF のバイト列（`safe disasm --lean` の出力）と手書きの記録で `check = true` が `decide` で通り、`Meets` が得られる。誤った変種（2 番目の parcel への分岐、戻り先が `ra` でない、`s0` を書き換える）が `false` になる |
 | U4 | `ro` 能力からのロード（`lw`、`lh`、`lhu`、`lb`、`lbu`、境界と整列の検査）と、ループ（不変条件、減少量、`Core.Rank`） | `TypedTests/RV32Sum.lean`：`nc_sum` が `Meets` を満たす。バッファが 4 バイト短い、`4 ∣ p` がない、減少しない測度、の変種が拒否される。ループ区間の中にある出口（オフセット 8）がこの規律で受理されるかもここで確かめる |
 | U5 | Rust の RV32 検査器（`nocompiler-typed/src/rv32/`）：ELF の関数と `.ann` を読み、`checked` を報告し、記録を Lean に書き出す。`safe check --target riscv32` の拒否を外す | `cargo test`（`nocompiler-typed`）でフィクスチャの 3 関数が `checked`、誤った `.ann` が拒否される。書き出した記録を Lean が受理する照合テスト（CI の `core` で lake を使う） |
 | U6 | `safe prove --target riscv32`：ELF のバイト列から `def code` を作り、`chk` と `meets` を証明し、公理を確認し、台帳に書く。clang と ld.lld は使わない | CI で 3 関数が `proved`（標準の公理だけ）。手元では `safe prove --mem 4G` で同じ結果。`trust.md` の RV32 節を更新する |
@@ -334,3 +334,36 @@ U6 の後に Phase 6 の文書化に進むか、範囲を広げるかを人間�
 - `lean/TypedTests/RV32Check.lean`：`nc_qmul` と `nc_pixel_index` の手書き記録で `check = true`（`decide +kernel`、ファイル全体の elaboration は約 3 秒、最大 RSS 約 580 MB）。負例は、戻り先が `ra` でない、`s0` の上書き、自分への `c.j 0`（後ろ向きの辺）、偽の事後条件、書かれない out レジスタ、奇数の entry、命令途中の点、型のない命令先頭、命令途中への分岐で、すべて `check = false` で、原因の命令または構造検査を `instr`/`structOk`/`pointsOk` の個別の例で確認している。
 
 未着手（健全性証明）：`Fn.check_sound`（`check = true → Meets c [(entry, 2 * size)] entry T sig`）と、その `Meets` をテストで得ること、`#print axioms` の確認。予定した構成は `RV32/Sound/Basic.lean`（`Env`、`Holds`＝regs/facts/prot、`entryVal`、`sub`/`edge` の健全性）、`Sound/Rules.lean`（`Effect` の構成子ごとの補題、`pcOf (k + len/2)`、`target`、32 ビットの `HasInt` 補題 `add`/`sub`/`smul`/`lit`/`addi`、`word_eq`）、`Sound/Main.lean`（戻りの `Done`/`Post`、`Core.Reach.wf` を `size - k` で使う本体）。A64 の `Sound/{Basic,Values,Rules,Ret,Main}`（コミット fbe4ba57、767164d4）が雛形で、`STy.ent_sound` は `caps := []` で `hyps = facts` となり直接使える。`Constr.eqMod`、`STy.entEqMod`、`STy.hyps_holds` は 64 ビットなので使わない。`decodeAt` の長さが 2 か 4 であることの補題、または `ruleAt` での `d.len % 2 = 0` の検査が要る。詰まった補題はない。U4 は `Holds` に `mem` を足し、`sigOk` を `ro` の borrow に広げ、`loops` と `Core.Rank` を入れる。
+
+## U3 の完了（2026-12-03）
+
+U3 は完了した。`Fn.check_sound` を証明し、`TypedTests/RV32Check.lean` の `qmul_meets` と `pixel_meets` が `Fn.check_sound` を `qmul_check`、`pixel_check` に当てはめて `Meets` を得る。どちらの `#print axioms` も `[propext, Classical.choice, Quot.sound]` だけである。混入確認は 4 件のまま。`lake build` は全体で約 73 秒（キャッシュあり）。
+
+```lean
+theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true) :
+    Meets c [(f.entry, 2 * f.size)] f.entry T f.sig
+```
+
+定理の形は前の進捗メモの計画のとおりで、変えていない。`Check.lean` の変更はドキュメントコメント 1 行（`Form.Sat` への参照を `write_sound` に直した）だけで、検査の振る舞いは変わっていない。`decodeAt` の長さが 2 か 4 であることは検査を足さず `RV32/Sound/Word.lean` の補題で示した。
+
+### 追加したファイル（`lean/NoCompiler/RV32/Sound/`、約 850 行）
+
+| ファイル | 内容 |
+| --- | --- |
+| `Word.lean` | 32 ビットの `HasInt` 補題（`add`、`shl`、符号拡張、`word_eq`、`congr'`）。`decodeAt_len`、`fetch_len`。`pcOf` の算術（`pcOf_len`、`pcOf_aligned`、`target_sound`、`pcOf_mem`） |
+| `Basic.lean` | `Holds`（`regs`、`facts`、`prot` の 3 つ）。`ent`/`entEq`/`reg`、`Holds.fresh`、`setReg`、`addFacts`、`setAny`、`sub_sound`、`edgeOk_sound`、`edge_sound` |
+| `Rules.lean` | `Instr.effect` の逆引き（`effect_branch`/`effect_jump`/`effect_ret`）、`write_sound`、`eqMod32_holds`、`brFacts_sound`、`Lands`、`succs_sound` |
+| `Entry.lean` | `sigOk_spec`、`structOk_spec`、`entryVal`、`init_holds`、`entryCaps`/`exitCaps`/`fresh` が空であること |
+| `Ret.lean` | `exec_ret`、`kept_eq`、`ret_sound`（`Spec.Done` と `Sig.Post`） |
+| `Main.lean` | `At`、`point_sound`、`Fn.check_sound`。停止は `Core.Reach.wf` を `size - k` に使う（前向きの辺だけなので `Core.Rank` は使わない） |
+
+`pointsOk` は健全性の証明に使っていない。記録された各点は `instr` が個別に検査し、辺は記録のある点にしか行けないので、`pointsOk` がなくても定理は成り立つ。`pointsOk` は「分岐が 32 ビット命令の途中に着地しない」という、ハードウェア側の対応（`HwStep` と `Step` の fetch の一致）と読みやすさのための検査として残す。
+
+### U4 に必要なこと（ロードとループ、`nc_sum`）
+
+- `Holds` に `mem : s.mem = s0.mem`（ストアのうちは不変）を足す。`Ty` に capability の列を足し、`Ty.sty` の `caps` と `hyps` を使う。`STy.hyps_holds` は 64 ビットの `Cap.valid` に結びついているので、RV32 の `Cap.valid` 用に作り直す。`hyps` が出す `base + len ≤ 2^64` は RV32 の `≤ 2^32` より弱いが健全。検査器が 2^32 の上限を使う必要があれば、その事実を `Ty.sty` の `facts` に足す。
+- `cap_congr` と `field_holds_congr` を RV32 の `Cap.valid`/`Field.holds`（`read32`）に移す。`Ret.lean` は `exitCaps = entryCaps`（`exitCap_eq`）と `Separated` の合同から、`Pre` の有効性と分離を `Post` に持ち越す。ここは A64 の `Ret.lean` の `exitCaps_eq` と `separated_congr` が雛形。
+- `sigOk` を `ro` の `borrow` に広げる。`Entry.lean` の `sigOk_spec` と `entryCaps_nil`/`exitCaps_nil` はその分だけ書き換える。`perm_caps`（`Spec.perm` の `rd` が capability の領域を覆う）は A64 の `Entry.lean` が雛形。
+- ロードの規則：`InstrOk P (.load ..)` は `P.canRead (ea s rs1 off) width` で、バイトごとの `readable` である。A64 の `capFor_sound` の対応物（`Region.mem` のラップアラウンドを `0 ≤ base`、`base + len ≤ 2^32` で抑える）を書く。`exec` は `aligned a width` でないと `none` を返すので、規則は整列も検査して、`a % width = 0` を型から出す必要がある（`4 ∣ p` の事実と `ea` の足し算）。値は未知の語として `setAny` で書く。
+- ループ：`Fn` に `loops`、`edge` に後ろ向きの辺（頭、区間、`Core.Rank` の測度）を足す。`Lands` に `∀ x < f.fresh, ι' x = ι x` を戻す（測度の式がこの範囲の変数だけを読むため。U3 では測度がないので外した）。`edgeOk_sound` は A64 の版（前向きの辺で測度が不変、後ろ向きの辺で測度が減る）に戻し、`Main.lean` の順位は `size - k` から `Core.rank` に替える。`Fn.spans` と `spans_apart`、`spans_meas` は A64 の `Basic.lean`/`Main.lean` が雛形。
+- 出口がループ区間の中にある形（`nc_sum` のオフセット 8）を `Core.Rank` の規律が受理するかは、設計文書の「分からないこと」のとおり U4 で確かめる。
