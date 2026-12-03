@@ -5,6 +5,10 @@ A hand-written, kernel-checked proof on the RV32 specification (NoCompiler/RV32/
 Sem.lean): the two-byte function `c.jr ra` (parcel 0x8082) meets the empty signature, under
 every token meaning. No checker is involved; this tests that the definitions can be proved
 about, and what the proof needs from the entry conditions (ra 2-aligned, ra outside the code).
+
+Not part of the trusted base: no result depends on this file. The parcel 0x8082 is `c.jr ra`, that
+is `jalr x0, 0(ra)`, as the `fetch` example below checks (encoding from llvm-mc, as in
+TypedTests/RV32.lean).
 -/
 namespace TypedTests.RV32Spec
 open NoCompiler.RV32
