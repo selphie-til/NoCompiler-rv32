@@ -22,25 +22,31 @@ are `HwStep` and `fetchMem` (RV32/Step.lean), `Code.Loaded` and `Protected` belo
 
 ## What the premises stand for on the ESP32-C61
 
+None of this is checked against the ESP32-C61 Technical Reference Manual; it states what the
+hypotheses would have to mean for a real board, and these are assumptions about the loader, the
+caller and the hardware.
+
 The theorems assume `Code.Loaded c s.mem` only for the entry state, and `Protected c P` for the
 permission of the function. They do not assume that memory is never written by anything else;
 that is the environment (docs/isa/trust.md: one thread of control, interrupts that write only
-below the current sp, no DMA into memory the function holds).
+below the current sp, no DMA into memory the function holds). The model's memory is total, so
+a hardware access fault (an address nothing is mapped at, or one the hart may not access) is not
+a step the theorems rule out: that every address of a capability of the function is ordinary RAM
+the hart may access is an assumption on the caller (trust.md, environment).
 
-* Code in flash, run in place (XIP): the instruction cache maps flash into the address space
-  read-only. `Code.Loaded` says that the mapped bytes are the bytes of the ELF image the proof was
-  made about (the right image is flashed, the flash cache is configured to map it at `c.base`, and
-  nothing erases or rewrites that flash while the function runs). A store to those addresses
-  does not write flash at all, so `Protected` is only a statement about the permission: no
-  capability of the function (`borrow` or `take` with write access, or its stack) covers a
-  code address. The checker will not give the function such a capability, but a caller could
-  hand one over in the precondition, and then `Protected` fails and the theorem says nothing.
-* Code in IRAM: the bootloader copies the image to IRAM before the first instruction of the
-  function runs. `Code.Loaded` says that the copy is complete and equal to the image (as it is
-  at entry). IRAM is writable, so here `Protected` is a real restriction: the function's own
-  writable regions and stack do not overlap its code. Code written by other agents (another
-  task, DMA, an interrupt handler that writes IRAM) is outside the theorem, as is any
-  instruction-fetch cache that does not see a write (the model has no cache).
+* Code in flash, run in place (XIP): `Code.Loaded` says that the bytes the hart fetches at
+  `c.base` onwards are the bytes of the ELF image the proof was made about (the right image is
+  flashed, the flash is mapped at `c.base`, and nothing rewrites the flash or the mapping while
+  the function runs). The model writes a store to such an address into memory like any other;
+  what the hardware does with it is not modelled. `Protected` is only a statement about the
+  permission: it is a hypothesis that the function's writable regions (its signature's
+  capabilities and its stack region) do not cover a code address.
+* Code in IRAM: `Code.Loaded` says that the whole image was in IRAM, equal to the image, when
+  the function was entered (a copy made by the bootloader or a loader). IRAM is writable, so
+  here `Protected` is a real restriction: the function's own writable regions and stack do not
+  overlap its code. Code written by other agents (another task, DMA, an interrupt handler that
+  writes IRAM) is outside the theorem, as is any instruction cache that does not see a write
+  (the model has no cache).
 
 In both cases the model reads the instruction from memory at every step. A function whose bytes
 differ from the image at entry, or an image placed at an address that is not 2-aligned, is not
