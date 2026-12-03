@@ -1,5 +1,6 @@
 import NoCompiler.RV32.Sound.Ret
 import NoCompiler.RV32.Sound.Rules
+import NoCompiler.RV32.Sound.Sat
 
 /-
 **Soundness of the RV32 checker**: a function the checker accepts meets its signature on the code
