@@ -6,18 +6,21 @@
 
 `safe check` reads typed assembly. It selects the target from `--target`, a recognizable linked image, or assembly detection, with RV64 as the fallback. `--prove` requires both `--image FILE.elf` and `--export-lean OUT.lean`. `safe link` checks groups of RV64 files.
 
+`riscv32` (`--target riscv32` or `rv32`; `riscv` still means `riscv64`) names the ESP32-C61 RV32IMC target. A `#! target riscv32` line in a typed assembly file selects it, and so does an ELF32 RISC-V file (class and `e_machine` in the header). The checker and its Lean proof for it are Phase 4 and do not exist: `safe check`, `safe link`, `safe prove`, `safe skeleton`, `safe verify-text`, `equiv check|infer|prove|sig` and `verify` stop at once with `riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)` and exit 3, and never run the RV64 checker. What works now is reading: `nocompiler safe disasm FILE.elf --function SYM [--target riscv32] [--lean]` prints one function of an ELF32 firmware image or object (its address, length, encoding and instruction; `--lean` adds the `NoCompiler.RV32.Code` term) and checks nothing.
+
 `equiv check` and `equiv infer` accept RV64 linked `FILE:ENTRY:SIZE` ranges, with decimal or `0x` numbers. `equiv prove` takes two `FILE.s[:FUNCTION]` inputs and accepts `--target` for ambiguous assembly.
 
 ## Exit codes
 
 | Command | 0 | 1 | 3 | Other |
 | --- | --- | --- | --- | --- |
-| `safe check` | accepted, or the requested proof succeeded | rejected, or the requested proof was not established | invalid input, artifact I/O error | |
+| `safe check` | accepted, or the requested proof succeeded | rejected, or the requested proof was not established | invalid input, artifact I/O error, riscv32 | |
 | `safe prove` | the selected proofs succeeded | a proof was not established | unreadable source, unknown function, result-file error | |
 | `safe verify-text` | `matches` | `differs` | invalid input | |
+| `safe disasm` | the function is listed | an instruction outside RV32IMC (the lines before it are printed) | not an RV32 ELF32 file, no such function | |
 | `equiv check` | `checker-accepted` | `unknown` | linked-range load error | |
 | `equiv infer` | candidates found | no candidates | linked-range load error | |
-| `equiv prove` | `proved`, `checker-accepted` (without `--prove`), `sides` | `unknown`, `proof-mode-mismatch` | unreadable or mismatched sources, bad output registers, unsupported AArch64 options | **5** `resource-limit`, **6** `tool-error` |
+| `equiv prove` | `proved`, `checker-accepted` (without `--prove`), `sides` | `unknown`, `proof-mode-mismatch` | unreadable or mismatched sources, bad output registers, unsupported AArch64 options, riscv32 | **5** `resource-limit`, **6** `tool-error` |
 
 Usage errors exit **2**; `--help` exits **0**.
 
@@ -100,7 +103,7 @@ nocompiler safe check memchr.s --object memchr.o
 
 **`safe skeleton OBJ.o --function SYM [--target riscv64|aarch64] [-o OUT.s]`** writes the
 function as assembly that clang re-assembles to the same bytes and relocations (target from
-`e_machine` by default).
+`e_machine` by default). An ELF32 object or `--target riscv32` is refused with the Phase 4 message.
 
 - Branch targets become labels: `.L<sym>_<offset>` (RISC-V), `.Lo<offset>` (AArch64).
 - Relocations are written with their symbols. RISC-V: `call`/`tail`, `%pcrel_hi`/`%pcrel_lo`

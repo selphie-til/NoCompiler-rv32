@@ -24,6 +24,7 @@ mod print;
 mod progress;
 mod projects;
 mod repl;
+mod rv32;
 mod shell;
 mod skeleton;
 mod work;
@@ -713,6 +714,7 @@ pub enum SafeCommand {
     Skeleton(skeleton::cli::SkeletonArgs),
     Annotate(skeleton::cli::AnnotateArgs),
     VerifyText(skeleton::cli::VerifyArgs),
+    Disasm(rv32::DisasmArgs),
 }
 
 impl SafeCommand {
@@ -725,6 +727,7 @@ impl SafeCommand {
             Self::Skeleton(args) => cli::report("skeleton", cli::skeleton(args)),
             Self::Annotate(args) => cli::report("annotate", cli::annotate(args)),
             Self::VerifyText(args) => cli::report("verify-text", cli::verify_text(args)),
+            Self::Disasm(args) => cli::report("disasm", rv32::disasm(args)),
         })
     }
 }
