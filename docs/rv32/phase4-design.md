@@ -325,3 +325,12 @@ U6 の後に Phase 6 の文書化に進むか、範囲を広げるかを人間�
 - AArch64：`lean/NoCompiler/A64/{Check,Sem,Spec,Machine}.lean`、`lean/NoCompiler/A64/Sound/{Basic,Values,Ret,Call,Prog}.lean`、`crates/nocompiler-typed/src/a64/`、コミット a94a9df3、fbe4ba57、767164d4、5225994d
 - RV32：`lean/NoCompiler/RV32/{Isa,Compressed,Machine,Step}.lean`、`crates/nocompiler-rv/src/{rv32,rv32_elf}.rs`、`tests/rv32/fixtures/esp32c61.txt`
 - 文書：`docs/rv32/phase0.md`、`docs/isa/trust.md`、`docs/typed/{syntax,cli}.md`、`AGENTS.md`
+
+## U3 の進捗メモ（中断時点、2026-12-03）
+
+コミット済み（`cd lean && lake build` 通過、混入確認は 4 件のまま）：
+
+- `lean/NoCompiler/RV32/Check.lean`：`Ty`（レジスタの型と事実）、`Fn`（点は parcel 番号、`pcOf k = entry + 2k`）、規則表 `Instr.effect`（`addi`/`add`/`slli` は線形、`srli`/`sltiu`/`mul`/`mulh` は未知の語、分岐、`jal x0`、`jalr x0, 0(ra)`、他は拒否）、前向きの辺だけを許す `edge`、構造検査 `structOk`（偶数の entry、`2 * size < 2^32`）と `pointsOk`（記録の点がデコードした命令の先頭とちょうど一致）、`check`。
+- `lean/TypedTests/RV32Check.lean`：`nc_qmul` と `nc_pixel_index` の手書き記録で `check = true`（`decide +kernel`、ファイル全体の elaboration は約 3 秒、最大 RSS 約 580 MB）。負例は、戻り先が `ra` でない、`s0` の上書き、自分への `c.j 0`（後ろ向きの辺）、偽の事後条件、書かれない out レジスタ、奇数の entry、命令途中の点、型のない命令先頭、命令途中への分岐で、すべて `check = false` で、原因の命令または構造検査を `instr`/`structOk`/`pointsOk` の個別の例で確認している。
+
+未着手（健全性証明）：`Fn.check_sound`（`check = true → Meets c [(entry, 2 * size)] entry T sig`）と、その `Meets` をテストで得ること、`#print axioms` の確認。予定した構成は `RV32/Sound/Basic.lean`（`Env`、`Holds`＝regs/facts/prot、`entryVal`、`sub`/`edge` の健全性）、`Sound/Rules.lean`（`Effect` の構成子ごとの補題、`pcOf (k + len/2)`、`target`、32 ビットの `HasInt` 補題 `add`/`sub`/`smul`/`lit`/`addi`、`word_eq`）、`Sound/Main.lean`（戻りの `Done`/`Post`、`Core.Reach.wf` を `size - k` で使う本体）。A64 の `Sound/{Basic,Values,Rules,Ret,Main}`（コミット fbe4ba57、767164d4）が雛形で、`STy.ent_sound` は `caps := []` で `hyps = facts` となり直接使える。`Constr.eqMod`、`STy.entEqMod`、`STy.hyps_holds` は 64 ビットなので使わない。`decodeAt` の長さが 2 か 4 であることの補題、または `ruleAt` での `d.len % 2 = 0` の検査が要る。詰まった補題はない。U4 は `Holds` に `mem` を足し、`sigOk` を `ro` の borrow に広げ、`loops` と `Core.Rank` を入れる。
