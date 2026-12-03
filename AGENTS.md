@@ -143,7 +143,7 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 | 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
 | 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 完了（2026-12-03、CI run `47049951368` で全ジョブ成功、`typed-smoke` を含む） |
 | 3 | Rust 側（ELF32、`--target riscv32`） | 完了（2026-12-03、CI run `47061898051` で全ジョブ成功。qemu-riscv32 との照合を含む） |
-| 4 | 型検査器と健全性証明 | 完了（2026-12-03、U1〜U6。ローカルで `safe prove` が 3 関数を `proved`。CI は push 後に確認、[`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md) の「U6 の完了」） |
+| 4 | 型検査器と健全性証明 | 完了（2026-12-03、U1〜U6。ローカルで `safe prove` が 3 関数を `proved`。CI run `47098316002` で全ジョブ成功し、`core` で 3 関数の `safe prove` が実行された（`core` は約 27 分、上限 40 分）。[`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md) の「U6 の完了」） |
 | 5 | 関係検査器 | 第一期の対象外（Phase 1） |
 | 6 | ESP-IDF 製の関数で end-to-end 実証 | 未着手 |
 
