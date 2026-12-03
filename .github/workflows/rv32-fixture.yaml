@@ -1,0 +1,72 @@
+name: rv32-fixture
+
+# Builds the ESP32-C61 fixture from examples/rv32/esp-idf and checks that the nc_*
+# functions are plain RV32IMC. See examples/rv32/esp-idf/README.md.
+# Runs only when the fixture project or this file changes, or on demand.
+on:
+  pull_request:
+    paths:
+      - 'examples/rv32/esp-idf/**'
+      - '.github/workflows/rv32-fixture.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  esp32c61-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      # Tag v6.1.1 exists on Docker Hub (espressif/idf). Its Dockerfile is
+      # tools/docker/Dockerfile at ESP-IDF v6.1.1.
+      image: espressif/idf:v6.1.1
+    env:
+      FIXTURE_IMAGE: espressif/idf:v6.1.1
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/rv32/esp-idf
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub starts container jobs with its own entrypoint, so the image's
+      # /opt/esp/entrypoint.sh never runs. That script is what sources
+      # $IDF_PATH/export.sh and honors IDF_GIT_SAFE_DIR. IDF_PATH itself is a Dockerfile
+      # ENV and is still set. So every step that needs the toolchain sources export.sh,
+      # and the workspace is marked as a safe git directory here.
+      - name: Mark the workspace as a safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build for esp32c61
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py set-target esp32c61
+          idf.py build
+
+      # make-fixture.sh strips debug info (keeps the symbol table), records the
+      # toolchain version, the effective -march and the disassembly of nc_*, and
+      # fails if the nc_* code is not RV32IMC. Its header comment lists each check.
+      - name: Make the fixture and check the ISA
+        run: |
+          . "$IDF_PATH/export.sh"
+          ./make-fixture.sh fixture-out
+
+      - name: Upload the fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32c61-fixture
+          path: |
+            examples/rv32/esp-idf/fixture-out/esp32c61.elf
+            examples/rv32/esp-idf/fixture-out/esp32c61.txt
+          if-no-files-found: error
+
+      # On failure, keep the partial report (it ends with the failed check) under a
+      # different name so nobody commits it as a fixture.
+      - name: Upload the failed report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32c61-fixture-failed
+          path: examples/rv32/esp-idf/fixture-out/esp32c61.txt
+          if-no-files-found: ignore
