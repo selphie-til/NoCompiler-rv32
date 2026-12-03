@@ -25,7 +25,7 @@ M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シング
 - Phase 1 の決定待ち：`equiv` を含めるか、C 拡張と A 拡張の扱い、ILP32 の対応範囲、語長の扱い。
 - 対象外（現時点）：実機ファームウェアへの組み込み（着手前に人間に相談する）。
 
-対象命令セットは Phase 0 で一次資料から確定する。指示書の「RV32IMAC」は未確認の出発点として扱う。
+ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハードウェアは Zb と Zcb/Zcmp/Zcmt も持つ。第一期の対象は RV32IM を推奨（Phase 1 で決定）。詳細は [`docs/rv32/phase0.md`](docs/rv32/phase0.md)。
 
 ## ディレクトリ地図
 
@@ -45,11 +45,12 @@ M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シング
 | `crates/nocompiler-frontend` | `nocompiler compile`（C / C++ / Rust から RV64） |
 | `crates/nocompiler-cli` | `nocompiler` バイナリ |
 | `crates/nocompiler-{arch,asm,sleigh,sla,format,core,ir,analysis,decomp,diff,db,types,api}` | 解析ツールキット。`nocompiler-arch` は x86 / AArch64 / ARM の命令デコーダで、`typed` と `rel` も依存している |
+| `docs/rv32/` | このフォークの RV32 対応の調査と設計 |
 | `examples/` | `typed/`、`rel/`、`c-typed/`、`rust-typed/`、`musl/` など |
 | `tests/typed/corpus/` | 両検査器が共有する型付きプログラムと期待判定 |
 | `docs/typed/`、`docs/isa/` | 注釈構文・検査器・CLI の仕様と、機械モデル・信頼範囲 |
 
-指示書 §2 は AArch64 の Rust 側前例として `nocompiler-arch` を挙げているが、検査経路の分岐は `nocompiler-typed`（`target.rs`、`a64/`）と `nocompiler-rel`（`a64*.rs`）にある。Phase 0 で詳しく確認する。
+指示書 §2 は AArch64 の Rust 側前例として `nocompiler-arch` を挙げているが、検査経路の分岐は `nocompiler-typed`（`target.rs`、`a64/`）と `nocompiler-rel`（`a64*.rs`）にある。
 
 ## ビルド・テスト・証明チェック
 
@@ -115,8 +116,8 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 | フェーズ | 内容 | 状態 |
 | --- | --- | --- |
 | 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03）。CI でのベースラインは未実行 |
-| 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 実施中 |
-| 1 | 設計判断（人間の承認が必須） | 未着手 |
+| 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 完了（2026-12-03、[`docs/rv32/phase0.md`](docs/rv32/phase0.md)） |
+| 1 | 設計判断（人間の承認が必須） | 人間の決定待ち |
 | 2 | RV32 の Lean 意味論とデコーダ | 未着手 |
 | 3 | Rust 側（ELF32、`--target riscv32`） | 未着手 |
 | 4 | 型検査器と健全性証明 | 未着手 |
