@@ -498,6 +498,7 @@ dependencies = [
  "libc",
  "nocompiler-arch",
  "nocompiler-core",
+ "nocompiler-rv",
  "serde_json",
  "tempfile",
 ]

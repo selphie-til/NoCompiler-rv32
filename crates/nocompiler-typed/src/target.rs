@@ -5,14 +5,15 @@
 //! Lean module a file goes to. A file's target is given (`--target`) or recognised from its
 //! text; an ELF image's from its header (machine and class).
 //!
-//! `Riscv32` (ESP32-C61, RV32IMC) is recognised and named, but it has no checker and no Lean
-//! proof yet (Phase 4): every command that checks or proves refuses it with
-//! [`RISCV32_UNSUPPORTED`] through [`Target::unsupported`], and none falls back to the RV64
-//! checker.
+//! `Riscv32` (ESP32-C61, RV32IMC) has a checker for one function of an ELF32 image (`rv32/`,
+//! `safe check ELF --function SYM --ann FILE`) and no Lean proof command yet (Phase 4, unit U6):
+//! every other command that checks or proves refuses it with [`RISCV32_UNSUPPORTED`] through
+//! [`Target::unsupported`], and none falls back to the RV64 checker.
 
 use crate::isa::Reg;
 
-/// What a command that checks or proves says of a `Riscv32` input.
+/// What a command that checks or proves says of a `Riscv32` input (`safe check` of an ELF32
+/// function excepted).
 pub const RISCV32_UNSUPPORTED: &str =
     "riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)";
 
@@ -20,7 +21,8 @@ pub const RISCV32_UNSUPPORTED: &str =
 pub enum Target {
     /// RV64IM + Zba + Zbb, LP64.
     Riscv64,
-    /// RV32IMC, ILP32 (ESP32-C61). Only recognised; there is no checker for it yet.
+    /// RV32IMC, ILP32 (ESP32-C61). `safe check` of an ELF32 function has a checker; the proof
+    /// commands do not yet.
     Riscv32,
     /// A64, AAPCS64. Registers are numbered as the Lean model numbers them: x0 to x30 are 0 to
     /// 30, sp is 31.

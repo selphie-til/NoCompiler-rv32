@@ -1,0 +1,293 @@
+//! The RV32 checker (`nocompiler_typed::rv32`) on three functions cut from the ESP32-C61
+//! firmware fixture (`tests/rv32/fixtures/esp32c61.elf`), each with its `.ann` file next to it,
+//! and on `.ann` variants that must be rejected, each by the rule and at the parcel offset named
+//! here. `tests/rv32_lean.rs` runs the Lean checker on the same records.
+//!
+//! No tool is needed: the ELF and the `.ann` files are in the repository.
+
+use nocompiler_typed::rv32::check::{First, Rule};
+use nocompiler_typed::rv32::{Checked, Failure, check_function};
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn elf() -> Vec<u8> {
+    std::fs::read(root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap()
+}
+
+fn ann(name: &str) -> String {
+    std::fs::read_to_string(root().join(format!("tests/rv32/fixtures/{name}.ann"))).unwrap()
+}
+
+/// `text` with the first `from` replaced by `to`; fails if `from` is not there, so a variant
+/// cannot silently become the original.
+fn mutate(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "{from:?} is not in the .ann file");
+    text.replacen(from, to, 1)
+}
+
+fn run(name: &str, ann_text: &str) -> Result<Checked, Failure> {
+    check_function(&elf(), name, ann_text)
+}
+
+fn accepted(name: &str) -> Checked {
+    let c = run(name, &ann(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    c
+}
+
+/// The record is made and the checker refuses it: the first failing instruction and the
+/// rejections as (rule, byte offset).
+fn rejected(name: &str, ann_text: &str) -> (First, Vec<(Rule, Option<u32>)>, String) {
+    let c = run(name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    assert!(!c.outcome.accepted(), "{name} was accepted");
+    let rs = c
+        .outcome
+        .rejects
+        .iter()
+        .map(|r| (r.rule, r.offset))
+        .collect();
+    let msg = c.outcome.rejects[0].msg.clone();
+    (c.outcome.first.unwrap(), rs, msg)
+}
+
+#[test]
+fn the_three_functions_are_checked() {
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let c = accepted(name);
+        assert!(
+            c.record.queries.get() > 0,
+            "{name}: no entailment was asked"
+        );
+    }
+    // the record has a type exactly at the instruction starts (parcels 0..13 of nc_sum, minus the
+    // second parcel of the two 32-bit instructions)
+    let sum = accepted("nc_sum");
+    let points: Vec<usize> = sum.record.types.iter().map(|(k, _)| *k).collect();
+    assert_eq!(points, vec![0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12]);
+    assert_eq!(sum.record.loops.len(), 1);
+    assert_eq!(
+        (sum.record.loops[0].head, sum.record.loops[0].last),
+        (2, 12)
+    );
+    let qmul = accepted("nc_qmul");
+    assert_eq!(qmul.record.entry, 0x4200626e);
+    assert_eq!(
+        qmul.record
+            .types
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 4, 5, 6, 7]
+    );
+}
+
+// ---- nc_sum ----
+
+#[test]
+fn nc_sum_buffer_four_bytes_short() {
+    let a = mutate(&ann("nc_sum"), "bytes[4n]", "bytes[4n - 4]");
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    // the lw at parcel 9 (offset 0x12): the last word is outside the range
+    assert_eq!(first, First::Instr(9));
+    assert_eq!(rs, vec![(Rule::Load, Some(0x12))]);
+    assert!(msg.contains("not known to end inside"), "{msg}");
+}
+
+#[test]
+fn nc_sum_alignment() {
+    let none = mutate(&ann("nc_sum"), "#:   where  4 ∣ p\n", "");
+    let (first, rs, msg) = rejected("nc_sum", &none);
+    assert_eq!(
+        (first, rs),
+        (First::Instr(9), vec![(Rule::Load, Some(0x12))])
+    );
+    assert!(msg.contains("multiple of 4"), "{msg}");
+    let half = mutate(&ann("nc_sum"), "4 ∣ p", "2 ∣ p");
+    let (first, rs, _) = rejected("nc_sum", &half);
+    assert_eq!(
+        (first, rs),
+        (First::Instr(9), vec![(Rule::Load, Some(0x12))])
+    );
+}
+
+#[test]
+fn nc_sum_measures() {
+    // a measure that does not move, and one that grows: the backward edge (c.j at 0x18)
+    for m in ["n", "i"] {
+        let a = mutate(&ann("nc_sum"), "decreases n − i", &format!("decreases {m}"));
+        let (first, rs, msg) = rejected("nc_sum", &a);
+        assert_eq!(first, First::Instr(12), "{m}");
+        assert_eq!(rs, vec![(Rule::Rank, Some(0x18))], "{m}");
+        assert!(msg.contains("does not lower the measure"), "{m}: {msg}");
+    }
+}
+
+#[test]
+fn nc_sum_without_the_loop_annotation() {
+    let a = mutate(
+        &ann("nc_sum"),
+        "[at .Lnc_sum_4]\n#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i\n",
+        "",
+    );
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!(first, First::Instr(12));
+    assert_eq!(rs, vec![(Rule::Rank, Some(0x18))]);
+    assert!(msg.contains("not the head of a loop"), "{msg}");
+}
+
+#[test]
+fn nc_sum_without_the_loop_facts() {
+    // nothing known of i: not even that the load is at or above the buffer
+    let a = mutate(&ann("nc_sum"), "where 0 ≤ i ≤ n ", "");
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!(first, First::Instr(9));
+    assert_eq!(rs, vec![(Rule::Load, Some(0x12)), (Rule::Rank, Some(0x18))]);
+    assert!(msg.contains("not known to be at or above"), "{msg}");
+}
+
+#[test]
+fn nc_sum_register_with_the_wrong_type_at_the_head() {
+    // a0 is the pointer on the way in, not the counter: the entry-side edge (parcel 1 -> 2)
+    let a = mutate(
+        &ann("nc_sum"),
+        "a5: int(i), a4: int",
+        "a5: int(i), a4: int, a0: int(i)",
+    );
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!(first, First::Instr(1));
+    assert_eq!(rs[0], (Rule::Edge, Some(0x2)));
+    assert!(msg.contains("edge to offset 0x4"), "{msg}");
+}
+
+#[test]
+fn nc_sum_read_write_borrow_is_outside_the_profile() {
+    let a = mutate(&ann("nc_sum"), "bytes[4n] ro", "bytes[4n] rw");
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!((first, rs), (First::StructOk, vec![(Rule::Sig, None)]));
+    assert!(msg.contains("read-only"), "{msg}");
+}
+
+// ---- nc_qmul, nc_pixel_index ----
+
+#[test]
+fn nc_qmul_signatures_it_does_not_meet() {
+    // `ensures false`: the return (parcel 7, offset 0xe)
+    let a = mutate(&ann("nc_qmul"), "out  a0: int", "out  a0: int where false");
+    let (first, rs, msg) = rejected("nc_qmul", &a);
+    assert_eq!((first, rs), (First::Instr(7), vec![(Rule::Ret, Some(0xe))]));
+    assert!(msg.contains("exit constraint"), "{msg}");
+    // an `out` register the function never gives a type
+    let a = mutate(&ann("nc_qmul"), "out  a0: int", "out  a0: int, a2: int");
+    let (first, rs, msg) = rejected("nc_qmul", &a);
+    assert_eq!((first, rs), (First::Instr(7), vec![(Rule::Ret, Some(0xe))]));
+    assert!(msg.contains("a2"), "{msg}");
+}
+
+#[test]
+fn nc_pixel_index_needs_its_join() {
+    let a = mutate(
+        &ann("nc_pixel_index"),
+        "[at .Lnc_pixel_index_16]\n#: join\n",
+        "",
+    );
+    match run("nc_pixel_index", &a) {
+        Err(Failure::Record { rejects: rs, .. }) => {
+            assert_eq!(rs.len(), 1, "{rs:?}");
+            assert_eq!((rs[0].rule, rs[0].offset), (Rule::Annotation, Some(0x16)));
+            assert!(rs[0].msg.contains("2 edges arrive here"), "{}", rs[0].msg);
+            assert!(rs[0].msg.contains(".Lnc_pixel_index_16"), "{}", rs[0].msg);
+        }
+        other => panic!("{:?}", other.map(|c| c.outcome.rejects)),
+    }
+}
+
+#[test]
+fn nc_pixel_index_both_returns_are_checked() {
+    // a0 = x on exit holds on neither path
+    let a = mutate(
+        &ann("nc_pixel_index"),
+        "out  a0: int",
+        "out  a0: int(r) where r = x",
+    );
+    let (first, rs, _) = rejected("nc_pixel_index", &a);
+    assert_eq!(first, First::Instr(10));
+    assert_eq!(rs, vec![(Rule::Ret, Some(0x14)), (Rule::Ret, Some(0x18))]);
+}
+
+// ---- annotations that make no record ----
+
+fn record_error(name: &str, a: &str) -> (Rule, Option<usize>, String) {
+    match run(name, a) {
+        Err(Failure::Record { rejects: rs, .. }) => (rs[0].rule, rs[0].line, rs[0].msg.clone()),
+        Err(Failure::Ann(e)) => (Rule::Annotation, Some(e.line), e.msg),
+        other => panic!("{:?}", other.map(|c| c.outcome.rejects)),
+    }
+}
+
+#[test]
+fn annotation_errors_name_their_line() {
+    let sum = ann("nc_sum");
+    let line_of = |needle: &str| sum.lines().position(|l| l.contains(needle)).unwrap() + 1;
+    // a label that is the middle of the 32-bit bne at offset 4
+    let a = mutate(&sum, "[at .Lnc_sum_4]", "[at .Lnc_sum_6]");
+    let (rule, line, msg) = record_error("nc_sum", &a);
+    assert_eq!(
+        (rule, line),
+        (Rule::Annotation, Some(line_of("[at .Lnc_sum_4]")))
+    );
+    assert!(msg.contains("middle of a 32-bit instruction"), "{msg}");
+    // an offset outside the function
+    let a = mutate(&sum, "[at .Lnc_sum_4]", "[at .Lnc_sum_40]");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("not an instruction of the function"), "{msg}");
+    // a label of another function
+    let a = mutate(&sum, "[at .Lnc_sum_4]", "[at .Lnc_qmul_4]");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("neither nc_sum nor"), "{msg}");
+    // a loop head without a measure
+    let a = mutate(&sum, " decreases n − i", "");
+    let (rule, line, msg) = record_error("nc_sum", &a);
+    assert_eq!((rule, line), (Rule::Annotation, Some(line_of("inv [i]"))));
+    assert!(msg.contains("decreases"), "{msg}");
+    // an unknown variable
+    let a = mutate(&sum, "a5: int(i)", "a5: int(j)");
+    let (_, line, msg) = record_error("nc_sum", &a);
+    assert_eq!(line, Some(line_of("inv [i]")));
+    assert!(msg.contains("unknown variable 'j'"), "{msg}");
+    // a kept register
+    let a = mutate(&sum, "a4: int", "s0: int");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("s0 cannot be annotated"), "{msg}");
+    // 64-bit ranges
+    let a = mutate(&sum, "in     a0: int(p)", "in     a0: u64(p)");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("64-bit"), "{msg}");
+    // `with` hints are not read
+    let a = format!("{sum}\n[at .Lnc_sum_8]\n#: with x := 1\n");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("with"), "{msg}");
+    // the signature of another function
+    let a = mutate(&sum, "fn nc_sum", "fn nc_other");
+    let (_, line, msg) = record_error("nc_sum", &a);
+    assert_eq!(line, Some(line_of("fn nc_sum")));
+    assert!(msg.contains("nc_other"), "{msg}");
+    // a syntax error in an annotation
+    let a = mutate(&sum, "inv [i]", "inv [i");
+    let (_, line, _) = record_error("nc_sum", &a);
+    assert_eq!(line, Some(line_of("inv [i]")));
+}
+
+#[test]
+fn not_a_function_of_the_image() {
+    assert!(matches!(
+        run("nc_nope", &ann("nc_sum")),
+        Err(Failure::Elf(m)) if m.contains("no symbol named nc_nope")
+    ));
+    assert!(matches!(
+        check_function(b"not an elf", "nc_sum", &ann("nc_sum")),
+        Err(Failure::Elf(_))
+    ));
+}

@@ -1,0 +1,17 @@
+# nc_sum from esp32c61.elf (0x42006254, 26 bytes): the sum of n 32-bit words.
+#
+#   nc_sum(const int *p, int n):  a5 := 0; a4 := 0;
+#   L (.Lnc_sum_4): if a5 != a1 goto body; a0 := a4; ret;
+#   body: a3 := (a5 << 2) + a0; a3 := *(int32 *) a3; a5 += 1; a4 += a3; goto L
+#
+# The buffer is p, 4n bytes, read-only and 4-aligned. The loop counter i (a5) runs from 0 to n;
+# the sum so far (a4) is any word. Safety only: nothing is claimed of the result.
+#: fn nc_sum [p, n]
+#:   in     a0: int(p), a1: int(n)
+#:   borrow p ↦ bytes[4n] ro
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  0
+
+[at .Lnc_sum_4]
+#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i

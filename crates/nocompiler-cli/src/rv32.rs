@@ -1,8 +1,9 @@
 //! `nocompiler safe disasm`: the instructions of one function of an RV32 ELF32 file (an ESP-IDF
 //! firmware image or a relocatable object), as the RV32 model reads them.
 //!
-//! This reads and prints. It checks nothing and proves nothing: the RV32 type checker and its
-//! Lean proof are Phase 4. The code comes from `nocompiler_rv::rv32_elf::function`, the same
+//! This reads and prints. It checks nothing and proves nothing: the RV32 checker is
+//! `safe check ELF --function SYM --ann FILE` (nocompiler-typed, `rv32/`) and its Lean proof is
+//! Phase 4's unit U6. The code comes from `nocompiler_rv::rv32_elf::function`, the same
 //! bytes the Lean `NoCompiler.RV32.Code` will hold, and each instruction is decoded by the
 //! decoder that mirrors `lean/NoCompiler/RV32`.
 
@@ -24,8 +25,8 @@ instruction: address, length in bytes (2 or 4), the encoding, and the instructio
 no-aliases syntax, with branch and jump targets as absolute addresses. A compressed instruction \
 is shown as the 32-bit instruction it expands to. With --lean the Lean term for the function's \
 bytes (`NoCompiler.RV32.Code`) follows.\n\n\
-This only reads: the RV32 type checker and its Lean proof are not implemented yet (Phase 4), \
-and `safe check` and the other checking commands refuse riscv32.\n\n\
+This only reads: `safe check ELF --function SYM --ann FILE` checks the function, and the Lean \
+proof (`safe prove`) is not implemented for riscv32 yet (Phase 4).\n\n\
 Exit codes: 0 ok; 2 bad usage; 3 bad input (not an RV32 ELF32 file, no such function); 1 an \
 instruction outside RV32IMC (the lines before it are printed)."
 )]

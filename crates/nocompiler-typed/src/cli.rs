@@ -72,6 +72,12 @@ pub struct CheckArgs {
     pub(crate) lean_dir: Option<String>,
     #[arg(long, default_value = "natural")]
     loops: LoopMode,
+    /// riscv32: the function of the ELF32 image to check (FILE is the image).
+    #[arg(long, value_name = "SYM")]
+    function: Option<String>,
+    /// riscv32: the function's annotations (`safe annotate` format, labels `.L<sym>_<hex offset>`).
+    #[arg(long, value_name = "FILE.ann")]
+    ann: Option<String>,
 }
 
 impl CheckArgs {
@@ -264,7 +270,62 @@ fn read_source(file: &str) -> Result<String, ExitCode> {
     })
 }
 
+/// `safe check` for riscv32: one function of an ELF32 image with its `.ann`. `None` when the
+/// arguments are not about riscv32 at all (the other targets go on as before).
+fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
+    let is_rv32_elf = std::fs::read(&args.file)
+        .ok()
+        .and_then(|b| Target::of_elf(&b))
+        == Some(Target::Riscv32);
+    if !is_rv32_elf {
+        if args.function.is_some() || args.ann.is_some() {
+            eprintln!(
+                "--function and --ann name a function of a riscv32 ELF32 image; {} is not one",
+                args.file
+            );
+            return Some(ExitCode::from(2));
+        }
+        return None;
+    }
+    if let Some(t) = args.target
+        && t != Target::Riscv32
+    {
+        return Some(input_error(format!(
+            "{}: expected {}, found riscv32",
+            args.file,
+            t.as_str()
+        )));
+    }
+    let (Some(function), Some(ann)) = (&args.function, &args.ann) else {
+        return Some(input_error(crate::rv32::cli::NEEDS_FUNCTION));
+    };
+    let ignored = [
+        ("--prove", args.prove),
+        ("--certs", args.certs),
+        ("--lean-dir", args.lean_dir.is_some()),
+        ("--ledger", args.ledger.is_some()),
+        ("--states", args.states),
+        ("--object", args.object.is_some()),
+        ("--image", args.image.is_some()),
+        ("--export-json", args.export_json.is_some()),
+    ];
+    if let Some((flag, _)) = ignored.iter().find(|(_, set)| *set) {
+        return Some(input_error(format!(
+            "riscv32: {flag} is not available for riscv32 (safe prove for riscv32 is not implemented yet: Phase 4, unit U6)"
+        )));
+    }
+    Some(crate::rv32::cli::run(&crate::rv32::cli::Request {
+        file: &args.file,
+        function,
+        ann,
+        export_lean: args.export_lean.as_deref(),
+    }))
+}
+
 pub fn check_file(args: CheckArgs) -> ExitCode {
+    if let Some(code) = check_rv32(&args) {
+        return code;
+    }
     let file = &args.file;
     let src = match read_source(file) {
         Ok(src) => src,
@@ -281,7 +342,9 @@ pub fn check_file(args: CheckArgs) -> ExitCode {
     match target {
         Target::Aarch64 => return crate::a64::cli::check_file(file, &src, &args),
         Target::Riscv32 => {
-            return input_error(crate::target::RISCV32_UNSUPPORTED);
+            // a typed assembly text (`#! target riscv32`, `--target riscv32`) or an RV32 image
+            // given as `--image`: riscv32 is checked from an ELF32 function and its `.ann`
+            return input_error(crate::rv32::cli::TEXT_UNSUPPORTED);
         }
         Target::Riscv64 => {}
     }

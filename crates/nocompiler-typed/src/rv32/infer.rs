@@ -1,0 +1,505 @@
+//! From a function's code and its `.ann` to the record `check.rs` decides.
+//!
+//! The record is a hint and is not trusted (the Lean checker proves a recorded function sound,
+//! and Rust decides the same record: `Fn::check`). This module only makes it, by running the
+//! rules of `check.rs` forward from the entry:
+//!
+//! * a point reached by exactly one edge, and carrying no annotation, has the type that edge
+//!   gives (the type after the instruction before it, plus the facts of a branch);
+//! * a point with an annotation (`inv` for a loop head, `join` for a forward join) has the
+//!   annotation's type: the registers it lists (`a5: int(i)`; `a4: int` is a fresh variable),
+//!   the registers every forward edge agrees on that the loop does not write, and its `where`
+//!   facts. A listed register overrides the inherited one; a register that is neither is any
+//!   word. The kept registers (ra, sp, gp, tp, s0 to s11) cannot be annotated;
+//! * any other point (no edge, or several, and no annotation) is an error: the record cannot be
+//!   made, and the message says where to add a `join` or `inv`.
+//!
+//! A loop is a head with an `inv` and a backward edge to it; its `last` is the source of its last
+//! backward edge, its `vars` the bracketed variables, its measure the `decreases` expression.
+//! Whether the loop is correct is `Fn::check`'s business, not this module's: a record that the
+//! rules then refuse (a load outside its range, a measure that does not decrease) is still made,
+//! so that the checker can say why.
+
+use super::ann::{Ann, AnnText};
+use super::check::{Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of};
+use crate::formula::Formula;
+use crate::isa::Reg;
+use crate::lin::{Lin, Names, Var};
+use crate::sig::{self, Scope};
+use crate::syntax::{Annot, SInv, SRegTy, parse_annot_for};
+use crate::target::Target;
+use nocompiler_rv::rv32::Decoded;
+use nocompiler_rv::rv32_elf::Code;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Rejects = Vec<Reject>;
+
+fn ann_err(line: usize, msg: impl Into<String>) -> Reject {
+    Reject {
+        rule: Rule::Annotation,
+        offset: None,
+        line: Some(line),
+        msg: msg.into(),
+    }
+}
+
+fn ann_err_at(line: usize, k: usize, msg: impl Into<String>) -> Reject {
+    Reject {
+        rule: Rule::Annotation,
+        offset: Some(2 * k as u32),
+        line: Some(line),
+        msg: msg.into(),
+    }
+}
+
+/// One annotation of a point, resolved: the bracketed variables, the listed registers, the
+/// `where` facts and the measure.
+struct Resolved {
+    line: usize,
+    is_loop: bool,
+    /// (name, variable) of the bracketed variables.
+    brackets: Vec<(String, Var)>,
+    regs: Vec<(u8, Lin)>,
+    facts: Vec<Formula>,
+    decreases: Option<Lin>,
+}
+
+/// Build the record of the function `name` (code `code`) from its `.ann`.
+pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
+    let size = code.halves.len();
+    let entry = code.base;
+    let mut errs: Rejects = Vec::new();
+
+    // ---- the signature ----
+    let [header] = ann.header.as_slice() else {
+        return Err(vec![ann_err(
+            1,
+            if ann.header.is_empty() {
+                "no signature: the header needs `#: fn NAME [params] in .. out ..`"
+            } else {
+                "the header has more than one annotation; it is the signature, one `fn`"
+            },
+        )]);
+    };
+    let parsed = parse_annot_for(&header.text, Target::Riscv32)
+        .map_err(|m| vec![ann_err(header.line, m)])?;
+    let Annot::Sig(ssig) = parsed else {
+        return Err(vec![ann_err(
+            header.line,
+            "the header annotation must be `fn ...`",
+        )]);
+    };
+    if ssig.name != name {
+        return Err(vec![ann_err(
+            header.line,
+            format!(
+                "the signature is for `{}`, the function is `{name}`",
+                ssig.name
+            ),
+        )]);
+    }
+    if ssig.ins.iter().chain(&ssig.outs).any(|r| r.range.is_some()) {
+        return Err(vec![ann_err(
+            header.line,
+            "`u64(..)` and `i64(..)` are 64-bit ranges; for riscv32 write `int(e)` with a `where` clause",
+        )]);
+    }
+    let mut names = Names::default();
+    let sig = sig::resolve_for(
+        &ssig,
+        header.line,
+        &mut names,
+        &Scope::new(),
+        Target::Riscv32,
+    )
+    .map_err(|m| vec![ann_err(header.line, m)])?;
+    let sig_scope: Scope = sig
+        .params
+        .iter()
+        .map(|v| (sig.src_names[v].clone(), *v))
+        .collect();
+
+    // the kept registers' entry variables, after everything the signature named
+    let reg_var: Vec<(u8, Var)> = KEPT
+        .iter()
+        .map(|r| (*r, names.fresh(&format!("{}0", Reg(*r).name()))))
+        .collect();
+
+    // ---- the instructions, and their edges ----
+    let mut insns: Vec<(usize, Decoded)> = Vec::new();
+    let mut k = 0;
+    while k < size {
+        match fetch(code, k) {
+            Some(d) if k + usize::from(d.len) / 2 <= size => {
+                insns.push((k, d));
+                k += usize::from(d.len) / 2;
+            }
+            Some(_) => {
+                errs.push(Reject::at(
+                    Rule::Points,
+                    k,
+                    "the instruction runs past the end of the function",
+                ));
+                break;
+            }
+            None => {
+                errs.push(Reject::at(
+                    Rule::Points,
+                    k,
+                    "the parcels here do not decode to an RV32IMC instruction",
+                ));
+                break;
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let starts: BTreeSet<usize> = insns.iter().map(|(k, _)| *k).collect();
+    // backward edges: head -> the last source
+    let mut last_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let succ_targets = |k: usize, d: &Decoded| -> Vec<usize> {
+        match effect(&d.instr) {
+            Effect::Branch(_, _, _, off) => target_of(entry, size, k, off).into_iter().collect(),
+            Effect::Jump(off) => target_of(entry, size, k, off).into_iter().collect(),
+            _ => vec![],
+        }
+    };
+    // every successor of an instruction (the next one included, where control continues)
+    let succ_all = |k: usize, d: &Decoded| -> Vec<usize> {
+        let next = k + usize::from(d.len) / 2;
+        let mut v = succ_targets(k, d);
+        if matches!(
+            effect(&d.instr),
+            Effect::Write(..) | Effect::Load(..) | Effect::Branch(..)
+        ) {
+            v.push(next);
+        }
+        v
+    };
+    for (k, d) in &insns {
+        for j in succ_targets(*k, d) {
+            if j <= *k {
+                let e = last_of.entry(j).or_insert(*k);
+                *e = (*e).max(*k);
+            }
+        }
+    }
+    // the registers written by the instructions of the loop with head `h`: the natural loop,
+    // the instructions between the head and the last backward edge that reach a backward edge to
+    // the head (an exit inside the interval, such as nc_sum's, is not part of it)
+    let writes = |h: usize, last: usize| -> BTreeSet<u8> {
+        let mut body: BTreeSet<usize> = BTreeSet::new();
+        for (k, d) in insns.iter().rev().filter(|(k, _)| *k >= h && *k <= last) {
+            let succs = succ_all(*k, d);
+            if succs.contains(&h) || succs.iter().any(|j| *j > *k && body.contains(j)) {
+                body.insert(*k);
+            }
+        }
+        insns
+            .iter()
+            .filter(|(k, _)| body.contains(k))
+            .filter_map(|(_, d)| match effect(&d.instr) {
+                Effect::Write(rd, _) | Effect::Load(_, rd, _, _) => Some(rd),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // ---- the annotations of the points ----
+    let mut at: BTreeMap<usize, Vec<&AnnText>> = BTreeMap::new();
+    for b in &ann.blocks {
+        if b.offset % 2 != 0 || b.offset as usize / 2 >= size {
+            errs.push(ann_err(
+                b.line,
+                format!(
+                    "{}: offset {:#x} is not an instruction of the function ({} bytes)",
+                    b.label,
+                    b.offset,
+                    2 * size
+                ),
+            ));
+            continue;
+        }
+        let k = b.offset as usize / 2;
+        if !starts.contains(&k) {
+            errs.push(ann_err(
+                b.line,
+                format!(
+                    "{}: offset {:#x} is the middle of a 32-bit instruction, not the start of one",
+                    b.label, b.offset
+                ),
+            ));
+            continue;
+        }
+        at.insert(k, b.annots.iter().collect());
+    }
+    // resolved in increasing order, so that an inner loop sees the variables of the outer ones
+    let mut resolved: BTreeMap<usize, Resolved> = BTreeMap::new();
+    let mut active: Vec<(usize, Vec<(String, Var)>)> = Vec::new(); // (last, bracket variables)
+    for (k, annots) in &at {
+        active.retain(|(last, _)| *last >= *k);
+        if annots.len() > 1 {
+            errs.push(ann_err_at(
+                annots[1].line,
+                *k,
+                "two annotations on one point",
+            ));
+            continue;
+        }
+        let Some(a) = annots.first() else { continue };
+        let parsed = match parse_annot_for(&a.text, Target::Riscv32) {
+            Ok(p) => p,
+            Err(m) => {
+                errs.push(ann_err_at(a.line, *k, m));
+                continue;
+            }
+        };
+        let inv = match parsed {
+            Annot::Inv(i) => i,
+            Annot::Sig(_) => {
+                errs.push(ann_err_at(
+                    a.line,
+                    *k,
+                    "a signature can only be in the header",
+                ));
+                continue;
+            }
+            Annot::With(_) => {
+                errs.push(ann_err_at(
+                    a.line,
+                    *k,
+                    "`with` hints are not used for riscv32 (the instantiation is searched)",
+                ));
+                continue;
+            }
+        };
+        match resolve_inv(&inv, a.line, *k, &mut names, &sig_scope, &active) {
+            Ok(r) => {
+                if r.is_loop
+                    && let Some(last) = last_of.get(k)
+                {
+                    active.push((*last, r.brackets.clone()));
+                }
+                resolved.insert(*k, r);
+            }
+            Err(e) => errs.push(e),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+
+    // ---- the loops ----
+    let mut loops: Vec<Loop> = Vec::new();
+    for (k, r) in &resolved {
+        let Some(last) = last_of.get(k) else { continue };
+        if !r.is_loop {
+            continue;
+        }
+        let Some(meas) = r.decreases.clone() else {
+            errs.push(ann_err_at(
+                r.line,
+                *k,
+                "a loop head needs `decreases EXPR` (a measure that every backward edge to it lowers)",
+            ));
+            continue;
+        };
+        loops.push(Loop {
+            head: *k,
+            last: *last,
+            vars: r.brackets.iter().map(|(_, v)| *v).collect(),
+            meas,
+        });
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    loops.sort_by_key(|l| l.head);
+
+    let fresh = names.len() as u32;
+    let f0 = Fn {
+        name: name.to_string(),
+        sig,
+        entry,
+        size,
+        reg_var,
+        loops,
+        types: vec![],
+        fresh,
+        names,
+        queries: Cell::new(0),
+    };
+
+    // ---- the types, forward ----
+    let mut incoming: BTreeMap<usize, Vec<Ty>> = BTreeMap::new();
+    incoming.entry(0).or_default().push(f0.init_ty());
+    let mut types: Vec<(usize, Ty)> = Vec::new();
+    for (k, d) in &insns {
+        let inc = incoming.remove(k).unwrap_or_default();
+        let ty = match resolved.get(k) {
+            Some(r) => {
+                let written = match f0.loop_at(*k) {
+                    Some(l) => writes(l.head, l.last),
+                    None => BTreeSet::new(),
+                };
+                annotated_ty(&f0, r, &inc, &written)
+            }
+            None => match inc.as_slice() {
+                [one] => one.clone(),
+                [] => {
+                    errs.push(Reject::at(
+                        Rule::Annotation,
+                        *k,
+                        "no edge from the entry reaches this instruction before it (dead code, or only a backward edge): add a `join` annotation here",
+                    ));
+                    break;
+                }
+                many => {
+                    errs.push(Reject::at(
+                        Rule::Annotation,
+                        *k,
+                        format!(
+                            "{} edges arrive here: add a `join` (or, for a loop head, `inv [..] .. decreases ..`) annotation at [at .L{name}_{:x}]",
+                            many.len(),
+                            2 * k
+                        ),
+                    ));
+                    break;
+                }
+            },
+        };
+        // the successors, for the points after this one (the side conditions are checked later)
+        if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject)
+            && let Ok(outs) = f0.succs(*k, &ty, d, false)
+        {
+            for (kp, sp) in outs {
+                if kp > *k {
+                    incoming.entry(kp).or_default().push(sp);
+                }
+            }
+        }
+        types.push((*k, ty));
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    Ok(Fn { types, ..f0 })
+}
+
+/// The annotation's own variables and types, in the scope of the signature and of the loops
+/// around the point.
+fn resolve_inv(
+    inv: &SInv,
+    line: usize,
+    k: usize,
+    names: &mut Names,
+    sig_scope: &Scope,
+    active: &[(usize, Vec<(String, Var)>)],
+) -> Result<Resolved, Reject> {
+    if !inv.slots.is_empty() {
+        return Err(ann_err_at(line, k, "stack slots are not in the profile"));
+    }
+    let mut scope = sig_scope.clone();
+    for (_, vs) in active {
+        for (n, v) in vs {
+            scope.insert(n.clone(), *v);
+        }
+    }
+    let mut brackets = Vec::new();
+    for n in &inv.vars {
+        if scope.contains_key(n) && sig_scope.contains_key(n) {
+            return Err(ann_err_at(
+                line,
+                k,
+                format!("`{n}` is already a parameter of the signature"),
+            ));
+        }
+        let v = names.fresh(n);
+        scope.insert(n.clone(), v);
+        brackets.push((n.clone(), v));
+    }
+    let mut regs: Vec<(u8, Lin)> = Vec::new();
+    for rt in &inv.regs {
+        regs.push(reg_type(rt, line, k, names, &scope)?);
+    }
+    let mut facts = Vec::new();
+    for w in &inv.wher {
+        let f = sig::formula(w, &scope).map_err(|m| ann_err_at(line, k, m))?;
+        facts.extend(f.conjuncts());
+    }
+    let decreases = match &inv.decreases {
+        Some(e) => Some(sig::lin(e, &scope).map_err(|m| ann_err_at(line, k, m))?),
+        None => None,
+    };
+    Ok(Resolved {
+        line,
+        is_loop: inv.is_loop,
+        brackets,
+        regs,
+        facts,
+        decreases,
+    })
+}
+
+fn reg_type(
+    rt: &SRegTy,
+    line: usize,
+    k: usize,
+    names: &mut Names,
+    scope: &Scope,
+) -> Result<(u8, Lin), Reject> {
+    let r = rt.reg.0;
+    if r == 0 || KEPT.contains(&r) {
+        return Err(ann_err_at(
+            line,
+            k,
+            format!(
+                "{} cannot be annotated (x0 is 0; ra, sp, gp, tp and s0 to s11 keep their entry values)",
+                rt.reg.name()
+            ),
+        ));
+    }
+    if rt.range.is_some() {
+        return Err(ann_err_at(
+            line,
+            k,
+            "`u64(..)` and `i64(..)` are 64-bit ranges; write `int(e)` with a `where` clause",
+        ));
+    }
+    let e = match &rt.expr {
+        Some(e) => sig::lin(e, scope).map_err(|m| ann_err_at(line, k, m))?,
+        None => Lin::var(names.fresh(rt.reg.name())),
+    };
+    Ok((r, e))
+}
+
+/// The type at an annotated point: the listed registers, then the registers every forward edge
+/// agrees on (not those a loop writes), and the annotation's facts.
+fn annotated_ty(f: &Fn, r: &Resolved, inc: &[Ty], written: &BTreeSet<u8>) -> Ty {
+    let mut regs: Vec<(u8, Lin)> = r.regs.clone();
+    for reg in 1u8..32 {
+        if regs.iter().any(|(q, _)| *q == reg) || written.contains(&reg) {
+            continue;
+        }
+        let inherited = match inc.split_first() {
+            Some((first, rest)) => first
+                .reg(reg)
+                .filter(|e| rest.iter().all(|t| t.reg(reg).as_ref() == Some(e))),
+            None => f
+                .reg_var
+                .iter()
+                .find(|(q, _)| *q == reg)
+                .map(|(_, x)| Lin::var(*x)),
+        };
+        if let Some(e) = inherited {
+            regs.push((reg, e));
+        }
+    }
+    regs.sort_by_key(|(q, _)| *q);
+    Ty {
+        regs,
+        facts: r.facts.clone(),
+    }
+}

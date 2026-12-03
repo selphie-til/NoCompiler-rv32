@@ -1,6 +1,8 @@
 //! The CLI and RISC-V 32 (ESP32-C61, RV32IMC): `nocompiler safe disasm` lists a function of an
-//! ELF32 file, every command that checks or proves refuses riscv32 with the Phase 4 message and
-//! a non-zero status, and `--target riscv` still means riscv64.
+//! ELF32 file, `nocompiler safe check ELF --target riscv32 --function SYM --ann FILE` checks one
+//! (and refuses everything else riscv32 that `safe check` takes), every other command that
+//! checks or proves refuses riscv32 with the Phase 4 message and a non-zero status, and
+//! `--target riscv` still means riscv64.
 //!
 //! The objects are built by clang (`--target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32`).
 //! Missing clang or llvm-objdump fails the test; it does not skip. CLANG and LLVM_OBJDUMP name
@@ -12,6 +14,11 @@ use std::sync::OnceLock;
 
 const REFUSAL: &str =
     "riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)";
+
+/// What `safe check` says of a riscv32 typed assembly text, and of an ELF32 given without
+/// `--function` and `--ann`.
+const TEXT_REFUSAL: &str = "riscv32: typed assembly text is not checked; check one function of an ELF32 image: nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann";
+const NEEDS_FUNCTION: &str = "riscv32: safe check takes one function of an ELF32 image: give --function SYM and --ann FILE.ann";
 
 const C_SOURCE: &str = r#"
 __attribute__((section(".flash.text"))) unsigned sum(const unsigned *p, unsigned n) {
@@ -319,10 +326,70 @@ fn disasm_rejects_what_is_not_an_rv32_function() {
     assert!(stderr(&wrong).contains("ELFCLASS32"), "{}", stderr(&wrong));
 }
 
-/// Every command that checks or proves refuses riscv32 before it reads further: the Phase 4
-/// message, status 3, and never a verdict.
+/// `safe check` has no riscv32 front end for typed assembly text: it says so, with status 3 and
+/// never a verdict. An ELF32 image is checked one function at a time (`--function`, `--ann`).
 #[test]
-fn checking_commands_refuse_riscv32() {
+fn safe_check_refuses_what_it_cannot_check_for_riscv32() {
+    let obj = object();
+    let dir = Scratch::new("refuse-check");
+    let rv32 = dir.path("f.s");
+    std::fs::write(&rv32, RV32_TYPED).unwrap();
+    let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        (
+            "--target",
+            vec!["safe", "check", "--target", "riscv32", &rv32],
+            TEXT_REFUSAL,
+        ),
+        (
+            "--target rv32",
+            vec!["safe", "check", "--target", "rv32", &rv32],
+            TEXT_REFUSAL,
+        ),
+        ("#! target line", vec!["safe", "check", &rv32], TEXT_REFUSAL),
+        (
+            "--image",
+            vec!["safe", "check", &rv32, "--image", obj],
+            TEXT_REFUSAL,
+        ),
+        (
+            "the ELF as FILE",
+            vec!["safe", "check", obj],
+            NEEDS_FUNCTION,
+        ),
+        (
+            "the ELF and --function only",
+            vec!["safe", "check", obj, "--function", "sum"],
+            NEEDS_FUNCTION,
+        ),
+        (
+            "the ELF and --ann only",
+            vec!["safe", "check", obj, "--ann", &rv32],
+            NEEDS_FUNCTION,
+        ),
+    ];
+    for (name, args, message) in cases {
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{name}: {args:?}\n{all}");
+        assert!(all.contains(message), "{name}: {args:?}\n{all}");
+        assert!(!all.contains(": checked"), "{name}: {all}");
+    }
+    // `--function` and `--ann` are for riscv32 images only
+    let sum = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/typed/sum.s");
+    let sum = sum.to_str().unwrap();
+    let out = nc(&["safe", "check", sum, "--function", "sum"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("riscv32 ELF32 image"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Every other command that checks or proves refuses riscv32 before it reads further: the
+/// Phase 4 message, status 3, and never a verdict. (`safe prove` stays refused until unit U6.)
+#[test]
+fn other_checking_commands_refuse_riscv32() {
     let obj = object();
     let dir = Scratch::new("refuse");
     let rv32 = dir.path("f.s");
@@ -330,17 +397,6 @@ fn checking_commands_refuse_riscv32() {
     let spec = format!("{rv32}:f");
     let range = format!("{obj}:0:4");
     let cases: Vec<(&str, Vec<&str>)> = vec![
-        (
-            "--target",
-            vec!["safe", "check", "--target", "riscv32", &rv32],
-        ),
-        (
-            "--target rv32",
-            vec!["safe", "check", "--target", "rv32", &rv32],
-        ),
-        ("#! target line", vec!["safe", "check", &rv32]),
-        ("--image", vec!["safe", "check", &rv32, "--image", obj]),
-        ("the ELF as FILE", vec!["safe", "check", obj]),
         ("link", vec!["safe", "link", &rv32]),
         ("prove", vec!["safe", "prove", &rv32]),
         (
@@ -383,6 +439,230 @@ fn checking_commands_refuse_riscv32() {
         assert!(all.contains(REFUSAL), "{name}: {args:?}\n{all}");
         assert!(!all.contains(": checked"), "{name}: {all}");
     }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fixture_elf() -> String {
+    root()
+        .join("tests/rv32/fixtures/esp32c61.elf")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn fixture_ann(name: &str) -> String {
+    root()
+        .join(format!("tests/rv32/fixtures/{name}.ann"))
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `safe check ELF --target riscv32 --function SYM --ann FILE.ann` on the three functions of
+/// the ESP32-C61 firmware fixture: `checked`, status 0; and the Lean record it exports.
+#[test]
+fn safe_check_checks_firmware_functions() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-fw");
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let ann = fixture_ann(name);
+        let lean = dir.path(&format!("{name}.lean"));
+        let out = nc(&[
+            "safe",
+            "check",
+            &elf,
+            "--target",
+            "riscv32",
+            "--function",
+            name,
+            "--ann",
+            &ann,
+            "--export-lean",
+            &lean,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{name}: {text}{}", stderr(&out));
+        assert!(
+            text.starts_with(&format!("{name}: checked (")),
+            "{name}: {text}"
+        );
+        let module = std::fs::read_to_string(&lean).unwrap();
+        assert!(
+            module.starts_with("import NoCompiler.RV32.Sound.Main"),
+            "{name}"
+        );
+        assert!(
+            module.contains("theorem chk : fn.check code = true"),
+            "{name}"
+        );
+        assert!(module.contains("fn.check_sound code T chk"), "{name}");
+        // the target is read from the image, so `--target` may be left out
+        let out = nc(&["safe", "check", &elf, "--function", name, "--ann", &ann]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", stdout(&out));
+    }
+}
+
+/// A rejection names the function, the instruction (offset and address), the rule and why; the
+/// exit status is 1, and `--export-lean` still writes the record, as a `check = false` module.
+#[test]
+fn safe_check_rejects_with_the_rule_and_the_offset() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("reject-fw");
+    let text = std::fs::read_to_string(fixture_ann("nc_sum")).unwrap();
+    std::fs::write(
+        dir.path("short.ann"),
+        text.replace("bytes[4n]", "bytes[4n - 4]"),
+    )
+    .unwrap();
+    let lean = dir.path("short.lean");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        &dir.path("short.ann"),
+        "--export-lean",
+        &lean,
+    ]);
+    let all = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}{}", stderr(&out));
+    assert!(
+        all.contains(
+            "nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] the 4-byte access at p + 4i"
+        ),
+        "{all}"
+    );
+    assert!(!all.contains(": checked"), "{all}");
+    let module = std::fs::read_to_string(&lean).unwrap();
+    assert!(module.contains("theorem chk : fn.check code = false"));
+    assert!(module.contains("example : fn.instr code 9 = false"));
+}
+
+/// Bad inputs are status 3 and say which: the file and line of an annotation, the missing
+/// function, an unreadable `.ann`; and the flags that mean nothing for a riscv32 function (a
+/// proof request among them) are refused, not ignored.
+#[test]
+fn safe_check_riscv32_bad_inputs() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("bad-fw");
+    let good = fixture_ann("nc_sum");
+    // a syntax error on line 17 of the annotation
+    let text = std::fs::read_to_string(&good).unwrap();
+    let bad = dir.path("bad.ann");
+    std::fs::write(&bad, text.replace("inv [i]", "inv [i")).unwrap();
+    let out = nc(&["safe", "check", &elf, "--function", "nc_sum", "--ann", &bad]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("bad.ann:17: [annotation] "),
+        "{}",
+        stderr(&out)
+    );
+    // an annotation that is fine but leaves a join unannotated: rejected (1), not invalid
+    let text = std::fs::read_to_string(fixture_ann("nc_pixel_index")).unwrap();
+    let nojoin = dir.path("nojoin.ann");
+    std::fs::write(
+        &nojoin,
+        text.replace(
+            "[at .Lnc_pixel_index_16]
+#: join
+",
+            "",
+        ),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_pixel_index",
+        "--ann",
+        &nojoin,
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("nc_pixel_index: REJECTED nc_pixel_index+0x16 (0x4080189e): [annotation] 2 edges arrive here"),
+        "{}",
+        stdout(&out)
+    );
+    // no such function, no such annotation file
+    let out = nc(&["safe", "check", &elf, "--function", "nope", "--ann", &good]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr(&out).contains("no symbol named nope"),
+        "{}",
+        stderr(&out)
+    );
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        "/nonexistent.ann",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    // flags that do not apply
+    for flag in [
+        vec!["--prove"],
+        vec!["--certs"],
+        vec!["--states"],
+        vec!["--ledger", "out.json"],
+        vec!["--image", "x.elf"],
+    ] {
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf,
+            "--function",
+            "nc_sum",
+            "--ann",
+            &good,
+        ];
+        args.extend(flag.iter());
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        // `--prove` is a clap error until `--image` and `--export-lean` come with it
+        assert!(
+            matches!(out.status.code(), Some(2) | Some(3)),
+            "{flag:?}: {all}"
+        );
+        assert!(!all.contains(": checked"), "{flag:?}: {all}");
+    }
+    // `--prove` with what clap wants for it: refused with the riscv32 message
+    let lean = dir.path("p.lean");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        &good,
+        "--prove",
+        "--image",
+        &elf,
+        "--export-lean",
+        &lean,
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--prove is not available for riscv32"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

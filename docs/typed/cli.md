@@ -6,7 +6,37 @@
 
 `safe check` reads typed assembly. It selects the target from `--target`, a recognizable linked image, or assembly detection, with RV64 as the fallback. `--prove` requires both `--image FILE.elf` and `--export-lean OUT.lean`. `safe link` checks groups of RV64 files.
 
-`riscv32` (`--target riscv32` or `rv32`; `riscv` still means `riscv64`) names the ESP32-C61 RV32IMC target. A `#! target riscv32` line in a typed assembly file selects it, and so does an ELF32 RISC-V file (class and `e_machine` in the header). The checker and its Lean proof for it are Phase 4 and do not exist: `safe check`, `safe link`, `safe prove`, `safe skeleton`, `safe verify-text`, `equiv check|infer|prove|sig` and `verify` stop at once with `riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)` and exit 3, and never run the RV64 checker. What works now is reading: `nocompiler safe disasm FILE.elf --function SYM [--target riscv32] [--lean]` prints one function of an ELF32 firmware image or object (its address, length, encoding and instruction; `--lean` adds the `NoCompiler.RV32.Code` term) and checks nothing.
+`riscv32` (`--target riscv32` or `rv32`; `riscv` still means `riscv64`) names the ESP32-C61 RV32IMC target. A `#! target riscv32` line in a typed assembly file selects it, and so does an ELF32 RISC-V file (class and `e_machine` in the header). Two commands work on it: `safe disasm` reads and `safe check` checks one function of an ELF32 image (below). The rest (`safe link`, `safe prove`, `safe skeleton`, `safe verify-text`, `equiv check|infer|prove|sig` and `verify`) stop at once with `riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)` and exit 3, and never run the RV64 checker; `safe prove` for riscv32 is unit U6 of Phase 4. `safe check` has no riscv32 front end for typed assembly text: a `#! target riscv32` file, `--target riscv32` with a text file, and `--image` with an RV32 image say `riscv32: typed assembly text is not checked; check one function of an ELF32 image: ...` and exit 3.
+
+### `safe check ELF --function SYM --ann FILE.ann` (riscv32)
+
+```sh
+nocompiler safe check esp32c61.elf --target riscv32 --function nc_sum --ann nc_sum.ann \
+    [--export-lean OUT.lean]
+```
+
+checks one function of an ELF32 firmware image (code in sections such as `.flash.text` and `.iram0.text`) or relocatable object. The instructions are the function symbol's bytes, read from the ELF (the parcels `safe disasm --lean` prints); there is no assembly source. The target is read from the image, so `--target riscv32` may be left out. `--function` and `--ann` are required, and are an error (status 2) for any other target. `--ledger`, `--states`, `--object`, `--image`, `--export-json`, `--prove`, `--certs` and `--lean-dir` are refused for riscv32 (status 3).
+
+The `.ann` file is the format of `safe annotate` (above), for one function. Its header is the signature; `[at LABEL]` blocks carry an `inv` (a loop head) or a `join` (a point several forward edges reach) at an instruction, named by its byte offset from the function's start: `.L<sym>_<hex offset>` (the label `safe skeleton` gives RISC-V instructions), or `<sym>` for offset 0. `nc_sum.ann`, `nc_qmul.ann` and `nc_pixel_index.ann` are in `tests/rv32/fixtures/`, next to `esp32c61.elf`:
+
+```text
+#: fn nc_sum [p, n]
+#:   in     a0: int(p), a1: int(n)
+#:   borrow p ↦ bytes[4n] ro
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  0
+
+[at .Lnc_sum_4]
+#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i
+```
+
+- A point reached by one edge needs no annotation: it has the type that edge gives. A point reached by several, or by none from before it, needs a `join`; a loop head needs `inv [vars] regs where facts decreases EXPR`. At an annotated point a listed register has the type written (`a4: int` is any word), a register that every forward edge agrees on and the loop does not write keeps its type, and any other is any word. The kept registers (`ra`, `sp`, `gp`, `tp`, `s0` to `s11`) and `x0` cannot be annotated; they must hold their entry values at the return.
+- `int(e)` means the 32-bit word is `e` modulo 2^32. There is no `u32`/`i32` yet, and `u64(..)`/`i64(..)` are refused; say `where 0 ≤ x < 2^32`. `with` hints are not read (the instantiation of the next point's variables is searched).
+- The profile is what `lean/NoCompiler/RV32/Check.lean` has: `addi`, `add`, `slli`, `srli`, `sltiu`, `mul`, `mulh`, loads (`lb` `lbu` `lh` `lhu` `lw`) from a borrowed read-only byte range (`borrow b ↦ bytes[n] ro`, over the parameters), `beq` `bne` `blt` `bge` `bltu` `bgeu`, `jal x0` and `jalr x0, 0(ra)`; no stores, calls or frame. A load must lie inside a borrowed range and be aligned, which the entry `where` must give. Anything else is rejected with `[profile]`.
+- The checker is the Rust twin of the Lean one, rule by rule: it decides the same record, so `checked` means both agree on the examples in `crates/nocompiler-typed/tests/rv32_lean.rs`. It is not a proof: `--export-lean OUT.lean` writes the record as a Lean module (the `Fn` term, the function's `Code`, `theorem chk : fn.check code = true := by decide +kernel`, and `Meets` by `Fn.check_sound`) that the kernel checks. A rejected function still writes its record, as `check code = false`.
+
+Output is one line: `nc_sum: checked (N queries, T µs)`, or `nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] why` for each rejected instruction, with the offset from the function's start, the address and the rule: `sig` and `struct` (the signature or the record leaves the profile), `points`, `profile` (an instruction outside it), `target` (a branch outside the function), `edge` (the next point's type does not follow, or a variable that may not be rebound would be), `rank` (a backward edge that is not to a loop head, or does not lower its measure), `load` (outside the borrowed ranges, or misaligned), `ret` (a kept register is not restored, the `out` registers or exit constraint do not hold), `annotation` (no record can be made from the `.ann`: with a line, it is invalid input).
 
 `equiv check` and `equiv infer` accept RV64 linked `FILE:ENTRY:SIZE` ranges, with decimal or `0x` numbers. `equiv prove` takes two `FILE.s[:FUNCTION]` inputs and accepts `--target` for ambiguous assembly.
 
@@ -14,7 +44,7 @@
 
 | Command | 0 | 1 | 3 | Other |
 | --- | --- | --- | --- | --- |
-| `safe check` | accepted, or the requested proof succeeded | rejected, or the requested proof was not established | invalid input, artifact I/O error, riscv32 | |
+| `safe check` | accepted, or the requested proof succeeded | rejected, or the requested proof was not established | invalid input, artifact I/O error, riscv32 typed assembly text or flags that do not apply to riscv32, a riscv32 `.ann` that does not parse | **2** `--function`/`--ann` with another target |
 | `safe prove` | the selected proofs succeeded | a proof was not established | unreadable source, unknown function, result-file error | |
 | `safe verify-text` | `matches` | `differs` | invalid input | |
 | `safe disasm` | the function is listed | an instruction outside RV32IMC (the lines before it are printed) | not an RV32 ELF32 file, no such function | |
