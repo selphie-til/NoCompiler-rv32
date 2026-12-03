@@ -129,8 +129,8 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 | 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03） |
 | 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 完了（2026-12-03、[`docs/rv32/phase0.md`](docs/rv32/phase0.md)） |
 | 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
-| 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 実施中 |
-| 3 | Rust 側（ELF32、`--target riscv32`） | 未着手 |
+| 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 完了（2026-12-03、CI run `47049951368` で全ジョブ成功、`typed-smoke` を含む） |
+| 3 | Rust 側（ELF32、`--target riscv32`） | 実施中 |
 | 4 | 型検査器と健全性証明 | 未着手 |
 | 5 | 関係検査器 | 第一期の対象外（Phase 1） |
 | 6 | ESP-IDF 製の関数で end-to-end 実証 | 未着手 |
