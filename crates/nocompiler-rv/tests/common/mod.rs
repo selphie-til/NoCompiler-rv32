@@ -20,6 +20,9 @@ pub fn tool(var: &str, names: &[&str]) -> Option<String> {
 
 pub struct Rng(u64);
 impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1)
+    }
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;

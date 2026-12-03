@@ -385,3 +385,27 @@ fn riscv_still_means_riscv64() {
         assert!(!text.contains("REJECTED") && !stderr(&out).contains("riscv32"));
     }
 }
+
+/// The committed ESP-IDF firmware (`tests/rv32/fixtures/esp32c61.elf`): an `ET_EXEC` image with
+/// no `.text`, code in `.flash.text` and `.iram0.text`. The listing is what GNU objdump
+/// recorded in `esp32c61.txt` for the same function (addresses, lengths and encodings).
+#[test]
+fn disasm_reads_the_esp32c61_firmware_fixture() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let elf = root.join("tests/rv32/fixtures/esp32c61.elf");
+    let record = std::fs::read_to_string(root.join("tests/rv32/fixtures/esp32c61.txt")).unwrap();
+    for (name, count) in [("nc_qmul", 6), ("nc_sum", 11), ("nc_pixel_index", 10)] {
+        let out = nc(&["safe", "disasm", elf.to_str().unwrap(), "--function", name]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", stderr(&out));
+        let listing = parse_listing(&stdout(&out));
+        assert_eq!(listing.len(), count, "{name}: {}", stdout(&out));
+        // objdump's line for each instruction: "42006254:\t4781  \tc.li\ta5,0".
+        for (addr, len, enc, _) in &listing {
+            let line = format!("{addr:08x}:\t{enc}");
+            assert!(
+                record.contains(&line),
+                "{name}: objdump recorded nothing like {line:?} (length {len})"
+            );
+        }
+    }
+}
