@@ -448,3 +448,52 @@ structure Ty where
 ### 次（U5 に渡すこと以外）
 
 U7（ストア）で `Holds.mem`、`cap_congr`、`field_holds_congr`、`Frame` が要る。`lh`/`lb` などで結果の範囲（符号なしは `0 ≤ x < 2^(8w)`）を型に持たせるのは、署名が機能的な事後条件を要求するようになってから決める（質問 5 の (ii)）。
+
+## U5 の完了（2026-12-03）
+
+Rust の検査器と `.ann` の読み込み、Lean の記録の書き出し、Lean との一致テストを入れた。Lean のファイルは変えていない。
+
+### コマンド
+
+```sh
+nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann [--export-lean OUT.lean]
+```
+
+- フラグ名は `--function`（ELF の関数名。`safe disasm` と `safe skeleton` と同じ名前）、`--ann`（`safe annotate` と同じ形式の注釈）、`--export-lean`（既存のフラグ。riscv32 では記録の Lean モジュールを書く）。ELF を読むので `--target riscv32` は省略できる。
+- 出力は `nc_sum: checked (N queries, T µs)` か、拒否した命令ごとに `nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] 理由`（関数の先頭からのバイト位置、アドレス、規則名）。終了コードは受理 0、拒否 1、不正な入力（`.ann` の構文エラーは `FILE:行: [annotation] ...`、関数なし、ELF でない）3、`--function`/`--ann` を riscv32 以外に付けた誤用 2。
+- riscv32 の型付きアセンブリ（`#! target riscv32`、`--target riscv32` とテキスト、`--image`）と、ELF に `--function`/`--ann` の片方しかない場合は検査せず 3 で止まる。`--prove --certs --lean-dir --ledger --states --object --export-json` も 3。`safe prove`、`link`、`skeleton`、`verify-text`、`equiv`、`verify` は従来どおり Phase 4 の拒否メッセージで 3（`crates/nocompiler-cli/tests/rv32.rs` で確認）。
+
+### `.ann` ファイル（`tests/rv32/fixtures/`）
+
+`nc_sum.ann`（ループ頭 `.Lnc_sum_4` に `inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i`）、`nc_qmul.ann`（注釈は署名だけ）、`nc_pixel_index.ann`（合流点 `.Lnc_pixel_index_16` に `join`）。ラベルは関数の先頭からのバイト位置（16 進）で、2 バイト単位で parcel 番号に直す。命令の途中や関数の外のラベルは拒否する。
+
+### Rust の構成（`crates/nocompiler-typed/src/rv32/`）
+
+| ファイル | 内容 |
+| --- | --- |
+| `ann.rs` | `.ann` の読み込み。`#:` の継続行、`[header]`、`[at LABEL]`、行番号つきの誤り |
+| `infer.rs` | ELF の関数と `.ann` から記録（`check::Fn`）を作る。署名の解決（`sig::resolve_for`）、保持レジスタの変数、命令の先頭、後ろ向きの辺、ループの自然な本体（出口がループ区間の中にある `nc_sum` の `mv a0,a4` を除く）、点ごとの型（辺を前向きに流して 1 本なら継承、複数なら `join` を要求） |
+| `check.rs` | `RV32/Check.lean` の写し。`Effect` 表（`effect`）、`Fn::{struct_ok, points_ok, init_ty, instr, succs, edge, sub, instantiate, ret_ok, check}`。判定の部分は `Presburger.prove` |
+| `lean.rs` | 記録を Lean モジュールにする（`def code`、`sig`、`types`、`fn`、`theorem chk`、受理なら `meets` と `#print axioms`、拒否なら最初に落ちる連言の `example`） |
+| `cli.rs`、`mod.rs` | `safe check` の riscv32 経路、`check_function` |
+
+規則の対応は、Lean の `structOk` が `struct_ok`（署名の誤りは `[sig]`、他は `[struct]`）、`pointsOk` が `points_ok`（`[points]`）、入口の辺が `edge(None, init_ty, 0)`（`[edge]`）、命令ごとの `Instr.effect` が `effect`（範囲外は `[profile]`）、分岐先が `target_of`（`[target]`）、`edgeOk` と `sub` と `instantiate` が同名の関数（`[edge]`、後ろ向きの辺は `[rank]`）、`loadOk` が `[load]`、`retOk` が `[ret]`。`First` は最初に落ちる連言を示し、Lean 側の `example` の形と一致する。
+
+### 検査
+
+- `cargo test --release -p nocompiler-typed --test rv32_check`：13 件。三つの関数が受理され、変種（借用が 4 バイト短い、整列なし、測度が動かない・増える、ループの宣言なし、ループの事実なし、頭のレジスタの型違い、`rw`、`ensures false`、未型の `out`、`join` なし、誤った出口の制約）が、決めた規則と位置で拒否される。注釈の誤り（命令の途中のラベル、範囲外、別の関数のラベル、`decreases` なし、未知の変数、保持レジスタ、`u64`、`with`、別の関数名、構文エラー）は行番号つき。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-typed --test rv32_lean`：15 件（受理 3、拒否 12）の記録を Lean に渡し、受理は `check = true` と `Meets`（公理は `propext`、`Classical.choice`、`Quot.sound` だけ）、拒否は `check = false` と最初に落ちる連言を Lean が認める。不一致は 0 件。`lake` か `lean/` のビルドがないと `SKIPPED rv32 ...` を出して通り、`NOCOMPILER_REQUIRE_RV32_ORACLES` があれば失敗する（`nocompiler-rv/tests/common` を `#[path]` で共有）。約 30 秒、`lake env lean` を 1 ファイルずつ走らせる。
+- `cargo test --locked --release --workspace --lib --bins --no-fail-fast`：22 スイートで 549 件成功、失敗 0。`-p nocompiler-cli --test rv32`：10 件成功。`cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### Lean と Rust の差
+
+- 一致テストの 15 件では、Lean が受理して Rust が拒否した例、その逆の例はない。
+- Rust は `infer.rs` が作る記録だけを渡す。Lean の `Fn` は任意の記録を受けるが、Rust の入力は `.ann` で、スタック領域、`with` のヒント、`u64`/`i64`、保持レジスタや `x0` への注釈、`rw` でない借用の外の能力、トークンは `.ann` の段階で拒否するか `[sig]` で拒否する。未知の語の変数の番号は Lean の `freshAt` と一致しない（記録の中で衝突しなければ Lean は受理する）。
+- Rust の `check` は `Presburger.prove`（Omega 検査の完全版）で判定し、Lean は `decide +kernel` で再計算する。どちらも同じ θ の再検査をするので、Lean が拒否する記録を Rust が受理した場合は一致テストが失敗する。それを保証する証明はない。
+
+### U6 に必要なこと
+
+- `safe prove --target riscv32 ELF --function SYM --ann FILE`：`lean::module` の出力をそのまま使い、`kernel.rs` の流れ（メモリ上限、タイムアウト、`lake env lean`）で検査する。記録は ELF のバイト列から作る `def code` を含むので、「実機のバイト列についての定理」になる。
+- `#print axioms meets` の結果が標準の 3 つだけであることを機械的に確かめる（テストはすでにその形）。`sorry` と `native_decide` がないこと、台帳（`--ledger`）の扱いは AArch64 と RV64 の `prove` と同じ形にする。
+- `docs/isa/trust.md` に RV32 の節（`Meets` の仮定、割り込みと他タスクと DMA の仮定、Rust の検査器は診断で最終判定は Lean）を足す。
+- `proved` と `checked` を出力で区別する（`checked` は Rust だけ）。
