@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Sound.Rules
+import NoCompiler.RV32.Sound.Basic
 
 /-
 The entry: what the checker's structural conditions give, the valuation that gives the kept
@@ -7,10 +7,30 @@ registers' variables their entry values, and the entry type's invariant.
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 
+theorem vars_add (a b : IExpr) : (a.add b).vars = a.vars ++ b.vars := by
+  simp [IExpr.vars, IExpr.add, List.map_append]
+
+theorem vars_lit (c : Int) : (IExpr.lit c).vars = [] := rfl
+
 /-! ### The structural conditions, unpacked -/
 
+/-- What `Fn.borrowOk` says of a borrow: an unguarded read-only byte range over parameters, without
+    fields (on entry or on exit). -/
+theorem borrowOk_spec {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b = true) :
+    b.cap.guard = .tt ∧ b.outFields = [] ∧ ∃ x, b.cap.kind = .bytes x ∧ x.mode = .ro ∧
+      x.heap = false ∧ x.fields = [] ∧ (∀ y ∈ x.base.vars, y ∈ σ.params) ∧
+      (∀ y ∈ x.len.vars, y ∈ σ.params) := by
+  unfold Fn.borrowOk at h
+  cases hk : b.cap.kind with
+  | token t => simp [hk] at h
+  | bytes x =>
+    simp only [hk, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff, Bool.not_eq_true',
+      List.all_eq_true, List.contains_iff_mem, and_assoc] at h
+    obtain ⟨hg, ho, hm, hh, hf, hb, hl⟩ := h
+    exact ⟨hg, ho, x, rfl, hm, hh, hf, hb, hl⟩
+
 theorem sigOk_spec {f : Fn} (h : f.sigOk = true) :
-    f.sig.borrow = [] ∧ f.sig.take = [] ∧ f.sig.give = [] ∧
+    (∀ b ∈ f.sig.borrow, Fn.borrowOk f.sig b = true) ∧ f.sig.take = [] ∧ f.sig.give = [] ∧
     (∀ p ∈ f.sig.inRegs, ∀ y ∈ p.2.vars, y ∈ f.sig.params) ∧
     (∀ y ∈ f.sig.pre.vars, y ∈ f.sig.params) ∧
     (∀ p ∈ f.sig.outRegs, ∀ y ∈ p.2.vars, y ∈ f.sig.params ∨ y ∈ f.sig.outVars) ∧
@@ -41,23 +61,88 @@ theorem param_protected {f : Fn} {x : Var} (h : x ∈ f.sig.params) : x ∈ f.pr
 /-- The global facts mention parameters only. -/
 theorem globFacts_vars {f : Fn} (hs : f.sigOk = true) :
     ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars := by
-  obtain ⟨-, -, -, -, hpv, -⟩ := sigOk_spec hs
+  obtain ⟨hb, -, -, -, hpv, -⟩ := sigOk_spec hs
   intro p hp y hy
-  simp only [Fn.globFacts, List.mem_singleton] at hp
-  subst hp
-  exact param_protected (hpv y hy)
+  simp only [Fn.globFacts, List.mem_cons, List.mem_flatMap] at hp
+  rcases hp with rfl | ⟨b, hbm, hp⟩
+  · exact param_protected (hpv y hy)
+  · obtain ⟨-, -, x, hk, -, -, -, hbv, hlv⟩ := borrowOk_spec (hb b hbm)
+    apply param_protected
+    unfold Fn.capFactsOf at hp
+    rw [hk] at hp
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl | rfl <;>
+      simp only [Typed.Constr.vars, vars_add, vars_lit, List.nil_append, List.append_nil, List.mem_append] at hy
+    · exact hbv y hy
+    · exact hlv y hy
+    · rcases hy with hy | hy
+      · exact hbv y hy
+      · exact hlv y hy
 
-theorem entryCaps_nil {f : Fn} (hs : f.sigOk = true) : f.sig.entryCaps = [] := by
-  obtain ⟨hb, ht, -⟩ := sigOk_spec hs
-  simp [Typed.Sig.entryCaps, hb, ht]
+theorem entryCaps_eq {f : Fn} (hs : f.sigOk = true) : f.sig.entryCaps = f.sig.borrow.map (·.cap) := by
+  obtain ⟨-, ht, -⟩ := sigOk_spec hs
+  simp [Typed.Sig.entryCaps, ht]
 
-theorem exitCaps_nil {f : Fn} (hs : f.sigOk = true) : f.sig.exitCaps = [] := by
+theorem exitCap_eq {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b = true) :
+    b.exitCap = b.cap := by
+  obtain ⟨hg, ho, x, hk, -, -, hf, -⟩ := borrowOk_spec h
+  obtain ⟨⟨g, k⟩, out⟩ := b
+  simp only at hk ho
+  subst hk ho
+  obtain ⟨xb, xl, xm, xh, xf⟩ := x
+  simp only at hf
+  subst hf
+  rfl
+
+theorem exitCaps_eq {f : Fn} (hs : f.sigOk = true) : f.sig.exitCaps = f.sig.entryCaps := by
   obtain ⟨hb, -, hg, -⟩ := sigOk_spec hs
-  simp [Typed.Sig.exitCaps, hb, hg]
+  rw [entryCaps_eq hs]
+  simp only [Typed.Sig.exitCaps, hg, List.append_nil]
+  apply List.map_congr_left
+  intro b hb'
+  exact exitCap_eq (hb b hb')
 
 theorem fresh_nil {f : Fn} (hs : f.sigOk = true) : f.sig.fresh = [] := by
   obtain ⟨hb, -, hg, -⟩ := sigOk_spec hs
-  simp [Typed.Sig.fresh, hb, hg]
+  simp only [Typed.Sig.fresh, hg, List.append_nil, List.filter_eq_nil_iff, List.mem_map,
+    forall_exists_index, and_imp]
+  rintro c b hbm rfl
+  obtain ⟨-, -, x, hk, -⟩ := borrowOk_spec (hb b hbm)
+  simp [hk]
+
+/-- A capability of the profile is valid when its range is in the address space, whatever the
+    memory. -/
+theorem cap_valid_iff {T : TokEnv} {ι : Val} {F : TokFp} {m : Word → Byte} {c : Typed.Cap}
+    {x : Typed.BytesCap} (hg : c.guard = .tt) (hk : c.kind = .bytes x) (hf : x.fields = [])
+    (hh : x.heap = false) :
+    Cap.valid T ι F m c ↔
+      (0 ≤ x.base.eval ι ∧ 0 ≤ x.len.eval ι ∧ x.base.eval ι + x.len.eval ι ≤ 2 ^ 32) := by
+  unfold Cap.valid
+  simp [hg, hk, hf, hh, Constr.holds, Constr.eval]
+
+/-- A capability of the profile is a read-only byte range: its footprint is its range, it is not
+    exclusive. -/
+theorem cap_shape {f : Fn} (hs : f.sigOk = true) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow) :
+    b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] ∧
+      b.cap.exclusive = false ∧ (∀ y ∈ x.base.vars, y ∈ f.sig.params) ∧
+      (∀ y ∈ x.len.vars, y ∈ f.sig.params) := by
+  obtain ⟨hbo, -⟩ := sigOk_spec hs
+  obtain ⟨hg, -, x, hk, hm, hh, hf, hbv, hlv⟩ := borrowOk_spec (hbo b hb)
+  exact ⟨hg, x, hk, hh, hf, by simp [Typed.Cap.exclusive, hk, hm], hbv, hlv⟩
+
+/-- The permission of the signature reads each borrowed capability's range. -/
+theorem perm_rd {f : Fn} (hs : f.sigOk = true) (T : TokEnv) (ιp : Val) (F : TokFp) (s0 : State) :
+    ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
+      BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).rd := by
+  intro b hb x hk
+  obtain ⟨hg, x', hk', -, -, hex, -⟩ := cap_shape hs hb
+  rw [hk] at hk'
+  cases hk'
+  show _ ∈ Sig.readRegions f.sig ιp F
+  unfold Sig.readRegions
+  rw [entryCaps_eq hs]
+  refine List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨List.mem_map.2 ⟨b, hb, rfl⟩, by simp [hex]⟩, ?_⟩
+  simp [Cap.regions, hg, hk, Typed.Constr.eval]
 
 /-! ### The entry valuation -/
 
@@ -109,7 +194,7 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
     Holds f (f.entryVal ιp s0) f.initTy s0 (f.entryVal ιp s0) := by
   obtain ⟨hs, -, hn, -⟩ := structOk_spec hst
   obtain ⟨-, -, -, hi, hpv, -⟩ := sigOk_spec hs
-  obtain ⟨hregs, hpr, -, -, -, -⟩ := hpre
+  obtain ⟨hregs, hpr, hcaps, -, -, -⟩ := hpre
   have hpar : ∀ y ∈ f.sig.params, ιp y = f.entryVal ιp s0 y := fun y hy =>
     (entryVal_param hn ιp s0 hy).symm
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl⟩
@@ -118,8 +203,20 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
     · obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hp
       simp [HasInt, entryVal_reg hn ιp s0 hq]
   · simp [Fn.initTy] at hp
-  · simp only [Fn.globFacts, List.mem_singleton] at hp
-    subst hp
-    exact (Typed.Constr.eval_congr _ (fun y hy => hpar y (hpv y hy))).symm.trans hpr
+  · simp only [Fn.globFacts, List.mem_cons, List.mem_flatMap] at hp
+    rcases hp with rfl | ⟨b, hbm, hp⟩
+    · exact (Typed.Constr.eval_congr _ (fun y hy => hpar y (hpv y hy))).symm.trans hpr
+    · obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hbm
+      have hv := (cap_valid_iff (T := T) (ι := ιp) (F := F) (m := s0.mem) hg hk hf hh).1
+        (hcaps b.cap (by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hbm, rfl⟩))
+      have e1 := eval_params hbv hpar
+      have e2 := eval_params hlv hpar
+      obtain ⟨v1, v2, v3⟩ := hv
+      unfold Fn.capFactsOf at hp
+      rw [hk] at hp
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl | rfl <;>
+        simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] <;>
+        omega
 
 end NoCompiler.RV32

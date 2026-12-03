@@ -28,8 +28,12 @@ theorem exec_ret (s : State) (len : Nat) (h : aligned (s.reg 1) 2) :
   simp only [exec, State.setReg, hr, jumpTo]
   simp [h]
 
-theorem separated_nil (ι : Val) (F : TokFp) : Separated ι F [] := by
-  intro i j hi; simp at hi
+/-- Capabilities none of which is exclusive are separated. -/
+theorem separated_of_ro {cs : List Typed.Cap} (h : ∀ c ∈ cs, c.exclusive = false) (ι : Val)
+    (F : TokFp) : Separated ι F cs := by
+  intro i j hi hj _ hex
+  rw [h _ (List.getElem_mem hi)] at hex
+  cases hex
 
 /-- The kept registers hold their entry values where `retOk` says so. -/
 theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S : Ty} {s : State}
@@ -55,12 +59,13 @@ theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S :
   · cases this
 
 theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}
-    {s0 : State} (he : Entry f.dom f.entry s0)
+    {s0 : State} (he : Entry f.dom f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
     {S : Ty} {s : State} {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι)
     (hr : f.retOk S = true) :
     ¬ InD f.dom (s.setPc (s.reg Reg.ra)) ∧
       (Sig.spec f.sig T).Done (ιp, F) s0 (s.setPc (s.reg Reg.ra)) := by
   obtain ⟨hs, hrv, hn, -, hout, -⟩ := structOk_spec hst
+  obtain ⟨-, -, hcaps, -⟩ := hpre
   obtain ⟨-, -, -, -, -, hor, hpv, hov⟩ := sigOk_spec hs
   unfold Fn.retOk at hr
   simp only [Bool.and_eq_true, List.all_eq_true, and_assoc] at hr
@@ -85,6 +90,14 @@ theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F
         rcases hv y hy with hy | hy
         · exact hpar y hy
         · simp [ι', hy])
+  have hpar' : ∀ y ∈ f.sig.params, ι' y = ιp y := fun y hy => by
+    have hny : y ∉ f.sig.outVars := fun hm => hov y hm hy
+    simp [ι', hny]
+  have hex : ∀ c ∈ f.sig.exitCaps, c.exclusive = false := fun c hc => by
+    rw [exitCaps_eq hs, entryCaps_eq hs] at hc
+    obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
+    obtain ⟨-, x, -, -, -, he, -⟩ := cap_shape hs hb
+    exact he
   refine ⟨ι', F, fun x hx => by simp [ι', hx], ?_, ?_, ?_, ?_, ?_, fun r hr _ => hr⟩
   · intro p hp
     have := ho p hp
@@ -102,8 +115,16 @@ theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F
       rcases hpv y hy with hy | hy
       · exact (hpar y hy).symm
       · simp [ι', hy])
-  · intro c hc; rw [exitCaps_nil hs] at hc; cases hc
-  · rw [exitCaps_nil hs]; exact separated_nil _ _
+  · intro c hc
+    rw [exitCaps_eq hs, entryCaps_eq hs] at hc
+    obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
+    obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hb
+    have hv := hcaps b.cap (by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hb, rfl⟩)
+    rw [cap_valid_iff hg hk hf hh] at hv ⊢
+    have e1 : x.base.eval ι' = x.base.eval ιp := eval_params hbv hpar'
+    have e2 : x.len.eval ι' = x.len.eval ιp := eval_params hlv hpar'
+    omega
+  · exact separated_of_ro hex _ _
   · intro c hc; rw [fresh_nil hs] at hc; cases hc
 
 end NoCompiler.RV32

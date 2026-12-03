@@ -1,4 +1,5 @@
 import NoCompiler.RV32.Sound.Ret
+import NoCompiler.RV32.Sound.Rules
 
 /-
 **Soundness of the RV32 checker**: a function the checker accepts meets its signature on the code
@@ -40,15 +41,15 @@ theorem step_det {c : Code} {P : Perm} {s s' : State} {d : Decoded} (hf : c.fetc
 /-- One point: its instruction steps to the return, or to a point with fewer parcels left. -/
 theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
     (hck : ∀ k < f.size, f.instr c k = true) {T : TokEnv} {ιp : Val} {F : TokFp}
-    {s0 : State} (he : Entry f.dom f.entry s0) (a : Nat × Val) (s : State)
-    (hat : At f (f.entryVal ιp s0) a s) :
+    {s0 : State} (he : Entry f.dom f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+    (a : Nat × Val) (s : State) (hat : At f (f.entryVal ιp s0) a s) :
     Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) f.dom
       (fun s' => (¬ InD f.dom s' ∧ (Sig.spec f.sig T).Done (ιp, F) s0 s') ∨
         ∃ a', At f (f.entryVal ιp s0) a' s' ∧ Core.RankLt (f.rk a') (f.rk a)) s := by
   obtain ⟨k, ι⟩ := a
   obtain ⟨hk, hpc, S, hS, h⟩ := hat
   dsimp only at hk hpc hS h
-  obtain ⟨hs, -, -, hpf, -, -, -, hev, hsz⟩ := structOk_spec hst
+  obtain ⟨hs, -, hn, hpf, -, -, -, hev, hsz⟩ := structOk_spec hst
   have hgv := globFacts_vars hs
   have hd : InD f.dom s := by unfold InD; rw [hpc]; exact Fn.pcOf_mem hsz hk
   have hi0 := hck k hk
@@ -76,13 +77,16 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
       intro s' hst'
       have := step_det hf' hst'
       rw [hx] at this; cases this
-      exact .inl (ret_sound hst he h hi0)
+      exact .inl (ret_sound hst he hpre h hi0)
     · cases hsu : f.succs k S d with
       | none => rw [hsu] at hi0; cases hi0
       | some outs =>
         rw [hsu] at hi0
         simp only [List.all_eq_true] at hi0
-        obtain ⟨hok, s1, hex, p, hp, hpc', ι', h', hlow⟩ := succs_sound hpf hgv hev h hpc hlen hsu
+        have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
+          rw [h.prot y (param_protected hy)]; exact entryVal_param hn ιp s0 hy
+        obtain ⟨hok, s1, hex, p, hp, hpc', ι', h', hlow⟩ :=
+          succs_sound hs hι (perm_rd hs T ιp F s0) hpf hgv hev h hpc hlen hsu
         refine Core.Reach.one hd ⟨s1, .exec hf' hok hex⟩ ?_
         intro s' hst'
         have := step_det hf' hst'
@@ -115,6 +119,6 @@ theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true) :
     ⟨hk0, by simp [Fn.pcOf, he.pc], S0, hS0, h1⟩
   have hwf : WellFounded (InvImage Core.RankLt f.rk) := InvImage.wf f.rk Core.rankLt_wf
   exact Core.Reach.wf hwf (fun a s => At f (f.entryVal ιp s0) a s)
-    (fun a s hat => point_sound hst hinstr he a s hat) _ s0 hat
+    (fun a s hat => point_sound hst hinstr he hpre a s hat) _ s0 hat
 
 end NoCompiler.RV32

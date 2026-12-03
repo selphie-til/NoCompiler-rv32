@@ -95,7 +95,8 @@ import NoCompiler.RV32.Adequacy
 import NoCompiler.RV32.Check
 import NoCompiler.RV32.Sound.Word
 import NoCompiler.RV32.Sound.Basic
-import NoCompiler.RV32.Sound.Rules
 import NoCompiler.RV32.Sound.Entry
+import NoCompiler.RV32.Sound.Load
+import NoCompiler.RV32.Sound.Rules
 import NoCompiler.RV32.Sound.Ret
 import NoCompiler.RV32.Sound.Main

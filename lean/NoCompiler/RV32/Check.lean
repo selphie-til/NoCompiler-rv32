@@ -2,8 +2,8 @@ import NoCompiler.RV32.Sem
 import NoCompiler.Typed.CheckBase
 
 /-
-The Lean checker for typed RV32 (ILP32), first profile: registers and forward branches
-(phase4-design.md, unit U3).
+The Lean checker for typed RV32 (ILP32): registers, branches, loops, and loads from read-only
+borrowed byte ranges (phase4-design.md, units U3 and U4).
 
 The record and the edge discipline are those of the RISC-V checker (NoCompiler/Typed/Check.lean) and
 the AArch64 one (NoCompiler/A64/Check.lean): a type before every instruction, each instruction's rule
@@ -15,18 +15,23 @@ proves that an accepted function meets its signature.
 The data shape:
 
 * `Ty`: the type of a point, the registers' value types (a register not listed is any word; x0 is
-  always `0`) and facts. No flags (RISC-V compares inside the branch) and no capabilities yet.
+  always `0`) and facts. No flags (RISC-V compares inside the branch) and no capabilities: the
+  borrowed ranges are the signature's and never change (no stores), so what they say of the address
+  space is a global fact (`Fn.globFacts`, with the entry constraint) that every entailment reads.
 * `Fn`: the record. The points are parcel indices, `pcOf k = entry + 2k` (so a function may start at
   an address that is 2 mod 4, as nc_qmul does), `size` is the number of 16-bit parcels, and `types`
-  has an entry for the first parcel of each instruction and for no other.
+  has an entry for the first parcel of each instruction and for no other. `loops` are intervals of
+  the points with a measure.
 * `Instr.effect`: the rule table, one `Effect` per instruction of the profile; every instruction it
   does not name is rejected.
 
 The profile: `addi`, `add` and `slli`, whose result the type tracks as a linear form; `srli`, `sltiu`,
-`mul` and `mulh`, whose result is an unknown word; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu`
-(the first two give facts); `jal x0`; and the return `jalr x0, 0(ra)`. Every edge goes forward (to a
-later point), so a run is shorter by every step and needs no measure. No loads or stores, no loops, no
-calls, no frame, and a signature that borrows, takes and gives nothing.
+`mul` and `mulh`, whose result is an unknown word; `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
+is an unknown word and whose address must lie inside a borrowed read-only byte range and be
+aligned (`loadOk`); `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (the first two give facts); `jal x0`;
+and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
+its source and lowers the loop's measure. No stores, no calls, no frame, and a signature that
+borrows read-only byte ranges and takes and gives nothing.
 
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
@@ -89,6 +94,8 @@ inductive Effect
   | jump (off : Word)
   /-- `jalr x0, 0(ra)`: return. -/
   | ret
+  /-- A load of `op.width` bytes, `rd := mem[rs1 + off]`, continuing at the next instruction. -/
+  | load (op : LdOp) (rd rs1 : Reg) (off : BitVec 12)
   /-- Outside the profile. -/
   | reject
   deriving DecidableEq, Repr
@@ -105,6 +112,7 @@ def Instr.effect : Instr → Effect
   | .branch op rs1 rs2 off => .branch op rs1 rs2 (off.signExtend 32)
   | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else .reject
   | .jalr rd rs1 off => if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else .reject
+  | .load op rd rs1 off => .load op rd rs1 off
   | _ => .reject
 
 /-- The type of the written value, if it is a linear form of types the point has. -/
@@ -164,12 +172,20 @@ def dom : Dom := [(f.entry, 2 * f.size)]
 /-- Parameters and entry values: never rebound. -/
 def protectedVars : List Var := f.sig.params ++ f.regVar.map (·.2)
 
-/-- The facts that hold at every point: the entry constraint, which mentions parameters only (and
-    so is never rebound). -/
-def globFacts : List Constr := [f.sig.pre]
+/-- What a borrowed byte capability says of its range (the validity of the capability): it
+    starts at or above 0, has a length of at least 0, and ends inside the address space. -/
+def capFactsOf (b : Borrow) : List Constr :=
+  match b.cap.kind with
+  | .bytes x => [.le (.lit 0) x.base, .le (.lit 0) x.len, .le (x.base.add x.len) (.lit (2 ^ 32))]
+  | .token _ => []
+
+/-- The facts that hold at every point: the entry constraint and the borrowed capabilities' ranges.
+    They mention parameters only (which are never rebound). -/
+def globFacts : List Constr := f.sig.pre :: f.sig.borrow.flatMap capFactsOf
 
 /-- The type as the entailment procedure reads it: the facts of the point and the global ones; no
-    capabilities, so the hypotheses of every query are exactly these facts. -/
+    capabilities (their facts are `globFacts`), so the hypotheses of every query are exactly
+    these facts. -/
 def sty (S : Ty) : STy := { regs := [], facts := f.globFacts ++ S.facts, caps := [], certs := S.certs }
 
 /-- `Ψ ⊢ ψ`. -/
@@ -257,6 +273,15 @@ def target (k : Nat) (off : Word) : Option Nat :=
   let j := (t - f.entry).toNat / 2
   if f.pcOf j = t ∧ j < f.size then some j else none
 
+/-- A load of `w` bytes at `e` stays inside a borrowed byte capability and is aligned to its width
+    (the machine gets stuck on a misaligned one). The capability's range lies in the address space
+    by `globFacts`. -/
+def loadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  (f.sig.borrow.any fun b => match b.cap.kind with
+    | .bytes x => f.ent S (.le x.base e) && f.ent S (.le (e.add (.lit w)) (x.base.add x.len))
+    | .token _ => false) &&
+  (w == 1 || f.ent S (.dvd w e))
+
 /-- The type after writing `rd` by `form`. -/
 def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
   match form.ty S with
@@ -273,6 +298,13 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
       let p := brFacts S op rs1 rs2
       [(j, S.addFacts p.1), (k + d.len / 2, S.addFacts p.2)]
   | .jump off => (f.target k off).map fun j => [(j, S)]
+  | .load op rd rs1 off =>
+    match S.reg rs1 with
+    | some a =>
+      if f.loadOk S (a.add (.lit off.toInt)) op.width then
+        some [(k + d.len / 2, f.writeTy S rd .any)]
+      else none
+    | none => none
   | .ret => none
   | .reject => none
 
@@ -313,11 +345,20 @@ def instr (c : Code) (k : Nat) : Bool :=
 
 /-! ### Structure -/
 
-/-- The signature stays inside this profile: nothing borrowed, taken or given, not `partial`,
-    and every variable in scope. -/
+/-- A borrow of the profile: an unguarded read-only byte range without fields (so its validity does
+    not depend on the memory and it is never exclusive), over parameters. -/
+def borrowOk (σ : Sig) (b : Borrow) : Bool :=
+  b.cap.guard == .tt && b.outFields.isEmpty &&
+  match b.cap.kind with
+  | .bytes x => x.mode == .ro && !x.heap && x.fields.isEmpty &&
+      x.base.vars.all σ.params.contains && x.len.vars.all σ.params.contains
+  | .token _ => false
+
+/-- The signature stays inside this profile: only read-only byte ranges borrowed, nothing taken or
+    given, not `partial`, and every variable in scope. -/
 def sigOk : Bool :=
   let σ := f.sig
-  σ.borrow.isEmpty && σ.take.isEmpty && σ.give.isEmpty && !σ.isPartial &&
+  σ.borrow.all (borrowOk σ) && σ.take.isEmpty && σ.give.isEmpty && !σ.isPartial &&
   (σ.inRegs.all fun p => p.2.vars.all σ.params.contains) &&
   σ.pre.vars.all σ.params.contains &&
   (σ.outRegs.all fun p => p.2.vars.all (fun y => σ.params.contains y || σ.outVars.contains y)) &&
