@@ -367,3 +367,84 @@ theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true) :
 - ロードの規則：`InstrOk P (.load ..)` は `P.canRead (ea s rs1 off) width` で、バイトごとの `readable` である。A64 の `capFor_sound` の対応物（`Region.mem` のラップアラウンドを `0 ≤ base`、`base + len ≤ 2^32` で抑える）を書く。`exec` は `aligned a width` でないと `none` を返すので、規則は整列も検査して、`a % width = 0` を型から出す必要がある（`4 ∣ p` の事実と `ea` の足し算）。値は未知の語として `setAny` で書く。
 - ループ：`Fn` に `loops`、`edge` に後ろ向きの辺（頭、区間、`Core.Rank` の測度）を足す。`Lands` に `∀ x < f.fresh, ι' x = ι x` を戻す（測度の式がこの範囲の変数だけを読むため。U3 では測度がないので外した）。`edgeOk_sound` は A64 の版（前向きの辺で測度が不変、後ろ向きの辺で測度が減る）に戻し、`Main.lean` の順位は `size - k` から `Core.rank` に替える。`Fn.spans` と `spans_apart`、`spans_meas` は A64 の `Basic.lean`/`Main.lean` が雛形。
 - 出口がループ区間の中にある形（`nc_sum` のオフセット 8）を `Core.Rank` の規律が受理するかは、設計文書の「分からないこと」のとおり U4 で確かめる。
+
+## U4 の完了（2026-12-03）
+
+U4 は完了した。`Fn.check_sound` の主張は U3 のまま（仮定も増やしていない）で、検査器が `lw`/`lh`/`lhu`/`lb`/`lbu`（`ro` の借用バイト列からだけ）とループを受理するようになった。`TypedTests/RV32Sum.lean` の `sum_meets` が `nc_sum` の `Meets` を `Fn.check_sound` から得る。`#print axioms` は `[propext, Classical.choice, Quot.sound]` だけ。混入確認は 4 件のまま。`lake build` は全体で約 67 秒（キャッシュあり）、`RV32Sum.lean` 単体の elaboration は約 11 秒、最大 RSS 約 790 MB。追加した Lean は 735 行、削除は 117 行（`RV32/` に約 540 行の追加（純増は約 420 行）、テスト 194 行）。`RV64`、`A64`、共有の `Typed/` と `Core/` のファイルは変えていない。
+
+```lean
+theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true) :
+    Meets c [(f.entry, 2 * f.size)] f.entry T f.sig
+theorem sum_check : sum.check sumCode = true := by decide +kernel
+theorem sum_meets (T : TokEnv) : Meets sumCode [(0x42006254, 26)] 0x42006254 T sumSig
+```
+
+### `nc_sum` の署名と事実
+
+```text
+fn nc_sum [p, n]            -- p = 変数 0、n = 変数 1
+  in     a0: int(p), a1: int(n)
+  borrow p ↦ bytes[4n] ro   -- guard なし、heap なし、fields なし、outFields なし
+  where  4 ∣ p
+  out    a0: int            -- outVars [20]、post は tt
+  stack  0
+inv at parcel 2 [i] a5: int(i), a4: int(s) where 0 ≤ i ≤ n decreases n − i   -- i = 21、s = 22、fresh = 30
+```
+
+`n` の範囲を署名に足す必要はなかった。借用能力の妥当性（`0 ≤ p`、`0 ≤ 4n`、`p + 4n ≤ 2^32`）が `Fn.globFacts` に入り、そこから `n ≤ 2^30` が出る。`bne a5, a1` は 2^32 を法とする比較で、本体への辺の事実は `¬ (2^32 ∣ i − n)` である。これと `0 ≤ i ≤ n ≤ 2^30` から `i < n` が出て、ロードの上限 `4i + p + 4 ≤ p + 4n` に使う。出口の辺（`bne` の落ち）は `i ≡ n` を事実として持つが、署名が安全性だけ（`out a0: int`、`post = tt`）なので `i = n` は導かない。出口の型（parcel 4）は事実を持たない。ロードの整列は `4 ∣ p`（`Fn.globFacts` の `sig.pre`）と `ea = p + 4i` から `STy.ent` が示す。
+
+### 出口がループ区間の中にある形（設計の「分からないこと」）
+
+`Core.Rank` の規律は受理する。`Core/` の変更は要らなかった。`nc_sum` のループは `[2, 12]`（`bne` から `c.j` まで）で、出口の `c.mv`（parcel 4）と `ret`（parcel 5）が区間の中にある。`ret` は辺ではないので `rank_lt` は問われない。出口への辺 2 → 4 は区間の中の前向きの辺で、`rank_lt` が要求するのは測度が変わらないことだけである。これは `edgeOk` が「ループ区間の内側の辺（頭への後ろ向きの辺を除く）では測度の変数を束縛しない」ことを検査して保証する。証明は `edgeOk_sound` の第 3 成分（A64 の同名の補題と同形）で、`sum_check` が実際に通ることで確かめた。
+
+### U3 の定義の変更
+
+- `Ty.sty`、`Ty.ent`、`Ty.entEq`、`Ty.sub` を `Fn.sty`、`Fn.ent`、`Fn.entEq`、`Fn.sub` に移した。仮定は `f.globFacts ++ S.facts`。`Fn.globFacts = sig.pre :: (各借用のバイト列の `0 ≤ base`、`0 ≤ len`、`base + len ≤ 2^32`)`。型は事実を繰り返さなくてよい（入口の型 `initTy` の `facts` は `[]` になった）。`Holds` に `glob` を足した。保護された変数だけを読むので、`Holds.fresh` と `sub_sound` が引き継ぐ（`hgv` を取る）。
+- `Fn.loops : List Typed.Loop := []`。`edgeOk` は後ろ向きの辺（`k' ≤ k`）を、`loopAt k'` が頭で `k` を含むループについて、`0 ≤ meas` と `meas.subst θ < meas` が示せるときだけ許す。前向きの辺と区間の内側の辺は測度の変数を束縛しない。`edge` の発見法は A64 の版（後ろ向きの辺でループ頭の `vars` を束縛する）。点の順序は parcel 番号のままで、`tau` はない。
+- `structOk` に、ループの範囲（`head ≤ last < size`）、測度の変数が `fresh` 未満、入れ子か離れているか、を足した。`structOk_spec` の組が 2 つ増えた。
+- `sigOk`：`borrow` を許す。`borrowOk` は、guard が `tt`、`outFields = []`、バイト列（`heap = false`、`fields = []`、`mode = .ro`）、`base`、`len` の変数が `params` の中、を要求する。`take`、`give`、`partial` は拒否のまま。`sigOk_spec` の第 1 成分は `borrow = []` から `∀ b ∈ borrow, borrowOk …` に変わった。
+- `Effect.load`（`Instr.load` の 5 種）と `Fn.loadOk`。ストアは `Instr.effect` の `_ => .reject` のまま。
+- `Lands` が `ι` を取り、`∀ x < f.fresh, ι' x = ι x` を返す（測度は `fresh` 未満の変数だけを読む）。`Fn.rk` は `Core.rank f.spans f.size`。停止は `Core.rankLt_wf` から。
+- `ret_sound` は `Sig.Pre` を取る（`exitCaps` の妥当性を入口の妥当性から持ち越すため）。`entryCaps_nil` と `exitCaps_nil` は `entryCaps_eq` と `exitCaps_eq`（`exitCaps = entryCaps = borrow.map (·.cap)`）に替わった。
+- モジュールの順：`Entry` が `Rules` の前に来て、`Load.lean`（`mem_region`、`load_sound`）が `Rules` の前に入る。`NoCompiler.lean` の import を更新した。
+
+`Holds` に `mem` は足していない。借用はフィールドなしの `ro` バイト列だけなので、妥当性（`Cap.valid`）はメモリの内容に依らず、`cap_valid_iff` が範囲の不等式だけに落とす。ストアとフィールドを入れる U7 で要る（`Holds.mem` と `cap_congr`/`field_holds_congr` の RV32 版）。ワードのフィールド（Q8）は決めていない。`sigOk` が `fields = []` を要求するので、フィールドを持つ能力は拒否される。
+
+### 受理の規則（U5 の Rust が同じにすること）
+
+- ロード `lb`/`lbu`/`lh`/`lhu`/`lw rd, off(rs1)`：`rs1` に型 `a`（`x0` は `0`）が要る。アドレスは `e = a + off`（`off` は符号拡張した値）。幅 `w = 1, 1, 2, 2, 4`。ある借用 `base ↦ bytes[len]` について、`Ψ ⊢ base ≤ e` と `Ψ ⊢ e + w ≤ base + len`、`w > 1` なら `Ψ ⊢ w ∣ e`。`Ψ` は `Fn.globFacts` とその点の事実。結果は未知の語：`rd` に新しい変数 `x = max fresh (S.maxVar + 1)` を割り当て、事実 `0 ≤ x`、`x + 1 ≤ 2^32` を `facts` の先頭に足す（`Ty.setAny`）。`rd = x0` のときも新しい変数と事実は足される（レジスタは変わらない）。
+- ループ：頭は記録の点（parcel 番号）で、`Loop := { head, last, vars, meas }`。`last` は最後の後ろ向きの辺の元の点。`vars` は角括弧に書いた変数。括弧の外の `a4: int` のレジスタには新しい変数を作ればよく、`edge` が後ろ向きの辺で束縛する（`changed`）。
+- 辺：U3 と同じ。Lean が `θ` を見つけて再検査するので、記録に `θ` は要らない。
+
+### U5 が出力する記録の形
+
+U5 の Rust の検査器が書き出し、Lean の一致テストが読む `Fn`（Lean のレコードそのまま）。
+
+```lean
+structure Fn where
+  sig : Sig                           -- Typed.Sig。borrow は borrowOk の形だけ
+  entry : Word                        -- 2 バイト境界
+  size : Nat                          -- parcel 数
+  regVar : List (Reg × Var)           -- keptRegs（ra、sp、gp、tp、s0、s1、s2〜s11）の順、変数はすべて異なる
+  loops : List Loop := []             -- head、last、vars、meas（IExpr）
+  types : List (Nat × Ty)             -- 命令の先頭の parcel 番号ごと。命令の途中には書かない
+  fresh : Nat                         -- 保護された変数と meas の変数より大きい
+  entryCerts : CertMode := .search
+structure Ty where
+  regs : List (Reg × IExpr)           -- 型のないレジスタは任意の語、x0 は常に 0
+  facts : List Constr                 -- 点ごとの事実。sig.pre と借用の範囲は書かない（globFacts）
+  certs : CertMode := .search
+```
+
+- 借用は `Borrow := { cap := { guard := .tt, kind := .bytes { base, len, mode := .ro, heap := false, fields := [] } }, outFields := [] }`。`nc_sum` は `base = var p`、`len = 4 · var n`（`IExpr.smul 4`）。
+- 点の型は「その点の命令の前の型」。規則が計算する直後の型と辺の部分型の検査（`Fn.sub`）が通ればよく、レジスタの並びや事実の順は意味を持たない。記録の型が規則の計算結果より弱いのは構わない。未知の語の変数の番号（`freshAt`）も Lean と同じにする必要はない：`nc_sum` の記録で 30 を 31 に付け替えても `check = true` のまま通る（辺の発見法が型の変数を束縛し直す。測定済み）。ただし、記録の中で他の変数と衝突させないこと。
+- ループ頭の型は、頭で保持するレジスタの型（変数）と、その変数の事実だけを持てばよい（`nc_sum` では `0 ≤ i ≤ n`）。
+- 一致テストは、`.ann` と ELF から書き出した記録（Lean の式）で `sum.check code = true` を `decide +kernel` で通す形が最小である。誤った `.ann` が拒否されることも確かめる。
+
+### 負例（`TypedTests/RV32Sum.lean`）
+
+借用が 4 バイト短い（`instr 9` が拒否）、`4 ∣ p` がない・`2 ∣ p` だけ（`instr 9`）、定数の測度・増える測度（`instr 12`）、ループの宣言がない後ろ向きの辺（`instr 12`）、進まないループ（`c.addi a4, 1` に替えて `i` が変わらない、`instr 12`）、ストア（`c.sw`、`instr 9`）、能力と無関係なレジスタ経由のロード（`instr 9`）、`rw` の借用と自由変数の長さ（`structOk` が拒否）。原因の点より前の命令はすべて受理されることも確かめている。
+
+### 次（U5 に渡すこと以外）
+
+U7（ストア）で `Holds.mem`、`cap_congr`、`field_holds_congr`、`Frame` が要る。`lh`/`lb` などで結果の範囲（符号なしは `0 ≤ x < 2^(8w)`）を型に持たせるのは、署名が機能的な事後条件を要求するようになってから決める（質問 5 の (ii)）。
