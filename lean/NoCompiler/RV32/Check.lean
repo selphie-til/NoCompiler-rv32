@@ -86,7 +86,7 @@ end Ty
 /-! ## The rule table -/
 
 /-- How the value an instruction writes is typed: as a linear form of the operands' types, or as
-    an unknown word. `Form.Sat` (RV32/Sound/Values.lean) says what each means of the word. -/
+    an unknown word. `write_sound` (RV32/Sound/Rules.lean) says what each means of the word. -/
 inductive Form
   /-- `rs1 + sext(imm)`. -/
   | addi (rs1 : Reg) (imm : BitVec 12)
