@@ -4,9 +4,14 @@
 //! `isa::decode` mirrors the Lean decoder; `tests/decode.rs` checks it against
 //! llvm-mc, `tests/semantics.rs` checks the Lean decoder and semantics against
 //! it and against qemu-riscv64, `tests/sail.rs` against the Sail model.
+//!
+//! `rv32` is the RV32IMC counterpart for the ESP32-C61 port. It does not use `isa`.
+//! `tests/rv32_decode.rs` checks it against the Lean decoders in
+//! `lean/NoCompiler/RV32`.
 
 pub mod elf;
 pub mod isa;
+pub mod rv32;
 
 /// ELF `e_flags` bit for the C extension.
 pub const EF_RISCV_RVC: u32 = 1;
