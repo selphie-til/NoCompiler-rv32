@@ -497,3 +497,63 @@ nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann [--expo
 - `#print axioms meets` の結果が標準の 3 つだけであることを機械的に確かめる（テストはすでにその形）。`sorry` と `native_decide` がないこと、台帳（`--ledger`）の扱いは AArch64 と RV64 の `prove` と同じ形にする。
 - `docs/isa/trust.md` に RV32 の節（`Meets` の仮定、割り込みと他タスクと DMA の仮定、Rust の検査器は診断で最終判定は Lean）を足す。
 - `proved` と `checked` を出力で区別する（`checked` は Rust だけ）。
+
+## U6 の完了（2026-12-03）
+
+`safe prove` を RV32 の ELF 関数に対して入れた。Phase 4 の最後の単位。Lean のファイルは変えていない（`grep` の件数は 4 のまま）。
+
+### コマンド
+
+```sh
+nocompiler safe prove ELF --function SYM --ann FILE.ann [--target riscv32] [--mem 4G] [--timeout SECS] [--log-dir DIR] [--out ROWS.jsonl] [--ledger OUT.json]
+```
+
+- フラグは `safe check` と同じ（`--function`、`--ann`、`--target`）に、`safe prove` の既存フラグ（`--mem`、`--timeout`、`--log-dir`、`--out`、`--ledger`）。ターゲットは ELF から読む。ELF が 1 つで RV32 のとき `crates/nocompiler-rel/src/kernel/rv32.rs` が引き受け、他の入力は従来の経路のまま（RV64 と AArch64 の出力は変わらない。`examples/typed/sum.s` は `ld.lld` がないので、変更前と同じく `link failed`）。
+- 流れ：`rv32::cli::load`（`safe check` と同じ読み込みと検査）→ Rust が拒否したら Lean は走らせず `REJECTED` 行と `not proved` で終了 1 → 受理なら `rv32::lean::module` の出力（`def code` は ELF の parcel）を `lean::audit` で監査 → `kernel.rs` の `run_job`（`prove` から切り出した、メモリ上限・タイムアウト・`lake env lean`・結果の分類）で Lean を 1 回走らせる。ドライバは複製していない。
+- `proved` の条件は 3 つ全部：(1) 文面の監査（`sorry`、`admit`、`axiom`、`native_decide`、`ofReduceBool`、`trustCompiler`、`unsafe`、`implemented_by`、`extern`、`opaque`、`macro`、`syntax`、`elab`、`run_cmd`、`initialize`、`set_option` が語として現れない。定理がちょうど `chk` と `meets` の 2 つで、生成器が書く文面と一致する）、(2) Lean がエラー行なしで通る、(3) `Lean.collectAxioms` が `RV32Prove.fn_<sym>.meets` について `propext`、`Classical.choice`、`Quot.sound` の部分集合を返す（`Evidence`/`AxiomPolicy::Kernel`。RV64 の経路と同じ）。シンボル名はコメントに無害化して書く（ELF のシンボルは任意のバイトを持てる）。
+- 出力と終了コード：`nc_sum: proved (theorem RV32Prove.fn_nc_sum.meets; axioms propext, Classical.choice, Quot.sound; 2.5 s)`（Linux では peak メモリも）。失敗は `nc_sum: NOT PROVED (audit-failed|not-proved|lean-error|heartbeats|timeout|out-of-memory): 最初のエラー行`。0 proved、1 not proved、2 使い方（RV32 の ELF が 2 つ、別ターゲットへの `--function`/`--ann`）、3 入力が不正（`.ann` の構文、関数なし、`--function` と `--ann` の欠け、`--ledger-from`、型付きアセンブリ）。`checked`（Rust のみ）と `proved` は別の語。
+- 台帳（`--ledger`）：サポートした（約 30 行）。他のターゲットと同じ形で、1 関数分。`status` は `proved`、`checked`（Lean が証明できなかった）、`rejected`。`evidence` に定理、公理、`callees_assumed: []`。`--ledger-from` は RV64 と AArch64 の結果から作る機能なので、riscv32 では 3 で拒否する。
+- `safe check --prove` など riscv32 に効かないフラグの拒否メッセージは、`safe prove` を指すように直した。型付きアセンブリ（`#! target riscv32`）の `safe prove` と他のコマンドは従来どおり Phase 4 の拒否メッセージ。
+
+### 生成される Lean（`nc_sum`、抜粋）
+
+```lean
+import NoCompiler.RV32.Sound.Main
+namespace RV32Prove.fn_nc_sum
+def code : NoCompiler.RV32.Code := ({ base := 0x42006254#32, halves := #[0x4781#16, 0x4701#16, ..., 0xb7f5#16] } : NoCompiler.RV32.Code)
+def sig : NoCompiler.Typed.Sig := { params := [0, 1], inRegs := [...], borrow := [...], ... }
+def types : List (Nat × NoCompiler.RV32.Ty) := [ ... ]
+def fn : NoCompiler.RV32.Fn := { sig := sig, entry := 0x42006254#32, size := 13, regVar := [...], loops := [...], types := types, fresh := 21 }
+theorem chk : fn.check code = true := by decide +kernel
+theorem meets (T : NoCompiler.RV32.TokEnv) :
+    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig :=
+  fn.check_sound code T chk
+#print axioms meets
+end RV32Prove.fn_nc_sum
+```
+
+`Evidence::module` が前に `import Lean` を、後ろに `collectAxioms` の報告を足す。
+
+### 測定（macOS arm64、Lean 4.35.0、`/usr/bin/time -l`）
+
+| 関数 | 結果 | 時間 | 最大 RSS |
+| --- | --- | --- | --- |
+| `nc_sum` | `proved` | 2.5 秒（最初の 1 回は oleans が冷えていて 41 秒） | 1.67 GB |
+| `nc_qmul` | `proved` | 1.7 秒 | 1.45 GB |
+| `nc_pixel_index` | `proved` | 1.9 秒 | 1.48 GB |
+
+支配的なのは Lean が `NoCompiler.RV32.Sound.Main` の import を読む時間で、`decide +kernel` 自体は短い（原因は推定。import だけのファイルの時間は測っていない）。`--mem 200M` は `NOT PROVED (out-of-memory)`、`--timeout 1` は `NOT PROVED (timeout)`、どちらも終了 1（手動で確認）。
+
+### 検査
+
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：12 件成功。新しい 2 件：`safe_prove_proves_firmware_functions`（3 関数が `proved`、出力の形、`--out` の行、`--ledger`、`--log-dir` に残したモジュールの文面、`--target` なしでも通る。Lean が必要で、ない手元では `SKIPPED rv32 ...`、変数があれば失敗。約 13 秒）と `safe_prove_riscv32_does_not_prove_a_wrong_annotation_or_a_misuse`（誤った `.ann` は終了 1 で `proved` を出さず Lean も走らない、構文エラーは 3、使い方の誤り 7 通り。Lean 不要）。
+- `cargo test --release -p nocompiler-typed`：全部成功（`rv32_check` は 14 件、新しい 1 件は文面の監査：`native_decide`、`sorry`、`admit`、`axiom`、`unsafe`、別の定理、弱い文面、`chk` の改変、コメントを閉じるシンボル名を拒否する）。`rv32_lean` は 1 件（約 26 秒）。
+- `cargo test --locked --release --workspace --lib --bins --no-fail-fast`：22 スイートで 549 件成功、失敗 0（CI の環境変数つき、約 77 秒）。`cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+- CI の `core`：`ci.yaml` の「RV32 CLI」の手順は `-p nocompiler-cli --test rv32` を `NOCOMPILER_REQUIRE_RV32_ORACLES=1` で走らせ、その前に `lake build` がある。新しいテストはその手順で動く（手順名だけ直した）。増える時間は約 15 秒（`safe prove` を 4 回走らせる）。
+- 実機の CI での確認は push 後。
+
+### 残ること
+
+- Lean が受理して Rust が拒否する、あるいは逆の例は 3 関数と変種にはないが、「Rust が受理して Lean が拒否」の経路（`NOT PROVED (not-proved)`）は、CLI からは再現する入力がなく、テストしていない（文面の監査と `run_job` の分類は RV64 と共通）。
+- peak メモリは Linux でだけ報告される（`/usr/bin/time`）。
+- 次の段階（Phase 6 の実証、ストア、フレーム、呼び出し）は別に判断する。

@@ -41,11 +41,11 @@ ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハード�
 | `lean/NoCompiler/Typed/` | 型言語、型の意味、Presburger 判定、Lean 検査器と健全性（`Sound/`） |
 | `lean/NoCompiler/Rel/` | 関係検査器（等価性）。RV64 の本体と、`Gen/` のアーキテクチャ共通部分 |
 | `lean/NoCompiler/A64/` | AArch64 の並行サブツリー（`Machine`、`Sem`、`Check`、`Sound/`、`Rel/`、`Ext/`） |
-| `lean/NoCompiler/RV32/` | ESP32-C61 向け RV32IMC（`Isa`、`Compressed`、`Machine`、`Step`、テスト用の `Run`）。RV64 の定義を import しない |
+| `lean/NoCompiler/RV32/` | ESP32-C61 向け RV32IMC（`Isa`、`Compressed`、`Machine`、`Step`、`Spec`、`Adequacy`、テスト用の `Run`）と、型検査器（`Sem`、`Check`）と健全性（`Sound/`、`Fn.check_sound`）。RV64 の定義を import しない |
 | `lean/Arm64/` | 外部から取り込んだ AArch64 意味論（変更しない） |
 | `lean/TypedTests/`、`lean/RelTests/` | カーネル検査されるテスト |
-| `crates/nocompiler-typed` | 型検査器（Rust）。`src/target.rs` が対象 ISA の分岐、`src/a64/` が AArch64、`src/isa.rs` が RISC-V |
-| `crates/nocompiler-rel` | 関係検査器と Lean ドライバ。`src/kernel.rs` が `safe prove` のカーネル検査、`src/a64.rs` と `a64_infer.rs` が AArch64 |
+| `crates/nocompiler-typed` | 型検査器（Rust）。`src/target.rs` が対象 ISA の分岐、`src/a64/` が AArch64、`src/isa.rs` が RISC-V、`src/rv32/` が RV32（`.ann` の読み込み、検査器、Lean 記録の書き出し） |
+| `crates/nocompiler-rel` | 関係検査器と Lean ドライバ。`src/kernel.rs` が `safe prove` のカーネル検査（`src/kernel/rv32.rs` が RV32 の関数）、`src/a64.rs` と `a64_infer.rs` が AArch64 |
 | `crates/nocompiler-rv` | RV64IM + Zba + Zbb のデコーダと ELF 読み込み、Lean モデルとの差分テスト |
 | `crates/nocompiler-frontend` | `nocompiler compile`（C / C++ / Rust から RV64） |
 | `crates/nocompiler-cli` | `nocompiler` バイナリ |
@@ -90,6 +90,16 @@ target/release/nocompiler safe prove --mem 4G --timeout 600 FILE.s[:fn]
 
 macOS では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。
 
+RV32（ESP32-C61）の関数は ELF から切り出して検査・証明する。`checked` は Rust の検査器だけ、`proved` は Lean のカーネルが `Meets` を検査し、公理の監査（`propext`、`Classical.choice`、`Quot.sound` だけ）を通ったときだけ：
+
+```sh
+target/release/nocompiler safe check tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann [--mem 4G] [--timeout SECS] [--log-dir DIR]
+NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32   # `safe prove` の 3 関数を含む。Lean（`lake build` 済みの `lean/`）が要る
+```
+
+仕様は [`docs/typed/cli.md`](docs/typed/cli.md)、仮定は [`docs/isa/trust.md`](docs/isa/trust.md) の RV32 の節。
+
 RV32 のデコーダの照合（`lake build NoCompiler` の後。`llvm-mc` が必要。CI の `core` でも実行）：
 
 ```sh
@@ -133,7 +143,7 @@ CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`
 | 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
 | 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 完了（2026-12-03、CI run `47049951368` で全ジョブ成功、`typed-smoke` を含む） |
 | 3 | Rust 側（ELF32、`--target riscv32`） | 完了（2026-12-03、CI run `47061898051` で全ジョブ成功。qemu-riscv32 との照合を含む） |
-| 4 | 型検査器と健全性証明 | 設計承認済み（2026-12-03）。U1 から着手 |
+| 4 | 型検査器と健全性証明 | 完了（2026-12-03、U1〜U6。ローカルで `safe prove` が 3 関数を `proved`。CI は push 後に確認、[`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md) の「U6 の完了」） |
 | 5 | 関係検査器 | 第一期の対象外（Phase 1） |
 | 6 | ESP-IDF 製の関数で end-to-end 実証 | 未着手 |
 
@@ -171,7 +181,7 @@ Rust 1.96.1、Lean 4.35.0。
 - `.gitignore` に `*.elf` があるので、ELF のテスト用ファイルは `git add -f` で追加する。
 - CI の LLVM は 18.1.3。`check-decode.py` は、古い llvm-mc が仕様と違って逆アセンブルする符号（RV32 のシフト量 32 以上、`c.lui` の予約と HINT）を、版とクラスを限って受け入れ、件数を表示する。
 - `rv32-fixture.yaml` は、そのファイルか `examples/rv32/esp-idf/` を変えたコミットを push したときだけ走る（ESP-IDF のコンテナは約 4GB）。
-- `safe check` / `prove` / `verify` / `equiv` は riscv32 を終了コード 3 で拒否する（Phase 4 まで）。読み出し専用の `nocompiler safe disasm FILE --function SYM [--lean]` だけが動く。
+- Phase 3 までは `safe check` / `prove` / `verify` / `equiv` は riscv32 を終了コード 3 で拒否し、読み出し専用の `nocompiler safe disasm FILE --function SYM [--lean]` だけが動いた。Phase 4 で `safe check` と `safe prove` が ELF32 の関数について動く。他のコマンドは今も拒否する。
 
 ## 本家の記述と実態の食い違い
 

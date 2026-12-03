@@ -24,6 +24,8 @@ An RV64 function guarantee uses `VerifiedImg` (total) or `VerifiedImgP` (partial
 | Token definitions | `TokDef` values of an unsafe module | By reading: each is a claim about what the token's memory holds. |
 | Assumed contracts | the ledger | Each is a hypothesis of every result depending on it. |
 | The Rust checker, for checker-only results | `crates/nocompiler-typed` | Unit tests (the Presburger procedure against brute force), the corpus `tests/typed/corpus/`, `tests/object.rs`, and `tests/exec.rs` (accepted functions run on a permission-enforcing interpreter). |
+| The bytes the theorem is about | `def code` in the module, built by `nocompiler-rv/src/rv32_elf.rs` (`function`) and `Code.lean()` from the symbol's address and size in the ELF | By reading and by tests: the listing of the three functions of the ESP32-C61 fixture equals GNU objdump's (`crates/nocompiler-cli/tests/rv32.rs`, `tests/rv32/fixtures/esp32c61.txt`), objects built by clang equal llvm-objdump's. The theorem is about the parcels of the symbol as the ELF gives them: a wrong symbol size or a function that continues past its symbol is a wrong theorem, not a failed check. The Rust text audit (`rv32::lean::audit`) is not part of the proof. |
+| The signature and the code region | `fn.sig` and `[(fn.entry, 2 * fn.size)]` in the module | The Rust `.ann` reader (`rv32/ann.rs`, `infer.rs`) writes them, and the kernel checks only that the function meets *that* signature: read `sig` in the module (`--log-dir` keeps it). A wrong annotation is rejected or proves a statement the reader did not intend; it cannot prove the intended statement falsely. |
 | The image is in memory and nothing writable overlaps it | `Code.Loaded`, `Protected` | Hypotheses of `VerifiedImg.hw`. |
 | The hardware implements RV64IM + Zba + Zbb | | Outside nocompiler. |
 
@@ -56,9 +58,17 @@ verdicts trust `crates/nocompiler-typed/src/a64`.
 ## Trusted (RV32)
 
 The RV32IMC model for the ESP32-C61 (`lean/NoCompiler/RV32/`, [phase0.md](../rv32/phase0.md)).
-There is no checker yet. The adequacy theorems are proved (`RV32/Adequacy.lean`: `Exec.hw_safe`,
-`hw_final`, `hw_terminates`, `VerifiedImg.hw`), with `Code.Loaded` and `Protected` as hypotheses
-as for RV64; this lists what a result rests on.
+
+A `proved` result is `nocompiler safe prove ELF --function SYM --ann FILE.ann` for one function of an ELF32 image ([cli.md](../typed/cli.md)). It is the Lean theorem
+
+```lean
+theorem meets (T : NoCompiler.RV32.TokEnv) :
+    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig := fn.check_sound code T chk
+```
+
+where `code` is the function's parcels as the ELF holds them, `chk : fn.check code = true` is decided by `decide +kernel`, and `fn.sig` is the signature printed in the module. The command checks the module in the Lean kernel and reads the theorem's axioms with `Lean.collectAxioms`: `proved` needs a subset of `propext`, `Classical.choice` and `Quot.sound`, and a module text without `sorry`, `native_decide` or a new `axiom`. `checked` (the Rust checker alone, `safe check`) is not a proof and is a different word on purpose.
+
+What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the checker's acceptance implies `Meets`, including termination by `Core.Rank`), the adequacy theorems (`RV32/Adequacy.lean`: `Exec.hw_safe`, `hw_final`, `hw_terminates`, `VerifiedImg.hw`) with `Code.Loaded` and `Protected` as hypotheses as for RV64, and the Presburger certificate check the Lean checker runs. What `Meets` says is what a signature says: from every entry state with the precondition (called with a 2-aligned `ra` outside the code and a 16-aligned `sp`), every run stays in the function, never gets stuck, touches only the borrowed ranges (read-only for now) and the stack below `sp`, terminates, and returns with `sp`, `gp`, `tp` and `s0` to `s11` unchanged and the postcondition (so far always `tt`). It says nothing about the values computed. This lists what the result rests on.
 
 | What | Where | How it is checked |
 | --- | --- | --- |
@@ -91,6 +101,7 @@ is part of a theorem:
   `Cert.check`, which is proved sound.
 - The program logic and adequacy theorems: proved from the definitions.
 - The binary analysis toolkit: nothing it computes is an input to a guarantee.
+- For RV32, the Rust checker (`crates/nocompiler-typed/src/rv32/check.rs`) and its inference of types: `safe prove` runs Lean on what they produce and the kernel decides it again; a Rust error can make a proof fail, not succeed. (`lean::audit` and the axiom report are second checks on the text and the theorem; the kernel is the check.)
 
 ## RV64 partial correctness
 
@@ -118,4 +129,6 @@ behavior and fidelity to physical hardware remain outside the theorem.
 - RV64 partial proofs are exported for leaf functions. The Lean theorem `Fn.check_soundP` also supports calls when their required `MeetsP` hypotheses hold.
 - AArch64: no exceptions, interrupts or MMIO. The checker does not check natural alignment of
   `ldr`/`str` (see [environment.md](environment.md)).
-- There is no automated axiom audit over every declaration.
+- There is no automated axiom audit over every declaration. `safe prove` for RV32 audits the one theorem it states, transitively (`Lean.collectAxioms`).
+- RV32: the profile is a leaf function with loads from borrowed read-only byte ranges (docs/rv32/phase4-design.md); stores, a stack frame, calls, fields and tokens are rejected, and the Lean `Meets` has no memory frame (see the table above).
+- RV32: that a `proved` function is the code the board runs is the assumption `Code.Loaded` and the environment assumptions above; neither is checked against the ESP32-C61 TRM or by running on the board.

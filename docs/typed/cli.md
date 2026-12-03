@@ -6,7 +6,7 @@
 
 `safe check` reads typed assembly. It selects the target from `--target`, a recognizable linked image, or assembly detection, with RV64 as the fallback. `--prove` requires both `--image FILE.elf` and `--export-lean OUT.lean`. `safe link` checks groups of RV64 files.
 
-`riscv32` (`--target riscv32` or `rv32`; `riscv` still means `riscv64`) names the ESP32-C61 RV32IMC target. A `#! target riscv32` line in a typed assembly file selects it, and so does an ELF32 RISC-V file (class and `e_machine` in the header). Two commands work on it: `safe disasm` reads and `safe check` checks one function of an ELF32 image (below). The rest (`safe link`, `safe prove`, `safe skeleton`, `safe verify-text`, `equiv check|infer|prove|sig` and `verify`) stop at once with `riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)` and exit 3, and never run the RV64 checker; `safe prove` for riscv32 is unit U6 of Phase 4. `safe check` has no riscv32 front end for typed assembly text: a `#! target riscv32` file, `--target riscv32` with a text file, and `--image` with an RV32 image say `riscv32: typed assembly text is not checked; check one function of an ELF32 image: ...` and exit 3.
+`riscv32` (`--target riscv32` or `rv32`; `riscv` still means `riscv64`) names the ESP32-C61 RV32IMC target. A `#! target riscv32` line in a typed assembly file selects it, and so does an ELF32 RISC-V file (class and `e_machine` in the header). Three commands work on it: `safe disasm` reads, `safe check` checks and `safe prove` proves in Lean one function of an ELF32 image (below). The rest (`safe link`, `safe skeleton`, `safe verify-text`, `equiv check|infer|prove|sig` and `verify`) stop at once with `riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)` and exit 3, and never run the RV64 checker; `safe prove` does the same for a typed assembly text (`#! target riscv32`), and takes an ELF32 image only with `--function` and `--ann`. `safe check` has no riscv32 front end for typed assembly text: a `#! target riscv32` file, `--target riscv32` with a text file, and `--image` with an RV32 image say `riscv32: typed assembly text is not checked; check one function of an ELF32 image: ...` and exit 3.
 
 ### `safe check ELF --function SYM --ann FILE.ann` (riscv32)
 
@@ -36,6 +36,28 @@ The `.ann` file is the format of `safe annotate` (above), for one function. Its 
 - The profile is what `lean/NoCompiler/RV32/Check.lean` has: `addi`, `add`, `slli`, `srli`, `sltiu`, `mul`, `mulh`, loads (`lb` `lbu` `lh` `lhu` `lw`) from a borrowed read-only byte range (`borrow b ↦ bytes[n] ro`, over the parameters), `beq` `bne` `blt` `bge` `bltu` `bgeu`, `jal x0` and `jalr x0, 0(ra)`; no stores, calls or frame. A load must lie inside a borrowed range and be aligned, which the entry `where` must give. Anything else is rejected with `[profile]`.
 - The checker is the Rust twin of the Lean one, rule by rule: it decides the same record, so `checked` means both agree on the examples in `crates/nocompiler-typed/tests/rv32_lean.rs`. It is not a proof: `--export-lean OUT.lean` writes the record as a Lean module (the `Fn` term, the function's `Code`, `theorem chk : fn.check code = true := by decide +kernel`, and `Meets` by `Fn.check_sound`) that the kernel checks. A rejected function still writes its record, as `check code = false`.
 
+### `safe prove ELF --function SYM --ann FILE.ann` (riscv32)
+
+```sh
+nocompiler safe prove esp32c61.elf --function nc_sum --ann nc_sum.ann \
+    [--target riscv32] [--mem 4G] [--timeout SECS] [--log-dir DIR] [--out ROWS.jsonl] [--ledger OUT.json]
+```
+
+proves in Lean that one function of an ELF32 image meets its signature. The arguments are those of `safe check`; one image and one function per run. The Rust checker decides the function first and only as a filter: a function it rejects prints the same `REJECTED` lines as `safe check`, then `NAME: not proved (the Rust checker rejects it; Lean was not run)`, and exits 1. For an accepted one the module of `safe check --export-lean` is written (its `def code` is built from the ELF's parcels, so the theorem is about the bytes in the image) and run by the one Lean job of `safe prove` (`lake env lean`, the memory limit `--mem` or `KERNEL_MEM`, `--timeout` or `KERNEL_TIMEOUT`; on macOS Lean's own `-M`). The module states, for every meaning `T` of the signature's tokens,
+
+```lean
+theorem meets (T : NoCompiler.RV32.TokEnv) :
+    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig := fn.check_sound code T chk
+```
+
+from `theorem chk : fn.check code = true := by decide +kernel`, in the namespace `RV32Prove.fn_<sym>`. The result is `proved` only if all of these hold: the module text passes an audit (no `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `opaque`, `macro`, `syntax`, `elab`, `run_cmd`, `initialize`, `set_option`; exactly the theorems `chk` and `meets` as written above), Lean reports no error, and `Lean.collectAxioms` of `RV32Prove.fn_<sym>.meets` is a subset of `propext`, `Classical.choice`, `Quot.sound`. Otherwise the line is `NAME: NOT PROVED (RESULT): FIRST ERROR LINE` with `RESULT` one of `audit-failed`, `not-proved`, `lean-error`, `heartbeats`, `timeout`, `out-of-memory`, and the status is 1.
+
+```text
+nc_sum: proved (theorem RV32Prove.fn_nc_sum.meets; axioms propext, Classical.choice, Quot.sound; 2.5 s)
+```
+
+`proved` is a different word from `checked` on purpose: `checked` is the Rust checker alone, with no Lean. `--out` appends the JSON row (`file`, `function`, `target`, `theorem`, `result`, `seconds`, `peak_kb` (Linux only), `axioms`, `returncode`, `error`). `--log-dir` keeps Lean's log and the module (`rv32_fn_<sym>.log`, `rv32_fn_<sym>.lean`). `--ledger` writes the ledger of the other targets for this one function: `status` is `proved`, `checked` (Lean did not prove it) or `rejected`, with `kernel` and, for `proved`, `evidence` (the theorem, its axioms, `callees_assumed: []`). `--ledger-from` is refused for riscv32 (status 3): it rebuilds a ledger from RV64 and AArch64 results. What a `proved` result assumes is in [the RV32 section of trust.md](../isa/trust.md#trusted-rv32).
+
 Output is one line: `nc_sum: checked (N queries, T µs)`, or `nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] why` for each rejected instruction, with the offset from the function's start, the address and the rule: `sig` and `struct` (the signature or the record leaves the profile), `points`, `profile` (an instruction outside it), `target` (a branch outside the function), `edge` (the next point's type does not follow, or a variable that may not be rebound would be), `rank` (a backward edge that is not to a loop head, or does not lower its measure), `load` (outside the borrowed ranges, or misaligned), `ret` (a kept register is not restored, the `out` registers or exit constraint do not hold), `annotation` (no record can be made from the `.ann`: with a line, it is invalid input).
 
 `equiv check` and `equiv infer` accept RV64 linked `FILE:ENTRY:SIZE` ranges, with decimal or `0x` numbers. `equiv prove` takes two `FILE.s[:FUNCTION]` inputs and accepts `--target` for ambiguous assembly.
@@ -45,7 +67,7 @@ Output is one line: `nc_sum: checked (N queries, T µs)`, or `nc_sum: REJECTED n
 | Command | 0 | 1 | 3 | Other |
 | --- | --- | --- | --- | --- |
 | `safe check` | accepted, or the requested proof succeeded | rejected, or the requested proof was not established | invalid input, artifact I/O error, riscv32 typed assembly text or flags that do not apply to riscv32, a riscv32 `.ann` that does not parse | **2** `--function`/`--ann` with another target |
-| `safe prove` | the selected proofs succeeded | a proof was not established | unreadable source, unknown function, result-file error | |
+| `safe prove` | the selected proofs succeeded | a proof was not established, or (riscv32) the Rust checker rejects the function | unreadable source, unknown function, result-file error, riscv32 typed assembly text, riscv32 without `--function` and `--ann`, a riscv32 `.ann` that does not parse, `--ledger-from` for riscv32 | **2** `--function`/`--ann`/`--target` with another target, or more than one riscv32 image |
 | `safe verify-text` | `matches` | `differs` | invalid input | |
 | `safe disasm` | the function is listed | an instruction outside RV32IMC (the lines before it are printed) | not an RV32 ELF32 file, no such function | |
 | `equiv check` | `checker-accepted` | `unknown` | linked-range load error | |
@@ -79,7 +101,7 @@ See [the model and its assumptions](../isa/trust.md#rv64-partial-correctness).
 - An accepted file may rely on assumed contracts, or contain no safe body at all.
 
 **`safe prove`**
-- JSON Lines, one row per function; `result` holds the proof or the failure.
+- JSON Lines, one row per function; `result` holds the proof or the failure. For riscv32 one line of text as above (`--out` for the row).
 - Memory cap per job: 4 GiB by default (`--mem` or `KERNEL_MEM`).
 - `--ledger-from` rebuilds a report from existing JSON Lines without re-checking them against
   the source.
