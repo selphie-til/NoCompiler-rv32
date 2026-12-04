@@ -472,7 +472,13 @@ fn fixture_ann(name: &str) -> String {
 fn safe_check_checks_firmware_functions() {
     let elf = fixture_elf();
     let dir = Scratch::new("check-fw");
-    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+    for name in [
+        "nc_sum",
+        "nc_qmul",
+        "nc_pixel_index",
+        "vListInitialiseItem",
+        "vListInitialise",
+    ] {
         let ann = fixture_ann(name);
         let lean = dir.path(&format!("{name}.lean"));
         let out = nc(&[
@@ -749,7 +755,13 @@ fn safe_prove_proves_firmware_functions() {
     }
     let elf = fixture_elf();
     let rows = dir.path("rows.jsonl");
-    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+    for name in [
+        "nc_sum",
+        "nc_qmul",
+        "nc_pixel_index",
+        "vListInitialiseItem",
+        "vListInitialise",
+    ] {
         let ann = fixture_ann(name);
         let ledger = dir.path(&format!("{name}.ledger.json"));
         let logs = dir.path(&format!("{name}-logs"));
@@ -793,13 +805,20 @@ fn safe_prove_proves_firmware_functions() {
                 .contains("NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig"),
             "{name}"
         );
-        // and that `Meets` is not vacuous: some entry state satisfies the precondition
+        // and that `Meets` is not vacuous: some entry state satisfies the precondition, and the
+        // permission of that run is clear of the code (`Protected`)
         assert!(
             module.contains("theorem pre_sat (T : NoCompiler.RV32.TokEnv)"),
             "{name}"
         );
         assert!(
             module.contains("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s"),
+            "{name}"
+        );
+        assert!(
+            module.contains(
+                "NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s)"
+            ),
             "{name}"
         );
         assert!(!module.contains("sorry") && !module.contains("native_decide"));
@@ -824,7 +843,7 @@ fn safe_prove_proves_firmware_functions() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 5);
     assert!(
         rows.iter()
             .all(|r| r["result"] == "proved" && r["target"] == "riscv32")
@@ -851,6 +870,61 @@ fn safe_prove_proves_firmware_functions() {
         "{}",
         stdout(&out)
     );
+}
+
+/// A read-write range that the precondition puts over the function's own code (`p = 0x4200b278`,
+/// `vListInitialise`'s address) can hold, and the checker accepts the stores into it, but then the
+/// permission is not `Protected` on the code, the premise of the machine theorem: `safe prove`
+/// finds no witness, says so and does not run Lean. Needs no Lean.
+#[test]
+fn safe_prove_riscv32_refuses_a_writable_range_over_the_code() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-over-code");
+    let good = std::fs::read_to_string(fixture_ann("vListInitialise")).unwrap();
+    let ann = dir.path("over.ann");
+    std::fs::write(&ann, good.replacen("4 ∣ p", "4 ∣ p ∧ p = 1107341944", 1)).unwrap();
+    // `safe check` is the Rust checker alone and accepts it
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "vListInitialise",
+        "--ann",
+        &ann,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let ledger = dir.path("over.ledger.json");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "vListInitialise",
+        "--ann",
+        &ann,
+        "--ledger",
+        &ledger,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(
+            "vListInitialise: REJECTED [sig] the precondition has no satisfying assignment found"
+        ),
+        "{all}"
+    );
+    assert!(
+        all.contains("apart from each other and from the code"),
+        "{all}"
+    );
+    assert!(
+        !all.contains(": proved") && !all.contains("NOT PROVED"),
+        "{all}"
+    );
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    assert_eq!(led["files"][0]["functions"][0]["status"], "rejected");
 }
 
 /// A signature whose precondition no state satisfies would make `Meets` hold for any code. The

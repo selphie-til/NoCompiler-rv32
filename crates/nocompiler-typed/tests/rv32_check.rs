@@ -163,11 +163,133 @@ fn nc_sum_register_with_the_wrong_type_at_the_head() {
 }
 
 #[test]
-fn nc_sum_read_write_borrow_is_outside_the_profile() {
+fn nc_sum_read_write_borrow_is_in_the_profile() {
+    // loads read a read-write range as well as a read-only one
     let a = mutate(&ann("nc_sum"), "bytes[4n] ro", "bytes[4n] rw");
-    let (first, rs, msg) = rejected("nc_sum", &a);
+    let c = run("nc_sum", &a).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+}
+
+#[test]
+fn borrows_outside_the_profile() {
+    // a heap capability, a field, a guard: the validity of the capability would read the memory
+    // or the allocator
+    for (what, from, to) in [
+        ("heap", "bytes[4n] ro", "bytes[4n] rw heap"),
+        ("field", "bytes[4n] ro", "bytes[4n] ro {0: int(0)}"),
+    ] {
+        let a = mutate(&ann("nc_sum"), from, to);
+        let (first, rs, msg) = rejected("nc_sum", &a);
+        assert_eq!(
+            (first, rs),
+            (First::StructOk, vec![(Rule::Sig, None)]),
+            "{what}"
+        );
+        assert!(msg.contains("outside the profile"), "{what}: {msg}");
+    }
+}
+
+// ---- vListInitialiseItem, vListInitialise: stores to a read-write range ----
+
+#[test]
+fn the_store_functions_are_checked() {
+    let item = accepted("vListInitialiseItem");
+    assert_eq!(item.record.entry, 0x4200b28c);
+    let list = accepted("vListInitialise");
+    assert_eq!(list.record.entry, 0x4200b278);
+    // one type at each instruction start: 0, 2, 3, 4, 5, 6, 7, 9
+    let points: Vec<usize> = list.record.types.iter().map(|(k, _)| *k).collect();
+    assert_eq!(points, vec![0, 2, 3, 4, 5, 6, 7, 9]);
+}
+
+#[test]
+fn a_store_needs_a_read_write_range_that_covers_it() {
+    // read-only: no store is allowed (the first one, at offset 0 of the item)
+    let a = mutate(&ann("vListInitialiseItem"), "bytes[20] rw", "bytes[20] ro");
+    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
+    assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+    assert!(msg.contains("no borrowed read-write byte range"), "{msg}");
+    // 4 bytes short: the store at 16 ends at 20
+    let a = mutate(&ann("vListInitialiseItem"), "↦ bytes[20]", "↦ bytes[16]");
+    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
+    assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+    assert!(msg.contains("not known to end inside"), "{msg}");
+    // the list: the stores at 4, 8, 12 are inside 16 bytes, the one at 16 (offset 0xc) is not
+    let a = mutate(&ann("vListInitialise"), "↦ bytes[20]", "↦ bytes[16]");
+    let (first, rs, _) = rejected("vListInitialise", &a);
+    assert_eq!(
+        (first, rs),
+        (First::Instr(6), vec![(Rule::Store, Some(0xc))])
+    );
+    // the range starts after the pointer: p + 4 is the first byte, and the last store (offset 0,
+    // the instruction at 0xe) is below it
+    let a = mutate(&ann("vListInitialise"), "borrow p ↦", "borrow p + 4 ↦");
+    let (first, rs, msg) = rejected("vListInitialise", &a);
+    assert_eq!(first, First::Instr(7));
+    assert_eq!(rs, vec![(Rule::Store, Some(0xe))]);
+    assert!(msg.contains("at or above"), "{msg}");
+}
+
+#[test]
+fn a_store_must_be_aligned() {
+    for text in [
+        mutate(&ann("vListInitialiseItem"), "#:   where  4 ∣ p\n", ""),
+        mutate(&ann("vListInitialiseItem"), "4 ∣ p", "2 ∣ p"),
+    ] {
+        let (first, rs, msg) = rejected("vListInitialiseItem", &text);
+        assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+        assert!(msg.contains("multiple of 4"), "{msg}");
+    }
+}
+
+#[test]
+fn a_borrow_with_a_field_is_outside_the_profile() {
+    let a = mutate(
+        &ann("vListInitialiseItem"),
+        "bytes[20] rw",
+        "bytes[20] rw {0: int(0)}",
+    );
+    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
     assert_eq!((first, rs), (First::StructOk, vec![(Rule::Sig, None)]));
-    assert!(msg.contains("read-only"), "{msg}");
+    assert!(msg.contains("outside the profile"), "{msg}");
+}
+
+#[test]
+fn a_witness_keeps_the_writable_range_apart() {
+    use nocompiler_typed::rv32::witness;
+    // the precondition fixes the address on the function's own code: the range it may write is the
+    // code, so `Protected` cannot hold and no witness is found, though the record is accepted
+    let a = mutate(&ann("vListInitialise"), "4 ∣ p", "4 ∣ p ∧ p = 1107341944");
+    let c = run("vListInitialise", &a).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    let e = witness::find(&c.record, &c.code).unwrap_err();
+    assert!(e.starts_with(witness::NONE_FOUND), "{e}");
+    assert!(e.contains("apart"), "{e}");
+    // a precondition that leaves room: a lower bound inside the code makes the first value tried
+    // (the least) overlap, and the search moves the range away
+    let a = mutate(&ann("vListInitialise"), "4 ∣ p", "4 ∣ p ∧ 1107341944 ≤ p");
+    let c = run("vListInitialise", &a).unwrap();
+    let w = witness::find(&c.record, &c.code).unwrap();
+    let p = w.vals.iter().find(|(x, _)| *x == 0).unwrap().1;
+    assert!(p >= 1107341944 + 20 && p % 4 == 0, "{p}");
+    // two read-write ranges that the precondition leaves free get different places
+    let a = mutate(
+        &ann("vListInitialiseItem"),
+        "#:   where  4 ∣ p",
+        "#:   where  4 ∣ p",
+    )
+    .replace("[p]", "[p, q]")
+    .replace("in     a0: int(p)", "in     a0: int(p), a1: int(q)")
+    .replace(
+        "borrow p ↦ bytes[20] rw",
+        "borrow p ↦ bytes[20] rw, q ↦ bytes[8] rw",
+    );
+    let c = run("vListInitialiseItem", &a).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    let w = witness::find(&c.record, &c.code).unwrap();
+    let get = |v| w.vals.iter().find(|(x, _)| *x == v).map_or(0, |p| p.1);
+    let (p, q) = (get(0), get(1));
+    assert!(p + 20 <= q || q + 8 <= p, "p = {p}, q = {q}");
 }
 
 // ---- nc_qmul, nc_pixel_index ----
@@ -299,7 +421,7 @@ fn the_text_audit_of_a_proof_module() {
     use nocompiler_typed::rv32::{lean, witness};
     for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
         let c = accepted(name);
-        let w = witness::find(&c.record).unwrap();
+        let w = witness::find(&c.record, &c.code).unwrap();
         let module =
             |c: &Checked| lean::module(&c.record, &c.code, &c.outcome, Some(&w), "RV32Prove.fn");
         let text = module(&c);
@@ -348,8 +470,14 @@ fn the_text_audit_of_a_proof_module() {
             )
             .contains("pre_sat")
         );
+        assert!(bad("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s ∧", "True ∧").contains("pre_sat"));
+        // `Protected` dropped: the premise of the machine theorem is no longer part of `pre_sat`
         assert!(
-            bad("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=", "True :=").contains("pre_sat")
+            bad(
+                "NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s) :=",
+                "True :="
+            )
+            .contains("pre_sat")
         );
         assert!(
             bad("theorem pre_sat", "theorem pre_sat_other").contains("pre_sat"),
@@ -384,7 +512,7 @@ fn a_witness_for_the_precondition() {
     let sum = ann("nc_sum");
     for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
         let c = accepted(name);
-        let w = witness::find(&c.record).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let w = witness::find(&c.record, &c.code).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
             w.ra,
             c.code.base.wrapping_add(2 * c.record.size as u32),
@@ -419,7 +547,7 @@ fn a_witness_for_the_precondition() {
     ] {
         let c = run("nc_sum", &text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         assert!(c.outcome.accepted(), "{what}");
-        let w = witness::find(&c.record).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let w = witness::find(&c.record, &c.code).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(w.vals, vals, "{what}");
         if let Some(sp) = sp {
             assert_eq!(w.sp, sp, "{what}");
@@ -438,7 +566,7 @@ fn a_witness_for_the_precondition() {
         ("p < 0", mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p < 0")),
     ] {
         let c = run("nc_sum", &text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        let e = witness::find(&c.record).unwrap_err();
+        let e = witness::find(&c.record, &c.code).unwrap_err();
         assert!(e.starts_with(witness::NONE_FOUND), "{what}: {e}");
     }
 }

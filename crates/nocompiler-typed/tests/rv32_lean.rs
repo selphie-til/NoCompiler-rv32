@@ -6,9 +6,11 @@
 //! (`decide +kernel`):
 //!
 //! * where Rust says `checked`, the module states `fn.check code = true` and `Meets` by
-//!   `Fn.check_sound`, and that some entry state satisfies the precondition (`pre_sat`, from the
-//!   witness Rust found), and `#print axioms` must show only the standard three for each;
-//!   a witness Lean refuses (a misaligned sp) makes the module fail;
+//!   `Fn.check_sound`, and that some entry state satisfies the precondition and that what the
+//!   run may write is clear of the code (`pre_sat`, from the witness Rust found), and
+//!   `#print axioms` must show only the standard three for each; a witness Lean refuses (a
+//!   misaligned sp, a read-write range over the code or over another range) makes the module
+//!   fail;
 //! * where Rust rejects, it states `fn.check code = false`, and that the conjuncts of `check`
 //!   before the one Rust names hold and that one does not (the shape of the Lean negative tests
 //!   in `lean/TypedTests/RV32Sum.lean`).
@@ -59,11 +61,23 @@ fn lean_check(lake: &str, file: &Path) -> LeanRun {
     }
 }
 
+/// The two-range variant of the `vListInitialiseItem` signature: `q` in a1, 8 bytes.
+fn two_borrows(text: &str) -> String {
+    text.replace("[p]", "[p, q]")
+        .replace("in     a0: int(p)", "in     a0: int(p), a1: int(q)")
+        .replace(
+            "borrow p ↦ bytes[20] rw",
+            "borrow p ↦ bytes[20] rw, q ↦ bytes[8] rw",
+        )
+}
+
 /// (function, label, `.ann` text, Rust's verdict)
 fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     let sum = fixture("nc_sum");
     let qmul = fixture("nc_qmul");
     let pixel = fixture("nc_pixel_index");
+    let item = fixture("vListInitialiseItem");
+    let list = fixture("vListInitialise");
     let loop_inv =
         "[at .Lnc_sum_4]\n#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i\n";
     vec![
@@ -146,10 +160,73 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             ),
             false,
         ),
+        // read-write borrows (unit U7): loads read them, stores write them
         (
             "nc_sum",
             "read-write borrow",
             mutate(&sum, "bytes[4n] ro", "bytes[4n] rw"),
+            true,
+        ),
+        (
+            "nc_sum",
+            "heap borrow",
+            mutate(&sum, "bytes[4n] ro", "bytes[4n] rw heap"),
+            false,
+        ),
+        (
+            "nc_sum",
+            "borrow with a field",
+            mutate(&sum, "bytes[4n] ro", "bytes[4n] ro {0: int(0)}"),
+            false,
+        ),
+        ("vListInitialiseItem", "accepted", item.clone(), true),
+        ("vListInitialise", "accepted", list.clone(), true),
+        (
+            "vListInitialise",
+            "range apart from the code",
+            mutate(&list, "4 ∣ p", "4 ∣ p ∧ 1107341944 ≤ p"),
+            true,
+        ),
+        (
+            "vListInitialiseItem",
+            "two read-write ranges",
+            two_borrows(&item),
+            true,
+        ),
+        (
+            "vListInitialiseItem",
+            "store to a read-only range",
+            mutate(&item, "bytes[20] rw", "bytes[20] ro"),
+            false,
+        ),
+        (
+            "vListInitialiseItem",
+            "store out of range",
+            mutate(&item, "↦ bytes[20]", "↦ bytes[16]"),
+            false,
+        ),
+        (
+            "vListInitialise",
+            "last store out of range",
+            mutate(&list, "↦ bytes[20]", "↦ bytes[16]"),
+            false,
+        ),
+        (
+            "vListInitialise",
+            "range after the pointer",
+            mutate(&list, "borrow p ↦", "borrow p + 4 ↦"),
+            false,
+        ),
+        (
+            "vListInitialiseItem",
+            "store misaligned",
+            mutate(&item, "4 ∣ p", "2 ∣ p"),
+            false,
+        ),
+        (
+            "vListInitialiseItem",
+            "borrow with a field",
+            mutate(&item, "bytes[20] rw", "bytes[20] rw {0: int(0)}"),
             false,
         ),
         // nc_qmul, nc_pixel_index
@@ -174,6 +251,60 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     ]
 }
 
+/// One message of Lean's output: the line it is about and its text (up to the next message).
+fn messages(output: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for l in output.lines() {
+        let mut parts = l.splitn(4, ':');
+        let header = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(_), Some(line), Some(col), Some(rest))
+                if col.chars().all(|c| c.is_ascii_digit())
+                    && !col.is_empty()
+                    && ["error", "warning", "info"]
+                        .iter()
+                        .any(|k| rest.trim_start().starts_with(k)) =>
+            {
+                line.parse::<usize>().ok()
+            }
+            _ => None,
+        };
+        match (header, out.last_mut()) {
+            (Some(n), _) => out.push((n, l.to_string())),
+            (None, Some(last)) => {
+                last.1.push('\n');
+                last.1.push_str(l);
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+/// Several generated modules in one Lean file (each in its own namespace, so one `import` and one
+/// process; loading `NoCompiler.RV32.Sound.Main` is most of the time of a module). Returns Lean's
+/// run and, for each module, the lines of the file it occupies.
+fn lean_batch(
+    lake: &str,
+    dir: &Path,
+    name: &str,
+    mods: &[String],
+) -> (LeanRun, Vec<std::ops::Range<usize>>) {
+    let header = "import NoCompiler.RV32.Sound.Main\n";
+    let mut text = String::from(header);
+    let mut ranges = Vec::new();
+    for m in mods {
+        let body = m
+            .strip_prefix(header)
+            .expect("a generated module starts with the import");
+        let start = text.lines().count() + 1;
+        text.push_str(body);
+        ranges.push(start..text.lines().count() + 1);
+    }
+    let file = dir.join(format!("{name}.lean"));
+    std::fs::write(&file, &text).unwrap();
+    (lean_check(lake, &file), ranges)
+}
+
 #[test]
 fn lean_decides_what_rust_decides() {
     let Some(lake) = common::lake_or_skip("lean_decides_what_rust_decides") else {
@@ -195,9 +326,17 @@ fn lean_decides_what_rust_decides() {
         return;
     }
     let elf = std::fs::read(common::root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap();
-    let mut accepted = 0;
-    let mut rejected = 0;
-    let mut failures = Vec::new();
+    // every record is checked by Rust here and written as a module; Lean then runs all the modules
+    // in one process (`lean_batch`)
+    struct Case {
+        label: String,
+        rust: bool,
+        text: String,
+        /// For the plain accepted record of each function: the module with a witness Lean must
+        /// refuse (a misaligned sp).
+        skewed: Option<String>,
+    }
+    let mut cs: Vec<Case> = Vec::new();
     for (i, (name, label, ann, want)) in cases().into_iter().enumerate() {
         let checked = check_function(&elf, name, &ann)
             .unwrap_or_else(|e| panic!("{name} ({label}): no record: {e:?}"));
@@ -208,7 +347,7 @@ fn lean_decides_what_rust_decides() {
         );
         let module = format!("Agree{i}");
         let wit = rust.then(|| {
-            witness::find(&checked.record)
+            witness::find(&checked.record, &checked.code)
                 .unwrap_or_else(|e| panic!("{name} ({label}): no witness: {e}"))
         });
         let text = lean::module(
@@ -218,57 +357,111 @@ fn lean_decides_what_rust_decides() {
             wit.as_ref(),
             &module,
         );
-        let file = dir.path().join(format!("{module}.lean"));
-        std::fs::write(&file, &text).unwrap();
-        let run = lean_check(&lake, &file);
-        let std = "depends on axioms: [propext, Classical.choice, Quot.sound]";
+        // a witness Lean refuses is not a proof of `pre_sat`
+        let skewed = wit.as_ref().filter(|_| label == "accepted").map(|w| {
+            let sp = format!("sp := 0x{:08x}#32", w.sp);
+            assert!(text.contains(&sp), "{name} ({label})");
+            text.replacen(&sp, &format!("sp := 0x{:08x}#32", w.sp | 1), 1)
+                .replacen(&module, &format!("Skewed{i}"), usize::MAX)
+        });
+        cs.push(Case {
+            label: format!("{name} ({label})"),
+            rust,
+            text,
+            skewed,
+        });
+    }
+    let std = "depends on axioms: [propext, Classical.choice, Quot.sound]";
+    let mut failures = Vec::new();
+    let (run, ranges) = lean_batch(
+        &lake,
+        dir.path(),
+        "Agree",
+        &cs.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
+    );
+    let msgs = messages(&run.output);
+    for (i, c) in cs.iter().enumerate() {
+        let module = format!("Agree{i}");
+        let errors: Vec<&str> = msgs
+            .iter()
+            .filter(|(n, m)| ranges[i].contains(n) && m.contains(": error"))
+            .map(|(_, m)| m.as_str())
+            .collect();
         let axioms_ok = ["meets", "pre_sat", "proved"]
             .iter()
             .all(|t| run.output.contains(&format!("{module}.{t}' {std}")));
-        let agrees = run.ok && (axioms_ok == rust);
+        let agrees = errors.is_empty() && (axioms_ok == c.rust);
         eprintln!(
-            "{name} ({label}): rust {}, lean {}",
-            if rust { "checked" } else { "rejected" },
+            "{} : rust {}, lean {}",
+            c.label,
+            if c.rust { "checked" } else { "rejected" },
             if agrees { "agrees" } else { "DISAGREES" }
         );
-        if rust {
-            accepted += 1;
-            // a witness Lean refuses is not a proof of `pre_sat`
-            let w = wit.as_ref().unwrap();
-            let sp = format!("sp := 0x{:08x}#32", w.sp);
-            assert!(text.contains(&sp), "{name} ({label})");
-            let skewed = text.replacen(&sp, &format!("sp := 0x{:08x}#32", w.sp | 1), 1);
-            let file = dir.path().join(format!("{module}_skewed.lean"));
-            std::fs::write(&file, skewed).unwrap();
-            let bad = lean_check(&lake, &file);
-            if bad.ok || !bad.output.contains("fn.satOk wit = true") {
-                failures.push(format!(
-                    "{name} ({label}): Lean accepted a witness with a misaligned sp:\n{}",
-                    bad.output.lines().take(10).collect::<Vec<_>>().join("\n")
-                ));
-            }
-        } else {
-            rejected += 1;
-        }
         if !agrees {
-            // keep the module for inspection
-            let keep = std::env::temp_dir().join(format!("nocompiler-rv32-{module}.lean"));
-            let _ = std::fs::write(&keep, &text);
             failures.push(format!(
-                "{name} ({label}): rust {rust}; lean exit ok={} axioms={axioms_ok}; module kept at {}\n{}",
-                run.ok,
-                keep.display(),
-                run.output.lines().take(30).collect::<Vec<_>>().join("\n")
+                "{}: rust {}; lean axioms={axioms_ok}; errors:\n{}",
+                c.label,
+                c.rust,
+                errors
+                    .join("\n")
+                    .lines()
+                    .take(30)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             ));
         }
     }
-    // an unsatisfiable precondition: Rust accepts the record, no witness exists, and Lean refuses
-    // a forged one (the entry constraint is false under every valuation), so `pre_sat` cannot be
-    // proved and the module is not accepted
+    let accepted = cs.iter().filter(|c| c.rust).count();
+    let rejected = cs.len() - accepted;
+    // modules that Lean must refuse at `pre_sat` (`fn.satOk code wit = true`): the skewed
+    // witnesses; a read-write range over the function's own code, or two read-write ranges that
+    // meet (the precondition can hold, the record is accepted, and the forged witness breaks
+    // `Protected` or `Separated`); and an unsatisfiable precondition (the entry constraint is
+    // false under every valuation) with a forged witness
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for c in &cs {
+        if let Some(t) = &c.skewed {
+            refused.push((format!("{} with a misaligned sp", c.label), t.clone()));
+        }
+    }
+    let (item, list) = (fixture("vListInitialiseItem"), fixture("vListInitialise"));
+    let forge = |name: &str, text: &str, vals: Vec<(u32, i128)>, module: &str| {
+        let checked = check_function(&elf, name, text).unwrap();
+        assert!(checked.outcome.accepted(), "{module}");
+        let forged = witness::Witness {
+            vals,
+            sp: 0x4082_0000,
+            ra: checked
+                .code
+                .base
+                .wrapping_add(2 * checked.record.size as u32),
+        };
+        lean::module(
+            &checked.record,
+            &checked.code,
+            &checked.outcome,
+            Some(&forged),
+            module,
+        )
+    };
+    // `ra` is the end of the code: outside it, as `satOk` wants
+    refused.push((
+        "a read-write range over the code".into(),
+        forge("vListInitialise", &list, vec![(0, 0x4200_b278)], "Forged1"),
+    ));
+    refused.push((
+        "two read-write ranges that meet".into(),
+        forge(
+            "vListInitialiseItem",
+            &two_borrows(&item),
+            vec![(0, 0), (1, 16)],
+            "Forged2",
+        ),
+    ));
     let contradiction = fixture("nc_sum_contradiction");
     let checked = check_function(&elf, "nc_sum", &contradiction).unwrap();
     assert!(checked.outcome.accepted());
-    assert!(witness::find(&checked.record).is_err());
+    assert!(witness::find(&checked.record, &checked.code).is_err());
     let forged = witness::Witness {
         vals: vec![(0, 0), (1, 0)],
         sp: 0x4082_0000,
@@ -277,27 +470,44 @@ fn lean_decides_what_rust_decides() {
             .base
             .wrapping_add(2 * checked.record.size as u32),
     };
-    let text = lean::module(
-        &checked.record,
-        &checked.code,
-        &checked.outcome,
-        Some(&forged),
-        "Contradiction",
+    refused.push((
+        "`0 < 0` with a forged witness".into(),
+        lean::module(
+            &checked.record,
+            &checked.code,
+            &checked.outcome,
+            Some(&forged),
+            "Contradiction",
+        ),
+    ));
+    let (run, ranges) = lean_batch(
+        &lake,
+        dir.path(),
+        "Refused",
+        &refused.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
     );
-    let file = dir.path().join("Contradiction.lean");
-    std::fs::write(&file, &text).unwrap();
-    let run = lean_check(&lake, &file);
-    assert!(
-        !run.ok && run.output.contains("fn.satOk wit = true"),
-        "Lean accepted pre_sat for `0 < 0`:\n{}",
-        run.output
-    );
+    let msgs = messages(&run.output);
+    for (i, (what, _)) in refused.iter().enumerate() {
+        let refusing = msgs.iter().any(|(n, m)| {
+            ranges[i].contains(n) && m.contains(": error") && m.contains("fn.satOk code wit = true")
+        });
+        eprintln!(
+            "{what}: lean {}",
+            if refusing { "refuses" } else { "ACCEPTS" }
+        );
+        if !refusing {
+            failures.push(format!(
+                "Lean accepted pre_sat with {what}:\n{}",
+                run.output.lines().take(20).collect::<Vec<_>>().join("\n")
+            ));
+        }
+    }
     assert!(
         failures.is_empty(),
         "Lean and Rust differ:\n{}",
         failures.join("\n\n")
     );
-    // not vacuous: the three functions and the variants were all run
-    assert_eq!(accepted, 6);
-    assert!(rejected >= 10, "{rejected}");
+    // not vacuous: the functions and the variants were all run
+    assert_eq!(accepted, 11);
+    assert!(rejected >= 15, "{rejected}");
 }
