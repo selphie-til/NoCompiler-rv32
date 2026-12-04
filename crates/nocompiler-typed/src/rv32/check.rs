@@ -253,7 +253,8 @@ fn in_loop(l: &Loop, k: usize) -> bool {
     l.head <= k && k <= l.last
 }
 
-/// How the value an instruction writes is typed.
+/// How the value an instruction writes is typed (`Form`): as a linear form of the operands' types,
+/// or as a fresh variable with facts about it ([`form_tyx`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
     /// `rs1 + sext(imm)`.
@@ -262,6 +263,28 @@ pub enum Form {
     Add(u8, u8),
     /// `rs1 << sh`.
     Slli(u8, u32),
+    /// The constant word (`lui`).
+    Const(u32),
+    /// `rs1 - rs2`.
+    Sub(u8, u8),
+    /// `rs1 << (rs2 mod 32)`.
+    Sll(u8, u8),
+    /// `rs1 >> (rs2 mod 32)`.
+    Srl(u8, u8),
+    /// `rs1 * rs2`.
+    Mul(u8, u8),
+    /// `rs1 ^ sext(imm)`.
+    Xori(u8, i32),
+    /// `rs1 & sext(imm)`.
+    Andi(u8, i32),
+    /// `rs1 & rs2`.
+    And(u8, u8),
+    /// `rs1 >> sh`.
+    Srli(u8, u32),
+    /// `rs1 % rs2`, unsigned.
+    Remu(u8, u8),
+    /// 0 or 1: the signed and unsigned comparisons.
+    Bool,
     /// No linear form: an unknown word.
     Any,
 }
@@ -285,16 +308,29 @@ pub enum Effect {
 
 /// The rule table (`Instr.effect`).
 pub fn effect(i: &Instr) -> Effect {
+    use Form as F;
+    let w = |rd: nocompiler_rv::rv32::Reg, f: Form| Effect::Write(rd.0, f);
     match *i {
-        Instr::IOp(IOp::Addi, rd, rs1, imm) => Effect::Write(rd.0, Form::Addi(rs1.0, imm.signed())),
-        Instr::ROp(ROp::Add, rd, rs1, rs2) => Effect::Write(rd.0, Form::Add(rs1.0, rs2.0)),
-        Instr::Shift(ShOp::Slli, rd, rs1, sh) => {
-            Effect::Write(rd.0, Form::Slli(rs1.0, sh.value & 31))
-        }
-        Instr::Shift(ShOp::Srli, rd, _, _) => Effect::Write(rd.0, Form::Any),
-        Instr::IOp(IOp::Sltiu, rd, _, _) => Effect::Write(rd.0, Form::Any),
-        Instr::ROp(ROp::Mul, rd, _, _) => Effect::Write(rd.0, Form::Any),
-        Instr::ROp(ROp::Mulh, rd, _, _) => Effect::Write(rd.0, Form::Any),
+        Instr::Lui(rd, imm) => w(rd, F::Const(imm.value << 12)),
+        Instr::IOp(IOp::Addi, rd, rs1, imm) => w(rd, F::Addi(rs1.0, imm.signed())),
+        Instr::IOp(IOp::Slti | IOp::Sltiu, rd, _, _) => w(rd, F::Bool),
+        Instr::IOp(IOp::Xori, rd, rs1, imm) => w(rd, F::Xori(rs1.0, imm.signed())),
+        Instr::IOp(IOp::Ori, rd, _, _) => w(rd, F::Any),
+        Instr::IOp(IOp::Andi, rd, rs1, imm) => w(rd, F::Andi(rs1.0, imm.signed())),
+        Instr::Shift(ShOp::Slli, rd, rs1, sh) => w(rd, F::Slli(rs1.0, sh.value & 31)),
+        Instr::Shift(ShOp::Srli, rd, rs1, sh) => w(rd, F::Srli(rs1.0, sh.value & 31)),
+        Instr::Shift(ShOp::Srai, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Add, rd, rs1, rs2) => w(rd, F::Add(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Sub, rd, rs1, rs2) => w(rd, F::Sub(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Sll, rd, rs1, rs2) => w(rd, F::Sll(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Slt | ROp::Sltu, rd, _, _) => w(rd, F::Bool),
+        Instr::ROp(ROp::Xor | ROp::Sra | ROp::Or, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Srl, rd, rs1, rs2) => w(rd, F::Srl(rs1.0, rs2.0)),
+        Instr::ROp(ROp::And, rd, rs1, rs2) => w(rd, F::And(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Mul, rd, rs1, rs2) => w(rd, F::Mul(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Mulh | ROp::Mulhsu | ROp::Mulhu, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Div | ROp::Divu | ROp::Rem, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Remu, rd, rs1, rs2) => w(rd, F::Remu(rs1.0, rs2.0)),
         Instr::Branch(op, rs1, rs2, off) => Effect::Branch(op, rs1.0, rs2.0, off.signed()),
         Instr::Jal(rd, off) if rd.0 == 0 => Effect::Jump(off.signed()),
         Instr::Jal(rd, _) if rd.0 == 1 => Effect::Call,
@@ -336,13 +372,144 @@ fn br_facts(s: &Ty, op: BrOp, rs1: u8, rs2: u8) -> (Vec<Formula>, Vec<Formula>) 
     }
 }
 
-/// The type of the written value, if it is a linear form of types the point has (`Form.ty`).
+/// The constant a type says a register has: no variable in it (`litOf`).
+fn lit_of(e: Option<Lin>) -> Option<i128> {
+    e.and_then(|e| e.as_const())
+}
+
+/// The type of the written value, if it is a linear form of types the point has (`Form.ty`): exact,
+/// the word is that expression modulo 2^32. The sp rule needs this.
 fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
     match f {
         Form::Addi(rs1, imm) => s.reg(rs1)?.add_const(i128::from(imm)),
         Form::Add(rs1, rs2) => s.reg(rs1)?.add(&s.reg(rs2)?),
         Form::Slli(rs1, sh) => s.reg(rs1)?.scale(1i128 << sh),
-        Form::Any => None,
+        Form::Const(w) => Some(Lin::konst(i128::from(w))),
+        Form::Sub(rs1, rs2) => s.reg(rs1)?.sub(&s.reg(rs2)?),
+        Form::Sll(rs1, rs2) => {
+            let a = s.reg(rs1)?;
+            let c = lit_of(s.reg(rs2))?;
+            a.scale(1i128 << c.rem_euclid(32))
+        }
+        Form::Mul(rs1, rs2) => match (s.reg(rs1), lit_of(s.reg(rs2))) {
+            (Some(a), Some(c)) => a.scale(c),
+            _ => match (lit_of(s.reg(rs1)), s.reg(rs2)) {
+                (Some(c), Some(b)) => b.scale(c),
+                _ => None,
+            },
+        },
+        Form::Xori(rs1, imm) if imm == -1 => Lin::konst(-1).sub(&s.reg(rs1)?),
+        _ => None,
+    }
+}
+
+type Typed = Option<(Lin, Vec<Formula>)>;
+
+/// `x` unknown: `0 <= x < 2^32`.
+fn any_ty(x: Var) -> Typed {
+    Some((Lin::var(x), word_facts(x)))
+}
+
+/// `x` with `0 <= x < bound`.
+fn below_ty(x: Var, bound: i128) -> Typed {
+    let v = Lin::var(x);
+    Some((
+        v.clone(),
+        vec![Formula::Ge(v.clone()), Formula::lt(&v, &Lin::konst(bound))?],
+    ))
+}
+
+/// `x` is `a mod 2^k`: `0 <= x < 2^k` and `2^k | a - x` (`lowTy`).
+fn low_ty(a: Option<Lin>, x: Var, k: u32) -> Typed {
+    let v = Lin::var(x);
+    let pk = 1i128 << k;
+    let mut fs = vec![Formula::Ge(v.clone()), Formula::lt(&v, &Lin::konst(pk))?];
+    if let Some(a) = a {
+        fs.push(Formula::Dvd(pk, a.sub(&v)?));
+    }
+    Some((v, fs))
+}
+
+/// The `k <= 32` with `c = 2^k - 1` (`lowK`).
+fn low_k(c: i128) -> Option<u32> {
+    (0..=32).find(|k| c == (1i128 << k) - 1)
+}
+
+/// The `k <= 32` with `c = 2^32 - 2^k` (`highK`).
+fn high_k(c: i128) -> Option<u32> {
+    (0..=32).find(|k| c == TWO32 - (1i128 << k))
+}
+
+/// The type of `u & c`, `u` of type `a`, `0 <= c < 2^32` (`maskTy`).
+fn mask_ty(a: Option<Lin>, x: Var, c: i128) -> Typed {
+    if let Some(k) = low_k(c) {
+        return low_ty(a, x, k);
+    }
+    let v = Lin::var(x);
+    match (high_k(c), a) {
+        (Some(k), Some(a)) => {
+            let e = a.sub(&v)?;
+            Some((
+                e.clone(),
+                vec![
+                    Formula::Ge(v.clone()),
+                    Formula::lt(&v, &Lin::konst(1i128 << k))?,
+                    Formula::Dvd(1i128 << k, e),
+                ],
+            ))
+        }
+        _ => Some((
+            v.clone(),
+            vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(c))?],
+        )),
+    }
+}
+
+/// The type of `u % c` unsigned, `u` of type `a`, `0 <= c < 2^32` (`remuTy`).
+fn remu_ty(a: Option<Lin>, x: Var, c: i128) -> Typed {
+    if c == 0 {
+        return any_ty(x);
+    }
+    if let Some(k) = low_k(c - 1) {
+        return low_ty(a, x, k);
+    }
+    let v = Lin::var(x);
+    Some((
+        v.clone(),
+        vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(c - 1))?],
+    ))
+}
+
+/// The type of the written value and the facts about the fresh variable `x` that it uses
+/// (`Form.tyx`). A linear form has no facts. `None` on arithmetic overflow.
+fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
+    if let Some(e) = form_ty(s, form) {
+        return Some((e, vec![]));
+    }
+    match form {
+        Form::Srli(_, sh) => below_ty(x, 1i128 << (32 - sh)),
+        Form::Srl(_, rs2) => match lit_of(s.reg(rs2)) {
+            Some(c) => below_ty(x, 1i128 << (32 - c.rem_euclid(32))),
+            None => any_ty(x),
+        },
+        Form::Andi(rs1, imm) => mask_ty(s.reg(rs1), x, i128::from(imm).rem_euclid(TWO32)),
+        Form::And(rs1, rs2) => match (lit_of(s.reg(rs2)), lit_of(s.reg(rs1))) {
+            (Some(c), _) => mask_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
+            (None, Some(c)) => mask_ty(s.reg(rs2), x, c.rem_euclid(TWO32)),
+            (None, None) => any_ty(x),
+        },
+        Form::Remu(rs1, rs2) => match lit_of(s.reg(rs2)) {
+            Some(c) => remu_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
+            None => any_ty(x),
+        },
+        Form::Bool => {
+            let v = Lin::var(x);
+            Some((
+                v.clone(),
+                vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(1))?],
+            ))
+        }
+        _ => any_ty(x),
     }
 }
 
@@ -1103,9 +1270,10 @@ impl Fn {
 
     /// The type after writing `rd` by `form` (`writeTy`).
     fn write_ty(&self, s: &Ty, rd: u8, form: Form) -> Ty {
-        match form_ty(s, form) {
-            Some(e) => s.set_reg(rd, e),
-            None => s.set_any(rd, self.fresh_at(s)),
+        let x = self.fresh_at(s);
+        match form_tyx(s, form, x) {
+            Some((e, fs)) => s.set_reg(rd, e).add_facts(fs),
+            None => s.set_any(rd, x),
         }
     }
 
