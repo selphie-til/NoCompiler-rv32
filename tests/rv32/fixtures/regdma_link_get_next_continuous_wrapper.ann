@@ -1,0 +1,14 @@
+# regdma_link_get_next_continuous_wrapper from esp32c61.elf (0x42004474, 4 bytes, flash):
+# a getter of a regdma link node.
+#
+#   regdma_link_get_next_continuous_wrapper(node *n):  a0 := n[1]; ret
+#
+# Safety only. One word load at byte 4, so `bytes[8]` is the smallest range that covers it
+# (the node's size is not read from the source), read-only, 4-aligned. Found by
+# `scripts/rv32/coverage.py`; not run by CI (docs/rv32/coverage.md).
+#: fn regdma_link_get_next_continuous_wrapper [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[8] ro
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  0

@@ -1,0 +1,12 @@
+# __esp_sys_init_fn_init_libc_stdio from esp32c61.elf (0x42005818, 16 bytes, flash): an ESP-IDF
+# startup function that calls `esp_libc_init_global_stdio` and returns 0.
+#
+#   f():  sp -= 16; save ra; esp_libc_init_global_stdio(); restore ra; a0 := 0; sp += 16; ret
+#
+# Safety only. A closed set with `esp_libc_init_global_stdio.ann` (a function that is just `ret`
+# in this image): `--function __esp_sys_init_fn_init_libc_stdio --ann ...
+# --function esp_libc_init_global_stdio --ann ...`. Found by `scripts/rv32/coverage.py`; not run
+# by CI (docs/rv32/coverage.md).
+#: fn __esp_sys_init_fn_init_libc_stdio []
+#:   out  a0: int(0)
+#:   stack 16
