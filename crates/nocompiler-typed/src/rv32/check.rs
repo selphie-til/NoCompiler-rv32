@@ -398,7 +398,7 @@ fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
                 _ => None,
             },
         },
-        Form::Xori(rs1, imm) if imm == -1 => Lin::konst(-1).sub(&s.reg(rs1)?),
+        Form::Xori(rs1, -1) => Lin::konst(-1).sub(&s.reg(rs1)?),
         _ => None,
     }
 }

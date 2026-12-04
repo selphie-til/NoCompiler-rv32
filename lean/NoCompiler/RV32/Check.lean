@@ -28,13 +28,18 @@ The data shape:
 * `Instr.effect`: the rule table, one `Effect` per instruction of the profile; every instruction it
   does not name is rejected.
 
-The profile: `addi`, `add` and `slli`, whose result the type tracks as a linear form; `srli`, `sltiu`,
-`mul` and `mulh`, whose result is an unknown word; `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
+The profile: every register-writing instruction of RV32IM (U10, docs/rv32/u10-arith.md). The type of
+the result is a linear form for `addi`, `add`, `sub`, `slli`, `lui`, `xori -1` and for `sll` and `mul`
+by a constant; a fresh word with facts for `andi` and `and` by a constant (`u mod 2^k` for a mask of
+the low bits, `u - u mod 2^k` for `-2^k`, at most the constant otherwise), `srli` and `srl` by a
+constant (below `2^(32 - n)`), `remu` by a constant, and the comparisons (0 or 1); and an unknown
+word for the rest (`or`, `xor`, `ori`, `srai`, `sra`, `div*`, `rem`, `mulh*`, and the operations whose
+operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
 is an unknown word and whose address must lie inside a borrowed byte range and be aligned
 (`loadOk`); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
 be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (the first two give facts); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
-its source and lowers the loop's measure. No calls, and a signature that borrows byte ranges
+its source and lowers the loop's measure. A signature that borrows byte ranges
 (read-only or read-write, without fields) and takes and gives nothing.
 
 The frame (U8): sp is only ever written with a value `sp₀ + d`, `-stack ≤ d ≤ 0` (`succs`). A load or
@@ -97,7 +102,7 @@ def eqMod32 (a b : IExpr) : Constr := .dvd (2 ^ 32) (a.sub b)
 /-! ## The rule table -/
 
 /-- How the value an instruction writes is typed: as a linear form of the operands' types, or as
-    a fresh variable `x` with facts about it (`Form.tyx`). `Form.Val` (RV32/Sound/Arith.lean) says
+    a fresh variable `x` with facts about it (`Form.tyx`). `Form.Writes` (RV32/Sound/Arith.lean) says
     what each means of the word; `Form.sound` proves it. -/
 inductive Form
   /-- `rs1 + sext(imm)`. -/
