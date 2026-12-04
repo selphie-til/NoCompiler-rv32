@@ -41,4 +41,15 @@ theorem Prog.sound (c : Code) (T : TokEnv) :
       · exact Dom.mem_append.2 (.inr (Dom.mem_flatMap_of hm hx))
     · exact ih f hf
 
+/-- Every function of an accepted set is accepted on the image (the premise of `Fn.pre_sat_in`). -/
+theorem Prog.check_of_mem (c : Code) :
+    ∀ (fs : List Fn), Prog.ok c fs = true → ∀ f ∈ fs, f.check c = true
+  | [], _, f, hf => absurd hf List.not_mem_nil
+  | g :: fs, h, f, hf => by
+    simp only [Prog.ok, Bool.and_eq_true] at h
+    obtain ⟨⟨hchk, -⟩, hrest⟩ := h
+    rcases List.mem_cons.1 hf with rfl | hf
+    · exact hchk
+    · exact Prog.check_of_mem c fs hrest f hf
+
 end NoCompiler.RV32
