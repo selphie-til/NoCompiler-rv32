@@ -54,10 +54,15 @@ impl Code {
     /// this one segment, e.g.
     /// `({ segs := [{ base := 0x42000000#32, halves := #[0x1141#16, ...] }] } : NoCompiler.RV32.Code)`.
     pub fn lean(&self) -> String {
-        let mut s = format!(
-            "({{ segs := [{{ base := 0x{:08x}#32, halves := #[",
-            self.base
-        );
+        format!(
+            "({{ segs := [{}] }} : NoCompiler.RV32.Code)",
+            self.lean_seg()
+        )
+    }
+
+    /// The Lean term of this one segment, `{ base := 0x…#32, halves := #[…] }`.
+    pub fn lean_seg(&self) -> String {
+        let mut s = format!("{{ base := 0x{:08x}#32, halves := #[", self.base);
         for (i, h) in self.halves.iter().enumerate() {
             if i > 0 {
                 s.push(',');
@@ -69,7 +74,7 @@ impl Code {
             }
             s.push_str(&format!("0x{h:04x}#16"));
         }
-        s.push_str("] }] } : NoCompiler.RV32.Code)");
+        s.push_str("] }");
         s
     }
 
@@ -96,6 +101,70 @@ impl Code {
         }
         out
     }
+}
+
+/// An image of several functions: one segment (`NoCompiler.RV32.Seg`) for each, in the order of
+/// the list. [`Image::lean`] renders the `NoCompiler.RV32.Code` the proofs use; whether the
+/// segments are pairwise disjoint is decided in the generated module (`Code.Disjoint`), and
+/// [`Image::disjoint`] is the same test, for the diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub segs: Vec<Code>,
+}
+
+impl Image {
+    /// The segments' bytes as `(base, bytes)`.
+    pub fn ranges(&self) -> Vec<(u64, u64)> {
+        self.segs
+            .iter()
+            .map(|c| (u64::from(c.base), 2 * c.halves.len() as u64))
+            .collect()
+    }
+
+    /// The first two segments that overlap, or the one that wraps around the address space (the
+    /// same index twice), if any. The Lean `Code.Disjoint` of the generated module is the test
+    /// that counts; this one lets the CLI name the pair.
+    pub fn overlap(&self) -> Option<(usize, usize)> {
+        let r = self.ranges();
+        for (i, &(b, n)) in r.iter().enumerate() {
+            if b + n > 1 << 32 {
+                return Some((i, i));
+            }
+            for (j, &(b2, n2)) in r.iter().enumerate().skip(i + 1) {
+                if !(b + n <= b2 || b2 + n2 <= b) {
+                    return Some((i, j));
+                }
+            }
+        }
+        None
+    }
+
+    /// The Lean term for the image, with its type: a `NoCompiler.RV32.Code` of the segments in
+    /// order.
+    pub fn lean(&self) -> String {
+        let segs: Vec<String> = self.segs.iter().map(Code::lean_seg).collect();
+        format!(
+            "({{ segs := [{}] }} : NoCompiler.RV32.Code)",
+            segs.join(", ")
+        )
+    }
+}
+
+/// The function symbols of an ELF32 image as `(address, size, name)`: for the messages of a
+/// call to a function that is not in the set. Nothing is checked about them.
+pub fn function_symbols(elf_bytes: &[u8]) -> Result<Vec<(u32, u32, String)>, String> {
+    let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
+    Ok(elf
+        .symbols
+        .iter()
+        .filter(|s| {
+            s.kind == STT_FUNC
+                && s.shndx != 0
+                && s.shndx < SHN_LORESERVE
+                && s.value <= u64::from(u32::MAX)
+        })
+        .map(|s| (s.value as u32, s.size as u32, s.name.clone()))
+        .collect())
 }
 
 /// The `e_flags` rules of the module documentation.

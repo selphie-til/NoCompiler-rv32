@@ -18,7 +18,7 @@ mod elfbuild;
 use common::tool;
 use elfbuild::{A, AX, PROGBITS, Sec, Sym};
 use nocompiler_rv::elf::{EM_RISCV, ET_EXEC, ET_REL, Elf, STT_FUNC};
-use nocompiler_rv::rv32_elf::{Code, function};
+use nocompiler_rv::rv32_elf::{Code, Image, function, function_symbols};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -487,6 +487,104 @@ fn lean_fetches_what_rust_decodes_in_the_firmware_fixture() {
         let code = function(&elf, name).unwrap();
         lean_fetches_what_rust_decodes(&lake, name, &code);
     }
+}
+
+/// An image of several functions (U9b-3): one segment each, in order; the segments that overlap,
+/// or wrap around the address space, are named.
+#[test]
+fn an_image_is_a_list_of_segments() {
+    let seg = |base: u32, n: usize| Code {
+        base,
+        halves: vec![0x8082; n],
+    };
+    let image = Image {
+        segs: vec![seg(0x4200_0010, 2), seg(0x4080_0000, 1)],
+    };
+    assert_eq!(
+        image.lean(),
+        "({ segs := [{ base := 0x42000010#32, halves := #[\n    0x8082#16, 0x8082#16] }, { base := 0x40800000#32, halves := #[\n    0x8082#16] }] } : NoCompiler.RV32.Code)"
+    );
+    assert_eq!(image.ranges(), vec![(0x4200_0010, 4), (0x4080_0000, 2)]);
+    assert_eq!(image.overlap(), None);
+    // touching is apart; one byte over is not
+    let touching = Image {
+        segs: vec![seg(0x1000, 2), seg(0x1004, 1)],
+    };
+    assert_eq!(touching.overlap(), None);
+    let over = Image {
+        segs: vec![seg(0x1000, 2), seg(0x2000, 1), seg(0x1002, 1)],
+    };
+    assert_eq!(over.overlap(), Some((0, 2)));
+    let wrap = Image {
+        segs: vec![seg(0xffff_fffe, 2)],
+    };
+    assert_eq!(wrap.overlap(), Some((0, 0)));
+}
+
+#[test]
+fn function_symbols_list_the_functions_with_their_addresses() {
+    let syms = function_symbols(&fixture_elf()).unwrap();
+    for (name, addr, size) in [
+        ("realtime_getres", 0x4200_589c, 38),
+        ("esp_system_get_time_resolution", 0x4080_02c4, 6),
+    ] {
+        assert!(
+            syms.contains(&(addr, size, name.to_string())),
+            "{name}: not in the list"
+        );
+    }
+}
+
+/// Lean accepts the image of two functions in different regions (flash and IRAM) and `Code.fetch`
+/// finds an instruction of the length Rust says at every address of both.
+#[test]
+fn lean_fetches_from_both_segments_of_an_image() {
+    let Some(lake) = common::lake_or_skip("lean_fetches_from_both_segments_of_an_image") else {
+        return;
+    };
+    let elf = fixture_elf();
+    let codes = [
+        function(&elf, "realtime_getres").unwrap(),
+        function(&elf, "esp_system_get_time_resolution").unwrap(),
+    ];
+    let image = Image {
+        segs: codes.to_vec(),
+    };
+    let mut pcs = Vec::new();
+    let mut lens = Vec::new();
+    for c in &codes {
+        for (pc, d) in c.instructions() {
+            pcs.push(pc.to_string());
+            lens.push(format!("(some {})", d.unwrap().len));
+        }
+    }
+    let dir = scratch("lean-image");
+    let file = dir.join("Image.lean");
+    std::fs::write(
+        &file,
+        format!(
+            "import NoCompiler.RV32.Step\nopen NoCompiler.RV32\n\n\
+             def c : Code := {}\n\n\
+             #eval IO.println (toString (c.segs.map (·.base.toNat)))\n\
+             #eval IO.println (toString ([{}].map fun pc => (c.fetch (BitVec.ofNat 32 pc)).map (·.len)))\n",
+            image.lean(),
+            pcs.join(", ")
+        ),
+    )
+    .unwrap();
+    let out = lean_eval(&lake, &file);
+    let answers: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            format!("[{}, {}]", codes[0].base, codes[1].base),
+            format!("[{}]", lens.join(", ")),
+        ]
+    );
 }
 
 // --- Inputs that must be refused -------------------------------------------
