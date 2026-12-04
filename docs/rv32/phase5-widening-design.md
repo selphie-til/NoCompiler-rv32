@@ -800,8 +800,8 @@ theorem meets_0 (T : NoCompiler.RV32.TokEnv)
 ### Rust と CLI
 
 - `--assume SYM=FILE.ann`（`safe check` と `safe prove`。複数可）。`--function`/`--ann` の位置による対応を変えないために別のオプションにした（指示の例 `--assume SYM --ann SYM.ann` からの逸脱）。`FILE.ann` はヘッダの署名だけを読み、以降は無視する（`infer::signature`）。`=` の無い値は終了コード 3。
-- 出力：`NAME: proved_assuming (assumes SYM@0x408002c4: fn SYM [] out a0: int(1000) stack 0; [proved set of N: ...; calls ...; ]theorem ...; axioms ...; T s)`。仮定は 1 回の定理の仮定なので、実行の全関数が同じ語と同じ一覧を持つ。終了コードは `proved` と同じ 0（呼び出し側が仮定を名指ししているため。語を見ない呼び出し側は仮定を区別できない）。`--out` の行は `result: proved_assuming` と `assumes`（`name`、`address`、`signature`、`bytes`）、台帳は `status: proved_assuming` と `evidence.callees_assumed` に同じ項目、`callees_proved` はその実行で証明した callee だけ。
-- 仮定した callee の使われ方：そのバイトを `Image` の最後のセグメントにし、呼び出し元の表に `(名前、入口、署名、自分のバイトだけの領域)` を入れる。仮定した callee を呼ぶ関数がない（`call_targets` で見つからない）と `[assume] no function of the set calls it` で拒否する。`--function` と `--assume` の同名、ELF にバイトがない callee（ROM。関数シンボルがない、大きさ 0）も拒否する。ROM の番地への呼び出しは `[call]` のまま拒否する。
+- 出力：`NAME: proved_assuming (assumes SYM@0x408002c4: fn SYM [] out a0: int(1000) stack 0; [proved set of N: ...; calls ...; ]theorem ...; axioms ...; T s)`。仮定は 1 回の定理の仮定なので、実行の全関数が同じ語と同じ一覧を持つ。終了コードは `proved` と同じ 0。RV64 の `safe prove` も仮定の有無で終了コードを変えない（`--allow-assumptions` は `compile` のフロントエンドのオプションで、`safe prove` にはない）ことに合わせ、`--assume` を書いたこと自体を了承とみなした。語を見ない呼び出し側は仮定を区別できない。`--out` の行は `result: proved_assuming` と `assumes`（`name`、`address`、`signature`、`bytes`）、台帳は `status: proved_assuming` と `evidence.callees_assumed` に同じ項目、`callees_proved` はその実行で証明した callee だけ。
+- 仮定した callee の使われ方：そのバイトを `Image` の最後のセグメントにし、呼び出し元の表に `(名前、入口、署名、自分のバイトだけの領域)` を入れる。仮定した callee を呼ぶ関数がない（`call_targets` で見つからない）と `[assume] no function of the set calls it` で拒否する。`--function` と `--assume` の同名、ELF にバイトがない callee（ROM。関数シンボルがない、大きさ 0）も拒否する。ROM の番地への呼び出しは `[call]` のまま拒否する（`rv32_check` の既存のテストが `ROM region` の文言を固定している）。
 - 発見法（`rv32::assume::screen`、証明ではなく、定理の一部でもない）。callee のシンボルの範囲の命令について、次をすべて見る。(1) すべての parcel が RV32IMC の命令にデコードできる（リテラルプール、データ、モデルにない命令、CSR は拒否）、(2) `lui`/`auipc` が `0x60000000..0x7fffffff`（周辺レジスタの窓。ESP32-C61 の周辺は `0x600cffff` まで）の定数を作らない、(3) 呼び出し（`jal`/`jalr` でリンクするもの）と、`ret`（`jalr x0, 0(ra)`）以外のレジスタ経由のジャンプがない、(4) 分岐とジャンプの行き先がシンボルの中の命令の先頭で、制御が末尾から外へ落ちない、(5) 入口から `ret` に着ける経路があり、入口から着ける全命令から `ret` に着ける（無限ループ、トラップ、`j .` を拒否）。見えないもの：ポインタ越しの周辺レジスタ、RAM から読んだ番地、終わるが終わらないかもしれないループ、署名にない領域へのアクセス、`stack` の値の誤り。(5) は到達可能性という命令の並びの性質で、「必ず戻る」の証明ではない。
 - フィクスチャでの拒否：`rtc_clk_xtal_freq_get`（`lui a5, 0x60096`）は周辺、`check_lock_nonzero`、`esp_clk_xtal_freq`、`__assert_func` は呼び出しがある、`abort` はレジスタ経由の `jalr`、`esp_rom_printf` はバイトがない。「戻る経路がない」の拒否はフィクスチャの実関数では確かめていない（呼び出しも周辺もなく戻らない関数が見つかっていない）。手書きの parcel 列の単体テスト（`rv32::assume::tests`）で確かめた。
 
@@ -817,7 +817,7 @@ theorem meets_0 (T : NoCompiler.RV32.TokEnv)
 ### 設計案との違い、残ること
 
 - CLI の形が違う：`--assume SYM=FILE.ann`。理由は上のとおり。
-- 発見法は、仮定した callee が呼び出しを持つことを拒否する（設計案は「周辺レジスタに触れず必ず戻る」だけ）。callee の契約は callee 自身のバイトの上で述べるので、呼び出しがあると `Meets` の領域が足りず仮定が偽になるため。callee が呼び出しを持つ関数は、その callee も `--function` か `--assume` で与える形にはならない。
+- 発見法は、仮定した callee が呼び出しを持つことを拒否する（設計案は「周辺レジスタに触れず必ず戻る」だけ）。callee の契約は callee 自身のバイトの上で述べるので、呼び出しがあると `Meets` の領域が足りず仮定が偽になるため。呼び出しを持つ callee は仮定できない。そのような callee は、その callee の callee と合わせて `--function` で与えて証明する。
 - 仮定した callee の署名は `callee_sig_ok`（capability なし、`partial` でない、`in` が `int(y)` で運ぶ）に従う。呼び出し元の規則は閉じた集合と同じなので、callee の署名が借用を持つ関数は呼び出せない。
 - `proved_assuming` の仮定は、道具が確かめない。P4（終わらない）と P5（周辺レジスタ）の callee では偽になり、結果は空虚になる。発見法で見える場合だけ拒否する。
 - 仮定の一覧は定理の外に出る：出力と台帳に並ぶ `SYM@ADDR: SIG` は Rust が `.ann` から作ったもので、監査は Lean の `def assumed` と `asig_k` をその文面に固定するので、出力と定理の仮定はずれない。ただし、出力の `SIG` の文字列は `.ann` のヘッダの写しで、Lean の署名（`asig_k`）の整形ではない。
