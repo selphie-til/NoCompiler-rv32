@@ -20,7 +20,8 @@
 //! Needs `lake` and a built `lean/` (`cd lean && lake build NoCompiler`). Without them the test
 //! prints `SKIPPED rv32 ...` and passes, unless NOCOMPILER_REQUIRE_RV32_ORACLES=1 (CI's `core`
 //! job sets it), which makes it fail (tests/common, the helper of the other RV32 oracle tests).
-//! LAKE overrides the `lake` command. Lean runs one file at a time (about 800 MB each).
+//! LAKE overrides the `lake` command. The modules are batched into two Lean files, run one at a
+//! time (peak about 1 GB for the largest process, measured on macOS).
 
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
 mod common;

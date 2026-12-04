@@ -364,7 +364,7 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 
 - `lake build NoCompiler`：成功。`TypedTests/RV32Store.lean` は `lake env lean` で 4.6 s（import を含む）、`RV32Sum.lean` は 11.5 s。
 - `rv32_check`：21 件成功（読み込みだけの `rw` の借用、ヒープとフィールドの借用、`ro` へのストア、範囲が 4 バイト短い、範囲の始まりがポインタより後、整列、フィールド、witness がコードと重なる、`rw` の範囲が 2 つ、`audit` の `Protected` を落とした文面）。
-- `rv32_lean`：Lean の 1 プロセスに複数のモジュールをまとめる形にした（同じ import を何度も読み込まない）。受理 11 件と拒否 19 件が Rust と Lean で一致し、偽造した witness（誤整列の `sp`、コードに重なる `rw` の範囲、重なる 2 つの `rw` の範囲、`0 < 0`）が Lean で `fn.satOk code wit = true` の失敗になる。約 34〜41 秒（以前は約 26 秒で受理 6 件）。
+- `rv32_lean`：Lean の 1 プロセスに複数のモジュールをまとめる形にした（同じ import を何度も読み込まない）。受理 11 件と拒否 19 件が Rust と Lean で一致し、偽造した witness（誤整列の `sp`、コードに重なる `rw` の範囲、重なる 2 つの `rw` の範囲、`0 < 0`）が Lean で `fn.satOk code wit = true` の失敗になる。約 26〜41 秒（以前は約 26 秒で受理 6 件。最後の 3 回は 26 秒前後。1 プロセスの最大メモリは約 1 GB）。
 - CLI（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`-p nocompiler-cli --test rv32`）：14 件成功、約 100 秒。`safe_prove_proves_firmware_functions` は 5 関数に増え（新しい `prove` は 2 回）、`safe_prove_riscv32_refuses_a_writable_range_over_the_code`（Lean なし）を足した。
 - CI の `core` の時間は、まだ測っていない（push していないため）。手元の RV32 の追加分は上記で、設計案の 3 分の枠は `rv32_lean` の増加（約 +10 秒）と CLI の `prove` 2 回（約 +15 秒）で収まる見込み。
 
@@ -377,4 +377,5 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 ### 未確認のこと
 
 - `rw` の借用は排他的であるという仮定（割り込みや他のタスクが範囲に触れない）は、`trust.md` に書いたが、検査はできない。`vListInitialise` の `List_t` が 20 バイトであることは、オフセットからの推定のまま。
-- CI の `core` の時間と、`rv32-fixture.yaml` の再実行は必要ない（フィクスチャの ELF は変えていない）。
+- CI の `core` の時間は測っていない（push していないため）。`ci.yaml` の「RV32 CLI」は `cargo test -p nocompiler-cli --test rv32` を実行するだけで、関数名を並べていないので、新しい 2 関数の `safe prove` も同じ手順で走る。
+- `rv32-fixture.yaml` の再実行は要らない（フィクスチャの ELF は変えていない）。
