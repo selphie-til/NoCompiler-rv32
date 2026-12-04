@@ -198,6 +198,25 @@ theorem slot_mem {f : Fn} {s0 : State} {ι : Val} {x : Var} {c : Int}
   rw [toNat_add_ofNat _ _ (by rw [e0]; omega), e0]
   omega
 
+/-- The bytes a step may havoc (`Perm.Havoc`) are not those of a slot: the memory of `s'` is the
+    memory of `s₁` where the slots are, so the invariant carries over. The registers are `s₁`'s. -/
+theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val} {P : Perm}
+    (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s')
+    (hs : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ∀ i, i < 4 →
+      ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
+    Holds f ι0 S s' ι := by
+  have hr : ∀ r, s'.reg r = s₁.reg r := fun r => by simp only [State.reg, hh.regs]
+  refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
+    fun p hp x hx => ?_⟩
+  obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
+  refine ⟨r1, r2, ?_⟩
+  have : read32 s'.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s₁.mem (BitVec.ofInt 32 (ι x + p.1)) := by
+    unfold read32
+    congr 1
+    exact readLE_congr _ _ 4 _ (fun i hi => hh.mem _ (hs p hp x hx i hi))
+  rw [this]
+  exact r3
+
 /-- A store outside the stack region keeps the invariant (the slots are in the stack region). -/
 theorem Holds.store_out {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Val}
     (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)

@@ -6,11 +6,19 @@ Two step relations, as NoCompiler/Step.lean has for RV64.
 `HwStep` is the machine: fetch the instruction at pc from memory (one parcel, or
 two for a 32-bit instruction), execute it.
 
-`Step c P` is what a proof steps through. It differs from `HwStep` in two ways,
-both of which make it smaller:
+`Step c P` is what a proof steps through. It differs from `HwStep` in three ways. Two make it
+smaller:
 
 * the instruction comes from the code image `c`, not from memory;
-* every load and store has to lie in the permission `P`.
+* every load and store has to lie in the permission `P`;
+
+and one makes it larger:
+
+* when an instruction raises sp, the bytes of the stack region that end up below the new sp may hold
+  any value (`Perm.lost`, `Perm.Havoc`). An interrupt handler writes below the sp of the task it
+  interrupts (docs/isa/trust.md, "Accesses below sp"); a byte below sp cannot be read, so the
+  writes it may have made are all covered by letting the byte take any value when it goes below sp.
+  `HwStep`'s result is always one of the results `Step` allows (`HwStep.toStep`).
 
 The program logic over `Step` (`Reach`, `Exec`) is NoCompiler/Core/Reach.lean.
 
@@ -56,6 +64,11 @@ structure Perm where
 namespace Perm
 /-- The byte at `x` is in the stack region and not below `sp`. -/
 def stackAt (P : Perm) (sp x : Word) : Prop := P.stk.mem x ∧ sp.toNat ≤ x.toNat
+
+/-- The bytes of the stack region that an sp change from `sp` to `sp'` puts below the stack pointer:
+    in the region, not below `sp`, below `sp'`. Words are compared as numbers, as in `stackAt`, so
+    an sp change that does not raise sp (or wraps around) loses nothing. -/
+def lost (P : Perm) (sp sp' x : Word) : Prop := P.stackAt sp x ∧ ¬ P.stackAt sp' x
 
 /-- The byte at `x` may be read when the stack pointer is `sp`. -/
 def readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem x) ∨ P.stackAt sp x
@@ -117,15 +130,50 @@ end Code
 def fetchMem (m : Word → Byte) (pc : Word) : Option Decoded :=
   decodeAt (read16 m pc) (some (read16 m (pc + 2)))
 
+/-- `s'` is `s₁`, the state `s` steps to, except that the bytes of the stack region that this step
+    put below the stack pointer (`Perm.lost`, for the sp of `s` and the sp of `s₁`) may hold any
+    value. Only memory differs: the registers and the pc are `s₁`'s. -/
+structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
+  regs : s'.regs = s₁.regs
+  pc : s'.pc = s₁.pc
+  mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → s'.mem x = s₁.mem x
+
 /-- The machine. -/
 inductive HwStep : State → State → Prop
   | exec {s s' : State} {d : Decoded} :
       aligned s.pc 2 → fetchMem s.mem s.pc = some d → exec d.instr d.len s = some s' → HwStep s s'
 
-/-- What proofs step through: instructions from the image, accesses within `P`. -/
+/-- What proofs step through: instructions from the image, accesses within `P`, and the bytes of the
+    stack region that the instruction puts below the stack pointer take any value (`Perm.Havoc`).
+    `s'` is the result of `exec` (`s₁`) when no byte is lost, which is every instruction that does
+    not raise sp. -/
 inductive Step (c : Code) (P : Perm) : State → State → Prop
-  | exec {s s' : State} {d : Decoded} :
-      c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s' → Step c P s s'
+  | exec {s s₁ s' : State} {d : Decoded} :
+      c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s₁ →
+      P.Havoc s s₁ s' → Step c P s s'
+
+namespace Perm
+variable {P : Perm} {s s₁ s' : State}
+
+/-- The no-havoc choice: `s₁` itself. -/
+theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ => rfl⟩
+
+/-- A step that leaves sp as it was loses no byte, so the result is `s₁`. -/
+theorem Havoc.eq_of_sp (h : P.Havoc s s₁ s') (hsp : s₁.reg Reg.sp = s.reg Reg.sp) : s' = s₁ := by
+  have hm : s'.mem = s₁.mem := funext fun x =>
+    h.mem x (fun hl => hl.2 (by rw [hsp]; exact hl.1))
+  cases s'
+  cases s₁
+  simp only [State.mk.injEq]
+  exact ⟨h.regs, h.pc, hm⟩
+
+end Perm
+
+/-- A `Step` from a state whose instruction is `d` is `exec`'s result with the lost bytes havoced. -/
+theorem Step.inv {c : Code} {P : Perm} {s s' : State} {d : Decoded} (hf : c.fetch s.pc = some d)
+    (h : Step c P s s') : ∃ s₁, NoCompiler.RV32.exec d.instr d.len s = some s₁ ∧ P.Havoc s s₁ s' := by
+  cases h with
+  | exec hf' _ hx hh => rw [hf] at hf'; cases hf'; exact ⟨_, hx, hh⟩
 
 /-! ## The image and memory agree -/
 

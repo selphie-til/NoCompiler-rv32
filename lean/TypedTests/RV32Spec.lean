@@ -53,15 +53,17 @@ theorem meets (T : TokEnv) : Meets code D entry T sig := by
   have hfetch : code.fetch s.pc = some ⟨.jalr 0 1 0, 2⟩ := by rw [hpc]; decide
   have hx := exec_ret s he.retAligned
   unfold Exec NoCompiler.Core.Exec
-  refine .step ?_ ⟨_, .exec hfetch trivial hx⟩ (fun s' hs' => ?_)
+  refine .step ?_ ⟨_, .exec hfetch trivial hx (Perm.Havoc.refl _ _ _)⟩ (fun s' hs' => ?_)
   · show D.mem s.pc
     rw [hpc]; decide
   · cases hs' with
-    | exec hf _ hx' =>
+    | exec hf _ hx' hh =>
       rw [hfetch] at hf
       cases hf
       rw [hx] at hx'
       cases hx'
+      -- the return leaves sp alone: nothing is havoced
+      rw [hh.eq_of_sp rfl]
       refine .done ⟨he.ret, rfl, fun _ _ => rfl, ι, F, fun _ _ => rfl, ?_, rfl, ?_, ?_, ?_, ?_⟩
       · exact fun p hp => nomatch hp
       · intro c hc; simp [NoCompiler.Typed.Sig.exitCaps, sig] at hc
@@ -105,6 +107,7 @@ theorem not_meets_ff (T : TokEnv) :
   | step _ _ hall =>
     have hst : ∀ P, Step code P start (start.setPc (start.reg 1)) := fun P =>
       .exec (d := ⟨.jalr 0 1 0, 2⟩) (by decide) trivial (exec_ret start (by decide))
+        (Perm.Havoc.refl _ _ _)
     cases hall _ (hst _) with
     | done hq =>
       obtain ⟨_, _, ι', F', _, _, hp, _⟩ := hq.2

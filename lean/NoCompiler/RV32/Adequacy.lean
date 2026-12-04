@@ -20,6 +20,13 @@ and `VerifiedImg.hw` states the three for a function specification. They are pro
 for every program. This file is not part of the trusted base: the definitions a reader checks
 are `HwStep` and `fetchMem` (RV32/Step.lean), `Code.Loaded` and `Protected` below.
 
+`HwStep` is deterministic and has no interrupts. `Step` also lets the bytes of the stack region that
+an instruction puts below the sp take any value (`Perm.Havoc`, RV32/Step.lean). The machine's result
+is always one of the results `Step` allows (`HwStep.toStep`: the no-havoc choice), so the theorems
+above hold of the machine as they did; and a `Step` is a machine step but for those bytes
+(`Step.toHw`). The frame (`Step.frame`) does not change: the bytes `Step` may havoc are bytes of the
+stack region, which `P.writable` holds whole.
+
 ## What the premises stand for on the ESP32-C61
 
 None of this is checked against the ESP32-C61 Technical Reference Manual; it states what the
@@ -127,10 +134,15 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
   | shift op rd rs1 sh => cases h; exact mem_eq (State.setReg_mem ..)
   | rop op rd rs1 rs2 => cases h; exact mem_eq (State.setReg_mem ..)
 
+/-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`) are bytes of
+    the stack region, which `P.writable` holds whole, so the frame does not depend on the havoc. -/
 theorem Step.frame {c : Code} {P : Perm} {s s' : State} (h : Step c P s s') :
     ∀ x, ¬ P.writable x → s'.mem x = s.mem x := by
   cases h with
-  | exec _ hok hx => exact exec_frame hok hx
+  | exec _ hok hx hh =>
+    intro x hw
+    rw [hh.mem x (fun hl => hw (Or.inr hl.1.1))]
+    exact exec_frame hok hx x hw
 
 /-! ## The image stays loaded -/
 
@@ -158,7 +170,8 @@ theorem Step.loaded {c : Code} {P : Perm} {s s' : State} (h : Step c P s s')
 
 /-! ## The machine and `Step` -/
 
-/-- A machine step from a state where `P` allows a step is a `P`-step. -/
+/-- A machine step from a state where `P` allows a step is a `P`-step: the machine's result is the
+    no-havoc choice of `Step`. -/
 theorem HwStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s.mem)
     (hP : Step c P s s₁) (h : HwStep s s') : Step c P s s' := by
   cases hP with
@@ -167,14 +180,16 @@ theorem HwStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s
     | exec _ hd hxs =>
       rw [Code.fetchMem_eq hl hf] at hd
       cases hd
-      exact .exec hf hok hxs
+      exact .exec hf hok hxs (Perm.Havoc.refl P s s')
 
-/-- A `P`-step is a machine step, when the image is 2-byte aligned: the pc is then too. -/
+/-- A `P`-step is a machine step with some bytes havoced, when the image is 2-byte aligned (the pc
+    is then too): the machine can step to `s₁`, and the `P`-step's result is `s₁` but for the bytes
+    its `Perm.Havoc` frees. -/
 theorem Step.toHw {c : Code} {P : Perm} {s s' : State} (hl : c.Loaded s.mem)
-    (hb : aligned c.base 2) (h : Step c P s s') : HwStep s s' := by
+    (hb : aligned c.base 2) (h : Step c P s s') : ∃ s₁, HwStep s s₁ ∧ P.Havoc s s₁ s' := by
   cases h with
-  | exec hf _ hxs =>
-    refine .exec ?_ (Code.fetchMem_eq hl hf) hxs
+  | exec hf _ hxs hh =>
+    refine ⟨_, .exec ?_ (Code.fetchMem_eq hl hf) hxs, hh⟩
     unfold Code.fetch at hf
     dsimp only at hf
     split at hf
@@ -215,7 +230,8 @@ theorem Exec.hw_safe {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
   | done hq => exact absurd hd hq.1
   | step _ hex _ =>
     obtain ⟨t₁, h₁⟩ := hex
-    exact ⟨⟨t₁, h₁.toHw hlt hb⟩, fun t' h' => h'.toStep hlt h₁⟩
+    obtain ⟨t₂, h₂, -⟩ := h₁.toHw hlt hb
+    exact ⟨⟨t₂, h₂⟩, fun t' h' => h'.toStep hlt h₁⟩
 
 /-- Leaving `D` (returning), the postcondition holds. -/
 theorem Exec.hw_final {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)

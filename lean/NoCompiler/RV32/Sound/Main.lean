@@ -34,11 +34,6 @@ theorem spans_meas {f : Fn} (hst : f.structOk = true) {ι ι' : Val}
   obtain ⟨L, hL, rfl⟩ := List.mem_map.1 hK
   exact IExpr.eval_congr _ (fun x hx => h x ((hl L hL).2.2 x hx))
 
-theorem step_det {c : Code} {P : Perm} {s s' : State} {d : Decoded} (hf : c.fetch s.pc = some d)
-    (h : Step c P s s') : exec d.instr d.len s = some s' := by
-  cases h with
-  | exec hf' _ hx => rw [hf] at hf'; cases hf'; exact hx
-
 /-- One point: its instruction steps to the return, or to a point with fewer parcels left. -/
 theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
     (hck : ∀ k < f.size, f.instr c k = true) {T : TokEnv} {ιp : Val} {F : TokFp}
@@ -74,10 +69,12 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
         show aligned (s.reg Reg.ra) 2
         rw [this]; exact he.retAligned
       have hx : exec d.instr d.len s = some (s.setPc (s.reg Reg.ra)) := by rw [hi]; exact exec_ret s _ hal
-      refine Core.Reach.one hd ⟨_, .exec hf' (by rw [hi]; trivial) hx⟩ ?_
+      refine Core.Reach.one hd ⟨_, .exec hf' (by rw [hi]; trivial) hx (Perm.Havoc.refl _ _ _)⟩ ?_
       intro s' hst'
-      have := step_det hf' hst'
-      rw [hx] at this; cases this
+      obtain ⟨s1, hx1, hh⟩ := Step.inv hf' hst'
+      rw [hx] at hx1; cases hx1
+      -- the return leaves sp alone, so no byte is havoced
+      rw [hh.eq_of_sp rfl]
       exact .inl (ret_sound hst he hpre h hi0)
     · cases hsu : f.succs k S d with
       | none => rw [hsu] at hi0; cases hi0
@@ -90,13 +87,14 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
           rw [h.prot x (spVar_protected hx)]
           have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
           simpa using this
-        obtain ⟨hok, s1, hex, p, hp, hpc', ι', h', hlow⟩ :=
+        obtain ⟨hok, s1, hex, hlands⟩ :=
           succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) hsp he.sp hpre.2.2.2.2.2
             hpf hgv hev h hpc hlen hsu
-        refine Core.Reach.one hd ⟨s1, .exec hf' hok hex⟩ ?_
+        refine Core.Reach.one hd ⟨s1, .exec hf' hok hex (Perm.Havoc.refl _ _ _)⟩ ?_
         intro s' hst'
-        have := step_det hf' hst'
-        rw [hex] at this; cases this
+        obtain ⟨s2, hx2, hh⟩ := Step.inv hf' hst'
+        rw [hex] at hx2; cases hx2
+        obtain ⟨p, hp, hpc', ι', h', hlow⟩ := hlands s' hh
         obtain ⟨S'', θ, hS'', hok'⟩ := edge_sound (hi0 p hp)
         obtain ⟨hk', h'', hfwd, hback⟩ := edgeOk_sound hgv h' hok'
         have hm := spans_meas hst hlow
