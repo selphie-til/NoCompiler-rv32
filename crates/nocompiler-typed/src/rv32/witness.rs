@@ -185,9 +185,11 @@ fn model(facts: &[Formula], vars: &[Var]) -> Option<Val> {
     Some(v)
 }
 
-/// The image the function's `Code` occupies, `(base, bytes)`: what `Protected` is about.
-fn image(code: &Code) -> (i128, i128) {
-    (i128::from(code.base), 2 * code.halves.len() as i128)
+/// The segments of the image the function's `Code` makes, each `(base, bytes)`: what `Protected`
+/// is about, one segment at a time (`Code` is a list of segments in Lean; the function's own image
+/// has one).
+fn segments(code: &Code) -> Vec<(i128, i128)> {
+    vec![(i128::from(code.base), 2 * code.halves.len() as i128)]
 }
 
 /// `Fn.satOk` of the Lean file, for the valuation `v`, sp and ra, with `code` the image the
@@ -224,7 +226,7 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), Strin
     if stack > sp as i128 {
         return Err("the stack does not fit below sp".into());
     }
-    let (cb, cn) = image(code);
+    let segs = segments(code);
     let mut ranges: Vec<(i128, i128, bool)> = Vec::new();
     for c in f.sig.borrow.iter().chain(&f.sig.take) {
         let CapKind::Bytes {
@@ -251,17 +253,19 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), Strin
             }
         }
     }
-    // `Protected`: no byte the run may write is a byte of the image
-    if cb + cn > TWO32 {
-        return Err("the image wraps around the address space".into());
-    }
-    for &(b, n, rw) in &ranges {
-        if rw && !(n == 0 || b + n <= cb || cb + cn <= b) {
-            return Err("a read-write range meets the function's code".into());
+    // `Protected`: no byte the run may write is a byte of any segment of the image
+    for &(cb, cn) in &segs {
+        if cb + cn > TWO32 {
+            return Err("the image wraps around the address space".into());
         }
-    }
-    if !(stack == 0 || sp as i128 <= cb || cb + cn + stack <= sp as i128) {
-        return Err("the stack region meets the function's code".into());
+        for &(b, n, rw) in &ranges {
+            if rw && !(n == 0 || b + n <= cb || cb + cn <= b) {
+                return Err("a read-write range meets the function's code".into());
+            }
+        }
+        if !(stack == 0 || sp as i128 <= cb || cb + cn + stack <= sp as i128) {
+            return Err("the stack region meets the function's code".into());
+        }
     }
     if sp % 16 != 0 || ra % 2 != 0 {
         return Err("sp or ra misaligned".into());
@@ -273,10 +277,10 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), Strin
     Ok(())
 }
 
-/// The facts that keep the read-write ranges apart from the other ranges and from the image, as
+/// The facts that keep the read-write ranges apart from the other ranges and from every segment, as
 /// disjunctions of integer intervals (`Separated` and `Protected`).
 fn apart_facts(f: &Fn, code: &Code) -> Option<Vec<Formula>> {
-    let (cb, cn) = image(code);
+    let segs = segments(code);
     let ranges: Vec<(&Lin, &Lin, bool)> = f
         .sig
         .borrow
@@ -295,11 +299,13 @@ fn apart_facts(f: &Fn, code: &Code) -> Option<Vec<Formula>> {
             continue;
         }
         let end = b.add(n)?;
-        out.push(Formula::or(vec![
-            Formula::Eq(n.clone()),
-            Formula::le(&end, &Lin::konst(cb))?,
-            Formula::le(&Lin::konst(cb + cn), b)?,
-        ]));
+        for &(cb, cn) in &segs {
+            out.push(Formula::or(vec![
+                Formula::Eq(n.clone()),
+                Formula::le(&end, &Lin::konst(cb))?,
+                Formula::le(&Lin::konst(cb + cn), b)?,
+            ]));
+        }
         for (j, &(b2, n2, _)) in ranges.iter().enumerate() {
             if i != j {
                 out.push(Formula::or(vec![

@@ -39,7 +39,8 @@ const EF_RISCV_RVE: u32 = 0x0008;
 const EF_RISCV_TSO: u32 = 0x0010;
 const SHN_LORESERVE: u16 = 0xff00;
 
-/// The bytes of one function: `NoCompiler.RV32.Code`.
+/// The bytes of one function: one segment (`NoCompiler.RV32.Seg`) of a `NoCompiler.RV32.Code`.
+/// [`Code::lean`] renders the image of this one segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Code {
     /// The address of the first parcel.
@@ -49,10 +50,14 @@ pub struct Code {
 }
 
 impl Code {
-    /// The Lean term for this code, with its type, e.g.
-    /// `({ base := 0x42000000#32, halves := #[0x1141#16, ...] } : NoCompiler.RV32.Code)`.
+    /// The Lean term for the image of this code, with its type: a `NoCompiler.RV32.Code` of
+    /// this one segment, e.g.
+    /// `({ segs := [{ base := 0x42000000#32, halves := #[0x1141#16, ...] }] } : NoCompiler.RV32.Code)`.
     pub fn lean(&self) -> String {
-        let mut s = format!("({{ base := 0x{:08x}#32, halves := #[", self.base);
+        let mut s = format!(
+            "({{ segs := [{{ base := 0x{:08x}#32, halves := #[",
+            self.base
+        );
         for (i, h) in self.halves.iter().enumerate() {
             if i > 0 {
                 s.push(',');
@@ -64,7 +69,7 @@ impl Code {
             }
             s.push_str(&format!("0x{h:04x}#16"));
         }
-        s.push_str("] } : NoCompiler.RV32.Code)");
+        s.push_str("] }] } : NoCompiler.RV32.Code)");
         s
     }
 

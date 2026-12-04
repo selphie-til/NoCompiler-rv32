@@ -269,7 +269,7 @@ fn rendering_is_a_lean_term() {
     };
     assert_eq!(
         c.lean(),
-        "({ base := 0x42000010#32, halves := #[\n    0x1141#16, 0xc606#16, 0x0013#16, 0x0000#16] } : NoCompiler.RV32.Code)"
+        "({ segs := [{ base := 0x42000010#32, halves := #[\n    0x1141#16, 0xc606#16, 0x0013#16, 0x0000#16] }] } : NoCompiler.RV32.Code)"
     );
     let empty = Code {
         base: 0,
@@ -277,7 +277,7 @@ fn rendering_is_a_lean_term() {
     };
     assert_eq!(
         empty.lean(),
-        "({ base := 0x00000000#32, halves := #[] } : NoCompiler.RV32.Code)"
+        "({ segs := [{ base := 0x00000000#32, halves := #[] }] } : NoCompiler.RV32.Code)"
     );
 }
 
@@ -300,7 +300,7 @@ fn lean_eval(lake: &str, file: &std::path::Path) -> String {
     stdout
 }
 
-/// Lean accepts `code.lean()` and `Code.fetch` finds, at every instruction address Rust
+/// Lean accepts `code.lean()` (an image of one segment) and `Code.fetch` finds, at every instruction address Rust
 /// decoded, an instruction of the length Rust says (and the halves are the ones given).
 fn lean_fetches_what_rust_decodes(lake: &str, tag: &str, code: &Code) {
     let insns = code.instructions();
@@ -320,8 +320,9 @@ fn lean_fetches_what_rust_decodes(lake: &str, tag: &str, code: &Code) {
         format!(
             "import NoCompiler.RV32.Step\nopen NoCompiler.RV32\n\n\
              def c : Code := {}\n\n\
-             #eval IO.println (toString c.base.toNat)\n\
-             #eval IO.println (toString (c.halves.toList.map (·.toNat)))\n\
+             #eval IO.println (toString c.segs.length)\n\
+             #eval IO.println (toString (c.segs.map (·.base.toNat)))\n\
+             #eval IO.println (toString (c.segs.map fun g => g.halves.toList.map (·.toNat)))\n\
              #eval IO.println (toString ([{}].map fun pc => (c.fetch (BitVec.ofNat 32 pc)).map (·.len)))\n",
             code.lean(),
             pcs.join(", ")
@@ -338,8 +339,9 @@ fn lean_fetches_what_rust_decodes(lake: &str, tag: &str, code: &Code) {
     assert_eq!(
         answers,
         [
-            code.base.to_string(),
-            format!("{halves:?}"),
+            "1".to_string(),
+            format!("[{}]", code.base),
+            format!("[{halves:?}]"),
             format!("[{}]", lens.join(", ")),
         ],
         "what Lean evaluated for {tag}"
