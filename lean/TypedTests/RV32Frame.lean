@@ -1,6 +1,7 @@
 import NoCompiler.RV32.Sound.Main
 import NoCompiler.RV32.Frame
 import TypedTests.RV32Check
+import TypedTests.RV32Spec
 
 /-
 The RV32 checker (NoCompiler/RV32/Check.lean) on stack frames (phase5-widening-design.md, unit U8),
@@ -25,7 +26,9 @@ The refused programs, each by one reason (`check = false`, and the `instr` of th
 * a store below the current sp, with the stack region large enough (`below`);
 * a load of the saved slot after sp was raised past it (`afterRestore`);
 * the same load after sp was lowered again: the access is in the stack region and not below sp, and only
-  the slot filter of the sp rule refuses it, since s0 is then an unknown word and `retOk` fails (`relower`);
+  the slot filter of the sp rule refuses it, since s0 is then an unknown word and `retOk` fails
+  (`relower`). The filter is not a gap in the trusted base: `Step` lets the slot take any value when sp
+  is raised past it (U8-5), so the code does not meet the signature (`Relower.relower_not_meets`);
 * the saved slot overwritten by one byte (`byteOver`);
 * s0 not restored (`noRestore`);
 * the frame larger than `stack` (`frame` with `stack 8`);
@@ -212,6 +215,143 @@ def relowerLieFn : Fn :=
       (5, F1), (6, T0)] }
 theorem relower_lie_refused : relowerLieFn.check relowerCode = false := by decide +kernel
 example : relowerLieFn.instr relowerCode 4 = false := by decide +kernel
+
+/-! ## The theorem excludes the `relower` pattern
+
+`relowerFn` is refused by the checker, and so is the lie that s0 is back. What the theorem says of the
+code itself: `relowerCode` does not meet the signature of `frame` (s0 is given back as on entry),
+because `Step` lets the slot take any value when sp is raised past it. The run below is a legal chain of
+`Step`s; the only step that is not `exec`'s plain result is the raise of sp at the third instruction,
+which sets one byte of the slot to 1 (the byte that an interrupt between the raise and the second
+`addi sp, sp, -16` may have written). The load then reads 1 into s0, and s0 was 0 at the entry. -/
+namespace Relower
+
+instance (r : Region) (x : Word) : Decidable (r.mem x) :=
+  inferInstanceAs (Decidable ((x - r.base).toNat < r.size))
+
+def sp0 : Word := 0x40820000
+def ra0 : Word := 0x4200c000
+
+/-- The entry state: s0 (x8) is 0, and so is all of memory. -/
+def start : State :=
+  { regs := fun r => if r = 1 then ra0 else if r = 2 then sp0 else 0, pc := entry, mem := fun _ => 0 }
+
+def D : Dom := [(0x42000000, 14)]
+
+theorem start_entry : Entry D entry start := ⟨rfl, by decide, by decide, by decide⟩
+
+theorem start_pre (T : TokEnv) :
+    (NoCompiler.RV32.Sig.spec (sigOf 16) T).pre ((fun _ => 0), fun _ => []) start := by
+  unfold NoCompiler.RV32.Sig.spec NoCompiler.RV32.Sig.Pre
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro q hq
+    simp only [sigOf, List.mem_cons, List.not_mem_nil, or_false] at hq
+    rcases hq with rfl | rfl <;> (unfold HasInt; decide)
+  · exact rfl
+  · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
+  · intro i j hi; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hi
+  · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
+  · decide
+
+/-- The state after `addi sp, sp, imm` (2 bytes). -/
+def addiSp (s : State) (imm : BitVec 12) : State :=
+  (s.setReg Reg.sp (s.reg Reg.sp + imm.signExtend 32)).setPc (s.pc + 2)
+
+def s1 : State := addiSp start (-16)
+/-- `c.swsp s0, 8(sp)`. -/
+def s2 : State :=
+  (s1.setMem (writeLE s1.mem (ea s1 Reg.sp 8) (s1.reg 8).toNat 4)).setPc (s1.pc + 2)
+def s3 : State := addiSp s2 16
+/-- What `Step` allows after the raise of sp: one byte of the slot, at `sp₀ - 8`, is 1. -/
+def s3' : State := { s3 with mem := fun x => if x = sp0 - 8 then 1 else s3.mem x }
+def s4 : State := addiSp s3' (-16)
+/-- `c.lwsp s0, 8(sp)`. -/
+def s5 : State := (s4.setReg 8 (loadVal .lw s4.mem (ea s4 Reg.sp 8))).setPc (s4.pc + 2)
+def s6 : State := addiSp s5 16
+def s7 : State := s6.setPc (s6.reg Reg.ra)
+
+/-- Run a step of the code from a state. -/
+theorem next_step {c : Code} {P : Perm} {D : Dom} {Q : State → Prop} {s s' : State}
+    (h : Exec c P D Q s) (hd : D.mem s.pc) (hs : Step c P s s') : Exec c P D Q s' := by
+  unfold Exec NoCompiler.Core.Exec at h ⊢
+  cases h with
+  | done hq => exact absurd hd hq.1
+  | step _ _ hall => exact hall _ hs
+
+theorem step_addi {P : Perm} {s : State} {imm : BitVec 12}
+    (hf : relowerCode.fetch s.pc = some ⟨.iop .addi Reg.sp Reg.sp imm, 2⟩) :
+    Step relowerCode P s (addiSp s imm) :=
+  .exec hf trivial rfl (Perm.Havoc.refl _ _ _)
+
+theorem step_store {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
+    (hf : relowerCode.fetch s1.pc = some ⟨.store .sw Reg.sp 8 8, 2⟩) :
+    Step relowerCode P s1 s2 :=
+  .exec hf (fun i hi => Or.inr (by
+    show P.stk.mem _ ∧ _
+    rw [hP]
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [StOp.width] at hi; omega
+    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl (Perm.Havoc.refl _ _ _)
+
+theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
+    (hf : relowerCode.fetch s4.pc = some ⟨.load .lw 8 Reg.sp 8, 2⟩) :
+    Step relowerCode P s4 s5 :=
+  .exec hf (fun i hi => Or.inr (by
+    show P.stk.mem _ ∧ _
+    rw [hP]
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [LdOp.width] at hi; omega
+    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl (Perm.Havoc.refl _ _ _)
+
+/-- The raise of sp at the third instruction, with the byte at `sp₀ - 8` set to 1: it is in the stack
+    region and was not below the old sp (`sp₀ - 16`), and is below the new one (`sp₀`), so `Step`
+    lets it take any value. -/
+theorem step_raise {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
+    (hf : relowerCode.fetch s2.pc = some ⟨.iop .addi Reg.sp Reg.sp 16, 2⟩) :
+    Step relowerCode P s2 s3' :=
+  .exec hf trivial rfl
+    ⟨rfl, rfl, fun x hx => by
+      show (if x = sp0 - 8 then 1 else s3.mem x) = s3.mem x
+      by_cases hxe : x = sp0 - 8
+      · exfalso
+        subst hxe
+        refine hx ⟨?_, ?_⟩
+        · show P.stk.mem _ ∧ _
+          rw [hP]
+          decide
+        · show ¬ (P.stk.mem _ ∧ _)
+          rw [hP]
+          decide
+      · exact ite_eq_right_iff.2 (fun h => absurd h hxe)⟩
+
+/-- **`relowerCode` does not meet the signature of `frame`.** It stores s0 at `sp₀ - 8`, raises sp past
+    the slot, lowers it again and loads the slot into s0; a run in which the slot holds 1 in between ends
+    with s0 = 1, but the signature gives s0 back as it was at the entry (0 here). -/
+theorem relower_not_meets (T : TokEnv) :
+    ¬ Meets relowerCode D entry T (sigOf 16) := by
+  intro h
+  have hr := h ((fun _ => 0), fun _ => []) start start_entry (start_pre T)
+  have hP : ((NoCompiler.RV32.Sig.spec (sigOf 16) T).perm ((fun _ => 0), fun _ => []) start).stk =
+      Spec.stackRegion start 16 := rfl
+  have r1 := next_step hr (by decide) (step_addi (P := _) (imm := -16) (by decide))
+  have r2 := next_step r1 (by decide) (step_store hP (by decide))
+  have r3 := next_step r2 (by decide) (step_raise hP (by decide))
+  have r4 := next_step r3 (by decide) (step_addi (P := _) (imm := -16) (s := s3') (by decide))
+  have r5 := next_step r4 (by decide) (step_load hP (by decide))
+  have r6 := next_step r5 (by decide) (step_addi (P := _) (imm := 16) (s := s5) (by decide))
+  have r7 := next_step r6 (by decide) (.exec (d := ⟨.jalr 0 1 0, 2⟩) (by decide) trivial
+    (TypedTests.RV32Spec.exec_ret s6 (by decide)) (Perm.Havoc.refl _ _ _))
+  unfold Exec NoCompiler.Core.Exec at r7
+  cases r7 with
+  | done hq =>
+    have hs0 := hq.2.2.1 8 (by decide)
+    exact absurd hs0 (by decide)
+  | step hd _ _ => exact absurd hd (by show ¬ D.mem _; decide)
+
+/-- info: 'TypedTests.RV32Frame.Relower.relower_not_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms relower_not_meets
+
+end Relower
 
 /-- A byte store into the saved word: the slot is dropped, the load of it is an unknown word, and s0
     is not restored. -/
