@@ -168,16 +168,16 @@ def Lands (f : Fn) (ι0 : Val) (ι : Val) (s' : State) (outs : List (Nat × Ty))
 theorem writeTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
-    (h : Holds f ι0 S s ι) (rd : Reg) {form : Form}
+    (h : Holds f ι0 S s ι) (rd : Reg) (hne : rd ≠ Reg.sp) {form : Form}
     {v : Word} (hv : ∀ e, form.ty S = some e → HasInt ι v e) :
     ∃ ι', Holds f ι0 (f.writeTy S rd form) (s.setReg rd v) ι' ∧ ∀ x < f.fresh, ι' x = ι x := by
   unfold Fn.writeTy
   split
   · rename_i e he
-    exact ⟨ι, h.setReg rd (hv e he), fun _ _ => rfl⟩
+    exact ⟨ι, h.setReg rd hne (hv e he), fun _ _ => rfl⟩
   · have h' := h.fresh (x := f.freshAt S) (by unfold Fn.freshAt; omega) (by unfold Fn.freshAt; omega)
       hpf hgv v.toNat
-    refine ⟨_, h'.setAny rd (by simp [setVal]), fun x hx => ?_⟩
+    refine ⟨_, h'.setAny rd hne (by simp [setVal]), fun x hx => ?_⟩
     have : x ≠ f.freshAt S := by unfold Fn.freshAt; omega
     simp [setVal, this]
 
@@ -232,22 +232,22 @@ theorem Holds.slots_sub {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) (hr : S'.regs = S.regs) (hf : S'.facts = S.facts)
     (hs : ∀ p ∈ S'.slots, p ∈ S.slots) : Holds f ι0 S' s ι :=
   ⟨fun p hp => h.regs p (hr ▸ hp), fun p hp => h.facts p (hf ▸ hp), h.glob, h.prot,
-    fun p hp x hx => h.slots p (hs p hp) x hx⟩
+    fun p hp x hx => h.slots p (hs p hp) x hx, h.spLe, fun p hp x hx => h.slotsAbove p (hs p hp) x hx⟩
 
 /-- The type after a load from the stack describes the state after it. -/
 theorem loadTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
-    (h : Holds f ι0 S s ι) (op : LdOp) (rd : Reg) {e : IExpr} {a : Word}
+    (h : Holds f ι0 S s ι) (op : LdOp) (rd : Reg) (hne : rd ≠ Reg.sp) {e : IExpr} {a : Word}
     (hslot : ∀ v, f.slotTy S e = some v → HasInt ι (read32 s.mem a) v) :
     ∃ ι', Holds f ι0 (f.loadTy S op rd e) (s.setReg rd (loadVal op s.mem a)) ι' ∧
       ∀ x < f.fresh, ι' x = ι x := by
   unfold Fn.loadTy
   cases op <;> first
-    | exact writeTy_holds hpf hgv h rd (form := .any) (fun e he => by simp [Form.ty] at he)
+    | exact writeTy_holds hpf hgv h rd hne (form := .any) (fun e he => by simp [Form.ty] at he)
     | (cases hsl : f.slotTy S e with
-       | none => exact writeTy_holds hpf hgv h rd (form := .any) (fun e he => by simp [Form.ty] at he)
-       | some v => exact ⟨ι, h.setReg rd (hslot v hsl), fun _ _ => rfl⟩)
+       | none => exact writeTy_holds hpf hgv h rd hne (form := .any) (fun e he => by simp [Form.ty] at he)
+       | some v => exact ⟨ι, h.setReg rd hne (hslot v hsl), fun _ _ => rfl⟩)
 
 /-- A step that leaves sp where it was loses no byte (`Perm.Havoc.eq_of_sp`): whatever the havoc
     makes of the result, it lands where the plain result does. -/
@@ -293,10 +293,29 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           by_cases hc : (-(f.sig.stack : Int) ≤ c ∧ c ≤ 0)
           · simp only [hc, and_self, decide_true, ↓reduceIte, Option.some.injEq] at hs
             subst hs
-            have h1 := h.setReg Reg.sp (hty e hf)
-            have h2 := (h1.slots_sub (S' := { S.setReg Reg.sp e with
+            have h1 := h.slots_sub (S' := { S with
               slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl (fun p hp =>
-                (List.mem_filter.1 hp).1))
+                (List.mem_filter.1 hp).1)
+            -- the new sp is `sp₀ + c`, not above `sp₀`, and not above any kept slot
+            have hnew : ∀ x, f.spVar = some x →
+                (((s.setReg Reg.sp v).reg Reg.sp).toNat : Int) ≤ ι x ∧
+                ∀ q ∈ S.slots.filter (fun p => decide (c ≤ p.1)),
+                  (((s.setReg Reg.sp v).reg Reg.sp).toNat : Int) ≤ ι x + q.1 := by
+              intro x hx
+              obtain ⟨x', hx', hev⟩ := offOf_sound hoff ι
+              have hx'x : x' = x := by rw [hx] at hx'; exact (Option.some.inj hx').symm
+              subst hx'x
+              have hv := hty e hf
+              unfold HasInt at hv
+              rw [State.reg_setReg_self s (by decide) v]
+              have hx0 := hsp x' hx
+              have hlt := (s0.reg Reg.sp).isLt
+              have hvl := v.isLt
+              obtain ⟨hc1, hc2⟩ := hc
+              refine ⟨by omega, fun q hq => ?_⟩
+              have : c ≤ q.1 := by simpa using (List.mem_filter.1 hq).2
+              omega
+            have h2 := h1.setReg_gen Reg.sp (hty e hf) hnew
             refine ⟨hok, _, hex, fun s' hh => ⟨_, List.mem_singleton_self _, ?_, ι, ?_, fun _ _ => rfl⟩⟩
             · rw [hh.pc]
               simp only [State.setPc, hpc]
@@ -325,7 +344,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           · simp [hc] at hs
     · simp only [hrd, ↓reduceIte, Option.some.injEq] at hs
       subst hs
-      obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hty
+      obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd hty
       refine ⟨hok, _, hex, lands_havoc_of_sp (by
         rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _)
         ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
@@ -378,7 +397,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
         · simp only [hrd, hl, ↓reduceIte, Option.some.injEq] at hs
           subst hs
           obtain ⟨hok, hal⟩ := load_sound hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hl
-          obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd (form := .any)
+          obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd (form := .any)
             (v := loadVal op s.mem (ea s rs1 off)) (fun e he => by simp [Form.ty] at he)
           rw [hi]
           refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
@@ -392,7 +411,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           · simp only [hrd, hl, hst, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
             subst hs
             obtain ⟨hok, hal', hslot⟩ := load_stack_sound hstkP h hsp hal hstkle hra hst
-            obtain ⟨ι', h', hlow⟩ := loadTy_holds hpf hgv h op rd hslot
+            obtain ⟨ι', h', hlow⟩ := loadTy_holds hpf hgv h op rd hrd hslot
             rw [hi]
             refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
               ?_, lands_havoc_of_sp (by

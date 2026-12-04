@@ -31,6 +31,11 @@ structure Holds (f : Fn) (ι0 : Val) (S : Ty) (s : State) (ι : Val) : Prop wher
   slots : ∀ p ∈ S.slots, ∀ x, f.spVar = some x →
     -(f.sig.stack : Int) ≤ p.1 ∧ p.1 + 4 ≤ 0 ∧
       HasInt ι (read32 s.mem (BitVec.ofInt 32 (ι x + p.1))) p.2
+  /-- (unit U8-6) sp is not above its entry value (`sp₀`, the value of the entry sp's variable). -/
+  spLe : ∀ x, f.spVar = some x → ((s.reg Reg.sp).toNat : Int) ≤ ι x
+  /-- (unit U8-6) Every slot is at or above the current sp, so the bytes of a slot are not among
+      those that lowering sp puts at or above it from below (`Perm.gained`). -/
+  slotsAbove : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ((s.reg Reg.sp).toNat : Int) ≤ ι x + p.1
 
 theorem spVar_protected {f : Fn} {x : Var} (h : f.spVar = some x) : x ∈ f.protectedVars := by
   unfold Fn.spVar at h
@@ -93,7 +98,8 @@ theorem Holds.fresh {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (v : Int) : Holds f ι0 S s (setVal ι x v) := by
   refine ⟨fun p hp' => (h.regs p hp').of_eq (Typed.IExpr.eval_congr_max (fun y hy => ?_)),
-    fun p hp' => ?_, fun p hp' => ?_, fun y hy => ?_, fun p hp' y hy => ?_⟩
+    fun p hp' => ?_, fun p hp' => ?_, fun y hy => ?_, fun p hp' y hy => ?_, fun y hy => ?_,
+    fun p hp' y hy => ?_⟩
   · have := Ty.le_maxVar_reg hp'
     have : y ≠ x := by omega
     simp [setVal, this]
@@ -115,6 +121,12 @@ theorem Holds.fresh {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
       have := Ty.le_maxVar_slot hp'
       have : z ≠ x := by omega
       simp [setVal, this]))
+  · have hyx : y ≠ x := Nat.ne_of_lt (Nat.lt_of_lt_of_le (hpf y (spVar_protected hy)) hxf)
+    simp only [setVal, hyx, ↓reduceIte]
+    exact h.spLe y hy
+  · have hyx : y ≠ x := Nat.ne_of_lt (Nat.lt_of_lt_of_le (hpf y (spVar_protected hy)) hxf)
+    simp only [setVal, hyx, ↓reduceIte]
+    exact h.slotsAbove p hp' y hy
 
 theorem setVal_hasInt (ι : Val) (x : Var) (w : Word) : HasInt (setVal ι x w.toNat) w (.var x) := by
   simp [HasInt, setVal]
@@ -140,12 +152,15 @@ theorem State.mem_setReg (s : State) (r : Reg) (v : Word) : (s.setReg r v).mem =
 namespace Holds
 variable {f : Fn} {ι0 : Val} {S : Ty} {s s' : State} {ι : Val}
 
-/-- Writing `rd` with a word of type `e`. -/
-theorem setReg (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (hv : HasInt ι v e) :
+/-- Writing `rd` with a word of type `e`. `hsp` is what the new sp must satisfy (`spLe`, and every
+    slot of `S` at or above it): `setReg` gets it from `rd ≠ sp`, and the sp rule shows it. -/
+theorem setReg_gen (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (hv : HasInt ι v e)
+    (hsp : ∀ x, f.spVar = some x → (((s.setReg rd v).reg Reg.sp).toNat : Int) ≤ ι x ∧
+      ∀ p ∈ S.slots, (((s.setReg rd v).reg Reg.sp).toNat : Int) ≤ ι x + p.1) :
     Holds f ι0 (S.setReg rd e) (s.setReg rd v) ι := by
   by_cases h0 : rd = 0
   · subst h0; simpa [Ty.setReg, State.setReg] using h
-  refine ⟨fun p hp => ?_, ?_, h.glob, ?_, ?_⟩
+  refine ⟨fun p hp => ?_, ?_, h.glob, ?_, ?_, fun x hx => (hsp x hx).1, fun p hp x hx => ?_⟩
   · simp only [Ty.setReg, h0, ↓reduceIte, List.mem_cons, List.mem_filter, bne_iff_ne, ne_eq] at hp
     rcases hp with rfl | ⟨hp, hne⟩
     · rw [State.reg_setReg_self s h0]; exact hv
@@ -155,24 +170,33 @@ theorem setReg (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (hv : 
   · intro p hp x hx
     rw [State.mem_setReg]
     exact h.slots p (by simpa [Ty.setReg, h0] using hp) x hx
+  · exact (hsp x hx).2 p (by simpa [Ty.setReg, h0] using hp)
+
+/-- Writing a register other than sp with a word of type `e`. -/
+theorem setReg (h : Holds f ι0 S s ι) (rd : Reg) (hne : rd ≠ Reg.sp) {e : IExpr} {v : Word}
+    (hv : HasInt ι v e) : Holds f ι0 (S.setReg rd e) (s.setReg rd v) ι :=
+  h.setReg_gen rd hv fun x hx => by
+    rw [State.reg_setReg_ne s (Ne.symm hne)]
+    exact ⟨h.spLe x hx, fun p hp => h.slotsAbove p hp x hx⟩
 
 theorem addFacts (h : Holds f ι0 S s ι) {ps : List Constr} (hp : ∀ p ∈ ps, p.holds ι) :
     Holds f ι0 (S.addFacts ps) s ι :=
   ⟨h.regs, fun p hm => by
     rcases List.mem_append.1 hm with hm | hm
     · exact hp p hm
-    · exact h.facts p hm, h.glob, h.prot, h.slots⟩
+    · exact h.facts p hm, h.glob, h.prot, h.slots, h.spLe, h.slotsAbove⟩
 
 /-- The same registers and memory: a state that differs only in its pc. -/
 theorem of_regs (h : Holds f ι0 S s ι) (hr : ∀ r, s'.reg r = s.reg r) (hm : s'.mem = s.mem) :
     Holds f ι0 S s' ι :=
   ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot, fun p hp x hx => by
-    rw [hm]; exact h.slots p hp x hx⟩
+    rw [hm]; exact h.slots p hp x hx, fun x hx => by rw [hr]; exact h.spLe x hx,
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx⟩
 
 /-- Writing `rd` with an unknown word. -/
-theorem setAny (h : Holds f ι0 S s ι) (rd : Reg) {x : Var} {v : Word} (hv : ι x = v.toNat) :
-    Holds f ι0 (S.setAny rd x) (s.setReg rd v) ι := by
-  refine (h.setReg rd (hasInt_var ι v x hv)).addFacts ?_
+theorem setAny (h : Holds f ι0 S s ι) (rd : Reg) (hne : rd ≠ Reg.sp) {x : Var} {v : Word}
+    (hv : ι x = v.toNat) : Holds f ι0 (S.setAny rd x) (s.setReg rd v) ι := by
+  refine (h.setReg rd hne (hasInt_var ι v x hv)).addFacts ?_
   have := v.isLt
   intro p hp
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
@@ -192,7 +216,8 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
   obtain ⟨⟨hf, hr⟩, hsl⟩ := hsub
   have hupd : ∀ y ∈ f.protectedVars, IExpr.upd ι θ y = ι y := fun y hy =>
     Typed.upd_of_not_mem (fun p hp e => hθ p hp (e ▸ hy))
-  refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun x hx => ?_, fun p hp y hy => ?_⟩
+  refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun x hx => ?_, fun p hp y hy => ?_,
+    fun y hy => ?_, fun p hp y hy => ?_⟩
   · have := hr p hp
     split at this
     · rename_i e he
@@ -211,6 +236,14 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
       refine ⟨by simpa using r1, by simpa using r2, ?_⟩
       rw [hyp]
       exact r3.congr' (by have := h.entEq this; simpa using this)
+    · cases this
+  · rw [hupd y (spVar_protected hy)]; exact h.spLe y hy
+  · have := hsl p hp
+    split at this
+    · rename_i e he
+      have := h.slotsAbove _ (Typed.lookup_mem he) y hy
+      rw [hupd y (spVar_protected hy)]
+      exact this
     · cases this
 
 /-- The loops as `Core.Span`s, for the rank (the points are in the order of their indices). -/

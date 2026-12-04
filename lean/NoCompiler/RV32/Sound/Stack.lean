@@ -207,7 +207,8 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
     Holds f ι0 S s' ι := by
   have hr : ∀ r, s'.reg r = s₁.reg r := fun r => by simp only [State.reg, hh.regs]
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
-    fun p hp x hx => ?_⟩
+    fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx,
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx⟩
   obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
   refine ⟨r1, r2, ?_⟩
   have : read32 s'.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s₁.mem (BitVec.ofInt 32 (ι x + p.1)) := by
@@ -225,7 +226,8 @@ theorem Holds.store_out {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Va
     (hw : ∀ j, j < w → ¬ (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 j)) :
     Holds f ι0 S s' ι := by
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
-    fun p hp x hx => ?_⟩
+    fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx,
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx⟩
   obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
   refine ⟨r1, r2, ?_⟩
   rw [hm, read32_writeLE_of_apart]
@@ -239,10 +241,45 @@ theorem Holds.store_stack {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
     (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat) (hr : ∀ r, s'.reg r = s.reg r)
     {a : Word} {e : IExpr} {w : Nat} {rs2 : Reg} (hm : s'.mem = writeLE s.mem a (s.reg rs2).toNat w)
     (hw0 : 0 < w) (x0 : Var) (hx0 : f.spVar = some x0) (hae : a.toNat = e.eval ι)
-    (hlo : ι x0 - f.sig.stack ≤ e.eval ι) (hhi : e.eval ι + w ≤ ι x0) :
+    (hlo : ι x0 - f.sig.stack ≤ e.eval ι) (hhi : e.eval ι + w ≤ ι x0)
+    (hge : (s.reg Reg.sp).toNat ≤ a.toNat) :
     Holds f ι0 { S with slots := f.slotsAfter S e w (S.reg rs2) } s' ι := by
+  have habove : ∀ p ∈ f.slotsAfter S e w (S.reg rs2), ∀ x, f.spVar = some x →
+      ((s'.reg Reg.sp).toNat : Int) ≤ ι x + p.1 := by
+    intro p hp x hx
+    -- the slots after the store are at or above sp
+    have hxx : x = x0 := by rw [hx0] at hx; exact (Option.some.inj hx).symm
+    subst hxx
+    unfold Fn.slotsAfter at hp
+    cases hoff : f.offOf e with
+    | none => rw [hoff] at hp; simp at hp
+    | some c =>
+      rw [hoff] at hp
+      obtain ⟨x', hx', hev⟩ := offOf_sound hoff ι
+      have hx'x : x' = x := by rw [hx] at hx'; exact (Option.some.inj hx').symm
+      subst hx'x
+      have hkeep : ∀ q ∈ S.slots, ((s'.reg Reg.sp).toNat : Int) ≤ ι x' + q.1 := fun q hq => by
+        rw [hr]; exact h.slotsAbove q hq x' hx
+      have hnew : ((s'.reg Reg.sp).toNat : Int) ≤ ι x' + c := by rw [hr]; omega
+      simp only at hp
+      cases hv : S.reg rs2 with
+      | none =>
+        rw [hv] at hp
+        simp only at hp
+        exact hkeep p (List.mem_filter.1 hp).1
+      | some v =>
+        rw [hv] at hp
+        simp only at hp
+        by_cases hw4 : w = 4
+        · subst hw4
+          simp only [↓reduceIte] at hp
+          rcases List.mem_cons.1 hp with rfl | hp
+          · exact hnew
+          · exact hkeep p (List.mem_filter.1 hp).1
+        · simp only [hw4, ↓reduceIte] at hp
+          exact hkeep p (List.mem_filter.1 hp).1
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
-    fun p hp x hx => ?_⟩
+    fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx, habove⟩
   have hxx : x = x0 := by rw [hx0] at hx; exact (Option.some.inj hx).symm
   subst hxx
   have hsp0 := hsp x hx
@@ -361,6 +398,8 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
   · rcases hal' with h1 | h1
     · unfold aligned; rw [h1]; exact Nat.mod_one _
     · exact h1
-  · exact h.store_stack hsp hstk hr hm hw0 x hx hae hlo hhi
+  · exact h.store_stack hsp hstk hr hm hw0 x hx hae hlo hhi (by
+      have := (hbytes 0 hw0).2
+      simpa using this)
 
 end NoCompiler.RV32
