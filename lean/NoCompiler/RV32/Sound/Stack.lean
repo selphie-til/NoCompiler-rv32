@@ -203,7 +203,8 @@ theorem slot_mem {f : Fn} {s0 : State} {ι : Val} {x : Var} {c : Int}
 theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val} {P : Perm}
     (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s')
     (hs : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ∀ i, i < 4 →
-      ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
+      ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
+      ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
     Holds f ι0 S s' ι := by
   have hr : ∀ r, s'.reg r = s₁.reg r := fun r => by simp only [State.reg, hh.regs]
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
@@ -214,7 +215,7 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
   have : read32 s'.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s₁.mem (BitVec.ofInt 32 (ι x + p.1)) := by
     unfold read32
     congr 1
-    exact readLE_congr _ _ 4 _ (fun i hi => hh.mem _ (hs p hp x hx i hi))
+    exact readLE_congr _ _ 4 _ (fun i hi => hh.mem _ (hs p hp x hx i hi).1 (hs p hp x hx i hi).2)
   rw [this]
   exact r3
 
@@ -401,5 +402,41 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
   · exact h.store_stack hsp hstk hr hm hw0 x hx hae hlo hhi (by
       have := (hbytes 0 hw0).2
       simpa using this)
+
+/-! ### The top of the stack region -/
+
+/-- An sp not above the entry sp is not above the top of the stack region. -/
+theorem spOk_of_le {P : Perm} {s0 : State} {n : Nat} (hP : P.stk = Spec.stackRegion s0 n)
+    {sp : Word} (h : sp.toNat ≤ (s0.reg Reg.sp).toNat) : P.spOk sp := by
+  unfold Perm.spOk
+  rw [Spec.top_of_stk hP]
+  exact h
+
+/-- The current sp of a described state is not above the entry sp. -/
+theorem Holds.sp_le_entry {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val}
+    (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hspv : ∃ x, f.spVar = some x) : (s.reg Reg.sp).toNat ≤ (s0.reg Reg.sp).toNat := by
+  obtain ⟨x, hx⟩ := hspv
+  have := h.spLe x hx
+  have := hsp x hx
+  omega
+
+theorem lookup_some_of_mem {α β : Type} [BEq α] [LawfulBEq α] (l : List (α × β)) (a : α)
+    (h : a ∈ l.map (·.1)) : ∃ b, l.lookup a = some b := by
+  induction l with
+  | nil => simp at h
+  | cons p l ih =>
+    simp only [List.map_cons, List.mem_cons] at h
+    by_cases hp : p.1 = a
+    · exact ⟨p.2, by simp [List.lookup, hp]⟩
+    · have := ih (h.resolve_left (fun e => hp e.symm))
+      obtain ⟨b, hb⟩ := this
+      have hne : (a == p.1) = false := beq_eq_false_iff_ne.2 (fun e => hp e.symm)
+      exact ⟨b, by simp [List.lookup, hne, hb]⟩
+
+/-- The entry sp has a variable. -/
+theorem spVar_some {f : Fn} (h : f.regVar.map (·.1) = keptRegs) : ∃ x, f.spVar = some x := by
+  unfold Fn.spVar
+  exact lookup_some_of_mem f.regVar Reg.sp (by rw [h]; decide)
 
 end NoCompiler.RV32

@@ -280,9 +280,12 @@ theorem next_step {c : Code} {P : Perm} {D : Dom} {Q : State → Prop} {s s' : S
   | step _ _ hall => exact hall _ hs
 
 theorem step_addi {P : Perm} {s : State} {imm : BitVec 12}
+    (hP : P.stk = Spec.stackRegion start 16)
+    (hle : ((addiSp s imm).reg Reg.sp).toNat ≤ (start.reg Reg.sp).toNat)
     (hf : relowerCode.fetch s.pc = some ⟨.iop .addi Reg.sp Reg.sp imm, 2⟩) :
     Step relowerCode P s (addiSp s imm) :=
-  .exec hf trivial rfl (Perm.Havoc.refl _ _ _)
+  .exec hf trivial rfl (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; exact hle)
+    (Perm.Havoc.refl _ _ _)
 
 theorem step_store {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s1.pc = some ⟨.store .sw Reg.sp 8 8, 2⟩) :
@@ -291,7 +294,8 @@ theorem step_store {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     show P.stk.mem _ ∧ _
     rw [hP]
     have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [StOp.width] at hi; omega
-    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl (Perm.Havoc.refl _ _ _)
+    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl
+    (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide) (Perm.Havoc.refl _ _ _)
 
 theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s4.pc = some ⟨.load .lw 8 Reg.sp 8, 2⟩) :
@@ -300,7 +304,8 @@ theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     show P.stk.mem _ ∧ _
     rw [hP]
     have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [LdOp.width] at hi; omega
-    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl (Perm.Havoc.refl _ _ _)
+    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl
+    (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide) (Perm.Havoc.refl _ _ _)
 
 /-- The raise of sp at the third instruction, with the byte at `sp₀ - 8` set to 1: it is in the stack
     region and was not below the old sp (`sp₀ - 16`), and is below the new one (`sp₀`), so `Step`
@@ -308,8 +313,8 @@ theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
 theorem step_raise {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s2.pc = some ⟨.iop .addi Reg.sp Reg.sp 16, 2⟩) :
     Step relowerCode P s2 s3' :=
-  .exec hf trivial rfl
-    ⟨rfl, rfl, fun x hx => by
+  .exec hf trivial rfl (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide)
+    ⟨rfl, rfl, fun x hx _ => by
       show (if x = sp0 - 8 then 1 else s3.mem x) = s3.mem x
       by_cases hxe : x = sp0 - 8
       · exfalso
@@ -332,14 +337,17 @@ theorem relower_not_meets (T : TokEnv) :
   have hr := h ((fun _ => 0), fun _ => []) start start_entry (start_pre T)
   have hP : ((NoCompiler.RV32.Sig.spec (sigOf 16) T).perm ((fun _ => 0), fun _ => []) start).stk =
       Spec.stackRegion start 16 := rfl
-  have r1 := next_step hr (by decide) (step_addi (P := _) (imm := -16) (by decide))
+  have r1 := next_step hr (by decide) (step_addi (P := _) (imm := -16) hP (by decide) (by decide))
   have r2 := next_step r1 (by decide) (step_store hP (by decide))
   have r3 := next_step r2 (by decide) (step_raise hP (by decide))
-  have r4 := next_step r3 (by decide) (step_addi (P := _) (imm := -16) (s := s3') (by decide))
+  have r4 := next_step r3 (by decide)
+    (step_addi (P := _) (imm := -16) (s := s3') hP (by decide) (by decide))
   have r5 := next_step r4 (by decide) (step_load hP (by decide))
-  have r6 := next_step r5 (by decide) (step_addi (P := _) (imm := 16) (s := s5) (by decide))
+  have r6 := next_step r5 (by decide)
+    (step_addi (P := _) (imm := 16) (s := s5) hP (by decide) (by decide))
   have r7 := next_step r6 (by decide) (.exec (d := ⟨.jalr 0 1 0, 2⟩) (by decide) trivial
-    (TypedTests.RV32Spec.exec_ret s6 (by decide)) (Perm.Havoc.refl _ _ _))
+    (TypedTests.RV32Spec.exec_ret s6 (by decide))
+    (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide) (Perm.Havoc.refl _ _ _))
   unfold Exec NoCompiler.Core.Exec at r7
   cases r7 with
   | done hq =>

@@ -90,6 +90,15 @@ def stackRegion (s : State) (n : Nat) : Region := ⟨s.reg Reg.sp - BitVec.ofNat
 def perm (sp : Spec α) (a : α) (s : State) : Perm :=
   { rd := sp.reads a s, wr := sp.writes a s, stk := stackRegion s sp.stack }
 
+/-- The top of the stack region of a permission whose region is `stackRegion s n` is the entry sp,
+    whatever `n` is. -/
+theorem top_of_stk {P : Perm} {s : State} {n : Nat} (hP : P.stk = stackRegion s n) :
+    P.top = s.reg Reg.sp := by
+  unfold Perm.top
+  rw [hP]
+  simp only [stackRegion]
+  bv_omega
+
 /-- How a run of the function ends, seen from its entry state `s`: at the entry return
     address, with the callee-saved registers and the postcondition. -/
 def Done (sp : Spec α) (a : α) (s s' : State) : Prop :=

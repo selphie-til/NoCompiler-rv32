@@ -53,11 +53,15 @@ theorem meets (T : TokEnv) : Meets code D entry T sig := by
   have hfetch : code.fetch s.pc = some ⟨.jalr 0 1 0, 2⟩ := by rw [hpc]; decide
   have hx := exec_ret s he.retAligned
   unfold Exec NoCompiler.Core.Exec
-  refine .step ?_ ⟨_, .exec hfetch trivial hx (Perm.Havoc.refl _ _ _)⟩ (fun s' hs' => ?_)
+  refine .step ?_ ⟨_, .exec hfetch trivial hx ?_ (Perm.Havoc.refl _ _ _)⟩ (fun s' hs' => ?_)
   · show D.mem s.pc
     rw [hpc]; decide
+  · -- the return leaves sp at the entry sp, which is the top of the stack region
+    unfold Perm.spOk
+    rw [Spec.top_of_stk (s := s) (n := sig.stack) rfl]
+    exact Nat.le_refl _
   · cases hs' with
-    | exec hf _ hx' hh =>
+    | exec hf _ hx' _ hh =>
       rw [hfetch] at hf
       cases hf
       rw [hx] at hx'
@@ -105,10 +109,15 @@ theorem not_meets_ff (T : TokEnv) :
   cases hr with
   | done hq => exact absurd (show D.mem start.pc by decide) hq.1
   | step _ _ hall =>
-    have hst : ∀ P, Step code P start (start.setPc (start.reg 1)) := fun P =>
+    have hst : Step code ((Sig.spec { sig with post := .ff } T).perm (fun _ => 0, fun _ => []) start)
+        start (start.setPc (start.reg 1)) :=
       .exec (d := ⟨.jalr 0 1 0, 2⟩) (by decide) trivial (exec_ret start (by decide))
+        (by
+          unfold Perm.spOk
+          rw [Spec.top_of_stk (s := start) (n := sig.stack) rfl]
+          exact Nat.le_refl _)
         (Perm.Havoc.refl _ _ _)
-    cases hall _ (hst _) with
+    cases hall _ hst with
     | done hq =>
       obtain ⟨_, _, ι', F', _, _, hp, _⟩ := hq.2
       exact Bool.false_ne_true hp

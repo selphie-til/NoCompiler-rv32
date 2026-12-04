@@ -139,9 +139,9 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
 theorem Step.frame {c : Code} {P : Perm} {s s' : State} (h : Step c P s s') :
     ∀ x, ¬ P.writable x → s'.mem x = s.mem x := by
   cases h with
-  | exec _ hok hx hh =>
+  | exec _ hok hx _ hh =>
     intro x hw
-    rw [hh.mem x (fun hl => hw (Or.inr hl.1.1))]
+    rw [hh.mem x (fun hl => hw (Or.inr hl.1.1)) (fun hg => hw (Or.inr hg.2.1))]
     exact exec_frame hok hx x hw
 
 /-! ## The image stays loaded -/
@@ -175,12 +175,14 @@ theorem Step.loaded {c : Code} {P : Perm} {s s' : State} (h : Step c P s s')
 theorem HwStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s.mem)
     (hP : Step c P s s₁) (h : HwStep s s') : Step c P s s' := by
   cases hP with
-  | exec hf hok _ =>
+  | exec hf hok hx1 hsp1 _ =>
     cases h with
     | exec _ hd hxs =>
       rw [Code.fetchMem_eq hl hf] at hd
       cases hd
-      exact .exec hf hok hxs (Perm.Havoc.refl P s s')
+      rw [hxs] at hx1
+      cases hx1
+      exact .exec hf hok hxs hsp1 (Perm.Havoc.refl P s _)
 
 /-- A `P`-step is a machine step with some bytes havoced, when the image is 2-byte aligned (the pc
     is then too): the machine can step to `s₁`, and the `P`-step's result is `s₁` but for the bytes
@@ -188,7 +190,7 @@ theorem HwStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s
 theorem Step.toHw {c : Code} {P : Perm} {s s' : State} (hl : c.Loaded s.mem)
     (hb : aligned c.base 2) (h : Step c P s s') : ∃ s₁, HwStep s s₁ ∧ P.Havoc s s₁ s' := by
   cases h with
-  | exec hf _ hxs hh =>
+  | exec hf _ hxs _ hh =>
     refine ⟨_, .exec ?_ (Code.fetchMem_eq hl hf) hxs, hh⟩
     unfold Code.fetch at hf
     dsimp only at hf

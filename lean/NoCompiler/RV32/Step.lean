@@ -14,11 +14,17 @@ smaller:
 
 and one makes it larger:
 
-* when an instruction raises sp, the bytes of the stack region that end up below the new sp may hold
-  any value (`Perm.lost`, `Perm.Havoc`). An interrupt handler writes below the sp of the task it
+* when an instruction changes sp, every byte of the stack region that the change moves from not
+  below sp to below it (`Perm.lost`), or from below sp to not below it (`Perm.gained`), may hold any
+  value afterwards (`Perm.Havoc`). An interrupt handler writes below the sp of the task it
   interrupts (docs/isa/trust.md, "Accesses below sp"); a byte below sp cannot be read, so the
-  writes it may have made are all covered by letting the byte take any value when it goes below sp.
-  `HwStep`'s result is always one of the results `Step` allows (`HwStep.toStep`).
+  writes it may have made are all covered by letting the byte take any value when it goes below sp
+  and when it comes back from below;
+* an instruction whose result has sp above the top of the stack region (the entry sp,
+  `Perm.spOk`) is not a step: the run is stuck there.
+
+`HwStep`'s result is always one of the results `Step` allows when `Step` allows the instruction at
+all (`HwStep.toStep`).
 
 The program logic over `Step` (`Reach`, `Exec`) is NoCompiler/Core/Reach.lean.
 
@@ -69,6 +75,21 @@ def stackAt (P : Perm) (sp x : Word) : Prop := P.stk.mem x ∧ sp.toNat ≤ x.to
     in the region, not below `sp`, below `sp'`. Words are compared as numbers, as in `stackAt`, so
     an sp change that does not raise sp (or wraps around) loses nothing. -/
 def lost (P : Perm) (sp sp' x : Word) : Prop := P.stackAt sp x ∧ ¬ P.stackAt sp' x
+
+/-- The bytes of the stack region that an sp change from `sp` to `sp'` brings from below the stack
+    pointer to not below it: in the region, below `sp`, not below `sp'`. They were below sp while an
+    interrupt may have written them. As for `lost`, an sp change that does not lower sp loses
+    nothing. -/
+def gained (P : Perm) (sp sp' x : Word) : Prop := ¬ P.stackAt sp x ∧ P.stackAt sp' x
+
+/-- The top of the stack region, `base + size`: the entry sp for a region made by `Spec.stackRegion`,
+    whatever the size (the wrap-around of `sp - n` cancels). -/
+def top (P : Perm) : Word := P.stk.base + BitVec.ofNat 32 P.stk.size
+
+/-- `sp` is not above the top of the stack region, compared as numbers, as `stackAt` compares. An
+    sp that wraps around below 0 is a large number, so it is above the top, and so is any sp
+    greater than the entry sp; sp equal to the entry sp is allowed, `stack 0` included. -/
+def spOk (P : Perm) (sp : Word) : Prop := sp.toNat ≤ P.top.toNat
 
 /-- The byte at `x` may be read when the stack pointer is `sp`. -/
 def readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem x) ∨ P.stackAt sp x
@@ -131,37 +152,40 @@ def fetchMem (m : Word → Byte) (pc : Word) : Option Decoded :=
   decodeAt (read16 m pc) (some (read16 m (pc + 2)))
 
 /-- `s'` is `s₁`, the state `s` steps to, except that the bytes of the stack region that this step
-    put below the stack pointer (`Perm.lost`, for the sp of `s` and the sp of `s₁`) may hold any
-    value. Only memory differs: the registers and the pc are `s₁`'s. -/
+    moved across the stack pointer, in either direction (`Perm.lost` and `Perm.gained`, for the sp of
+    `s` and the sp of `s₁`), may hold any value. Only memory differs: the registers and the pc are
+    `s₁`'s. -/
 structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
   regs : s'.regs = s₁.regs
   pc : s'.pc = s₁.pc
-  mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → s'.mem x = s₁.mem x
+  mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) x →
+    s'.mem x = s₁.mem x
 
 /-- The machine. -/
 inductive HwStep : State → State → Prop
   | exec {s s' : State} {d : Decoded} :
       aligned s.pc 2 → fetchMem s.mem s.pc = some d → exec d.instr d.len s = some s' → HwStep s s'
 
-/-- What proofs step through: instructions from the image, accesses within `P`, and the bytes of the
-    stack region that the instruction puts below the stack pointer take any value (`Perm.Havoc`).
-    `s'` is the result of `exec` (`s₁`) when no byte is lost, which is every instruction that does
-    not raise sp. -/
+/-- What proofs step through: instructions from the image, accesses within `P`, the sp after the
+    instruction not above the top of the stack region (`Perm.spOk`), and the bytes of the stack
+    region that the instruction moves across the stack pointer take any value (`Perm.Havoc`).
+    `s'` is the result of `exec` (`s₁`) when no byte moves, which is every instruction that does not
+    change sp. -/
 inductive Step (c : Code) (P : Perm) : State → State → Prop
   | exec {s s₁ s' : State} {d : Decoded} :
       c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s₁ →
-      P.Havoc s s₁ s' → Step c P s s'
+      P.spOk (s₁.reg Reg.sp) → P.Havoc s s₁ s' → Step c P s s'
 
 namespace Perm
 variable {P : Perm} {s s₁ s' : State}
 
 /-- The no-havoc choice: `s₁` itself. -/
-theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ => rfl⟩
+theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ _ => rfl⟩
 
-/-- A step that leaves sp as it was loses no byte, so the result is `s₁`. -/
+/-- A step that leaves sp as it was moves no byte, so the result is `s₁`. -/
 theorem Havoc.eq_of_sp (h : P.Havoc s s₁ s') (hsp : s₁.reg Reg.sp = s.reg Reg.sp) : s' = s₁ := by
   have hm : s'.mem = s₁.mem := funext fun x =>
-    h.mem x (fun hl => hl.2 (by rw [hsp]; exact hl.1))
+    h.mem x (fun hl => hl.2 (by rw [hsp]; exact hl.1)) (fun hg => hg.1 (by rw [← hsp]; exact hg.2))
   cases s'
   cases s₁
   simp only [State.mk.injEq]
@@ -169,11 +193,14 @@ theorem Havoc.eq_of_sp (h : P.Havoc s s₁ s') (hsp : s₁.reg Reg.sp = s.reg Re
 
 end Perm
 
-/-- A `Step` from a state whose instruction is `d` is `exec`'s result with the lost bytes havoced. -/
+/-- A `Step` from a state whose instruction is `d` is `exec`'s result, whose sp is not above the top
+    of the stack region, with the moved bytes havoced. -/
 theorem Step.inv {c : Code} {P : Perm} {s s' : State} {d : Decoded} (hf : c.fetch s.pc = some d)
-    (h : Step c P s s') : ∃ s₁, NoCompiler.RV32.exec d.instr d.len s = some s₁ ∧ P.Havoc s s₁ s' := by
+    (h : Step c P s s') :
+    ∃ s₁, NoCompiler.RV32.exec d.instr d.len s = some s₁ ∧ P.spOk (s₁.reg Reg.sp) ∧
+      P.Havoc s s₁ s' := by
   cases h with
-  | exec hf' _ hx hh => rw [hf] at hf'; cases hf'; exact ⟨_, hx, hh⟩
+  | exec hf' _ hx hsp hh => rw [hf] at hf'; cases hf'; exact ⟨_, hx, hsp, hh⟩
 
 /-! ## The image and memory agree -/
 
