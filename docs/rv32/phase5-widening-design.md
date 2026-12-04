@@ -334,11 +334,11 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 
 ## U7 の完了
 
-2026-12-04。推奨案の (a)（フィールドなしの `rw` バイト列へのストア）を実装した。コミットは `lean(rv32/U7)` が 5 件、`rust(rv32/U7)` が 3 件、`docs(rv32/U7)` が 1 件。`77bd5d0f` 以降の差分は 23 ファイルで 1331 行の追加と 185 行の削除。
+2026-12-04。推奨案の (a)（フィールドなしの `rw` バイト列へのストア）を実装した。コミットは `lean(rv32/U7)` が 3 件、`rust(rv32/U7)` が 3 件、`docs(rv32/U7)` が 1 件（`docs(rv32)` の設計の記録は `77bd5d0f` まで）。`77bd5d0f` 以降の差分は 23 ファイルで 1331 行の追加と 185 行の削除。
 
 ### 規則と健全性
 
-- `Check.lean`：`Effect.store`、`Fn.storeOk`。ストアのアドレス `e = a + off` と幅 `w` について、ある借用の `mode = .rw` の範囲に対して `base ≤ e`、`e + w ≤ base + len` が成り立ち、`w > 1` なら `w ∣ e` が成り立つときに限り受理する。次の点は `succs` が現在の型 `S` をそのまま次の点へ渡す（フィールドなしなので `Holds` にメモリの条件がなく、ストアは型を変えない）。
+- `Check.lean`：`Effect.store`、`Fn.storeOk`。ストアのアドレス `e = a + off` と幅 `w` について、ある借用の `mode = .rw` の範囲に対して `base ≤ e`、`e + w ≤ base + len` が成り立ち、`w > 1` なら `w ∣ e` が成り立つときに限り受理する。`succs` は現在の型 `S` をそのまま次の点へ渡す（フィールドなしなので `Holds` にメモリの条件がなく、ストアは型を変えない）。
 - `Sound/Store.lean`（66 行）：`store_sound`。`InstrOk P (.store ..) s` とアドレスの整列を、`storeOk`、`Holds`、借用の領域が `P.wr` に入ること（`hP`）から示す。`load_sound` と同じく `mem_region` で組む。
 - `borrowOk` は `mode` を見なくなった。読み込みは `ro` と `rw` のどちらからもできる（設計案は `ro` のみだったが、`rw` の範囲を読めないと `vListInitialise` のような関数以外で不便なため。`perm.rd ++ perm.wr` で証明が通る）。
 - `Sound/Entry.lean`：`perm_rd` を `perm_caps` に置き換えた。借用ごとに、領域が `perm.rd ++ perm.wr` に入り、`rw` なら `perm.wr` に入る。
