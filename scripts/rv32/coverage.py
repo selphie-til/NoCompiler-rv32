@@ -60,18 +60,15 @@ NORETURN_NAMES = {
     "xt_unhandled_exception", "panic_restart", "esp_panic_handler", "panicHandler", "_panic_handler",
 }
 
-# The instructions `Instr.effect` (crates/nocompiler-typed/src/rv32/check.rs) has a rule for.
-RULE_IOP = {"addi", "sltiu"}
-RULE_SHIFT = {"slli", "srli"}
-RULE_ROP = {"add", "mul", "mulh"}
+# The instructions `Instr.effect` (crates/nocompiler-typed/src/rv32/check.rs) has a rule for: since U10
+# every register-writing instruction of RV32IM (docs/rv32/u10-arith.md).
+RULE_IOP = {"addi", "slti", "sltiu", "xori", "ori", "andi"}
+RULE_SHIFT = {"slli", "srli", "srai"}
+RULE_ROP = {"add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and", "mul", "mulh",
+            "mulhsu", "mulhu", "div", "divu", "rem", "remu"}
 
 # The groups of blockers that one new rule would remove, for the ranking. Patterns are fnmatch.
 GROUPS = [
-    ("rule table: every missing instruction", ["RULE:*"]),
-    ("rule table: lui", ["RULE:lui"]),
-    ("rule table: andi/ori/xori/and/or/xor", ["RULE:andi", "RULE:ori", "RULE:xori", "RULE:and", "RULE:or", "RULE:xor"]),
-    ("rule table: sub/srai/sra/sll/srl", ["RULE:sub", "RULE:srai", "RULE:sra", "RULE:sll", "RULE:srl"]),
-    ("rule table: slt/slti/sltu/mulhu/mulhsu/div/rem", ["RULE:slt", "RULE:slti", "RULE:sltu", "RULE:mulhu", "RULE:mulhsu", "RULE:div", "RULE:divu", "RULE:rem", "RULE:remu"]),
     ("peripheral registers (a model)", ["PERIPH"]),
     ("globals, read-only flash tables", ["GLOBAL:flash-load"]),
     ("globals, SRAM / gp / other (read and write)", ["GLOBAL:sram-load", "GLOBAL:sram-store", "GLOBAL:gp", "GLOBAL:other", "GLOBAL:rom"]),
@@ -94,7 +91,7 @@ GROUPS = [
 # The order of the "first blocker". The checker meets the rule table early (`RULE`), but a missing
 # arithmetic rule is the cheapest thing to add, so the second order puts it last to show what is left.
 GREEDY = {
-    "rule table: every missing instruction", "peripheral registers (a model)",
+    "peripheral registers (a model)",
     "globals, all (a global capability)", "ROM callee contracts", "tail calls (to a function of the ELF)",
     "register calls and jump tables", "noreturn callees (n1)", "stack address escaping (Frame.addr)",
     "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
@@ -247,11 +244,12 @@ LOADED = ("LOADED", None)
 RETV = ("RET", None)
 TY = ("TY", None)  # a number the type system knows: a linear form of typed values
 
-# How the instructions the rule table lacks are modelled (`--rules`).
-#   strict   what the checker does with `Form.any`: the result is a fresh variable with no relation
-#            to the operands (so a mask `andi a5, a0, -4` ends the pointer), except `lui`, which gives
-#            a constant (like `auipc`), and `sub`, which gives a linear form (like `add`). The
-#            instructions the table has as `Form.any` (`srli`, `sltiu`, `mul`, `mulh`) are fresh too.
+# How the instructions are modelled (`--rules`).
+#   strict   what `Form.tyx` (RV32/Check.lean) does since U10: `lui` a constant, `sub`, `xori -1`, `sll`
+#            and `mul` by a constant linear forms; a mask of the low bits, `slt*`, `remu` by a constant
+#            a small bounded fresh variable (TY); a mask `-2^k` of a pointer is `p - x`, `0 <= x < 2^k`
+#            (still that pointer, indexed); every other result (`or`, `xor`, `ori`, `srl*`, `sra*`,
+#            `div*`, `rem`, `mulh*`, other masks) a fresh word with no relation to the operands.
 #   lenient  the result keeps the operands' provenance (a masked pointer is still that pointer) and
 #            constants fold through every instruction. An upper bound.
 STRICT = True
@@ -259,6 +257,62 @@ STRICT = True
 
 def const(v):
     return ("CONST", v & M32)
+
+
+def low_mask(m):
+    """`m` is `2^k - 1`, `k <= 32` (`lowK`)."""
+    return 0 <= m <= M32 and (m & (m + 1)) == 0
+
+
+def high_mask(m):
+    """`m` is `2^32 - 2^k`, `k <= 32` (`highK`)."""
+    n = (1 << 32) - m
+    return 0 < n <= (1 << 32) and (n & (n - 1)) == 0
+
+
+def strict_iop(i, a):
+    """The kind `Form.tyx` gives `rd` for an immediate instruction other than `addi`."""
+    if i.op == "andi":
+        m = i.imm & M32
+        if low_mask(m) or 0 <= i.imm:
+            return TY
+        if high_mask(m) and typed(a):
+            return xver(a) if pointerish(a) else TY
+        return UNK
+    if i.op == "xori" and i.imm == -1 and typed(a):
+        return const(~a[1]) if is_const(a) else TY
+    if i.op in ("slti", "sltiu"):
+        return TY
+    return UNK
+
+
+def strict_rop(i, a, b):
+    """The kind `Form.tyx` gives `rd` for a register instruction other than `add`/`sub`."""
+    op = i.op
+    if op == "sll":
+        if is_const(b) and typed(a):
+            return const(a[1] << (b[1] & 31)) if is_const(a) else TY
+        return UNK
+    if op in ("slt", "sltu"):
+        return TY
+    if op == "mul":
+        if is_const(a) and is_const(b):
+            return const(a[1] * b[1])
+        if (is_const(a) and typed(b)) or (is_const(b) and typed(a)):
+            return TY
+        return UNK
+    if op == "and":
+        for x, m in ((a, b), (b, a)):
+            if is_const(m):
+                if low_mask(m[1]):
+                    return TY
+                if high_mask(m[1]) and typed(x):
+                    return xver(x) if pointerish(x) else TY
+                return UNK
+        return UNK
+    if op == "remu" and is_const(b) and b[1] != 0:
+        return TY
+    return UNK
 
 
 def sgn(v):
@@ -453,9 +507,7 @@ def rule_ok(i):
         return i.rd in (0, 1)
     if k == "jalr":
         return (i.rd == 0 and i.rs1 == 1 and i.imm == 0) or i.rd == 1
-    if k == "lui":
-        return False
-    return True  # auipc, ld, st, br
+    return True  # lui, auipc, ld, st, br
 
 
 def is_ret(i):
@@ -610,7 +662,7 @@ def analyse(world, u, noreturn_addrs):
             if i.op == "addi":
                 setr(i.rd, add_kinds(a, const(i.imm)))
             elif STRICT:
-                setr(i.rd, UNK)  # Form.any: a fresh variable
+                setr(i.rd, strict_iop(i, a))
             elif is_const(a):
                 v = fold(i.op, a[1], i.imm & M32)
                 setr(i.rd, const(v) if v is not None else UNK)
@@ -639,7 +691,7 @@ def analyse(world, u, noreturn_addrs):
             elif i.op == "sub":
                 setr(i.rd, sub_kinds(a, b))
             elif STRICT:
-                setr(i.rd, UNK)
+                setr(i.rd, strict_rop(i, a, b))
             elif is_const(a) and is_const(b):
                 v = fold(i.op, a[1], b[1])
                 setr(i.rd, const(v) if v is not None else UNK)
