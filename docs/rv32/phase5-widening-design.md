@@ -1,0 +1,333 @@
+# Phase 4 の後の拡張の設計案：RV32 検査器のストア、スタックフレーム、呼び出し（U7〜U9）
+
+2026-12-04 時点。対象はブランチ `feat/rv32-esp32c61` の `3c407a91`。これは設計案で、コードは変更していない。実装は人間の承認の後に始める（`AGENTS.md` の 2026-12-04「Phase 4 の後の方向」）。
+
+ファイル名の `phase5` は、Phase 4 の次の作業という意味で付けた。`AGENTS.md` の進捗表の Phase 5（関係検査器、第一期の対象外）とは別のものである。
+
+見積もりはすべて AArch64 と RV64 のコミットの行数からの外挿で、測ったものではない。ファームウェアの数字は、フィクスチャ `tests/rv32/fixtures/esp32c61.elf` を `llvm-objdump -d --no-show-raw-insn -M no-aliases`（LLVM 23.1.7）で逆アセンブルし、関数のラベルで区切って正規表現で分類した数え上げである。スクリプトはコミットしていない。分類の規則は各表の注に書く。シンボルの境界は llvm-objdump の選び方に従うので、数は目安にとどまる（`llvm-nm` が数えるテキストのシンボルは 873 個、分類した関数は 861 個）。
+
+## 目的
+
+Phase 4 の検査器は、葉関数で、ストアもスタックフレームも持たない関数だけを証明する。実機の関数のほとんどはフレームか呼び出しを持つ（フィクスチャの 861 関数のうち、フレームを持つものが 531、呼び出しを持つものが 527）。この文書は、検査器を 3 段階で広げる方式を比べ、推奨案と作業単位を示す。
+
+- U7：`rw` のバイト列へのストア（`sb`、`sh`、`sw` と圧縮形）。
+- U8：スタックフレーム（`addi sp, sp, -n`、退避スロット、`c.swsp`/`c.lwsp`、callee-saved レジスタの退避）。
+- U9：関数呼び出し（`jal ra`、`auipc ra` + `jalr ra`）。
+
+各単位で、何を定理として述べるかと、その定理が空虚にならないことを先に決める。Phase 4 の `pre_sat`（`docs/rv32/phase4-design.md` の「pre_sat の完了」）と同じ規律である。
+
+## 現状
+
+### RV32 の検査器（Phase 4 の到達点）
+
+- 規則表 `Instr.effect`（`lean/NoCompiler/RV32/Check.lean:104-116`）は、ストアを `_ => .reject` で拒否する。`jal` は `rd = 0` だけ（`:113`）、`jalr` は `jalr x0, 0(ra)` の戻りだけ（`:114`）を受理する。`lui` と `auipc` は規則がない。
+- `addi sp, sp, imm` は通常のレジスタ書き込みとして受理される（`:105`、`writeTy` `:286-289`）。戻りの検査 `retOk`（`:316-325`）が sp を入口の値と比べるので、下げて戻さない関数は拒否される。スタックへのロードとストアの規則はない（`loadOk` `:279-283` は借用のバイト列だけを見る）。`.ann` は `stack 0` 以外を拒否する（`phase4-design.md:491`）。
+- 借用は、ガードなし、フィールドなし、ヒープでない `ro` のバイト列に限る（`borrowOk` `:350-355`）。
+- 不変条件 `Holds`（`RV32/Sound/Basic.lean:22-27`）はレジスタ、事実、大域の事実、保護された変数だけを述べ、メモリに触れない。能力の妥当性がメモリの内容に依らないからである（`phase4-design.md:411`）。
+- 署名の意味（`RV32/Sem.lean`）は、すでに書き込みを含めて定義されている。`rw` の能力の領域は `writeRegions`（`:128-129`）に入り、`Spec.perm` が書き込み可能な領域に足す（`RV32/Spec.lean:92-93`）。`Separated`（`Sem.lean:111-113`）は排他的な能力が他と交わらないことを要求する。`Pre` は能力がスタック領域と交わらないことと `stack ≤ sp` を要求する（`:138-139`）。語のフィールドは 4 バイトの語として読む（`:88-94`。暫定で、質問 8 は未決定。`docs/isa/trust.md:87`）。
+- `Meets` はメモリのフレーム（書き込みを許されないバイトが変わらないこと）を述べない（`RV32/Spec.lean:26-28`、`trust.md:86`）。ただし 1 ステップのフレーム `Step.frame` は証明済み（`RV32/Adequacy.lean:129-132`）。
+- コードイメージ `Code` は 1 つの番地から連続する parcel の配列で（`RV32/Step.lean:63-66`）、`Code.mem` はその連続した範囲である（`:77`）。`Protected c P` は、書き込み可能なバイトが `c.mem` に入らないことを言う（`Adequacy.lean:58`）。
+- `pre_sat` の証拠の検査 `Fn.satOk`（`RV32/Sound/Sat.lean`）は、借用が読み取り専用なので `Separated` を自明として扱う（`phase4-design.md:583`）。
+
+### RV64 と AArch64 の前例
+
+| 機能 | RV64（`Typed/`） | AArch64（`A64/`） |
+| --- | --- | --- |
+| ストア | `store` と `storeFields`（`Typed/Check.lean:167-184`）。フィールドを持つ能力へのストアは、重なるフィールドを捨て、定数オフセットの 8 バイトのストアでフィールドを置き換える（8 バイトが固定）。健全性は `Sound/MemStore.lean`（209 行） | `strSuccs`（`A64/Check.lean:629-642`）。`capForW`（`:614-618`）で排他的な能力の範囲を確かめ、`fieldless`（`:622-625`）で全能力がフィールドなしであることを要求する。だから妥当性はメモリに依らない。健全性は `Sound/Store.lean`（現在 445 行） |
+| フレーム | 宣言 `Frame`（大きさ、8 バイトの退避スロット、アドレスを取る範囲。`Typed/CheckBase.lean:741-747`）。型は `slots` と `depth`（0 か大きさ、`:156-159`）。`frameOk`（`Typed/Check.lean:320-333`）がプロローグとエピローグを 1 つの形に限り、`slotAt`（`:259-265`）はフレームを確保している間だけスロットを使う。`framePop`（`:313-318`）がスロットを捨てる。`frameDeclOk`（`:655-664`）がスロットの 8 バイト境界と重なりを検査する | 宣言なし。sp を入口の sp（`spVar`）の線形式で追い、スロットを入口の sp からのオフセットで持つ（`Ty.slots`、`slots4`、`A64/Check.lean:49-53`）。`stackFor`（`:560-564`）がアクセスを `[sp₀ − stack, sp₀)` に収め、`offOf`（`:567-569`）がオフセットを求め、`slotsAfter`（`:581-589`）が重なるスロットを捨てる。現在の sp との比較はない |
+| 呼び出し | `Fn.callees`（`CheckBase.lean:777`）と `callAt`（`Typed/Check.lean:543-561`）。`auipcOk`（`:621-623`）、`callRegOk`（`:579-585`）、末尾呼び出し `tailAt`（`:590-612`）。`Fn.check_sound` の仮定 `hcall`（`Typed/Sound/Main.lean:607-611`）が、各 callee が同じイメージ `c` 上で自分の領域について `Meets` を満たすことを要求する。終わらない callee（`post = ff`）は、`Done` の終了の分岐（`Spec.lean:87`）で扱う（`Sound/CallStep.lean:107-117`） | `Lib`（`A64/Check.lean:1420`）と `callsOk`（`:1438`）。`Lib.Ok c T ext`（`A64/Sound/Prog.lean:28`）が外部の callee の契約を同じイメージ `c` 上で仮定する。`Prog.check_sound`（`Prog.lean:53-`）が関数の列を callee から順に検査する。大きさの分からない外部の callee を呼ぶ関数には定理を出さない（`trust.md:47`） |
+| メモリのフレーム | `Meets` の外。`VerifiedImg.frame`（`Spec.lean:140-144`）が `Reach.frame`（`Lemmas.lean:186`）から導く。呼び出し規則 `VerifiedImg.call`（`Spec.lean:148-153`）がそれを使う | `MeetsF`（`A64/Sem.lean:52-55`、`Frame` は `A64/Spec.lean:85-87`）。書き込めないバイト、ページの権限、`lazyFree` を述べる |
+| `safe prove` の外部 callee | 未定義の callee に `ret` だけのスタブをリンクする（`crates/nocompiler-rel/src/kernel.rs:9`、`prove.rs:692-693`）。台帳は `callees_assumed` にその名前を並べる（`kernel.rs:439`）。`proved_assuming` は `ledger.rs:72-77` | `prog_meets_rel` が外部の契約を仮定し、台帳が `proved_assuming` と言う（`docs/typed/checkers.md:169-173`） |
+
+RV64 の `safe prove` では、仮定される callee の `Meets` はスタブのバイトについての命題になる。スタブは弱い署名なら実際に満たすので空虚ではないが、本物の callee についての定理でもない。
+
+### 実際のコードの形（フィクスチャ ELF の計測）
+
+| 分類 | 関数の数 |
+| --- | --- |
+| 全体 | 861 |
+| フレームあり（`addi sp, sp, -n` か `c.addi16sp sp, -n` がある） | 531 |
+| フレームあり、呼び出しなし | 6 |
+| 呼び出しあり（`jal ra`、`c.jal`、`jalr ra`、`c.jalr` のどれか） | 527 |
+| 葉、ストアなし、フレームなし（Phase 4 の形） | 224 |
+| ストアあり、フレームなし、呼び出しと末尾呼び出しなし、CSR・アトミック・`fence` なし、`lui 0x600xx`（周辺レジスタの番地）なし | 73 |
+| フレームのうち、スタックの番地を値として作るもの（`c.addi4spn`、`addi rd, sp, …`、`mv rd, sp`） | 126 |
+| フレームのうち、s0〜s11 を `c.swsp` で退避するもの | 346 |
+
+73 は上限である。HAL の関数の多くは、引数で受け取ったポインタを通して周辺レジスタの構造体に書き込む（`pmu_hal_*`、`regdma_*` など）。番地が引数から来るので、`lui` による除外では落ちない。
+
+直接の呼び出し 1,870 箇所の、呼び出し元と callee の領域（`0x4000_0000`〜は ROM、`0x4080_0000`〜は IRAM、`0x4200_0000`〜はフラッシュ）：
+
+| 呼び出し元 → callee | 命令 | 箇所 |
+| --- | --- | --- |
+| フラッシュ → フラッシュ | `jal ra` / `auipc`+`jalr` | 559 / 2 |
+| IRAM → IRAM | `jal ra` | 368 |
+| フラッシュ → IRAM | `auipc`+`jalr` | 597 |
+| フラッシュ → ROM | `auipc`+`jalr` | 207 |
+| IRAM → ROM | `auipc`+`jalr` | 106 |
+| IRAM → フラッシュ | `auipc`+`jalr` | 31 |
+
+領域をまたぐ呼び出しは 941 箇所（約 50%）、ROM への呼び出しは 313 箇所（約 17%）である。これとは別に、番地をレジスタから取る呼び出しが 188 箇所ある。ROM の関数は ELF のシンボル表に絶対シンボル（`A`）として 883 個あり、大きさは 0 である（例：`ets_delay_us` は `0x4000003c`、大きさ 0）。終わらない関数への呼び出しは 164 箇所（`__assert_func` 109、`abort` 51、`esp_system_abort` 3、`panic_abort` 1）。
+
+代表的な関数（逆アセンブルは `nocompiler safe disasm` と llvm-objdump で確認）：
+
+1. `vListInitialiseItem`（`0x4200b28c`、6 バイト）：`sw zero, 16(a0)`、`c.jr ra`。FreeRTOS の `ListItem_t` の `pvContainer` を消す。`vListInitialise`（`0x4200b278`、20 バイト）：`addi a5, a0, 8` の後、`c.sw` 4 回と `sw zero, 0(a0)` で `List_t` の 20 バイトを初期化する。どちらもストア以外の命令（`addi`、`c.li`＝`addi`、`c.jr ra`）は現在の規則表にある。必要なのは U7 だけで、署名は `borrow p ↦ bytes[20] rw where 4 ∣ p`（`vListInitialiseItem` が書くのは 16〜19 バイト目だけなので、`bytes[20]` がそのストアを覆う最小の範囲である）。構造体の大きさはオフセットからの推定で、FreeRTOS の設定（`configUSE_LIST_DATA_INTEGRITY_CHECK_BYTES`）は確かめていない。
+2. `realtime_getres`（`0x4200589c`、38 バイト）と `monotonic_getres`（`0x42005a36`、38 バイト）：16 バイトのフレームで s0 と ra を退避し、`a0` の指す構造体の 0、4 バイト目に 0 を書き、`auipc ra` + `jalr ra` で IRAM の `esp_system_get_time_resolution`（`0x408002c4`、`addi a0, zero, 1000`、`c.jr ra`）を呼び、戻り値を 8 バイト目に書いて s0 と ra を戻す。callee は今の検査器で証明できる。U7（`bytes[12] rw`、`4 ∣ p`）、U8（s0 と ra のスロット）、U9（フラッシュから IRAM への呼び出し、`auipc`）がそろえば、閉じた 2 関数として `proved` にできる。
+3. `esp_clk_xtal_freq`（`0x40800990`、24 バイト）：16 バイトのフレームで ra を退避し、`c.jal` で IRAM の `rtc_clk_xtal_freq_get` を呼び、`lui`/`addi`/`mul` で戻り値を変換する。callee は周辺レジスタ `0x600960e8` を読み、値が 40 でなければ `__assert_func` を呼ぶ。callee の契約は、どの署名でもモデルの中では成り立たない（下の「U9」の P4、P5）。
+4. `delay_us`（`0x40807148`）：`auipc ra` + `jalr ra` で ROM の `ets_delay_us`（`0x4000003c`）を呼ぶ。callee のバイト、大きさ、スタックの使用量が ELF にない。
+5. `check_lock_nonzero`（`0x408015c0`）：`a0 ≠ 0` なら何もせずに戻る。0 なら、その経路でだけフレームを作って ra を退避し、`__assert_func` を呼ぶ（shrink-wrapping）。宣言したプロローグを 1 つの形に限る規則（RV64 の `frameOk`）では扱えない。
+6. `__retarget_lock_close`（`0x4080178c`）：引数をスロットに書き、そのスロットの番地（`c.addi4spn a0, sp, 12`）を callee に渡す。スタックの範囲を callee に貸す規則（RV64 の `Frame.addr`）が要る。
+
+呼び出しのないフレームの 6 関数のうち、`rtc_time_get`、`rtc_clk_cpu_freq_to_rc_fast`、`spi_flash_hal_setup_read_suspend`、`spi_flash_hal_disable_auto_suspend_mode` は周辺レジスタの番地を `lui` で作り（`rtc_clk_cpu_freq_to_rc_fast` は ROM への末尾呼び出しも持つ）、`uart_hal_write_txfifo` は引数のポインタを通して UART の FIFO に書く。`skip_to_arg`（140 命令）は書式文字列を NUL まで走査するので、終了の証明に文字列の終端の仮定が要り、`ori`、`andi`、`srl` などの規則も足りない。
+
+## U7：ストア
+
+### 選択肢
+
+- (a) フィールドなしの `rw` バイト列へのストア。A64 の `fieldless` の前例。能力の妥当性はメモリに依らないままなので、`Holds` にメモリの条件を足さなくてよい。U4 の記録（`phase4-design.md:411`、`450`）は U7 に `Holds.mem`、`cap_congr`、`field_holds_congr` が要ると書いたが、それはフィールドを入れる場合で、(a) では要らない。
+- (b) フィールドありのストア。RV64 の `storeFields` の前例。質問 8（語のフィールドの幅）を決める必要がある。`Holds` にメモリの条件、`cap_congr` と `field_holds_congr` の RV32 版、`STy.hyps_holds` に代わるもの、`pre_sat` の証拠のメモリの中身（今は全部 0）が要る。RV64 の `storeFields` と Rust の `sig.rs:162` は 8 バイトを固定しているので、そのままは使えない。
+
+推奨は **(a)**。フィールドは、読み込んだ値をポインタとして使う関数（例：`_lock_close_recursive` の `lw s0, 0(s1)` の後の呼び出し）を扱うときに U7b として改めて決める。
+
+### 規則（推奨案）
+
+- ストア `sb`/`sh`/`sw rs2, off(rs1)`：`rs1` に型 `a`（`x0` は 0）が要る。アドレスは `e = a + off`、幅は `w = 1, 2, 4`。ある借用 `base ↦ bytes[len] rw` について `Ψ ⊢ base ≤ e`、`Ψ ⊢ e + w ≤ base + len`、`w > 1` なら `Ψ ⊢ w ∣ e`（誤整列のストアは後続を持たない。`RV32/Machine.lean:164-168`）。型は変わらない。
+- `borrowOk` は `mode = .rw` も受ける（ガードなし、フィールドなし、ヒープでない、`outFields` なし、のまま）。
+- `pre_sat`：`rw` の借用は排他的なので、`Fn.satOk` が `Separated`（各 `rw` の範囲が他のどの借用の範囲とも交わらない）を検査する。加えて、`pre_sat` の主張に `Protected code ((Sig.spec σ T).perm a s)` を足すことを推奨する。そうしないと、`rw` の借用の番地をコードに重ねた `.ann`（`where p = 0x4200b278` など）でも `pre_sat` が通り、`VerifiedImg.hw` の仮定 `Protected` が成り立たない状態だけが証拠になる。
+- メモリのフレーム：RV64 と同じく `Meets`（信頼の根拠）は変えず、`Reach.frame` と `VerifiedImg.frame` の RV32 版を信頼しないファイルで証明する（`Step.frame` は証明済み）。U9 の呼び出し規則がこれを使う。A64 の `MeetsF` の形は採らない。RV32 のメモリには権限や `lazyFree` がないので、書き込めないバイトの不変だけで足りる。
+
+### 変更するファイル
+
+- Lean：`RV32/Check.lean`（`Effect.store`、`storeOk`、`borrowOk`）、`RV32/Sound/Store.lean`（新規。`InstrOk` の `canWrite` を `writeRegions` から示す。ストアはレジスタを変えないので `Holds` はそのまま）、`RV32/Sound/Rules.lean`、`Main.lean`（規則の分岐）、`RV32/Sound/Sat.lean`（`Separated`、`Protected`）、`RV32/Frame.lean`（新規、`Reach.frame`、`VerifiedImg.frame`）、`TypedTests/RV32Store.lean`（新規）。
+- Rust：`crates/nocompiler-typed/src/rv32/check.rs`（`effect`、`borrow_ok`）、`infer.rs`（`.ann` の `rw`）、`witness.rs`（`Separated`、`Protected`）、`lean.rs`（`pre_sat` の文面が変わる場合の `audit`）、テスト。
+- 文書：`docs/isa/trust.md` の RV32 節（書き込み、`pre_sat` の主張）、`docs/typed/cli.md`。
+
+### 既存の結果への影響
+
+RV64、AArch64、共有の `Typed/`、`Core/` は変えない。RV32 の `nc_*` の 3 関数は、`pre_sat` に `Protected` を足すと定理の文面が変わるので、CI で `proved` のままであることを確かめ直す。
+
+`Protected` の意味も変わる。今は借用が読み取り専用で `stack 0` なので、`Spec.perm` の書き込み可能な領域は空で、`nc_*` の 3 関数では `Protected c P` が何も仮定せずに成り立つ。U7 で `rw` の借用が入ると、`VerifiedImg.hw` の `Protected` は呼び出し元への本当の仮定（書き込み可能なバイトがコードに重ならない）になる。
+
+### 作業単位
+
+| 単位 | 内容 | 終わりの確認 |
+| --- | --- | --- |
+| U7-1 | ストアの規則と健全性。`TypedTests/RV32Store.lean` にフィクスチャの `vListInitialiseItem` と `vListInitialise` のバイト列と手書きの記録 | `lake build` が通り、両関数の `Meets` が得られる。負例（`ro` の借用、4 バイト短い範囲、`4 ∣ p` なし、関係のないレジスタ経由）が `check = false`。混入確認の件数が 4 のまま |
+| U7-2 | `Reach.frame` と `VerifiedImg.frame` の RV32 版 | U7-1 の関数に当てはめた例がカーネルで通る |
+| U7-3 | `pre_sat` の `Separated` と `Protected`（Lean の `Sat.lean` と Rust の `witness.rs`） | `rv32_lean` で、重なる `rw` の借用とコードに重なる `rw` の借用が拒否され、3 関数と U7-1 の 2 関数の証拠が通る |
+| U7-4 | Rust の検査器、`.ann`、`safe prove` | CI の「RV32 CLI」で `vListInitialiseItem` と `vListInitialise` が `proved`。`nc_*` の 3 関数も `proved` のまま |
+| U7-5 | `trust.md`、`cli.md` | 文書の差分のレビュー |
+
+### 規模（外挿）
+
+A64 のストア（4e8cc01d）は 585 行の追加で、Lean が約 380 行（`Sound/Store.lean` 232 行を含む）、Rust が約 100 行。RV32 の (a) は Lean 250〜450 行（規則と健全性 150〜250、フレームの系 50〜100、`Sat` 50〜100）、Rust 150〜300 行と見込む。
+
+### 新しく証明できる実ファームウェアの関数
+
+`vListInitialiseItem` と `vListInitialise`（どちらも FreeRTOS、フラッシュ）。`.ann` の例（未検査）：
+
+```text
+#: fn vListInitialise [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[20] rw
+#:   where  4 ∣ p
+#:   stack  0
+```
+
+## U8：スタックフレーム
+
+### 型の表し方の選択肢
+
+- (a) RV64 の形：フレームを宣言し（大きさ、スロット、アドレスを取る範囲）、深さは 0 か大きさ。プロローグとエピローグを 1 つの形に限る。
+- (b) A64 の形：sp を入口の sp の線形式 `sp₀ + d` で追い、スロットを `sp₀ + c` のオフセットで持つ。宣言はなく、スタック領域の中のアクセスなら位置を問わない。
+
+推奨は **(b)**。`check_lock_nonzero` のように片方の経路だけでフレームを作る関数や、`rtc_time_get` のようにロードの後でフレームを作る関数を、プロローグの形を決めずに扱える。RV32 の型はすでに sp を線形式で追っている（`addi sp` は通常の書き込み）。スロットは 4 バイトの語だけにする（RV32 の語。A64 の `slots4` に当たる）。
+
+### 割り込みと現在の sp より下
+
+ESP-IDF の割り込みの入口は、割り込まれたタスクのスタックで sp を下げてレジスタを退避する（`docs/rv32/phase0.md:84-86`）。現在の sp より下のバイトは、いつ書き換わってもおかしくない。一方、`Meets` の権限は `[sp₀ − stack, sp₀)` 全体を許す（`RV32/Spec.lean:90-93`）。フレームを入れると、この差が効く。sp を戻した後にスロットを読む関数や、sp を下げる前にその下へ書く関数は、モデルでは安全でも実機では割り込みに壊される。
+
+- (i) 定理で述べる：各ステップで、スタック領域へのアクセスを `[現在の sp, sp₀)` に限る。`Step`（信頼の根拠）の `InstrOk` か `Perm` の形を変える（案：`Perm` にスタック領域を別に持たせ、アクセス時の sp 以上に限る）。`HwStep` は権限を見ないので、妥当性定理の主張は変わらない。既存の健全性証明は、借用へのアクセスの補題に新しい連言が加わる分だけ直す。
+- (ii) 検査器の規律にとどめる：Lean の検査器がスタックのアクセスを現在の sp 以上に限り、`trust.md` に書く（RV64 の `framePop` と同じ扱い）。定理は何も言わないので、割り込みの仮定が十分であることは、検査器を読んで確かめることになる。検査器は信頼しない部品なので、これは信頼の根拠の考え方と合わない。
+- (iii) 割り込みをモデル化する：任意の時点で現在の sp より下を書き換える遷移を足す（`phase0.md:157`）。仮定は最も弱くなるが、すべての健全性証明に影響する。
+
+推奨は **(i)**。定理が「現在の sp より下に触れない」と言えば、`trust.md` の仮定（割り込みは現在の sp より下と、関数が権限を持たないメモリにだけ書く）と合わせて、割り込みがあっても結果が成り立つと読める。ESP-IDF の GCC は red zone を使わないので、この制限で落ちる正しいコードはないと見込む（確かめていない）。
+
+あわせて `trust.md` に次の仮定を足す。タスクのスタックには、署名の `stack n` に割り込みの退避領域を足しただけの余裕がある。足りなければ ESP-IDF のスタックガード（`esp_hw_stack_guard_*`）がパニックを起こすが、モデルはそれを含まない。
+
+### 規則（推奨案）
+
+- sp の書き込み：`addi sp, sp, imm` の後の型 `sp₀ + d` について `Ψ ⊢ −stack ≤ d ≤ 0`。sp を上げたら、新しい sp より下のスロットを捨てる。
+- スタックへのストア：アドレス `e` が `sp₀ + c`（`offOf`。sp 以外のレジスタでもよい）で、`−stack ≤ c`、`c + w ≤ 0`、現在の sp を `sp₀ + d` として `d ≤ c`、`w ∣ c`（入口で `16 ∣ sp₀`）。重なるスロットを捨て、4 バイトなら `(c, rs2 の型)` を足す。オフセットが分からなければスロットを全部捨てる。
+- スタックからのロード：同じ範囲の検査。`lw` がスロットに当たればその型、他は未知の語。
+- `addi rd, sp, imm`（`c.addi4spn` を含む）：`rd` の型は線形式 `sp₀ + d + imm` で、ストアとロードの規則がそれを使う。callee に渡すこと（スタックの範囲を貸すこと）は U9 の後に回す（フレームの 24%、126 関数が該当）。
+- 戻り：保持レジスタはスロットから戻した値でよい。`retOk` は変えない。
+- `.ann`：`stack N` を許す。`pre_sat` の証拠はすでに sp を `stack` 以上の 16 の倍数にしている。
+
+### 不変条件と証明
+
+`Holds` に `slots : ∀ (c, e) ∈ S.slots, HasInt ι (read32 s.mem (sp₀ + c)) e` を足す（`sp₀` は `regVar` の sp の変数の値）。借用へのストアがスロットを壊さないことは、`Pre` の「能力はスタック領域と交わらない」（`Sem.lean:138`）と、借用が変わらないことから出る。`cap_congr` は要らない（能力の妥当性はメモリに依らないまま）。スタックへのストアは `writeLE_frame`（`Adequacy.lean:68`）で重ならないスロットを保つ。
+
+### 変更するファイル
+
+- Lean：`RV32/Step.lean` と `RV32/Spec.lean`（(i) の場合の `Perm` または `InstrOk`）、`RV32/Adequacy.lean`、`RV32/Check.lean`（`Ty.slots`、`stackFor`、`offOf`、`slotsAfter`、sp の規則）、`RV32/Sound/Stack.lean`（新規）、`Basic.lean`、`Load.lean`、`Store.lean`、`Ret.lean`、`Main.lean`、`Sat.lean`、`TypedTests/RV32Frame.lean`（新規）。
+- Rust：`rv32/check.rs`、`infer.rs`（スロットを辺に沿って受け継ぐ）、`ann.rs`（`stack N`）、`lean.rs`。
+- 文書：`trust.md`（現在の sp、スタックの余裕）、`cli.md`。
+
+### 既存の結果への影響
+
+RV64 と AArch64 は変えない。`stack > 0` でスタック領域が空でなくなるので、`Protected` はスタック領域についても本当の仮定になる。U9a の後は、callee のセグメント（IRAM の callee を含む）のどれにも書き込み可能なバイトが重ならないことを仮定する。(i) は RV32 の信頼の根拠（`Step` か `Spec`）を変えるので、`nc_*` の 3 関数と U7 の 2 関数の定理の意味が強くなる。CI でそれぞれが `proved` のままであること、`TypedTests/RV32Check.lean`、`RV32Sum.lean`、`RV32Spec.lean` が通ることを確かめる。
+
+### 作業単位
+
+| 単位 | 内容 | 終わりの確認 |
+| --- | --- | --- |
+| U8-1 | (i) の信頼の根拠の変更と、既存の証明の直し | `lake build` が通る。既存の RV32 の `TypedTests` と CI の 5 関数の `proved` が変わらない |
+| U8-2 | スロット、スタックのロードとストア、sp の規則と健全性。`TypedTests/RV32Frame.lean` に手書きの parcel 列（s0 と ra を退避して戻す関数、ループの中でスロットを使う関数） | `Meets` が得られる。負例（現在の sp より下へのアクセス、sp を戻した後のスロットの読み出し、s0 を戻さない、`stack` を超える、誤整列）が `check = false` |
+| U8-3 | Rust の検査器と `.ann` の `stack N` | `cargo test -p nocompiler-typed --test rv32_check` と `rv32_lean` で U8-2 と同じ判定 |
+| U8-4 | 文書 | 差分のレビュー |
+
+### 規模（外挿）
+
+A64 のフレーム（c31db363）は約 1,645 行の追加で、Lean が約 1,200 行（ストアの書き直しと、RV32 にない `ldp`/`stp` の `Sound/Pair.lean` 227 行を含む）、Rust が約 430 行。4 バイトのスロット（8c1ef034）が約 350 行。RV32 は Lean 600〜1,000 行、(i) の変更に 150〜400 行、Rust 300〜500 行と見込む。
+
+### 新しく証明できる実ファームウェアの関数
+
+U8 だけで新しく証明できるものは、フィクスチャにはない。呼び出しのないフレームの 6 関数は、5 つが周辺レジスタに触れ、残りの `skip_to_arg` は規則表と終了の証明が足りない（「現状」の最後の段落）。フレームを持つ関数の 99%（531 中 525）は呼び出しも持つ。U8 の確認は手書きの parcel 列で行い、ファームウェアの関数は U9 と合わせて `realtime_getres` で証明する。
+
+## U9：呼び出し
+
+### 問題
+
+- P1（領域をまたぐ呼び出し）：直接の呼び出しの約 50% が領域をまたぐ。`Code` は連続した 1 つの範囲なので、IRAM（`0x408…`）とフラッシュ（`0x420…`）の両方を含むイメージは、その間の SRAM 全体を `c.mem` に含む。ESP32-C61 ではスタックやバッファも同じ SRAM にある（Phase 0 の TRM の表による。リンカスクリプトでは確かめていない）。ra を退避する呼び出し元は必ずスタック領域を持つので、それが SRAM にあれば `Protected c P` は成り立たず、`VerifiedImg.hw` は空虚になる。
+- P2（切り出したイメージ）：関数 1 つだけのイメージでは callee の番地で `Step` が命令を取れないので、callee の `Meets` の仮定は成り立たず、呼び出し元の定理は空虚になる（`phase4-design.md:212-216`）。
+- P3（ROM）：ROM の関数はバイトがなく、シンボルの大きさが 0 で、スタックの使用量も分からない。callee の領域 `Dg` と、呼び出し元の `stack` に足す量が決まらない。
+- P4（終わらない callee）：RV64 は `Done` の終了の分岐で `post = ff` の callee を扱う。RV32 の状態は終了を持たない（`RV32/Spec.lean:22-24`）ので、停止まで述べる（total の）`Meets` は、`post = ff` なら前提が成り立つ入口状態がない場合にしか成り立たない。それを仮定すると呼び出し元の定理は空虚になる。`__assert_func` と `abort` への呼び出しは 160 箇所ある。
+- P5（周辺レジスタに触れる callee）：callee の実際のバイトについて契約を仮定する場合、callee が周辺レジスタを読み書きするなら、その番地は署名のどの領域にもないので `Step` が進めず、契約はモデルの中で偽になる（例：`rtc_clk_xtal_freq_get` の `0x600960e8` の読み出し）。仮定が偽なら呼び出し元の定理は空虚になる。
+
+### 定式化の選択肢
+
+共通の前提として、領域をまたぐ呼び出し（P1）には、`Code` を「番地と parcel の列」の組の列（セグメントの列）にする変更が要る。`fetch` は pc を含むセグメントから取り、`Code.mem` はどれかのセグメントに入ること、`Code.Loaded` はすべてのセグメントが載っていること、`Protected` はすべてのセグメントについて言う。これは RV32 の信頼の根拠（`RV32/Step.lean`）の変更である。あわせて、`D` の中のすべての pc で `fetch` が一致する 2 つのイメージ（`∀ pc, D.mem pc → c.fetch pc = c'.fetch pc`）の間で `Meets c D` が移ることを証明する（`exec` は命令と状態だけで決まる）。parcel の一致だけでは足りない。`D` の最後の parcel では、32 ビット命令の後半として次の parcel を読むからである（`RV32/Step.lean:70-74`）。検査した関数では、`pointsOk`（デコードがちょうど `size` で終わる）から parcel の一致が `fetch` の一致になる。そうすれば各関数は自分のセグメントだけで `decide +kernel` を通し、合成したイメージへは補題で移せるので、関数ごとのカーネルの負担は今と変わらない。
+
+- (i) 閉じた集合：呼び出し元と、推移的なすべての callee を同じモジュールに入れ、すべて証明する（A64 の `Prog.check_sound` の形）。結果は `proved`。callee の `Meets` は証明されているので、仮定はなく空虚にならない（呼び出し元の前提は `pre_sat` で示す）。弱点は適用範囲で、callee のどれかが周辺レジスタ、ROM、`__assert_func` に触れると閉じない。フィクスチャで、直接の callee がすべて呼び出しなし・CSR なし・`lui 0x600xx` なしの呼び出し元は 36 関数（末尾呼び出しを見ていない上限）。`realtime_getres` と `monotonic_getres` はこれに入る。
+- (ii) callee の実際のバイトの上で契約を仮定する：ELF から callee のセグメント（シンボルの範囲）を `code` に入れ、`Meets code Dg t T g` を定理の仮定にする。結果は `proved_assuming` で、仮定した callee（シンボル、番地、署名）を出力と台帳に並べる。仮定は具体的なバイトについての命題なので、P2 のように必ず偽になることはなく、後で (i) に置き換えて外せる。ただし P4 と P5 の callee では仮定が偽になり、そのときの結果は空虚である。道具は仮定の真偽を確かめられないので、`proved_assuming` は「並べた契約がすべて成り立つなら」という意味だと `trust.md` と出力に書く。
+- (iii) 抽象的な契約（ROM、周辺レジスタ、終わらない callee）：callee をコードとして走らせず、証明で使うステップ関係に「契約の遷移」を足す。表 `E` にある番地への呼び出しは、`g` の前提と `g` の権限が呼び出し元の権限に含まれることを条件に、`g` の `Done` とフレームを満たす任意の状態へ移る。妥当性定理には、各 callee について機械の上の仮定（入口の状態から `HwStep` で走らせると、`g` の権限と呼び出し元が権限を持たないメモリ（周辺レジスタ）にだけ触れ、戻るなら `Done` とフレームを満たす）が要る。Lean の中では仮定はモデルの命題ではないので、モデルの都合で偽になることはない。真偽は ROM と周辺回路についての仮定で、名前つきで出力に並べる。`Spec`、`Step`、`Adequacy` に新しい定義が要り、前例はない。
+
+終わらない callee（P4）の選択肢：
+
+- (n1) 拒否する。ただし、その呼び出しに着く経路が型の事実で到達不能なら受理する（事実が偽を含む点の命令を無条件に受理する規則。A64 の 50a28521 が同じ考え方で辺を受理する）。`check_lock_nonzero` は `where` で `a0 ≠ 0` を前提にすれば、`__assert_func` の経路は到達不能になる。
+- (n2) 「戻る」か「宣言した終わらない関数の入口に、その前提を満たして着く」を `Done` にする。RV64 の終了の分岐と同じ考え方で、機械の状態は変えず `Spec` だけを変える。定理は「正しく戻るか、`abort` や `__assert_func` を呼ぶ」と読める。
+- (n3) 部分的な意味（`Core.ReachP`、RV64 の `MeetsP`）。終了を主張しなくなる。
+
+### 推奨
+
+段階的に進める。
+
+1. セグメントの列の `Code` と、イメージの一致の補題（U9a）。
+2. 閉じた集合 (i)（U9b）。`jal ra`、`c.jal`、`auipc ra` + `jalr ra`（定数の番地）を扱い、終わらない callee は (n1)。末尾呼び出しとレジスタからの呼び出しは後。
+3. callee の実際のバイトの上の仮定 (ii)（U9c）。周辺レジスタに触れず、必ず戻る callee に限って使う。
+4. ROM の callee を呼ぶ関数は、A64 と同じく定理を出さずに拒否する。(iii) と (n2) は、U9b と U9c の結果を見てから決める。
+
+理由：(i) だけが仮定なしで、空虚にならないことを構成から言える。(ii) は (i) の部品（セグメント、呼び出し規則）をそのまま使い、仮定を外す道が残る。(iii) は ROM と周辺レジスタを扱える唯一の案だが、信頼の根拠に新しい種類の仮定を入れるので、必要になってから決めたい。
+
+### 規則（U9b）
+
+RV64 の `callAt` に合わせる。`Fn.callees : List (Word × Sig × Dom)`。呼び出しの点で、callee の `in` のレジスタが型を持ち、`g.pre` が成り立ち、現在の sp が 16 の倍数で、`−d + g.stack ≤ stack`（現在の sp を `sp₀ + d` として、深さ `−d` に callee のスタックを足して署名の `stack` に収まる）、callee の領域が呼び出し元のコードと交わらない。戻った後は、保持レジスタとスロットを残し（callee のフレームと `Preserved` による）、`out` のレジスタを callee の型で、他の caller-saved レジスタを未知の語にする。`auipc rd, imm` は、点の番地が決まっているので `rd` に定数の型を付ける（RV64 の `auipcOk`）。
+
+### 変更するファイル
+
+- Lean：`RV32/Step.lean`（セグメント）、`RV32/Adequacy.lean`（`fetchMem_eq`、`loaded_preserved`、`Protected`）、`RV32/Sound/Word.lean`（`fetch_len`）、RV32 の `Reach.bind`、ステップの決定性、`Step.mono`（RV64 の `Step.lean:223-231` に当たる）、`RV32/Check.lean`（`callees`、`callAt`、`auipc`）、`RV32/Sound/Call.lean`（新規）、`Main.lean`（`hcall`）、`RV32/Sound/Prog.lean`（新規、関数の列）、`TypedTests/RV32Call.lean`（新規）。
+- Rust：`crates/nocompiler-rv/src/rv32_elf.rs`（複数のシンボルからセグメントを作る）、`rv32/check.rs`、`infer.rs`、`lean.rs`（複数の関数とセグメントのモジュール）、`crates/nocompiler-rel/src/kernel/rv32.rs`（callee の指定、`proved_assuming`、台帳の `callees_assumed`）、`cli.rs`。
+- 文書：`trust.md`（セグメント、仮定した契約の意味）、`cli.md`。
+
+### 既存の結果への影響
+
+RV64 と AArch64 は変えない。セグメントの変更は RV32 の信頼の根拠と、`Code` を使うすべての RV32 の証明（`Word.lean`、`Adequacy.lean`、`Sat.lean`、生成する `def code`）に及ぶ。既存のモジュールは 1 セグメントのイメージとして書き直し、CI で全関数が `proved` のままであることを確かめる。
+
+### 作業単位
+
+| 単位 | 内容 | 終わりの確認 |
+| --- | --- | --- |
+| U9a | セグメントの列の `Code`、イメージの一致の補題、生成する `def code` の形の変更 | `lake build` が通る。CI で既存の関数が `proved` のまま |
+| U9b-1 | RV32 の `Reach.bind`、`VerifiedImg.call` に当たる補題 | 手書きの 2 セグメント（`c.jal` で葉を呼ぶ関数）に当てはめた例がカーネルで通る |
+| U9b-2 | 呼び出しの規則と健全性、`auipc`、関数の列 | `TypedTests/RV32Call.lean`：`realtime_getres` と `esp_system_get_time_resolution` のバイト列で両方の `Meets` が得られる。負例（callee のスタックが収まらない、s0 を戻さない、表にない番地、呼び出し時の sp が 16 の倍数でない、callee の領域が呼び出し元と交わる）が `check = false` |
+| U9b-3 | Rust と `safe prove` の複数関数 | CI で `realtime_getres` と `monotonic_getres` が `proved`（`callees_assumed: []`） |
+| U9c | 仮定した callee と `proved_assuming` | CLI のテストで、仮定を使う関数が `proved_assuming` になり仮定を並べる。ROM の callee を呼ぶ関数は拒否される |
+
+### 規模（外挿）
+
+A64 の呼び出し（08dd3618）は約 2,037 行の追加で、Lean が約 1,030 行（`Sound/Call.lean` 584、`Prog.lean` 90、`Main.lean` 84、`Check.lean` 123 など）、Rust が約 600 行。末尾呼び出し（6fc3cea8）が約 425 行。RV32 は、セグメントに Lean 150〜350 行と Rust 100〜200 行、呼び出しの規則と健全性に Lean 900〜1,500 行、Rust 600〜1,000 行と見込む。(iii) と (n2) は前例がないので見積もらない。
+
+### 新しく証明できる実ファームウェアの関数
+
+`realtime_getres` と `monotonic_getres`（フラッシュ）を、IRAM の `esp_system_get_time_resolution` と合わせて `proved` にする。U7、U8、U9b のすべてが要る。`esp_clk_xtal_freq` と `check_lock_nonzero` は、callee の P4/P5 のため (ii) では空虚になる。前者は (iii)、後者は (n1) と前提 `a0 ≠ 0` か (n2) が要る。
+
+## 順序
+
+推奨は **U7 → U8 → U9（U9a → U9b → U9c）**。
+
+- U7 は最も小さく、単独で実ファームウェアの関数（`vListInitialise*`）を証明する。
+- U8 のスロットの不変条件は、U7 のストアの下で保たれる必要がある。U7 を先に入れておけば、U8 の証明がその場合を最初から含む。
+- U9 の呼び出しは、ra の退避（U8）なしには実際の関数に現れない。`realtime_getres` が U7〜U9 の共通の到達点になる。
+- U9a（セグメント）は U7 と U8 に依らないので先に実装することもできるが、それだけでは新しい関数を証明しない。決定（質問 4）だけを先に済ませ、実装は U9 の最初に行う。
+
+規則表の小さな追加（`lui`、`andi`、`ori`、`sltu`、`mulhu` など）は U7〜U9 と独立で、`esp_clk_xtal_freq`（`lui`）や `__umul128`（`mulhu`、`sltu`）に要る。必要になった単位で足す。
+
+## CI の時間
+
+CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）に対して約 27 分かかっている（依頼者の数字）。RV32 の分は、`lake build`（`ci.yaml:52-54`、RV32 の `TypedTests` を含む。`RV32Sum.lean` の elaboration は手元で約 11 秒）、「RV32 CLI」の手順（`ci.yaml:84-87`、約 15 秒）、`rv32_lean`（約 26 秒）である。
+
+- 単位ごとに `TypedTests` のファイルは 1 つにし、負例は同じファイルの小さな `example` にする。手元で elaboration の時間を測り、1 ファイル 15 秒以内を目安にする。
+- Lean との一致テストは Lean の 1 プロセスに複数の記録をまとめる。今の時間の大半は `NoCompiler.RV32.Sound.Main` の import の読み込みと推定される（`phase4-design.md:545`）。
+- CLI の `safe prove` のテストは、単位ごとに 2 回以内（1 回 2〜3 秒）にする。
+- 各単位の完了の記録に、CI の `core` の時間を書く。U7〜U9 全体で RV32 の追加を 3 分以内にする。`core` が 32 分を超えたら、RV32 の Lean のテストを並列の別ジョブに移すことを提案する（private リポジトリでは CI の時間が課金されるので、人間に確認する）。
+- ファームウェアのビルドは `core` に入れない。`rv32-fixture.yaml` は手動実行（`workflow_dispatch`、上限 30 分）のままにする。新しい関数はフィクスチャにすでにあるものを使うので、フィクスチャを作り直す必要はない。
+
+## 人間が決めること
+
+1. 順序
+   - (a) U7 → U8 → U9（推奨）
+   - (b) U7 の後に U8 と U9 をまとめて行う
+   - (c) U9a（セグメント）を最初に行う
+2. U7 のフィールドと質問 8（語のフィールドの幅）
+   - (a) U7 はフィールドなしの `rw` だけにし、質問 8 は U7b まで決めない（推奨）
+   - (b) フィールドも入れ、語のフィールドは `RV32/Sem.lean` の今の読み方（4 バイト、4 バイト境界）に確定する。`Typed/Lang.lean` は変えず、Rust の riscv32 の幅を 4 にする
+   - (c) `Typed.Field` に幅を足す（共有のファイルで、RV64 と AArch64 に及ぶ）
+   - `u32`/`i32` の構文は、`where` で書けるので引き続き後回しにする
+3. 現在の sp より下（U8）
+   - (a) 定理で述べる。RV32 の `Step` か `Spec` を変え、スタックのアクセスを現在の sp 以上に限る（推奨）
+   - (b) Lean の検査器の規律にとどめ、`trust.md` に書く
+   - (c) 割り込みをモデル化する
+4. 呼び出しのためのコードイメージ（U9a）
+   - (a) `Code` をセグメントの列にする（RV32 の信頼の根拠の変更）。イメージの一致の補題で、関数ごとの検査はセグメント単位のまま（推奨）
+   - (b) `Code` は 1 つの範囲のまま、同じ領域の中の呼び出し（1,870 箇所中 929 箇所）だけを扱う。イメージは間の関数のバイトも含む
+   - (c) 呼び出しは扱わない
+5. callee の契約（U9b、U9c）
+   - (i) 閉じた集合だけ（`proved`）
+   - (ii) 閉じた集合に加えて、callee の実際のバイトの上の仮定（`proved_assuming`）。周辺レジスタに触れず必ず戻る callee に限る。ROM の callee を呼ぶ関数は拒否（推奨。(i) を先に実装する）
+   - (iii) さらに、ROM と周辺レジスタの callee の抽象的な契約
+6. 終わらない callee（`__assert_func`、`abort`）
+   - (n1) 拒否する。型の事実で到達不能な経路だけ受理する（推奨。U9b の範囲）
+   - (n2) 「戻るか、宣言した終わらない関数をその前提を満たして呼ぶ」を `Done` にする（RV32 の `Spec` の変更）
+   - (n3) 部分的な意味にする（終了を主張しない）
+
+## 分からないこと
+
+- 見積もりは A64 のコミットの行数からの外挿である。RV32 の `omega` と `bv_omega` が、スロットのオフセットとセグメントの番地の計算をどこまで自動で通すかは試していない。
+- ファームウェアの数字は llvm-objdump の出力を正規表現で分類したもので、シンボルの境界、末尾呼び出し（`c.j` で関数の外へ飛ぶもの）、引数経由の周辺レジスタのアクセスは正確に数えていない。73 と 36 は上限である。
+- `vListInitialise` の `List_t` が 20 バイトであることと、`realtime_getres` の構造体の大きさ（書き込むのは 12 バイト）は、オフセットからの推定で、C の型と FreeRTOS の設定は確かめていない。
+- 割り込みの仮定が ESP-IDF のすべての割り込み経路（レベル、パニック、ネスト）で成り立つか（Phase 0 からの持ち越し）。タスクのスタックに割り込みの退避領域の余裕があるかも、モデルの外である。
+- ESP-IDF の GCC が現在の sp より下にアクセスするコードを出さないこと。RISC-V の psABI に red zone がないことからの推定で、確かめていない。
+- (ii) で仮定する契約が成り立つかどうかは、道具では確かめられない。周辺レジスタに触れない、必ず戻る、という条件の判定も、Rust の発見法になる。
+- Espressif が esp32c61 の ROM の ELF（バイトとシンボルの大きさ）を公開しているか、それを使えるかは調べていない。使えれば、ROM の callee の一部は (ii) で扱える。
+- 複数のセグメントを持つモジュールの `decide +kernel` の時間とメモリは測っていない。イメージの一致の補題で関数ごとに分ける設計は、これを抑えるためのもので、効果は未確認である。
+- U8 の手書きの parcel 列のテストを Rust の CLI のテストにも使うには、clang で作った RV32 のオブジェクトを `rv32_elf` が読めるか、CI でリンクする必要がある。どちらにするかは確かめていない（`ld.lld` は手元にない）。
+- U7 で `pre_sat` に `Protected` を足すと生成するモジュールの文面が変わる。`lean::audit` の固定した文面の更新が要るが、その範囲は確かめていない。
+
+## 出典
+
+- RV32：`lean/NoCompiler/RV32/{Check,Spec,Sem,Step,Machine,Adequacy}.lean`、`lean/NoCompiler/RV32/Sound/{Basic,Sat}.lean`、`docs/rv32/phase4-design.md`、`docs/rv32/phase0.md`、`docs/isa/trust.md`
+- RV64：`lean/NoCompiler/Typed/{Check,CheckBase}.lean`、`lean/NoCompiler/Typed/Sound/{Main,CallStep}.lean`、`lean/NoCompiler/{Spec,Step,Lemmas}.lean`、`crates/nocompiler-rel/src/{kernel,prove}.rs`、`crates/nocompiler-typed/src/ledger.rs`、`docs/typed/checkers.md`
+- AArch64：`lean/NoCompiler/A64/{Check,Spec,Sem}.lean`、`lean/NoCompiler/A64/Sound/Prog.lean`、コミット 4e8cc01d、c31db363、31967c2e、08dd3618、6fc3cea8、8c1ef034、50a28521
+- ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-objdump`、`llvm-nm`、`nocompiler safe disasm`
+- CI：`.github/workflows/ci.yaml`、`.github/workflows/rv32-fixture.yaml`
