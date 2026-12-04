@@ -648,4 +648,17 @@ def Prog.ok (c : Code) : List Fn → Bool
     (f.callees.all fun p => fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) &&
     Prog.ok c fs
 
+/-- A set with assumed callees (unit U9c): as `Prog.ok`, but a callee in a table may also be one of
+    the assumed entries `A` (same entry, signature and region), whose contract is not decided here:
+    `Prog.soundA` states it as a hypothesis. The functions of the list are accepted on `c` as
+    before; the assumed callees' bytes are segments of `c`, and nothing is checked of them. -/
+def Prog.okA (c : Code) (A : List (Word × Typed.Sig × Dom)) : List Fn → Bool
+  | [] => true
+  | f :: fs =>
+    f.check c &&
+    (f.callees.all fun p =>
+      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) ||
+      (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2 == p.2.2)) &&
+    Prog.okA c A fs
+
 end NoCompiler.RV32

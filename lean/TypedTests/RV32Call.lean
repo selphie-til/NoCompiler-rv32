@@ -286,4 +286,47 @@ example : imgJal.Disjoint = true := by decide +kernel
 #guard_msgs in
 #print axioms timeRes_meets
 
+/-! ### An assumed callee (unit U9c)
+
+`realtime_getres` is accepted with `esp_system_get_time_resolution` only assumed: `Prog.okA` takes
+the callee's entry, signature and region from the list `A`, and `Prog.soundA` states the callee's
+`Meets` as a hypothesis. The callee's bytes are a segment of the image (`espImg`), so the hypothesis
+is a statement about real bytes, and it is not vacuous: the closed-set route proves it for the same
+bytes (`timeRes_meets`), which discharges it. -/
+
+def timeResAssumed : List (Word × Sig × Dom) := [(0x408002c4, resSig, [(0x408002c4, 6)])]
+
+theorem assuming_ok : Prog.okA espImg timeResAssumed [getres] = true := by decide +kernel
+
+theorem getres_assuming (T : TokEnv)
+    (hA : ∀ p ∈ timeResAssumed, Meets espImg p.2.2 p.1 T p.2.1) :
+    Meets espImg getres.fullDom getres.entry T getres.sig :=
+  Prog.soundA espImg T timeResAssumed hA [getres] assuming_ok getres (by simp)
+
+/-- The hypothesis holds for these bytes: the closed-set route proves the callee's `Meets`. -/
+theorem timeRes_assumption (T : TokEnv) : ∀ p ∈ timeResAssumed, Meets espImg p.2.2 p.1 T p.2.1 := by
+  intro p hp
+  simp only [timeResAssumed, List.mem_singleton] at hp
+  subst hp
+  exact timeRes_meets T
+
+/-- Discharging the hypothesis gives the closed-set result for the caller. -/
+theorem getres_discharged (T : TokEnv) : Meets espImg getres.fullDom getres.entry T getres.sig :=
+  getres_assuming T (timeRes_assumption T)
+
+/-- Nothing assumed, a different signature, or a different region: not accepted. -/
+example : Prog.okA espImg [] [getres] = false := by decide +kernel
+example : Prog.okA espImg [(0x408002c4, { resSig with stack := 8 }, [(0x408002c4, 6)])] [getres] = false := by
+  decide +kernel
+example : Prog.okA espImg [(0x408002c4, resSig, [(0x408002c4, 4)])] [getres] = false := by decide +kernel
+example : Prog.okA espImg [(0x408002c6, resSig, [(0x408002c4, 6)])] [getres] = false := by decide +kernel
+
+/-- info: 'TypedTests.RV32Call.getres_assuming' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms getres_assuming
+
+/-- info: 'TypedTests.RV32Call.getres_discharged' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms getres_discharged
+
 end TypedTests.RV32Call
