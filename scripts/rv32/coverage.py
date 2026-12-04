@@ -245,6 +245,16 @@ def classify_x(lo_s, hi_s):
 UNK = ("UNK", None)
 LOADED = ("LOADED", None)
 RETV = ("RET", None)
+TY = ("TY", None)  # a number the type system knows: a linear form of typed values
+
+# How the instructions the rule table lacks are modelled (`--rules`).
+#   strict   what the checker does with `Form.any`: the result is a fresh variable with no relation
+#            to the operands (so a mask `andi a5, a0, -4` ends the pointer), except `lui`, which gives
+#            a constant (like `auipc`), and `sub`, which gives a linear form (like `add`). The
+#            instructions the table has as `Form.any` (`srli`, `sltiu`, `mul`, `mulh`) are fresh too.
+#   lenient  the result keeps the operands' provenance (a masked pointer is still that pointer) and
+#            constants fold through every instruction. An upper bound.
+STRICT = True
 
 
 def const(v):
@@ -273,6 +283,25 @@ def xver(k):
     return UNK
 
 
+def typed(k):
+    return k[0] in ("ARG", "ARGX", "CONST", "CONSTX", "SPA", "SPX", "GP", "GPX", "TY")
+
+
+def fresh_of(a, b):
+    """The kind of a result that has a fresh operand: a loaded or returned pointer stays that."""
+    for k in (a, b):
+        if k[0] == "LOADED":
+            return LOADED
+    for k in (a, b):
+        if k[0] == "RET":
+            return RETV
+    return UNK
+
+
+def scalar_like(k):
+    return k[0] == "TY" or (k[0] == "CONST" and not addr_like(k[1]))
+
+
 def pointerish(k):
     return k[0] in ("ARG", "ARGX", "SPA", "SPX", "GP", "GPX", "CONSTX") or (k[0] == "CONST" and addr_like(k[1]))
 
@@ -293,6 +322,8 @@ def join_kind(a, b):
         return ("GPX", None)
     if ta in ("CONST", "CONSTX") and tb in ("CONST", "CONSTX") and addr_like(a[1]) and addr_like(b[1]):
         return ("CONSTX", a[1])
+    if STRICT and scalar_like(a) and scalar_like(b):
+        return TY  # a loop counter: an annotation types it
     return UNK
 
 
@@ -304,12 +335,16 @@ def add_kinds(a, b):
     # now `a` is not a constant
     if is_const(b):
         # a plus a constant
-        if a[0] in ("ARG", "ARGX", "GP", "GPX", "CONSTX", "LOADED", "RET", "SPX"):
+        if a[0] in ("ARG", "ARGX", "GP", "GPX", "CONSTX", "LOADED", "RET", "SPX", "TY"):
             return a
         if a[0] == "SPA":
             return ("SPA", a[1] + sgn(b[1]))
         return a if a[0] == "RA" else UNK
     # neither is a constant
+    if STRICT and not (typed(a) and typed(b)):
+        return fresh_of(a, b)
+    if STRICT and not pointerish(a) and not pointerish(b):
+        return TY
     if pointerish(a):
         return xver(a)
     if pointerish(b):
@@ -324,6 +359,10 @@ def sub_kinds(a, b):
         if a[0] == "SPA":
             return ("SPA", a[1] - sgn(b[1]))
         return add_kinds(a, const(0))
+    if STRICT:
+        if not (typed(a) and typed(b)):
+            return fresh_of(a, b)
+        return xver(a) if pointerish(a) else TY
     if pointerish(a):
         return xver(a)
     return UNK
@@ -442,6 +481,11 @@ class World:
                     u.insns, u.xs, u.size = s.insns, s.xs, s.size
             else:
                 by_addr[s.addr] = Unit(s)
+        for u in by_addr.values():
+            # a name `--function` can select comes first
+            order = sorted(range(len(u.names)), key=lambda k: u.statuses[k] != "ok")
+            u.names = [u.names[k] for k in order]
+            u.statuses = [u.statuses[k] for k in order]
         self.units = sorted(by_addr.values(), key=lambda u: u.addr)
         self.by_addr = by_addr
         self.noreturn_addrs = set()
@@ -565,6 +609,8 @@ def analyse(world, u, noreturn_addrs):
             a = K[i.rs1]
             if i.op == "addi":
                 setr(i.rd, add_kinds(a, const(i.imm)))
+            elif STRICT:
+                setr(i.rd, UNK)  # Form.any: a fresh variable
             elif is_const(a):
                 v = fold(i.op, a[1], i.imm & M32)
                 setr(i.rd, const(v) if v is not None else UNK)
@@ -574,7 +620,14 @@ def analyse(world, u, noreturn_addrs):
                 setr(i.rd, UNK)
         elif kind == "sh":
             a = K[i.rs1]
-            if is_const(a):
+            if STRICT:
+                if i.op == "slli" and is_const(a):
+                    setr(i.rd, const(a[1] << i.imm))
+                elif i.op == "slli" and typed(a):
+                    setr(i.rd, TY)
+                else:
+                    setr(i.rd, UNK)
+            elif is_const(a):
                 v = fold(i.op, a[1], i.imm)
                 setr(i.rd, const(v) if v is not None else UNK)
             else:
@@ -585,6 +638,8 @@ def analyse(world, u, noreturn_addrs):
                 setr(i.rd, add_kinds(a, b))
             elif i.op == "sub":
                 setr(i.rd, sub_kinds(a, b))
+            elif STRICT:
+                setr(i.rd, UNK)
             elif is_const(a) and is_const(b):
                 v = fold(i.op, a[1], b[1])
                 setr(i.rd, const(v) if v is not None else UNK)
@@ -894,6 +949,10 @@ def classify(world, u, noreturn_addrs):
             u.mem["loaded_ptr"] += 1
             u.nonstack = True
             u.block("MEM:loaded-ptr", pc)
+        elif t == "TY":
+            u.mem["unknown_base"] += 1
+            u.nonstack = True
+            u.block("MEM:unknown-base", pc, "a computed number used as an address")
         elif t == "RET":
             u.mem["returned_ptr"] += 1
             u.nonstack = True
@@ -1101,7 +1160,11 @@ def main():
     ap.add_argument("--only", metavar="PATTERN", help="with --list: only those whose blockers are all matched by PATTERN")
     ap.add_argument("--show", nargs="+", metavar="NAME", help="print the classification of these functions")
     ap.add_argument("--smallest", type=int, default=25, help="how many smallest candidates to print")
+    ap.add_argument("--rules", choices=["strict", "lenient"], default="strict",
+                    help="how the instructions the rule table lacks are modelled (see STRICT)")
     a = ap.parse_args()
+    global STRICT
+    STRICT = a.rules == "strict"
     dump = a.dump or run_dump(a.elf, not a.no_build)
     syms, rom, objs = read_dump(dump)
     world = build(World(syms, rom, objs))
@@ -1141,7 +1204,7 @@ def main():
     sized = [u for u in U if u.insns]
     out = []
     P = out.append
-    P(f"ELF: {os.path.relpath(a.elf, ROOT) if a.elf.startswith(ROOT) else a.elf}")
+    P(f"ELF: {os.path.relpath(a.elf, ROOT) if a.elf.startswith(ROOT) else a.elf}; rules: {a.rules}")
     P(f"function symbols (STT_FUNC, in a section): {total_syms}")
     P(f"distinct entry addresses: {len(U)} (aliases: {total_syms - len(U)}); with code bytes: {len(sized)}; size 0: {len(U) - len(sized)}")
     P(f"instructions decoded: {sum(len(u.insns) for u in U)}; undecodable parcels: {sum(len(u.xs) for u in U)}")
@@ -1340,6 +1403,8 @@ def main():
             recs.append({
                 "name": u.name, "aliases": u.names[1:], "addr": u.addr, "size": u.size, "insns": len(u.insns),
                 "status": status[u], "own": sorted(u.own), "effective": sorted(eff[u]),
+                "first": first_blocker(eff[u]) if eff[u] else None,
+                "first_hard": first_blocker(eff[u], ORDER_HARD) if eff[u] else None,
                 "frame": u.frame_shape, "frame_bytes": u.frame_size, "loops": u.loops,
                 "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
                 "screen": u.screen, "candidate_assuming": u in ok_asm,
