@@ -382,7 +382,7 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 
 ## U8 の完了
 
-2026-12-04。推奨案の (b)（sp を入口の sp の線形式で追い、4 バイトのスロットを持つ）と、「現在の sp より下」の (i)（定理で述べる）を実装した。`77bd5d0f` ではなく U7 の記録 `ad2fcd8b` 以降の差分は、コミット 4 件（`lean(rv32/U8-1)`、`lean(rv32/U8-2)`、`rust(rv32/U8-3)`、`docs(rv32/U8-4)`）。`lean` と `crates` の差分は 24 ファイルで 1536 行の追加と 170 行の削除。CI は走らせていない（push していない）。
+2026-12-04。推奨案の (b)（sp を入口の sp の線形式で追い、4 バイトのスロットを持つ）と、「現在の sp より下」の (i)（定理で述べる）を実装した。U7 の記録 `ad2fcd8b` 以降の差分は、コミット 4 件（`lean(rv32/U8-1)`、`lean(rv32/U8-2)`、`rust(rv32/U8-3)`、`docs(rv32/U8-4)`）。`lean` と `crates` の差分は 24 ファイルで 1536 行の追加と 170 行の削除。CI は走らせていない（push していない）。
 
 ### 信頼の根拠の変更（U8-1）
 
@@ -413,7 +413,7 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 - `check.rs`：`Ty.slots`、`Rule::Sp`、`sp_var`、`sp_facts`、`off_of`、`stack_ok`、`slots_after`、`slot_ty`、`load_ty`、`sub` のスロットの節、`succs` の sp、ロード、ストアの規則。`side = false`（記録を作るとき）は、拒否される sp の書き込みやスタックアクセスにも型を返す（後で `check` が拒否する）。`stack > 0` のときだけ、拒否の文面にスタックの理由を足す（`stack 0` の既存の文面は変えない）。
 - `infer.rs`：スロットを辺に沿って受け継ぐ。注釈のある点（ループの頭、`join`）では、前向きの辺がそろって持つスロットを残す。後ろ向きの辺が変えずに戻さないスロットは、頭から捨てて前向きの計算をやり直す（最大 8 回）。注釈にスロットを書く構文は足していない（`stack N` は既に書ける）。
 - `lean.rs`：記録の `slots` を出力する。`mod.rs`：`check_code`（手書きの parcel 列を受け取る入口。`check_function` はこれを呼ぶ）。
-- `tests/frames/mod.rs`（新規）が U8-2 と同じ parcel 列と `.ann` を持ち、`rv32_check.rs`（4 件追加）と `rv32_lean.rs`（受理 2 件と拒否 7 件を追加）が使う。Rust の拒否は、規則名、parcel の位置、文面の一部を確かめる。`rv32_lean` は Rust と Lean が受理 13 件、拒否 23 件で一致し、witness を誤整列の sp に変えると Lean が拒否する。
+- `tests/frames/mod.rs`（新規）が U8-2 と同じ parcel 列と `.ann` を持ち、`rv32_check.rs`（4 件追加）と `rv32_lean.rs`（受理 2 件と拒否 7 件を追加）が使う。Rust の拒否は、規則名、parcel の位置、文面の一部を確かめる。`rv32_lean` は Rust と Lean が受理 13 件、拒否 27 件で一致し、witness を誤整列の sp に変えると Lean が拒否する。
 
 ### 新しく `proved` になった関数
 
@@ -423,11 +423,11 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 
 - `lake build`（全体、RV32 の `Check.lean` を変えた後の増分）：3 分 5 秒、643 ジョブ。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
 - `TypedTests` の `lake env lean`：`RV32Frame` 6.1 s、`RV32Sum` 13.2 s（U8 の前の `ad2fcd8b` では同じ手元で 12.2 s）、`RV32Store` 2.6 s（同 1.9 s）、`RV32Check` 3.3 s（同 3.3 s）。
-- `rv32_check`：25 件成功。`rv32_lean`：35 秒（受理 13 件、拒否 23 件）。CLI（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`-p nocompiler-cli --test rv32`）：14 件成功、テスト本体 22.7 秒。`cargo test -p nocompiler-typed` は全体で成功。`cargo test --workspace --lib --bins` は成功、`cargo fmt --check`、`cargo clippy -D warnings` は問題なし。
+- `rv32_check`：25 件成功。`rv32_lean`：35 秒（受理 13 件、拒否 27 件）。CLI（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`-p nocompiler-cli --test rv32`）：14 件成功、テスト本体 22.7 秒。`cargo test -p nocompiler-typed` は全体で成功。`cargo test --workspace --lib --bins` は成功、`cargo fmt --check`、`cargo clippy -D warnings` は問題なし。
 
 ### 設計案との違い
 
-- `spFacts` は `globFacts` に入れず、`stackOk` の問い合わせにだけ足す。入れると、スタックを使わない関数の全部の問い合わせが重くなり、`Sig.Pre` の根拠（`sp₀` は 16 の倍数で `stack` 以上）を使わない証明の `Holds.glob` の議論も変わるため。
+- `spFacts` は `globFacts` に入れず、`stackOk` の問い合わせにだけ足す。`globFacts` は署名だけから決まり、`Holds.glob` の入口での証明（`init_holds`）はそれだけを使う。`sp₀` の事実は `Entry` と `Sig.Pre` から出るので、`globFacts` とその補題を変えずに済ませた。
 - sp の書き込みは、`offOf` の形で `−stack ≤ c ≤ 0` のものだけを許す。設計案の「`addi sp, sp, imm` の後の型」より狭く、`add sp, sp, a0` や sp へのロードは `[sp]` で拒否する。
 - スロットには `θ` で置き換える辺の探索を足していない。スロットの型は入口の値の変数（保護された変数）か、ループの前から変わらない式で、頭の型へのスロットは前向きの辺の一致で決める。
 - `Holds.slots` にスロットの範囲（`−stack ≤ c`、`c + 4 ≤ 0`）を入れ、別の well-formedness の不変条件を作らなかった。
