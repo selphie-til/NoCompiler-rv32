@@ -573,5 +573,5 @@ fn lean_decides_what_rust_decides() {
     );
     // not vacuous: the functions and the variants were all run
     assert_eq!(accepted, 13);
-    assert!(rejected >= 22, "{rejected}");
+    assert!(rejected >= 27, "{rejected}");
 }
