@@ -31,30 +31,58 @@ def mem (r : Region) (x : Word) : Prop := (x - r.base).toNat < r.size
 def covers (r : Region) (a : Word) (n : Nat) : Prop := (a - r.base).toNat + n ≤ r.size
 end Region
 
+namespace Reg
+abbrev zero : Reg := 0
+abbrev ra : Reg := 1
+abbrev sp : Reg := 2
+abbrev gp : Reg := 3
+abbrev tp : Reg := 4
+end Reg
+
+/-- What a run may touch.
+
+The stack region `stk` is its own field, apart from `wr`. A byte of it may be read or written only
+while it is not below the stack pointer: an interrupt handler saves registers below the sp of the
+task it interrupts, so a byte below sp can change at any moment (docs/isa/trust.md). The other
+regions are not tied to sp. -/
 structure Perm where
   /-- Readable only. -/
   rd : List Region
   /-- Readable and writable. -/
   wr : List Region
+  /-- The function's stack region: readable and writable at and above the current sp. -/
+  stk : Region
 
 namespace Perm
-/-- The byte at `x` may be read. -/
-def readable (P : Perm) (x : Word) : Prop := ∃ r ∈ P.rd ++ P.wr, r.mem x
-/-- The byte at `x` may be written. -/
-def writable (P : Perm) (x : Word) : Prop := ∃ r ∈ P.wr, r.mem x
+/-- The byte at `x` is in the stack region and not below `sp`. -/
+def stackAt (P : Perm) (sp x : Word) : Prop := P.stk.mem x ∧ sp.toNat ≤ x.toNat
 
-/-- Every byte of the `n` bytes from `a` may be read; the bytes need not lie in one region. -/
-def canRead (P : Perm) (a : Word) (n : Nat) : Prop :=
-  ∀ i, i < n → P.readable (a + BitVec.ofNat 32 i)
-/-- Every byte of the `n` bytes from `a` may be written. -/
-def canWrite (P : Perm) (a : Word) (n : Nat) : Prop :=
-  ∀ i, i < n → P.writable (a + BitVec.ofNat 32 i)
+/-- The byte at `x` may be read when the stack pointer is `sp`. -/
+def readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem x) ∨ P.stackAt sp x
+/-- The byte at `x` may be written when the stack pointer is `sp`. -/
+def writableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stackAt sp x
+
+/-- The byte at `x` may be written when the stack pointer is some value: the bytes `P` could ever
+    let a run write. `Protected` and the memory frame read this, so they do not depend on a state. -/
+def writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x
+
+/-- Every byte of the `n` bytes from `a` may be read when the stack pointer is `sp`; the bytes need
+    not lie in one region. -/
+def canRead (P : Perm) (sp a : Word) (n : Nat) : Prop :=
+  ∀ i, i < n → P.readableAt sp (a + BitVec.ofNat 32 i)
+/-- Every byte of the `n` bytes from `a` may be written when the stack pointer is `sp`. -/
+def canWrite (P : Perm) (sp a : Word) (n : Nat) : Prop :=
+  ∀ i, i < n → P.writableAt sp (a + BitVec.ofNat 32 i)
+
+theorem writable_of_at {P : Perm} {sp x : Word} (h : P.writableAt sp x) : P.writable x :=
+  h.elim Or.inl fun h => Or.inr h.1
 end Perm
 
-/-- What an instruction at state `s` needs from the permission. -/
+/-- What an instruction at state `s` needs from the permission: the accesses lie in it for the sp of
+    `s`, the state before the instruction. -/
 def InstrOk (P : Perm) : Instr → State → Prop
-  | .load op _ rs1 off, s => P.canRead (ea s rs1 off) op.width
-  | .store op rs1 _ off, s => P.canWrite (ea s rs1 off) op.width
+  | .load op _ rs1 off, s => P.canRead (s.reg Reg.sp) (ea s rs1 off) op.width
+  | .store op rs1 _ off, s => P.canWrite (s.reg Reg.sp) (ea s rs1 off) op.width
   | _, _ => True
 
 /-! ## The code image -/

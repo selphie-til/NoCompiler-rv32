@@ -16,7 +16,8 @@ every execution
 
 * stays inside `D` until it returns to the entry ra, never gets stuck there (a step is
   taken only inside the permission, see `Step`), and terminates;
-* touches only `reads`, `writes` and the `stack` bytes below sp;
+* touches only `reads`, `writes` and, of the `stack` bytes below the entry sp, those not below
+  the current sp (`Perm.stackAt`: an access below the sp of the state it is made in is stuck);
 * returns with sp, gp, tp and s0 to s11 as they were (`Preserved`), and the postcondition.
 
 Unlike RV64's, an RV32 state has no exit status (there is no ECALL), so a run either returns
@@ -28,17 +29,11 @@ are unchanged), and the machine-level theorems (`HwStep`, `Code.Loaded`, `Protec
 come with the adequacy file.
 
 The environment assumed (one thread of control, interrupts that write only below the current
-sp, no DMA into the memory the function holds) is in docs/isa/trust.md.
+sp, no DMA into the memory the function holds) is in docs/isa/trust.md. What the model says of sp
+is `Perm.stackAt`; it does not say that a stack byte read back was not below sp in between
+(trust.md).
 -/
 namespace NoCompiler.RV32
-
-namespace Reg
-abbrev zero : Reg := 0
-abbrev ra : Reg := 1
-abbrev sp : Reg := 2
-abbrev gp : Reg := 3
-abbrev tp : Reg := 4
-end Reg
 
 /-! ## Code region -/
 
@@ -90,7 +85,7 @@ variable {α : Type}
 def stackRegion (s : State) (n : Nat) : Region := ⟨s.reg Reg.sp - BitVec.ofNat 32 n, n⟩
 
 def perm (sp : Spec α) (a : α) (s : State) : Perm :=
-  { rd := sp.reads a s, wr := sp.writes a s ++ [stackRegion s sp.stack] }
+  { rd := sp.reads a s, wr := sp.writes a s, stk := stackRegion s sp.stack }
 
 /-- How a run of the function ends, seen from its entry state `s`: at the entry return
     address, with the callee-saved registers and the postcondition. -/

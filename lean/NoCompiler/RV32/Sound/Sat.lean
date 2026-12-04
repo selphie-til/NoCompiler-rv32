@@ -235,13 +235,12 @@ theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w
     · show f.sig.stack ≤ ((w.state f.sig f.entry).reg Reg.sp).toNat
       rw [Wit.state_sp]; exact hstk
   · -- Protected: no byte the permission lets the run write is a byte of the image
-    rintro x ⟨r, hr, hrm⟩ hcm
-    change r ∈ Sig.writeRegions f.sig w.val (fun _ => []) ++
-      [Spec.stackRegion (w.state f.sig f.entry) f.sig.stack] at hr
+    rintro x hx hcm
     have hcm' : (x - c.base).toNat < 2 * c.halves.size := hcm
     have ac := mem_nat (x := x) (y := c.base) (n := 2 * c.halves.size) hwrap hcm'
-    rcases List.mem_append.1 hr with hr | hr
-    · obtain ⟨c', hc', hrc⟩ := List.mem_flatMap.1 hr
+    rcases hx with ⟨r, hr, hrm⟩ | hrm
+    · change r ∈ Sig.writeRegions f.sig w.val (fun _ => []) at hr
+      obtain ⟨c', hc', hrc⟩ := List.mem_flatMap.1 hr
       obtain ⟨hcent, hexc⟩ := List.mem_filter.1 hc'
       obtain ⟨hg, b, hk, hh, hf⟩ := entryCap_shape hs hcent
       have hreg : Cap.regions w.val (fun _ => []) c' = [BytesCap.region w.val b] := by
@@ -255,11 +254,9 @@ theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w
       have hp := hprot c' hcent
       simp only [hexc, Bool.not_true, Bool.false_or, hk, decide_eq_true_eq] at hp
       omega
-    · have hr'' : r = Spec.stackRegion (w.state f.sig f.entry) f.sig.stack := List.mem_singleton.1 hr
-      subst hr''
-      have hmem' : (x - (w.sp - BitVec.ofNat 32 f.sig.stack)).toNat < f.sig.stack := by
+    · have hmem' : (x - (w.sp - BitVec.ofNat 32 f.sig.stack)).toNat < f.sig.stack := by
         have := hrm
-        simp only [Spec.stackRegion, Wit.state_sp, Region.mem] at this
+        simp only [Spec.perm, Spec.stackRegion, Wit.state_sp, Region.mem] at this
         exact this
       have hy1 : (w.sp - BitVec.ofNat 32 f.sig.stack).toNat = w.sp.toNat - f.sig.stack := by
         have := w.sp.isLt

@@ -77,18 +77,64 @@ theorem proved (T : NoCompiler.RV32.TokEnv) : Meets ... ∧ ∃ a s, Entry ... �
 
 where `code` is the function's parcels as the ELF holds them, `chk : fn.check code = true` is decided by `decide +kernel`, and `fn.sig` is the signature printed in the module. `meets` quantifies over the entry states with the precondition; `pre_sat` says that there is one: some state is an entry state of the function (`Entry`: `pc` at the entry, `ra` 2-aligned and outside the code, `sp` 16-aligned) with `Sig.spec fn.sig T`'s precondition, and the permission of that run is `Protected` on the code (no byte it may write is a code byte), for every meaning `T` of tokens (the profile has no tokens, so `T` does not occur in the witness). So `meets` is never vacuous: an `.ann` whose `where` clause cannot hold (for example `0 < 0`, which used to give `proved`) is refused. `pre_sat` follows from `Fn.pre_sat` (`RV32/Sound/Sat.lean`) and a witness `wit`, a valuation of the parameters, an `sp` and an `ra`, which `safe prove` finds (`crates/nocompiler-typed/src/rv32/witness.rs`: the Presburger procedure answers satisfiability and the values are fixed one at a time) and the kernel checks: `decide +kernel` evaluates `Fn.satOk wit`, which tests the `in` registers, the entry constraint, every borrowed range in the address space and clear of the stack region, the stack below `sp`, `sp` 16-aligned, `ra` 2-aligned and outside the code, the code image inside the address space, the borrowed ranges pairwise apart where one of them is read-write (`Separated`, a hypothesis of `Sig.Pre` that the exit state must also meet), and every read-write range and the stack region clear of the code image (`Protected`). The witness is not trusted; a wrong one makes Lean fail. When Rust finds none, `safe prove` prints `REJECTED [sig] the precondition has no satisfying assignment found` and does not run Lean. The command checks the module in the Lean kernel and reads the axioms of `proved` with `Lean.collectAxioms` (it uses `meets` and `pre_sat`): `proved` needs a subset of `propext`, `Classical.choice` and `Quot.sound`, a module text with exactly the theorems `chk`, `meets`, `pre_sat` and `proved` as the generator writes them, and no `sorry`, `native_decide` or new `axiom`. `checked` (the Rust checker alone, `safe check`) is not a proof and is a different word on purpose; it does not look for a witness, so it still says `checked` for an `.ann` that `safe prove` refuses.
 
-What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the checker's acceptance implies `Meets`, including termination by `Core.Rank`), the adequacy theorems (`RV32/Adequacy.lean`: `Exec.hw_safe`, `hw_final`, `hw_terminates`, `VerifiedImg.hw`) with `Code.Loaded` and `Protected` as hypotheses as for RV64, and the Presburger certificate check the Lean checker runs. What `Meets` says is what a signature says: from every entry state with the precondition (called with a 2-aligned `ra` outside the code and a 16-aligned `sp`), every run stays in the function, never gets stuck, touches only the borrowed ranges (it writes only the read-write ones; a store is allowed only into a read-write byte range, covered and aligned) and the stack below `sp`, terminates, and returns with `sp`, `gp`, `tp` and `s0` to `s11` unchanged and the postcondition (so far always `tt`). It says nothing about the values computed. That an entry state with the precondition exists is the theorem `pre_sat` above, so the statement is not vacuous (before 2026-12-04 an unsatisfiable `where` clause such as `0 < 0` still gave `proved` for a function that reads out of range, checked on `nc_sum`). `pre_sat` is about `Sig.spec`'s precondition and `Entry`, the definitions listed below; whether the precondition is the one a reader means is still read from `fn.sig` in the module. This lists what the result rests on.
+What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the checker's acceptance implies `Meets`, including termination by `Core.Rank`), the adequacy theorems (`RV32/Adequacy.lean`: `Exec.hw_safe`, `hw_final`, `hw_terminates`, `VerifiedImg.hw`) with `Code.Loaded` and `Protected` as hypotheses as for RV64, and the Presburger certificate check the Lean checker runs. What `Meets` says is what a signature says: from every entry state with the precondition (called with a 2-aligned `ra` outside the code and a 16-aligned `sp`), every run stays in the function, never gets stuck, touches only the borrowed ranges (it writes only the read-write ones; a store is allowed only into a read-write byte range, covered and aligned) and the stack region below the entry `sp`, never a byte of it below the current `sp` ("Accesses below sp" below), terminates, and returns with `sp`, `gp`, `tp` and `s0` to `s11` unchanged and the postcondition (so far always `tt`). It says nothing about the values computed. That an entry state with the precondition exists is the theorem `pre_sat` above, so the statement is not vacuous (before 2026-12-04 an unsatisfiable `where` clause such as `0 < 0` still gave `proved` for a function that reads out of range, checked on `nc_sum`). `pre_sat` is about `Sig.spec`'s precondition and `Entry`, the definitions listed below; whether the precondition is the one a reader means is still read from `fn.sig` in the module. This lists what the result rests on.
 
 | What | Where | How it is checked |
 | --- | --- | --- |
 | Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words, in CI's `core` job (LLVM 18; the encodings older llvm-mc decodes against the spec are accepted by class and counted). The Rust mirror (`crates/nocompiler-rv/src/rv32.rs`) is compared with Lean on 1,085,584 inputs (`tests/rv32_decode.rs`). Not proved. |
 | Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Compared with qemu-riscv32 on 48 seeded random programs over the whole profile, compressed forms included, in CI (`crates/nocompiler-rv/tests/rv32_semantics.rs`). Misaligned accesses are not compared: the model has no step for them. |
-| The step relations | `RV32/Step.lean` (`Step`, `HwStep`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). |
+| The step relations | `RV32/Step.lean` (`Step`, `HwStep`, `Perm`, `InstrOk`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). The permission is `rd`, `wr` and the stack region `stk` as a field of its own; since unit U8 an access to a byte of `stk` is allowed only if the byte is not below the sp of the state before the instruction (see "Accesses below sp" below). |
 | Result definitions | `RV32/Spec.lean` (`Dom`, `Reach`, `Exec`, `Entry`, `Preserved`, `Spec`, `Done`, `VerifiedImg`), `Core/Reach.lean` | By reading. A run returns to the entry `ra` (2-aligned, outside the code) with sp, gp, tp and s0 to s11 as on entry (sp 16-aligned at entry); no exit status, so no `onExit`. Not stated in `Spec` (so not trusted): the memory frame. It is a theorem in `RV32/Frame.lean`, `VerifiedImg.frame`: a run of a verified function leaves every byte the permission does not let it write as it was. That is what a caller will use (unit U9); no `proved` result states it yet. |
 | The meaning of a signature | `RV32/Sem.lean` (`Meets`) with `Typed/Lang.lean` and the machine-free definitions of `Typed/Sem.lean` | By reading against D1–D5 of the soundness proof at 32 bits: `int(e)` modulo 2^32, capability ranges in `[0, 2^32]`, a word field is read as a 4-byte aligned word (the syntax says 8 bytes; this reading is provisional until question 8 of docs/rv32/phase4-design.md is decided, and the first checker rejects fields and tokens). A hand-written proof (`TypedTests/RV32Spec.lean`) shows `c.jr ra` meets the empty signature. |
 | The image is in memory and nothing writable overlaps it | `Code.Loaded`, `Protected`, `aligned c.base 2` (`RV32/Adequacy.lean`) | Hypotheses of `VerifiedImg.hw`; proved once for every program. Assumptions about the loader, the caller and the hardware, not checked against the ESP32-C61 TRM. Flash code run in place (XIP): `Code.Loaded` says that the bytes the hart fetches from `c.base` are the bytes of the ELF image and stay so while the function runs; the model does not say what a store to such an address does. IRAM code: `Code.Loaded` says that the whole image was in IRAM when the function was entered. `Protected` is a hypothesis that the signature's writable regions and the stack region avoid the code bytes. With a read-write borrow (unit U7) it is a real condition on the caller (the range the caller passes must not overlap the code), not the empty one it was for read-only borrows; `pre_sat` shows that an entry state with it exists, and a read-write range that the precondition pins on the code makes `safe prove` refuse (`no satisfying assignment found`). A read-write borrow also means exclusive: nothing else, including an interrupt handler or another task, may touch the range during the call; `Separated` says only that the borrowed ranges of this call are apart. Writes to the code by anything else (another task, an interrupt handler, DMA) and an instruction cache that misses a write are outside the theorem. |
 | The environment | assumed | See below. |
 | The hardware implements RV32I, M and C | | Outside nocompiler. |
+
+### Accesses below sp (unit U8, decided 2026-12-04)
+
+Interrupt handlers write below the sp of the code they interrupt, so a stack byte below the current
+`sp` may change at any moment. The permission therefore carries the stack region as a field of its
+own, and `InstrOk` reads it at the sp of the state the instruction starts in. The definitions, as
+they are in `lean/NoCompiler/RV32/Step.lean` (`Perm`, before: `rd` and `wr` only, with the stack
+region `[sp0 - stack, sp0)` as the last element of `wr`; `InstrOk`, before: `P.canRead (ea s rs1 off) w`
+and `P.canWrite (ea s rs1 off) w`, with `canRead` and `canWrite` taking no sp):
+
+```lean
+structure Perm where
+  rd : List Region      -- readable only
+  wr : List Region      -- readable and writable
+  stk : Region          -- the stack region [sp0 - stack, sp0), `Spec.stackRegion`
+
+def Perm.stackAt (P : Perm) (sp x : Word) : Prop := P.stk.mem x ∧ sp.toNat ≤ x.toNat
+def Perm.readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem x) ∨ P.stackAt sp x
+def Perm.writableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stackAt sp x
+def Perm.writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x
+
+def InstrOk (P : Perm) : Instr → State → Prop
+  | .load op _ rs1 off, s => P.canRead (s.reg Reg.sp) (ea s rs1 off) op.width
+  | .store op rs1 _ off, s => P.canWrite (s.reg Reg.sp) (ea s rs1 off) op.width
+  | _, _ => True
+```
+
+`Spec.perm` gives `stk := stackRegion s sp.stack` and no longer adds the stack region to `wr`. What
+this says: a load or store that touches a byte of the stack region lower than the sp of the state
+before the instruction is not a step (`Step` has no successor, so the run is stuck and `Meets` fails).
+`Perm.writable` (the stack region whatever sp is) is what `Protected` and the memory frame
+(`Step.frame`, `VerifiedImg.frame`) read, so they do not depend on a state. The abbreviations
+`Reg.ra`, `Reg.sp`, `Reg.gp`, `Reg.tp` moved from `Spec.lean` to `Step.lean` unchanged (both files are
+trusted). Bytes outside the stack region are not tied to sp.
+
+What it does not say. It does not say that a stack byte read back was not below sp in between. A
+program that stores a word at `sp - 4`, raises sp above it, lowers sp again and loads the word never
+touches a byte below the current sp at the moment of an access, so the model accepts it, while an
+interrupt between the two sp moves may have overwritten the word. What keeps a saved register
+restored from such a word out of a `proved` result is the checker's slot discipline (raising sp drops
+the slots above the old sp, `Fn.succs`), and the checker is not trusted. The theorem alone does not
+exclude it. The statement "the result holds under interrupts" is therefore not made; open options
+are modelling interrupts (a step that rewrites the bytes below sp) or a havoc of those bytes in
+`Step`. The stack the signature's `stack n` gives must also leave room for what an interrupt saves
+below sp (the task's stack is larger than `n`); the model does not contain the stack guard
+(`esp_hw_stack_guard_*`), which would panic if it did not.
 
 Environment assumptions for the ESP32-C61 under ESP-IDF (decided 2026-12-03). None of them
 is part of a theorem:

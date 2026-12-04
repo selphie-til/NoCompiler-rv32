@@ -54,7 +54,8 @@ covered.
 -/
 namespace NoCompiler.RV32
 
-/-- Writable memory and code do not overlap. -/
+/-- Writable memory and code do not overlap. `P.writable` is the bytes `P` could let a run write
+    for some value of sp, the stack region included, so this does not depend on a state. -/
 def Protected (c : Code) (P : Perm) : Prop := ∀ x, P.writable x → ¬ c.mem x
 
 /-- A machine execution from `s` to `t` whose every state before `t` is in `D`. -/
@@ -120,7 +121,7 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
     · cases h
       refine writeLE_frame _ _ _ _ _ (fun i hi he => hx ?_)
       rw [he]
-      exact hok i hi
+      exact Perm.writable_of_at (hok i hi)
     · cases h
   | iop op rd rs1 imm => cases h; exact mem_eq (State.setReg_mem ..)
   | shift op rd rs1 sh => cases h; exact mem_eq (State.setReg_mem ..)

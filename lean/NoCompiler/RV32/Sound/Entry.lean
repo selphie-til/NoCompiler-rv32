@@ -155,8 +155,8 @@ theorem perm_caps {f : Fn} (hs : f.sigOk = true) (T : TokEnv) (ιp : Val) (F : T
   | rw =>
     have hrw : b.cap.exclusive = true := by simp [hex, hm]
     have hw : BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).wr := by
-      show _ ∈ Sig.writeRegions f.sig ιp F ++ _
-      exact List.mem_append_left _ (List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨hent, hrw⟩, hreg⟩)
+      show _ ∈ Sig.writeRegions f.sig ιp F
+      exact List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨hent, hrw⟩, hreg⟩
     exact ⟨List.mem_append_right _ hw, fun _ => hw⟩
 
 /-! ### The entry valuation -/

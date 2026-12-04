@@ -48,11 +48,9 @@ theorem aligned_base : aligned code.base 2 := by decide
 /-- No capability and no stack: nothing is writable, so nothing overlaps the code. -/
 theorem prot (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State) :
     Protected code ((Sig.spec sig T).perm a s) := by
-  rintro x ⟨r, hr, hm⟩
-  simp [Spec.perm, Sig.spec, Sig.writeRegions, NoCompiler.Typed.Sig.entryCaps, sig,
-    Spec.stackRegion] at hr
-  subst hr
-  exact absurd hm (by simp [Region.mem])
+  rintro x (⟨r, hr, hm⟩ | hm)
+  · simp [Spec.perm, Sig.spec, Sig.writeRegions, NoCompiler.Typed.Sig.entryCaps, sig] at hr
+  · exact absurd hm (by simp [Spec.perm, Sig.spec, sig, Spec.stackRegion, Region.mem])
 
 /-- The run the machine takes: one step, from the fetch of 0x8082 in memory to ra. -/
 theorem run : HwRun D start (start.setPc (start.reg 1)) := by
