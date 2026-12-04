@@ -27,12 +27,15 @@ pub const MEETS_THEOREM: &str = "theorem meets (T : NoCompiler.RV32.TokEnv) :\n 
 
 /// The statement that `meets` is not vacuous: for every meaning `T` of tokens, some state is an
 /// entry state of the function (in the code region `meets` uses) and satisfies the precondition
-/// of `fn.sig`, so the `Meets` quantifier over entry states is over a non-empty set. Proved by
-/// `Fn.pre_sat` (`lean/NoCompiler/RV32/Sound/Sat.lean`) from the witness `wit`.
-pub const PRE_SAT_THEOREM: &str = "theorem pre_sat (T : NoCompiler.RV32.TokEnv) :\n    ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n      NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n        (NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=\n  fn.pre_sat code T chk wit (by decide +kernel)";
+/// of `fn.sig`, so the `Meets` quantifier over entry states is over a non-empty set; and the
+/// permission of that run is `Protected` on `code`: nothing the function may write is a byte of
+/// its code (the premise of `VerifiedImg.hw`; with read-write borrows it is a real condition).
+/// Proved by `Fn.pre_sat` (`lean/NoCompiler/RV32/Sound/Sat.lean`) from the witness `wit`, which
+/// also keeps the read-write ranges apart from the other ranges (`Separated`).
+pub const PRE_SAT_THEOREM: &str = "theorem pre_sat (T : NoCompiler.RV32.TokEnv) :\n    ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n      NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n        (NoCompiler.RV32.Sig.spec fn.sig T).pre a s ∧\n        NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s) :=\n  fn.pre_sat code T chk wit (by decide +kernel)";
 
 /// What `proved` is: both, in one theorem, so that the axioms Lean reports for it cover both.
-pub const PROVED_THEOREM: &str = "theorem proved (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧\n      ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n        NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n          (NoCompiler.RV32.Sig.spec fn.sig T).pre a s :=\n  ⟨meets T, pre_sat T⟩";
+pub const PROVED_THEOREM: &str = "theorem proved (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧\n      ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n        NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n          (NoCompiler.RV32.Sig.spec fn.sig T).pre a s ∧\n          NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s) :=\n  ⟨meets T, pre_sat T⟩";
 
 /// The theorems of an accepted module with a witness, in the order the module states them.
 const THEOREMS: [(&str, &str); 4] = [

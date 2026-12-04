@@ -105,7 +105,7 @@ pub fn run(req: &Request) -> ExitCode {
     if let Some(out) = req.export_lean {
         let module = format!("RV32Export.{}", ident(req.function));
         let witness = if checked.outcome.accepted() {
-            match super::witness::find(&checked.record) {
+            match super::witness::find(&checked.record, &checked.code) {
                 Ok(w) => Some(w),
                 Err(why) => {
                     eprintln!(

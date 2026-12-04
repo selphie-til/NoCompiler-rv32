@@ -104,7 +104,7 @@ fn prove(a: &Args, o: &Opts, file: &str, function: &str, ann: &str) -> ExitCode 
     let witness = checked
         .outcome
         .accepted()
-        .then(|| witness::find(&checked.record));
+        .then(|| witness::find(&checked.record, &checked.code));
     let (status, row) = if let Some(Err(why)) = &witness {
         // the Rust checker accepts, but no entry state satisfies the precondition: whatever Lean
         // proved would hold vacuously, so it is not run

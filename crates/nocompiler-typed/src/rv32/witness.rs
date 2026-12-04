@@ -15,9 +15,15 @@
 //!   model, so the variables are fixed one at a time: a short list of small values, then, for a
 //!   variable that none of them fits, the least (or greatest) value the procedure allows, by
 //!   bisection. Each choice keeps the rest satisfiable, so the last one is a model.
+//! * The valuation also keeps every read-write range apart from every other capability's range
+//!   (`Separated`, a hypothesis of `Meets` that the exit has to give back) and clear of the image
+//!   (`Protected`, the premise of `VerifiedImg.hw`: nothing the function may write is a byte of
+//!   its code). Both are disjunctions of integer intervals, added to the facts the valuation is
+//!   chosen under, so that a signature whose borrowed address is free gets a place away from the
+//!   code and the other ranges.
 //! * ra is `entry + 2 * size`: outside the code and 2-aligned.
-//! * sp is 16-aligned, at least `stack`, and the stack region below it meets no borrowed range;
-//!   the first of a few candidates that does.
+//! * sp is 16-aligned, at least `stack`, the stack region below it meets no borrowed range and is
+//!   clear of the image; the first of a few candidates that does.
 //!
 //! [`check`] is `Fn.satOk` in Rust, so a witness that Lean would refuse is found here first.
 
@@ -26,6 +32,8 @@ use crate::formula::Formula;
 use crate::lin::{Lin, Var};
 use crate::presburger::{self, Verdict};
 use crate::sig::CapKind;
+use crate::syntax::Mode;
+use nocompiler_rv::rv32_elf::Code;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What `safe prove` says when no witness exists (the rule is `[sig]`).
@@ -177,8 +185,14 @@ fn model(facts: &[Formula], vars: &[Var]) -> Option<Val> {
     Some(v)
 }
 
-/// `Fn.satOk` of the Lean file, for the valuation `v`, sp and ra.
-pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32) -> Result<(), String> {
+/// The image the function's `Code` occupies, `(base, bytes)`: what `Protected` is about.
+fn image(code: &Code) -> (i128, i128) {
+    (i128::from(code.base), 2 * code.halves.len() as i128)
+}
+
+/// `Fn.satOk` of the Lean file, for the valuation `v`, sp and ra, with `code` the image the
+/// writable bytes must stay clear of.
+pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), String> {
     let ev = |l: &Lin| eval_lin(l, v).ok_or_else(|| "overflow".to_string());
     // the entry registers: ra, sp, then the first `in` of a register, else 0
     let reg = |r: u8| -> Option<u32> {
@@ -210,8 +224,13 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32) -> Result<(), String> {
     if stack > sp as i128 {
         return Err("the stack does not fit below sp".into());
     }
+    let (cb, cn) = image(code);
+    let mut ranges: Vec<(i128, i128, bool)> = Vec::new();
     for c in f.sig.borrow.iter().chain(&f.sig.take) {
-        let CapKind::Bytes { base, len, .. } = &c.kind else {
+        let CapKind::Bytes {
+            base, len, mode, ..
+        } = &c.kind
+        else {
             return Err("a token capability".into());
         };
         let (b, n) = (ev(base)?, ev(len)?);
@@ -222,6 +241,27 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32) -> Result<(), String> {
         if !clear {
             return Err("a borrowed range meets the stack region".into());
         }
+        ranges.push((b, n, *mode == Mode::Rw));
+    }
+    // `Separated`: a read-write range meets no other capability's range
+    for (i, &(b, n, rw)) in ranges.iter().enumerate() {
+        for (j, &(b2, n2, _)) in ranges.iter().enumerate() {
+            if i != j && rw && !(n == 0 || n2 == 0 || b + n <= b2 || b2 + n2 <= b) {
+                return Err("a read-write range meets another borrowed range".into());
+            }
+        }
+    }
+    // `Protected`: no byte the run may write is a byte of the image
+    if cb + cn > TWO32 {
+        return Err("the image wraps around the address space".into());
+    }
+    for &(b, n, rw) in &ranges {
+        if rw && !(n == 0 || b + n <= cb || cb + cn <= b) {
+            return Err("a read-write range meets the function's code".into());
+        }
+    }
+    if !(stack == 0 || sp as i128 <= cb || cb + cn + stack <= sp as i128) {
+        return Err("the stack region meets the function's code".into());
     }
     if sp % 16 != 0 || ra % 2 != 0 {
         return Err("sp or ra misaligned".into());
@@ -233,13 +273,62 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Find a witness for the accepted record `f`, or say why not (`Err` starts with [`NONE_FOUND`]).
-pub fn find(f: &Fn) -> Result<Witness, String> {
+/// The facts that keep the read-write ranges apart from the other ranges and from the image, as
+/// disjunctions of integer intervals (`Separated` and `Protected`).
+fn apart_facts(f: &Fn, code: &Code) -> Option<Vec<Formula>> {
+    let (cb, cn) = image(code);
+    let ranges: Vec<(&Lin, &Lin, bool)> = f
+        .sig
+        .borrow
+        .iter()
+        .chain(&f.sig.take)
+        .filter_map(|c| match &c.kind {
+            CapKind::Bytes {
+                base, len, mode, ..
+            } => Some((base, len, *mode == Mode::Rw)),
+            CapKind::Token(_) => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, &(b, n, rw)) in ranges.iter().enumerate() {
+        if !rw {
+            continue;
+        }
+        let end = b.add(n)?;
+        out.push(Formula::or(vec![
+            Formula::Eq(n.clone()),
+            Formula::le(&end, &Lin::konst(cb))?,
+            Formula::le(&Lin::konst(cb + cn), b)?,
+        ]));
+        for (j, &(b2, n2, _)) in ranges.iter().enumerate() {
+            if i != j {
+                out.push(Formula::or(vec![
+                    Formula::Eq(n.clone()),
+                    Formula::Eq(n2.clone()),
+                    Formula::le(&end, b2)?,
+                    Formula::le(&b2.add(n2)?, b)?,
+                ]));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Find a witness for the accepted record `f` of the code `code`, or say why not (`Err` starts
+/// with [`NONE_FOUND`]).
+pub fn find(f: &Fn, code: &Code) -> Result<Witness, String> {
     let none = |why: &str| format!("{NONE_FOUND} ({why})");
-    let facts = f.glob_facts();
+    let mut facts = f.glob_facts();
     if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
         return Err(none(
             "the entry constraint and the borrowed ranges contradict each other",
+        ));
+    }
+    let apart = apart_facts(f, code).ok_or_else(|| none("overflow"))?;
+    facts.extend(apart);
+    if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
+        return Err(none(
+            "no assignment keeps the read-write ranges apart from each other and from the code",
         ));
     }
     let mut vars: BTreeSet<Var> = f.sig.params.iter().copied().collect();
@@ -269,7 +358,7 @@ pub fn find(f: &Fn) -> Result<Witness, String> {
     sps.push(0xffff_fff0);
     let mut last = String::new();
     for sp in sps {
-        match check(f, &v, sp, ra) {
+        match check(f, &v, sp, ra, code) {
             Ok(()) => {
                 let vals = v.iter().map(|(x, c)| (*x, *c)).collect();
                 return Ok(Witness { vals, sp, ra });
