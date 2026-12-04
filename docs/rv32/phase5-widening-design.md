@@ -669,6 +669,8 @@ theorem Meets.congr_fetch {c c' : Code} {D : Dom} {entry : Word} {T : TokEnv} {�
 
 ## U9b の完了
 
+CI run `47296038053`（`589c12b6`）で全ジョブ成功。`core` は 28 分（U9a の run `47284511239` では 18 分）。Lean のビルドと検査の段階が 538 秒から 836 秒に増えたが、RV32 に関係しない RV64 / AArch64 の段階も 3〜4 割遅くなっており、増分のどれだけが U9b によるかは切り分けていない。上限は 40 分。
+
 2026-12-04。閉じた集合 (i)（呼び出し元と、推移的なすべての callee を同じ実行ですべて証明する）を実装した。結果は `proved`、仮定した callee はない（台帳の `callees_assumed: []`）。コミットは `lean(rv32/U9b-1)`、`lean(rv32/U9b-2)`、`lean(rv32/U9b-3)` 2 件、`rust(rv32/U9b-3)` 2 件、`docs(rv32/U9b)`（この記録を含む）。RV64 と AArch64 は変えていない。CI は走らせていない（push していない）。
 
 ### 合成補題（U9b-1、`RV32/Call.lean`、信頼の根拠の外）
