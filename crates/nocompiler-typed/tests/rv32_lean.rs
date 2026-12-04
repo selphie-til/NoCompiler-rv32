@@ -23,6 +23,8 @@
 //! LAKE overrides the `lake` command. The modules are batched into two Lean files, run one at a
 //! time (peak about 1 GB for the largest process, measured on macOS).
 
+#[path = "arith/mod.rs"]
+mod arith;
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
 mod common;
 #[path = "frames/mod.rs"]
@@ -83,7 +85,7 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     let list = fixture("vListInitialise");
     let loop_inv =
         "[at .Lnc_sum_4]\n#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i\n";
-    vec![
+    let mut v = vec![
         ("nc_sum", "accepted", sum.clone(), true),
         ("nc_qmul", "accepted", qmul.clone(), true),
         ("nc_pixel_index", "accepted", pixel.clone(), true),
@@ -303,12 +305,25 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             frames::ann("frame", 0),
             false,
         ),
-    ]
+    ];
+    // the arithmetic rules (unit U10): every program with its claim, and the variants that claim more
+    for name in arith::NAMES {
+        v.push((name, "arithmetic rule", arith::ann(name), true));
+    }
+    for (name, from, to) in arith::REFUSED {
+        v.push((
+            name,
+            "claims more than the rule gives",
+            mutate(&arith::ann(name), from, to),
+            false,
+        ));
+    }
+    v
 }
 
 /// The record of the function: from the hand-written parcels (`frames`) or from the ELF.
 fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::Checked, String> {
-    match frames::code(name) {
+    match frames::code(name).or_else(|| arith::code(name)) {
         Some(code) => check_code(code, name, ann),
         None => check_function(elf, name, ann),
     }
@@ -572,8 +587,8 @@ fn lean_decides_what_rust_decides() {
         failures.join("\n\n")
     );
     // not vacuous: the functions and the variants were all run
-    assert_eq!(accepted, 13);
-    assert!(rejected >= 27, "{rejected}");
+    assert_eq!(accepted, 13 + arith::NAMES.len());
+    assert!(rejected >= 27 + arith::REFUSED.len(), "{rejected}");
 }
 
 /// A closed set of functions (U9b): `realtime_getres` and the IRAM function it calls. Lean decides

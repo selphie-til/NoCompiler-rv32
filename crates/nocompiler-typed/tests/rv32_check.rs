@@ -11,6 +11,8 @@ use nocompiler_typed::rv32::{
 };
 use std::path::{Path, PathBuf};
 
+#[path = "arith/mod.rs"]
+mod arith;
 #[path = "frames/mod.rs"]
 mod frames;
 
@@ -972,4 +974,36 @@ fn a_call_the_rule_refuses_names_why() {
 fn a_set_names_each_function_once() {
     let e = set_of(&named(&["nc_sum", "nc_sum"])).err().unwrap();
     assert!(matches!(e, (_, Failure::Set(m)) if m.contains("twice")));
+}
+
+// ---- the arithmetic rules (unit U10): the hand-written programs of lean/TypedTests/RV32Arith.lean ----
+
+fn arith_check(name: &str, ann_text: &str) -> Checked {
+    let code = arith::code(name).unwrap();
+    check_code(code, name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn every_arithmetic_rule_gives_the_type_its_signature_claims() {
+    for name in arith::NAMES {
+        let c = arith_check(name, &arith::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_claim_the_arithmetic_rules_do_not_give_is_refused_at_the_return() {
+    for (name, from, to) in arith::REFUSED {
+        let text = mutate(&arith::ann(name), from, to);
+        let c = arith_check(name, &text);
+        assert!(!c.outcome.accepted(), "{name}: {from} -> {to} was accepted");
+        // the claim is about the exit, so only the return refuses (or, for the load, the load)
+        let rule = c.outcome.rejects[0].rule;
+        assert!(
+            matches!(rule, Rule::Ret | Rule::Load),
+            "{name}: {:?}: {}",
+            rule,
+            c.outcome.rejects[0].msg
+        );
+    }
 }
