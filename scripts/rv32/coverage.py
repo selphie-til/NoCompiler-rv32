@@ -1,0 +1,1353 @@
+#!/usr/bin/env python3
+"""Count why the RV32 checker (`nocompiler safe check|prove`) would refuse each function of a firmware ELF.
+
+Run from anywhere, with isolated mode:
+
+    python3 -I scripts/rv32/coverage.py [ELF] [--no-build] [--dump FILE] [--json OUT]
+                                          [--list FAMILY] [--show NAME ...]
+
+It builds and runs `crates/nocompiler-rv/examples/rv32_dump.rs`, which reads the ELF with the same
+decoder as the checker and the Lean model (`nocompiler_rv::rv32`), then classifies every function.
+Nothing here checks or proves anything: the classification is a model of the checker's rules written
+out in this file (see `docs/rv32/coverage.md`, "分からないこと"), so it can be wrong in either
+direction. `--dump FILE` reuses a dump instead of running the example.
+
+The blockers a function can have (each is a string `FAMILY:detail`):
+
+    PROFILE   an instruction outside RV32IMC (A, Zicsr, fence, ecall, Zcmp, Zb, ...)
+    SELECT    `--function NAME` cannot select the symbol (size 0, name used twice)
+    RULE      an instruction the rule table `Instr.effect` has no rule for (lui, andi, sub, ...)
+    PERIPH    an address in 0x60000000..0x7fffffff is built or used
+    GLOBAL    a load or store whose base is a constant address or gp (the checker has no global capability)
+    MEM       a load or store whose base is a pointer read from memory, or of unknown origin
+    CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
+    TAIL      a jump out of the symbol without linking
+    JUMP      a jump through a register that is not `ret` (jump table or register tail call)
+    CTRL      a branch out of the symbol, or control that falls off its end
+    FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
+    CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities (reads or writes
+              memory other than its own stack), or a call cycle
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from fnmatch import fnmatch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_ELF = os.path.join(ROOT, "tests/rv32/fixtures/esp32c61.elf")
+M32 = 0xFFFFFFFF
+ZERO, RA, SP, GP, TP = 0, 1, 2, 3, 4
+ARG_REGS = range(10, 18)
+S_REGS = [8, 9] + list(range(18, 28))
+TEMP_REGS = [5, 6, 7] + list(range(28, 32))
+
+PERIPH = (0x6000_0000, 0x8000_0000)
+ROM = (0x4000_0000, 0x4080_0000)
+SRAM = (0x4080_0000, 0x4200_0000)
+FLASH = (0x4200_0000, 0x4400_0000)
+
+# Names of functions that never return, by their declaration (`noreturn`) in ESP-IDF or newlib. The
+# list is short on purpose: a function that only has "panic" or "abort" in its name often returns
+# (`panic_print_str`). The functions that call one of these and never return are found by structure
+# (`build`).
+NORETURN_NAMES = {
+    "abort", "__assert_func", "__assert", "esp_system_abort", "panic_abort", "_exit", "exit",
+    "esp_restart", "esp_restart_noos", "esp_restart_noos_dig", "__stack_chk_fail",
+    "xt_unhandled_exception", "panic_restart", "esp_panic_handler", "panicHandler", "_panic_handler",
+}
+
+# The instructions `Instr.effect` (crates/nocompiler-typed/src/rv32/check.rs) has a rule for.
+RULE_IOP = {"addi", "sltiu"}
+RULE_SHIFT = {"slli", "srli"}
+RULE_ROP = {"add", "mul", "mulh"}
+
+# The groups of blockers that one new rule would remove, for the ranking. Patterns are fnmatch.
+GROUPS = [
+    ("rule table: every missing instruction", ["RULE:*"]),
+    ("rule table: lui", ["RULE:lui"]),
+    ("rule table: andi/ori/xori/and/or/xor", ["RULE:andi", "RULE:ori", "RULE:xori", "RULE:and", "RULE:or", "RULE:xor"]),
+    ("rule table: sub/srai/sra/sll/srl", ["RULE:sub", "RULE:srai", "RULE:sra", "RULE:sll", "RULE:srl"]),
+    ("rule table: slt/slti/sltu/mulhu/mulhsu/div/rem", ["RULE:slt", "RULE:slti", "RULE:sltu", "RULE:mulhu", "RULE:mulhsu", "RULE:div", "RULE:divu", "RULE:rem", "RULE:remu"]),
+    ("peripheral registers (a model)", ["PERIPH"]),
+    ("globals, read-only flash tables", ["GLOBAL:flash-load"]),
+    ("globals, SRAM / gp / other (read and write)", ["GLOBAL:sram-load", "GLOBAL:sram-store", "GLOBAL:gp", "GLOBAL:other", "GLOBAL:rom"]),
+    ("globals, all (a global capability)", ["GLOBAL:*"]),
+    ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
+    ("tail calls (to a function of the ELF)", ["TAIL:direct"]),
+    ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
+    ("noreturn callees (n1)", ["CALL:noreturn"]),
+    ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
+    ("callees with capabilities (passing borrows)", ["CALLEE:cap"]),
+    ("lending borrows to callees: the line above and stack addresses", ["CALLEE:cap", "FRAME:addr-escape"]),
+    ("loaded pointers (fields, Q8)", ["MEM:loaded-ptr"]),
+    ("pointers a callee returned (postconditions with capabilities)", ["MEM:returned-ptr"]),
+    ("pointers of unknown origin (more inference)", ["MEM:unknown-base"]),
+    ("variable or inconsistent sp", ["FRAME:variable", "FRAME:inconsistent"]),
+    ("profile: A (Zaamo, Zalrsc)", ["PROFILE:A"]),
+    ("profile: Zicsr / fence / ecall", ["PROFILE:Zicsr", "PROFILE:fence", "PROFILE:ecall-priv"]),
+    ("profile: Zcmp / Zcb / Zcmt / Zb", ["PROFILE:Zcmp", "PROFILE:Zcb", "PROFILE:Zcmt", "PROFILE:Zb"]),
+]
+# The order of the "first blocker". The checker meets the rule table early (`RULE`), but a missing
+# arithmetic rule is the cheapest thing to add, so the second order puts it last to show what is left.
+GREEDY = {
+    "rule table: every missing instruction", "peripheral registers (a model)",
+    "globals, all (a global capability)", "ROM callee contracts", "tail calls (to a function of the ELF)",
+    "register calls and jump tables", "noreturn callees (n1)", "stack address escaping (Frame.addr)",
+    "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
+    "pointers a callee returned (postconditions with capabilities)",
+    "pointers of unknown origin (more inference)", "variable or inconsistent sp",
+    "profile: Zicsr / fence / ecall",
+}
+ORDER = ["PROFILE", "SELECT", "RULE", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE"]
+ORDER_HARD = ["PROFILE", "SELECT", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE", "RULE"]
+
+
+def rng(v, r):
+    return r[0] <= v < r[1]
+
+
+def addr_like(v):
+    return v is not None and 0x4000_0000 <= v < 0x8000_0000
+
+
+def addr_class(v):
+    if rng(v, PERIPH):
+        return "periph"
+    if rng(v, ROM):
+        return "rom"
+    if rng(v, SRAM):
+        return "sram"
+    if rng(v, FLASH):
+        return "flash"
+    return "other"
+
+
+# ---------------------------------------------------------------- the dump
+
+class Insn:
+    __slots__ = ("pc", "len", "kind", "op", "rd", "rs1", "rs2", "imm")
+
+    def __init__(self, f):
+        self.pc = int(f[1], 16)
+        self.len = int(f[2])
+        self.kind = f[3]
+        self.op = f[4]
+        self.rd = None if f[5] == "-" else int(f[5])
+        self.rs1 = None if f[6] == "-" else int(f[6])
+        self.rs2 = None if f[7] == "-" else int(f[7])
+        self.imm = int(f[8])
+
+
+class Sym:
+    def __init__(self, name, addr, size, status):
+        self.name, self.addr, self.size, self.status = name, addr, size, status
+        self.insns, self.xs = [], []
+
+
+def read_dump(path):
+    syms, rom, objs = [], {}, []
+    cur = None
+    for line in open(path):
+        f = line.rstrip("\n").split("\t")
+        t = f[0]
+        if t == "F":
+            cur = Sym(f[1], int(f[2], 16), int(f[3]), f[4])
+            syms.append(cur)
+        elif t == "I":
+            cur.insns.append(Insn(f))
+        elif t == "X":
+            cur.xs.append((int(f[1], 16), int(f[2]), f[3], f[4]))
+        elif t == "R":
+            rom[int(f[2], 16)] = f[1]
+        elif t == "O":
+            objs.append((int(f[2], 16), int(f[3]), f[1]))
+    return syms, rom, sorted(objs)
+
+
+def run_dump(elf, build):
+    if build:
+        subprocess.run(
+            ["cargo", "build", "--locked", "--release", "-p", "nocompiler-rv", "--example", "rv32_dump"],
+            cwd=ROOT, check=True)
+    exe = os.path.join(ROOT, "target/release/examples/rv32_dump")
+    out = subprocess.run([exe, elf], check=True, capture_output=True, text=True).stdout
+    path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rv32_coverage_dump.tsv")
+    with open(path, "w") as fh:
+        fh.write(out)
+    return path
+
+
+# ---------------------------------------------------------------- profile of an undecodable parcel
+
+def classify_x(lo_s, hi_s):
+    lo = int(lo_s, 16)
+    if lo & 3 != 3:
+        q, f3 = lo & 3, lo >> 13
+        if lo == 0:
+            return "PROFILE:illegal"
+        if q == 0:
+            if f3 == 4:
+                return "PROFILE:Zcb"
+            if f3 in (1, 3, 5, 7):
+                return "PROFILE:float"
+        if q == 1 and f3 == 4 and (lo >> 10) & 3 == 3 and (lo >> 12) & 1 == 1:
+            return "PROFILE:Zcb"
+        if q == 2 and f3 == 5:
+            top = (lo >> 8) & 0xFF
+            if top in (0xB8, 0xBA, 0xBC, 0xBE, 0xAC, 0xA8):
+                return "PROFILE:Zcmp"
+            if top == 0xA0 or (lo >> 10) & 0x3F == 0x28:
+                return "PROFILE:Zcmt"
+            return "PROFILE:float"
+        if q == 2 and f3 in (1, 3, 7):
+            return "PROFILE:float"
+        return "PROFILE:other"
+    if hi_s == "-":
+        return "PROFILE:other"
+    w = int(hi_s, 16) << 16 | lo
+    opc, f3 = w & 0x7F, (w >> 12) & 7
+    if opc == 0x73:
+        return "PROFILE:ecall-priv" if f3 == 0 else "PROFILE:Zicsr"
+    if opc == 0x0F:
+        return "PROFILE:Zifencei" if f3 == 1 else "PROFILE:fence"
+    if opc == 0x2F:
+        return "PROFILE:A"
+    if opc in (0x07, 0x27, 0x43, 0x47, 0x4B, 0x4F, 0x53):
+        return "PROFILE:float"
+    if opc in (0x33, 0x13):
+        f7 = w >> 25
+        if opc == 0x33 and f7 in (0x10, 0x05, 0x30, 0x24, 0x34, 0x14, 0x04) or \
+           opc == 0x33 and f7 == 0x20 and f3 in (4, 6, 7) or \
+           opc == 0x13 and (w >> 26) in (0x0C, 0x05, 0x09, 0x0D, 0x12, 0x1A, 0x0A):
+            return "PROFILE:Zb"
+        return "PROFILE:other"
+    return "PROFILE:other"
+
+
+# ---------------------------------------------------------------- abstract values of registers
+
+# A kind is a tuple (tag, value). Tags:
+#   ARG i     argument register i (a pointer or a number) plus a constant
+#   ARGX i    the same, plus something not constant
+#   SPA c     the entry sp plus c (c is entry-relative: the frame is c < 0)
+#   SPX       a stack address with an index
+#   CONST v   a known 32-bit constant (an address when addr_like)
+#   CONSTX v  a known address plus an index
+#   GP, GPX   gp plus a constant / plus an index
+#   LOADED    a word read from memory (a pointer that has a field)
+#   RET       a0 or a1 after a call
+#   RA        the entry ra
+#   UNK       anything else
+UNK = ("UNK", None)
+LOADED = ("LOADED", None)
+RETV = ("RET", None)
+
+
+def const(v):
+    return ("CONST", v & M32)
+
+
+def sgn(v):
+    """A 32-bit constant as a signed number: an offset from a stack address."""
+    return v - (1 << 32) if v & 0x8000_0000 else v
+
+
+def xver(k):
+    t = k[0]
+    if t in ("ARG", "ARGX"):
+        return ("ARGX", k[1])
+    if t in ("SPA", "SPX"):
+        return ("SPX", None)
+    if t in ("GP", "GPX"):
+        return ("GPX", None)
+    if t == "CONST":
+        return ("CONSTX", k[1]) if addr_like(k[1]) else UNK
+    if t == "CONSTX":
+        return k
+    if t in ("LOADED", "RET"):
+        return k
+    return UNK
+
+
+def pointerish(k):
+    return k[0] in ("ARG", "ARGX", "SPA", "SPX", "GP", "GPX", "CONSTX") or (k[0] == "CONST" and addr_like(k[1]))
+
+
+def is_const(k):
+    return k[0] == "CONST"
+
+
+def join_kind(a, b):
+    if a == b:
+        return a
+    ta, tb = a[0], b[0]
+    if ta in ("ARG", "ARGX") and tb in ("ARG", "ARGX") and a[1] == b[1]:
+        return ("ARGX", a[1])
+    if ta in ("SPA", "SPX") and tb in ("SPA", "SPX"):
+        return ("SPX", None)
+    if ta in ("GP", "GPX") and tb in ("GP", "GPX"):
+        return ("GPX", None)
+    if ta in ("CONST", "CONSTX") and tb in ("CONST", "CONSTX") and addr_like(a[1]) and addr_like(b[1]):
+        return ("CONSTX", a[1])
+    return UNK
+
+
+def add_kinds(a, b):
+    if is_const(a) and is_const(b):
+        return const(a[1] + b[1])
+    if is_const(a):
+        a, b = b, a
+    # now `a` is not a constant
+    if is_const(b):
+        # a plus a constant
+        if a[0] in ("ARG", "ARGX", "GP", "GPX", "CONSTX", "LOADED", "RET", "SPX"):
+            return a
+        if a[0] == "SPA":
+            return ("SPA", a[1] + sgn(b[1]))
+        return a if a[0] == "RA" else UNK
+    # neither is a constant
+    if pointerish(a):
+        return xver(a)
+    if pointerish(b):
+        return xver(b)
+    return UNK
+
+
+def sub_kinds(a, b):
+    if is_const(a) and is_const(b):
+        return const(a[1] - b[1])
+    if is_const(b):
+        if a[0] == "SPA":
+            return ("SPA", a[1] - sgn(b[1]))
+        return add_kinds(a, const(0))
+    if pointerish(a):
+        return xver(a)
+    return UNK
+
+
+def fold(op, a, b):
+    """Constant folding of the instructions that make constants."""
+    if op in ("and", "andi"):
+        return a & b
+    if op in ("or", "ori"):
+        return a | b
+    if op in ("xor", "xori"):
+        return a ^ b
+    if op in ("sll", "slli"):
+        return (a << (b & 31)) & M32
+    if op in ("srl", "srli"):
+        return a >> (b & 31)
+    if op in ("sra", "srai"):
+        s = a - (1 << 32) if a & 0x8000_0000 else a
+        return (s >> (b & 31)) & M32
+    if op in ("slt", "slti"):
+        sa = a - (1 << 32) if a & 0x8000_0000 else a
+        sb = b - (1 << 32) if b & 0x8000_0000 else b
+        return int(sa < sb)
+    if op in ("sltu", "sltiu"):
+        return int(a < b)
+    if op == "mul":
+        return (a * b) & M32
+    return None
+
+
+# ---------------------------------------------------------------- one function
+
+class Unit:
+    """A function entry: the aliases at one address, analysed once."""
+
+    def __init__(self, sym):
+        self.sym = sym
+        self.names = [sym.name]
+        self.addr, self.size = sym.addr, sym.size
+        self.insns = sym.insns
+        self.xs = sym.xs
+        self.statuses = [sym.status]
+        self.own = set()
+        self.reasons = defaultdict(list)  # blocker -> a few (pc, text)
+        self.calls = []  # (pc, target or None, kind)
+        self.tails = []
+        self.mem = Counter()  # access class -> count
+        self.noreturn = False
+        self.noreturn_why = None
+        self.loops = False
+        self.frame_shape = "none"
+        self.frame_size = 0
+        self.addr_taken = False
+        self.addr_escape = False
+        self.screen = None
+        self.callee_units = []  # in-ELF direct callees (units), excluding noreturn ones
+        self.nonstack = False  # touches memory other than its own stack
+        self.has_call = False
+
+    @property
+    def name(self):
+        return self.names[0]
+
+    def block(self, b, pc=None, text=""):
+        self.own.add(b)
+        if pc is not None and len(self.reasons[b]) < 3:
+            self.reasons[b].append((pc, text))
+
+
+def asm(i):
+    if i.kind in ("ld",):
+        return f"{i.op} x{i.rd}, {i.imm}(x{i.rs1})"
+    if i.kind == "st":
+        return f"{i.op} x{i.rs2}, {i.imm}(x{i.rs1})"
+    return f"{i.op} rd={i.rd} rs1={i.rs1} rs2={i.rs2} imm={i.imm}"
+
+
+def rule_ok(i):
+    k, op = i.kind, i.op
+    if k == "iop":
+        return op in RULE_IOP
+    if k == "sh":
+        return op in RULE_SHIFT
+    if k == "rop":
+        return op in RULE_ROP
+    if k == "jal":
+        return i.rd in (0, 1)
+    if k == "jalr":
+        return (i.rd == 0 and i.rs1 == 1 and i.imm == 0) or i.rd == 1
+    if k == "lui":
+        return False
+    return True  # auipc, ld, st, br
+
+
+def is_ret(i):
+    return i.kind == "jalr" and i.rd == 0 and i.rs1 == 1 and i.imm == 0
+
+
+def name_noreturn(name):
+    return name in NORETURN_NAMES
+
+
+class World:
+    def __init__(self, syms, rom, objs):
+        self.syms = syms
+        self.rom = rom
+        self.objs = objs
+        by_addr = {}
+        for s in syms:
+            if s.addr in by_addr:
+                u = by_addr[s.addr]
+                u.names.append(s.name)
+                u.statuses.append(s.status)
+                if len(s.insns) > len(u.insns):
+                    u.insns, u.xs, u.size = s.insns, s.xs, s.size
+            else:
+                by_addr[s.addr] = Unit(s)
+        self.units = sorted(by_addr.values(), key=lambda u: u.addr)
+        self.by_addr = by_addr
+        self.noreturn_addrs = set()
+        for u in self.units:
+            if any(name_noreturn(n) for n in u.names):
+                self.noreturn_addrs.add(u.addr)
+                u.noreturn, u.noreturn_why = True, "name"
+
+    def rom_name(self, t):
+        return self.rom.get(t)
+
+    def find_unit(self, t):
+        u = self.by_addr.get(t)
+        if u is not None:
+            return u, True
+        # inside another unit?
+        lo, hi = 0, len(self.units)
+        while lo < hi:
+            m = (lo + hi) // 2
+            if self.units[m].addr <= t:
+                lo = m + 1
+            else:
+                hi = m
+        if lo and self.units[lo - 1].addr <= t < self.units[lo - 1].addr + max(self.units[lo - 1].size, 1):
+            return self.units[lo - 1], False
+        return None, False
+
+    def is_noreturn_target(self, t):
+        if t in self.noreturn_addrs:
+            return True
+        n = self.rom.get(t)
+        return n is not None and name_noreturn(n)
+
+
+def analyse(world, u, noreturn_addrs):
+    """The dataflow of one function. Fills the events; returns the CFG facts the noreturn test uses."""
+    insns = u.insns
+    n = len(insns)
+    idx = {i.pc: k for k, i in enumerate(insns)}
+    xpcs = {x[0] for x in u.xs}
+    end = u.addr + u.size
+    in_state = [None] * n
+    ev = {"calls": [], "tails": [], "mem": [], "escapes": [], "ctrl": [], "frame": [], "rets": [], "jumpreg": [],
+          "addr_taken": [], "sp_writes": []}
+
+    def target_idx(i):
+        t = (i.pc + i.imm) & M32
+        return idx.get(t), t
+
+    def succ_of(k, i, st):
+        """CFG successors of insn k (indices), independent of the state."""
+        s = []
+        if i.kind == "jal":
+            if i.rd == 0:
+                ti, t = target_idx(i)
+                if ti is not None:
+                    s.append(ti)
+            else:
+                s.append(k + 1)
+        elif i.kind == "jalr":
+            if i.rd != 0:
+                s.append(k + 1)
+        elif i.kind == "br":
+            ti, t = target_idx(i)
+            if ti is not None:
+                s.append(ti)
+            s.append(k + 1)
+        else:
+            s.append(k + 1)
+        return [x for x in s if x < n]
+
+    def init_state():
+        regs = [UNK] * 32
+        regs[ZERO] = const(0)
+        regs[RA] = ("RA", None)
+        regs[SP] = ("SPA", 0)
+        regs[GP] = ("GP", None)
+        for a in ARG_REGS:
+            regs[a] = ("ARG", a - 10)
+        return (tuple(regs), ())
+
+    def join(a, b):
+        ra = tuple(join_kind(x, y) for x, y in zip(a[0], b[0]))
+        sa, sb = dict(a[1]), dict(b[1])
+        sl = tuple(sorted((c, k) for c, k in sa.items() if sb.get(c) == k))
+        return (ra, sl)
+
+    def call_target(st, i):
+        if i.kind == "jal":
+            return (i.pc + i.imm) & M32
+        k = st[0][i.rs1]
+        if k[0] == "CONST":
+            return (k[1] + i.imm) & ~1 & M32
+        return None
+
+    def noreturn_call(st, i):
+        if i.kind not in ("jal", "jalr") or i.rd != 1:
+            return False
+        t = call_target(st, i)
+        return t is not None and (t in noreturn_addrs or world.is_noreturn_target(t))
+
+    def transfer(k, i, st, record):
+        regs, slots = list(st[0]), dict(st[1])
+        K = regs
+        kind = i.kind
+
+        def setr(rd, v):
+            if rd:
+                K[rd] = v
+                if rd != SP and v[0] in ("SPA", "SPX") and record:
+                    ev["addr_taken"].append(i.pc)
+
+        if record and i.rd == SP and kind in ("lui", "auipc", "jal", "jalr", "ld", "iop", "sh", "rop"):
+            ok = kind == "iop" and i.op == "addi" and i.rs1 == SP
+            ev["sp_writes"].append((i.pc, ok))
+        if kind == "lui":
+            setr(i.rd, const(i.imm << 12))
+        elif kind == "auipc":
+            setr(i.rd, const(i.pc + (i.imm << 12)))
+        elif kind == "iop":
+            a = K[i.rs1]
+            if i.op == "addi":
+                setr(i.rd, add_kinds(a, const(i.imm)))
+            elif is_const(a):
+                v = fold(i.op, a[1], i.imm & M32)
+                setr(i.rd, const(v) if v is not None else UNK)
+            elif i.op in ("andi", "ori", "xori") and pointerish(a):
+                setr(i.rd, xver(a))
+            else:
+                setr(i.rd, UNK)
+        elif kind == "sh":
+            a = K[i.rs1]
+            if is_const(a):
+                v = fold(i.op, a[1], i.imm)
+                setr(i.rd, const(v) if v is not None else UNK)
+            else:
+                setr(i.rd, UNK)
+        elif kind == "rop":
+            a, b = K[i.rs1], K[i.rs2]
+            if i.op == "add":
+                setr(i.rd, add_kinds(a, b))
+            elif i.op == "sub":
+                setr(i.rd, sub_kinds(a, b))
+            elif is_const(a) and is_const(b):
+                v = fold(i.op, a[1], b[1])
+                setr(i.rd, const(v) if v is not None else UNK)
+            elif i.op in ("and", "or", "xor") and (pointerish(a) or pointerish(b)):
+                setr(i.rd, xver(a if pointerish(a) else b))
+            else:
+                setr(i.rd, UNK)
+        elif kind == "ld":
+            b = K[i.rs1]
+            v = UNK
+            if i.op == "lw":
+                v = LOADED
+                if i.rs1 == SP and b[0] == "SPA":
+                    c = b[1] + i.imm
+                    v = dict(slots).get(c, LOADED)
+            setr(i.rd, v)
+        elif kind == "st":
+            b = K[i.rs1]
+            w = {"sb": 1, "sh": 2, "sw": 4}[i.op]
+            if b[0] == "SPA":
+                c = b[1] + i.imm
+                for s in [s for s in slots if s < c + w and c < s + 4]:
+                    del slots[s]
+                if w == 4:
+                    slots[c] = K[i.rs2]
+        elif kind in ("jal", "jalr"):
+            if i.rd == 1:
+                for r in TEMP_REGS + list(ARG_REGS) + [RA]:
+                    K[r] = UNK
+                K[10] = RETV
+                K[11] = RETV
+            elif i.rd:
+                K[i.rd] = UNK
+        # the sp bookkeeping: raising sp drops the slots now below it
+        if K[SP][0] == "SPA":
+            lowc = K[SP][1]
+            slots = {c: v for c, v in slots.items() if c >= lowc}
+        st2 = (tuple(K), tuple(sorted(slots.items())))
+        return st2
+
+    # --- the fixpoint
+    in_state[0] = init_state() if n else None
+    work = [0] if n else []
+    iters = 0
+    while work:
+        k = work.pop()
+        iters += 1
+        if iters > 200_000:
+            break
+        i = insns[k]
+        st = in_state[k]
+        out = transfer(k, i, st, False)
+        ss = succ_of(k, i, st)
+        # a call to a noreturn function does not fall through
+        if noreturn_call(st, i):
+            ss = []
+        for s in ss:
+            if in_state[s] is None:
+                in_state[s] = out
+                work.append(s)
+            else:
+                j = join(in_state[s], out)
+                if j != in_state[s]:
+                    in_state[s] = j
+                    work.append(s)
+    # --- the events, from the final states
+    for k, i in enumerate(insns):
+        st = in_state[k]
+        if st is None:
+            continue  # unreachable instruction
+        regs = st[0]
+        sp_k = regs[SP]
+        transfer(k, i, st, True)
+        if i.kind in ("ld", "st"):
+            b = regs[i.rs1]
+            w = {"lb": 1, "lbu": 1, "lh": 2, "lhu": 2, "lw": 4, "sb": 1, "sh": 2, "sw": 4}[i.op]
+            ev["mem"].append((i.pc, i.kind, w, i.imm, i.rs1, b, sp_k))
+            if i.kind == "st" and regs[i.rs2][0] in ("SPA", "SPX") and i.rs2 != SP:
+                ev["escapes"].append((i.pc, "stored"))
+        if i.kind in ("jal", "jalr") and i.rd == 1:
+            t = call_target(st, i)
+            ev["calls"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")]))
+        elif i.kind == "jal" and i.rd == 0:
+            t = (i.pc + i.imm) & M32
+            if not (u.addr <= t < end and t in idx):
+                ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")]))
+        elif i.kind == "jalr" and i.rd == 0:
+            if is_ret(i):
+                ev["rets"].append((i.pc, sp_k))
+            else:
+                kk = regs[i.rs1]
+                if kk[0] == "CONST":
+                    t = (kk[1] + i.imm) & ~1 & M32
+                    if u.addr <= t < end:
+                        ev["jumpreg"].append(i.pc)
+                    else:
+                        ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")]))
+                else:
+                    ev["jumpreg"].append(i.pc)
+        elif i.kind == "br":
+            ti, t = target_idx(i)
+            if ti is None and ((i.pc + i.imm) & M32) not in xpcs:
+                ev["ctrl"].append((i.pc, "branch leaves the symbol or hits no instruction boundary"))
+        # fall off the end
+        if k == n - 1 and (i.kind not in ("jal", "jalr") or i.rd != 0) and i.kind != "br":
+            if not noreturn_call(st, i):
+                ev["ctrl"].append((i.pc, "control falls off the end of the symbol"))
+        if k == n - 1 and i.kind == "br":
+            ev["ctrl"].append((i.pc, "the last instruction is a branch: the fall-through leaves the symbol"))
+    # --- may a `ret` or an unknown exit be reached? (for the noreturn test and the screen)
+    reach = [False] * n
+    stack = [0] if n else []
+    while stack:
+        k = stack.pop()
+        if reach[k]:
+            continue
+        reach[k] = True
+        st = in_state[k] if in_state[k] is not None else init_state()
+        i = insns[k]
+        ss = succ_of(k, i, st)
+        if noreturn_call(st, i):
+            ss = []
+        stack.extend(ss)
+    exits = []
+    for k, i in enumerate(insns):
+        if not reach[k]:
+            continue
+        st = in_state[k] if in_state[k] is not None else init_state()
+        if is_ret(i):
+            exits.append(k)
+        elif i.kind == "jalr" and i.rd == 0:
+            exits.append(k)  # a jump out through a register or a tail call: it may return
+        elif i.kind == "jal" and i.rd == 0:
+            t = (i.pc + i.imm) & M32
+            if not (t in idx):
+                if not (t in noreturn_addrs or world.is_noreturn_target(t)):
+                    exits.append(k)
+        elif i.kind == "br" and ((i.pc + i.imm) & M32) not in idx:
+            exits.append(k)
+    u.may_return = bool(exits) or bool(u.xs)
+    u.cfg = (succ_of, in_state, reach, noreturn_call, idx)
+    return ev, in_state, reach
+
+
+def classify(world, u, noreturn_addrs):
+    """Fill `u` from the dataflow. Returns nothing; u.own holds the blockers."""
+    u.own = set()
+    u.reasons = defaultdict(list)
+    u.calls, u.tails, u.mem = [], [], Counter()
+    u.callee_units = []
+    u.nonstack = False
+    u.addr_taken = u.addr_escape = False
+    u.has_call = False
+    # selection
+    good = [s for s in u.statuses if s == "ok"]
+    if not good:
+        st = u.statuses[0]
+        if "size 0" in st:
+            u.block("SELECT:size0")
+        elif "function symbols are named" in st:
+            u.block("SELECT:duplicate-name")
+        else:
+            u.block("SELECT:other")
+    # profile
+    for pc, ln, lo, hi in u.xs:
+        b = classify_x(lo, hi)
+        u.block(b, pc, f"{lo} {hi}")
+    if not u.insns:
+        return
+    ev, in_state, reach = analyse(world, u, noreturn_addrs)
+    insns = u.insns
+    # the rule table and peripheral constants
+    for i in insns:
+        if not rule_ok(i):
+            if i.kind == "jalr" and i.rd == 0:
+                continue  # JUMP, below
+            if i.kind == "jal":
+                u.block("RULE:jal-link", i.pc, f"jal x{i.rd}")
+            else:
+                u.block("RULE:" + i.op, i.pc, asm(i))
+        if i.kind == "lui" and rng((i.imm << 12) & M32, PERIPH):
+            u.block("PERIPH", i.pc, f"lui builds {(i.imm << 12) & M32:#x}")
+        if i.kind == "auipc" and rng((i.pc + (i.imm << 12)) & M32, PERIPH):
+            u.block("PERIPH", i.pc, f"auipc builds {(i.pc + (i.imm << 12)) & M32:#x}")
+    # control
+    for pc, why in ev["ctrl"]:
+        u.block("CTRL:out", pc, why)
+    for pc in ev["jumpreg"]:
+        u.block("JUMP:reg", pc)
+    if any(i.pc + i.imm <= i.pc for i in insns if i.kind in ("br",) or (i.kind == "jal" and i.rd == 0)):
+        u.loops = True
+    # calls
+    for pc, t, spargs in ev["calls"]:
+        u.has_call = True
+        entry = {"pc": pc, "target": t}
+        if t is None:
+            u.block("CALL:reg", pc)
+            entry["kind"] = "reg"
+        else:
+            cu, exact = world.find_unit(t)
+            if cu is u:
+                u.block("CALL:recursive", pc, f"{t:#x}")
+                entry["kind"] = "self"
+            elif rng(t, ROM):
+                u.block("CALL:rom", pc, f"{t:#x} {world.rom_name(t)}")
+                entry["kind"] = "rom"
+                entry["name"] = world.rom_name(t)
+                if world.is_noreturn_target(t):
+                    u.block("CALL:noreturn", pc, f"{world.rom_name(t)}")
+            elif cu is not None and exact:
+                entry["kind"] = "direct"
+                entry["name"] = cu.name
+                if cu.addr in noreturn_addrs:
+                    u.block("CALL:noreturn", pc, cu.name)
+                else:
+                    u.callee_units.append(cu)
+            else:
+                u.block("CALL:unknown", pc, f"{t:#x}")
+                entry["kind"] = "unknown"
+        if spargs:
+            u.addr_escape = True
+            u.block("FRAME:addr-escape", pc, "stack address in " + ",".join(f"a{r - 10}" for r in spargs))
+        u.calls.append(entry)
+    for pc, t, spargs in ev["tails"]:
+        entry = {"pc": pc, "target": t}
+        cu, exact = world.find_unit(t)
+        if rng(t, ROM):
+            u.block("TAIL:rom", pc, f"{t:#x} {world.rom_name(t)}")
+            entry["kind"] = "rom"
+        elif cu is not None and exact and cu is not u:
+            u.block("TAIL:direct", pc, cu.name)
+            entry["kind"] = "direct"
+            entry["name"] = cu.name
+            if cu.addr in noreturn_addrs:
+                u.block("CALL:noreturn", pc, cu.name)
+            else:
+                u.callee_units.append(cu)
+        else:
+            u.block("TAIL:unknown", pc, f"{t:#x}")
+            entry["kind"] = "unknown"
+        if spargs:
+            u.addr_escape = True
+            u.block("FRAME:addr-escape", pc, "stack address in a tail call")
+        u.tails.append(entry)
+    for pc, how in ev["escapes"]:
+        u.addr_escape = True
+        u.block("FRAME:addr-escape", pc, "stack address " + how)
+    u.addr_taken = bool(ev["addr_taken"])
+    # frame
+    sp_bad = False
+    for pc, ok in ev["sp_writes"]:
+        if not ok:
+            u.block("FRAME:variable", pc)
+            sp_bad = True
+    min_c = 0
+    for pc, kd, w, off, base, b, spk in ev["mem"]:
+        t = b[0]
+        if base == SP:
+            if t != "SPA":
+                u.block("FRAME:inconsistent", pc, "sp is not a known offset from the entry sp")
+                sp_bad = True
+                continue
+            c = b[1] + off
+            if c + w > 0:
+                u.block("FRAME:inconsistent", pc, f"access at entry sp{c:+d}: the caller's frame")
+                sp_bad = True
+            elif c < b[1]:
+                u.block("FRAME:inconsistent", pc, f"access below the current sp (entry sp{c:+d}, sp = entry sp{b[1]:+d})")
+                sp_bad = True
+            elif c % w:
+                u.block("FRAME:inconsistent", pc, "misaligned stack access")
+                sp_bad = True
+            min_c = min(min_c, c)
+            u.mem["stack_slot"] += 1
+            continue
+        if t == "ARG":
+            u.mem["arg_const"] += 1
+            u.nonstack = True
+        elif t == "ARGX":
+            u.mem["arg_indexed"] += 1
+            u.nonstack = True
+        elif t == "SPA":
+            u.mem["stack_addr"] += 1
+            min_c = min(min_c, b[1] + off)
+        elif t == "SPX":
+            u.mem["stack_indexed"] += 1
+        elif t in ("GP", "GPX"):
+            u.mem["gp"] += 1
+            u.nonstack = True
+            u.block("GLOBAL:gp", pc)
+        elif t in ("CONST", "CONSTX"):
+            v = b[1]
+            cls = addr_class(v) if addr_like(v) else "other"
+            u.nonstack = True
+            u.mem["global_" + cls] += 1
+            if cls == "periph":
+                u.block("PERIPH", pc, f"access near {v:#x}")
+            elif cls == "flash" and kd == "ld":
+                u.block("GLOBAL:flash-load", pc, f"{v:#x}")
+            elif cls == "sram":
+                u.block("GLOBAL:sram-load" if kd == "ld" else "GLOBAL:sram-store", pc, f"{v:#x}")
+            elif cls == "rom":
+                u.block("GLOBAL:rom", pc, f"{v:#x}")
+            else:
+                u.block("GLOBAL:other", pc, f"{v:#x}")
+        elif t == "LOADED":
+            u.mem["loaded_ptr"] += 1
+            u.nonstack = True
+            u.block("MEM:loaded-ptr", pc)
+        elif t == "RET":
+            u.mem["returned_ptr"] += 1
+            u.nonstack = True
+            u.block("MEM:returned-ptr", pc, "a pointer a callee returned")
+        else:
+            u.mem["unknown_base"] += 1
+            u.nonstack = True
+            u.block("MEM:unknown-base", pc, t)
+    for pc, spk in ev["rets"]:
+        if spk != ("SPA", 0):
+            u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
+            sp_bad = True
+    for pc, t, _ in ev["tails"]:
+        pass
+    u.frame_size = -min_c
+    has_alloc = any(ok for pc, ok in ev["sp_writes"])
+    if any(not ok for pc, ok in ev["sp_writes"]):
+        u.frame_shape = "variable"
+    elif sp_bad:
+        u.frame_shape = "inconsistent"
+    elif has_alloc:
+        u.frame_shape = "standard"
+    elif u.mem["stack_slot"] or u.mem["stack_addr"]:
+        u.frame_shape = "inconsistent"
+    else:
+        u.frame_shape = "none"
+    # the screen (rv32::assume::screen): decodes, no peripheral, no call, no jump out, a ret reachable
+    # from the entry and from every reachable instruction
+    u.screen = screen_ok(u, ev, in_state, reach)
+
+
+def screen_ok(u, ev, in_state, reach):
+    if u.xs or not u.insns:
+        return False
+    if any(b.startswith("PERIPH") for b in u.own if b == "PERIPH"):
+        # only lui/auipc matter to the screen, but a periph base implies one of them
+        pass
+    for i in u.insns:
+        if i.kind == "lui" and rng((i.imm << 12) & M32, PERIPH):
+            return False
+        if i.kind == "auipc" and rng((i.pc + (i.imm << 12)) & M32, PERIPH):
+            return False
+        if i.kind == "jal" and i.rd != 0:
+            return False
+        if i.kind == "jalr" and not is_ret(i):
+            return False
+    if ev["ctrl"] or ev["tails"] or ev["jumpreg"] or ev["calls"]:
+        return False
+    insns = u.insns
+    n = len(insns)
+    idx = {i.pc: k for k, i in enumerate(insns)}
+    succ = []
+    rets = []
+    for k, i in enumerate(insns):
+        if is_ret(i):
+            rets.append(k)
+            succ.append([])
+        elif i.kind == "jal":
+            succ.append([idx[(i.pc + i.imm) & M32]])
+        elif i.kind == "br":
+            succ.append([idx[(i.pc + i.imm) & M32], k + 1])
+        else:
+            succ.append([k + 1])
+    if not rets:
+        return False
+    seen = [False] * n
+    st = [0]
+    while st:
+        k = st.pop()
+        if not seen[k]:
+            seen[k] = True
+            st.extend(s for s in succ[k] if s < n)
+    pred = [[] for _ in range(n)]
+    for k, ss in enumerate(succ):
+        for s in ss:
+            if s < n:
+                pred[s].append(k)
+    back = [False] * n
+    st = list(rets)
+    while st:
+        k = st.pop()
+        if not back[k]:
+            back[k] = True
+            st.extend(pred[k])
+    return any(seen[r] for r in rets) and all(back[k] for k in range(n) if seen[k])
+
+
+# ---------------------------------------------------------------- the closure
+
+def closure(world, removed):
+    """The units a checker without the blockers matching `removed` would accept (least fixpoint).
+
+    Returns (ok, why) where `why[u]` is the set of derived CALLEE blockers for a unit whose own
+    blockers are all removed but which still is not accepted."""
+    def gone(b):
+        return any(fnmatch(b, p) for p in removed)
+    own_r = {u: {b for b in u.own if not gone(b)} for u in world.units}
+    ok = set()
+    changed = True
+
+    def callable_(v):
+        return v in ok
+
+    while changed:
+        changed = False
+        for u in world.units:
+            if u in ok or own_r[u]:
+                continue
+            if all(callable_(v) for v in u.callee_units):
+                ok.add(u)
+                changed = True
+    why = {}
+    for u in world.units:
+        if u in ok:
+            continue
+        w = {"CALLEE:blocked" for v in u.callee_units if v not in ok}
+        if not w and not own_r[u]:
+            w = {"CALLEE:cycle"}
+        if w:
+            why[u] = w
+    return ok, why, own_r
+
+
+def closure_assuming(world, removed=()):
+    """The same, where a callee may also be assumed (`--assume`): it passes the screen and
+    touches no memory but its stack."""
+    ok, _, own_r = closure(world, removed)
+    ok2 = set(ok)
+    changed = True
+    while changed:
+        changed = False
+        for u in world.units:
+            if u in ok2 or own_r[u]:
+                continue
+
+            def c(v):
+                return v in ok2 or (v.screen and not v.nonstack)
+            if all(c(v) for v in u.callee_units):
+                ok2.add(u)
+                changed = True
+    return ok2
+
+
+# ---------------------------------------------------------------- driver
+
+def build(world):
+    noreturn = set(world.noreturn_addrs)
+    for round_ in range(6):
+        for u in world.units:
+            classify(world, u, noreturn)
+        # structural noreturn: no way to return from the entry
+        new = set()
+        for u in world.units:
+            if u.insns and not u.xs and u.addr not in noreturn and not u.may_return and u.addr not in new:
+                new.add(u.addr)
+                u.noreturn, u.noreturn_why = True, "structure"
+        if not new:
+            break
+        noreturn |= new
+    world.noreturn_addrs = noreturn
+    for u in world.units:
+        u.noreturn = u.addr in noreturn
+        # a callee that touches memory other than its stack has a signature with capabilities, which the
+        # call rule (`calleeSigOk`) refuses
+        for v in u.callee_units:
+            if any(k.startswith("arg") for k in v.mem):
+                u.block("CALLEE:cap", None)
+                u.reasons["CALLEE:cap"].append((0, v.name))
+    return world
+
+
+def first_blocker(blockers, order=ORDER):
+    def key(b):
+        fam = b.split(":")[0]
+        return (order.index(fam) if fam in order else 99, b)
+    return min(blockers, key=key)
+
+
+def md_table(headers, rows):
+    out = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    for r in rows:
+        out.append("| " + " | ".join(str(c) for c in r) + " |")
+    return "\n".join(out)
+
+
+FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vListInitialiseItem",
+                  "realtime_getres", "monotonic_getres", "esp_system_get_time_resolution"]
+FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
+    "rtc_clk_xtal_freq_get": "PERIPH",
+    "check_lock_nonzero": "CALL:noreturn",
+    "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get reads a peripheral register
+    "delay_us": "CALL:rom",
+    "__retarget_lock_close": "FRAME:addr-escape",
+    "rtc_time_get": "PERIPH",
+}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("elf", nargs="?", default=DEFAULT_ELF)
+    ap.add_argument("--no-build", action="store_true", help="do not run cargo build for the dump example")
+    ap.add_argument("--dump", help="read this dump instead of running the example")
+    ap.add_argument("--json", help="write one record per function to this file")
+    ap.add_argument("--list", metavar="PATTERN", help="list the functions with an own blocker matching PATTERN (fnmatch)")
+    ap.add_argument("--only", metavar="PATTERN", help="with --list: only those whose blockers are all matched by PATTERN")
+    ap.add_argument("--show", nargs="+", metavar="NAME", help="print the classification of these functions")
+    ap.add_argument("--smallest", type=int, default=25, help="how many smallest candidates to print")
+    a = ap.parse_args()
+    dump = a.dump or run_dump(a.elf, not a.no_build)
+    syms, rom, objs = read_dump(dump)
+    world = build(World(syms, rom, objs))
+    U = world.units
+    total_syms = len(syms)
+    ok0, why0, _ = closure(world, [])
+    ok_task, _, _ = closure(world, ["RULE:*"])
+    ok_asm = closure_assuming(world)
+    eff = {u: (set(u.own) | why0.get(u, set())) for u in U}
+    status = {}
+    for u in U:
+        if u in ok0:
+            status[u] = "candidate"
+        else:
+            status[u] = "blocked"
+
+    if a.show:
+        for name in a.show:
+            for u in U:
+                if name in u.names:
+                    print(f"{u.name} @ {u.addr:#x} size {u.size} insns {len(u.insns)} aliases {u.names[1:]}")
+                    print(f"  status: {status[u]}; screen: {u.screen}; noreturn: {u.noreturn} ({u.noreturn_why})")
+                    print(f"  frame: {u.frame_shape} {u.frame_size}; addr_taken {u.addr_taken}; escape {u.addr_escape}; loops {u.loops}")
+                    print(f"  mem: {dict(u.mem)}")
+                    print(f"  calls: {u.calls}; tails: {u.tails}")
+                    for b in sorted(eff[u]):
+                        print(f"  blocker {b}: {u.reasons.get(b, '')}")
+        return 0
+    if a.list:
+        for u in U:
+            bs = {b for b in u.own if fnmatch(b, a.list)}
+            if bs and (not a.only or all(fnmatch(b, a.only) for b in u.own)):
+                print(f"{u.addr:#x} {u.size:5d} {u.name} {sorted(u.own)}")
+        return 0
+
+    # ----- report
+    sized = [u for u in U if u.insns]
+    out = []
+    P = out.append
+    P(f"ELF: {os.path.relpath(a.elf, ROOT) if a.elf.startswith(ROOT) else a.elf}")
+    P(f"function symbols (STT_FUNC, in a section): {total_syms}")
+    P(f"distinct entry addresses: {len(U)} (aliases: {total_syms - len(U)}); with code bytes: {len(sized)}; size 0: {len(U) - len(sized)}")
+    P(f"instructions decoded: {sum(len(u.insns) for u in U)}; undecodable parcels: {sum(len(u.xs) for u in U)}")
+    P(f"ROM symbols (absolute, 0x40000000..0x407fffff): {len(rom)}")
+    P("")
+    P("== status (units = distinct entry addresses) ==")
+    P(f"candidate now (closed call sets, every rule the checker has): {len(ok0)}")
+    P(f"candidate if the rule table had every instruction (ignoring RULE:*): {len(ok_task)}")
+    P(f"candidate now, also allowing --assume callees (screen-passing leaves): {len(ok_asm)}")
+    P("")
+    # profile
+    prof = Counter()
+    for u in U:
+        for b in {b for b in u.own if b.startswith("PROFILE")}:
+            prof[b] += 1
+    P("== profile (any parcel outside RV32IMC) ==")
+    P(md_table(["blocker", "functions"], sorted(prof.items(), key=lambda kv: -kv[1])))
+    P(f"functions with at least one: {sum(1 for u in U if any(b.startswith('PROFILE') for b in u.own))}")
+    P("")
+    # family tables
+    fam_first, fam_any, fam_hard = Counter(), Counter(), Counter()
+    first_names, any_names = Counter(), Counter()
+    for u in U:
+        bs = eff[u]
+        if not bs:
+            continue
+        fb = first_blocker(bs)
+        first_names[fb] += 1
+        fam_first[fb.split(":")[0]] += 1
+        fam_hard[first_blocker(bs, ORDER_HARD).split(":")[0]] += 1
+        for b in bs:
+            any_names[b] += 1
+        for f in {b.split(":")[0] for b in bs}:
+            fam_any[f] += 1
+    P("== blockers by family (functions) ==")
+    P("first (checker order) = first in " + " > ".join(ORDER))
+    P("first (hard first) = first in " + " > ".join(ORDER_HARD))
+    P(md_table(["family", "first (checker order)", "first (hard first)", "any blocker"], [(f, fam_first[f], fam_hard[f], fam_any[f]) for f in ORDER]))
+    P(f"blocked: {sum(1 for u in U if eff[u])}; no blocker: {sum(1 for u in U if not eff[u])}")
+    P("")
+    P("== blockers by name (functions; first / any) ==")
+    P(md_table(["blocker", "first", "any"], [(b, first_names[b], any_names[b]) for b in sorted(any_names, key=lambda b: (-any_names[b], b))]))
+    P("")
+    # calls
+    cs = Counter()
+    for u in U:
+        kinds = {c["kind"] for c in u.calls} | {("tail-" + t["kind"]) for t in u.tails}
+        if not kinds:
+            cs["no call"] += 1
+        for k in kinds:
+            cs[k] += 1
+        if any(c["kind"] == "direct" for c in u.calls) and all(c["kind"] == "direct" for c in u.calls) and not u.tails:
+            cs["only direct calls"] += 1
+    P("== calls (functions with at least one of each kind) ==")
+    P(md_table(["kind", "functions"], sorted(cs.items(), key=lambda kv: -kv[1])))
+    n_ret_calls = Counter()
+    for u in U:
+        for c in u.calls:
+            n_ret_calls[c["kind"]] += 1
+        for t in u.tails:
+            n_ret_calls["tail-" + t["kind"]] += 1
+    P("call sites: " + ", ".join(f"{k} {v}" for k, v in sorted(n_ret_calls.items())))
+    nr = sorted((u for u in U if u.noreturn), key=lambda u: u.addr)
+    P(f"noreturn functions in the ELF: {len(nr)} (by name {sum(1 for u in nr if u.noreturn_why == 'name')}, by structure {sum(1 for u in nr if u.noreturn_why == 'structure')})")
+    P("  by name: " + ", ".join(sorted(u.name for u in nr if u.noreturn_why == 'name')))
+    P("  by structure: " + ", ".join(sorted(u.name for u in nr if u.noreturn_why == 'structure')))
+    P("")
+    # frame
+    fs = Counter(u.frame_shape for u in U)
+    P("== frame shape ==")
+    P(md_table(["shape", "functions"], sorted(fs.items(), key=lambda kv: -kv[1])))
+    P(f"stack address taken into a non-sp register: {sum(1 for u in U if u.addr_taken)}; escapes (passed, stored): {sum(1 for u in U if u.addr_escape)}")
+    P("")
+    # memory
+    P("== memory (functions with at least one access of each class) ==")
+    mc = Counter()
+    for u in U:
+        for k in u.mem:
+            mc[k] += 1
+        if not u.mem:
+            mc["no memory access"] += 1
+        elif all(k in ("arg_const", "arg_indexed", "stack_slot", "stack_addr", "stack_indexed") for k in u.mem):
+            mc["only argument pointers and stack"] += 1
+    P(md_table(["class", "functions"], sorted(mc.items(), key=lambda kv: -kv[1])))
+    P(f"loops (a branch or jump to the same or an earlier address): {sum(1 for u in U if u.loops)}")
+    P("")
+    # sizes
+    sz = sorted(u.size for u in sized)
+    P(f"size (bytes): median {sz[len(sz) // 2]}, <=16: {sum(1 for s in sz if s <= 16)}, <=64: {sum(1 for s in sz if s <= 64)}, >256: {sum(1 for s in sz if s > 256)}")
+    P("")
+    # ranking: remove one group
+    base = len(ok0)
+    rows = []
+    for title, pats in GROUPS:
+        okR, _, _ = closure(world, pats)
+        sole = sum(1 for u in U if u.own and all(any(fnmatch(b, p) for p in pats) for b in u.own))
+        anyc = sum(1 for u in U if any(fnmatch(b, p) for b in eff[u] for p in pats))
+        rows.append((title, len(okR) - base, sole, anyc))
+    rows.sort(key=lambda r: (-r[1], -r[3]))
+    P("== one new rule at a time (unlock = newly accepted functions, including through callees) ==")
+    P(md_table(["rule", "unlock", "sole own blocker", "has the blocker (upper bound)"], rows))
+    P("")
+    # the same on top of a complete rule table: the arithmetic rules are cheap and every other rule needs them
+    base_r = len(ok_task)
+    rows2 = []
+    for title, pats in GROUPS:
+        if title.startswith("rule table"):
+            continue
+        okR, _, _ = closure(world, ["RULE:*"] + pats)
+        rows2.append((title, len(okR) - base_r))
+    rows2.sort(key=lambda r: -r[1])
+    P(f"== one new rule on top of a complete rule table (accepted now {base_r}) ==")
+    P(md_table(["rule", "unlock"], rows2))
+    P("")
+    # per-mnemonic
+    mn = sorted((b for b in any_names if b.startswith("RULE:")), key=lambda b: -any_names[b])
+    rr = []
+    for b in mn:
+        okR, _, _ = closure(world, [b])
+        rr.append((b, any_names[b], len(okR) - base))
+    P("== one missing instruction at a time ==")
+    P(md_table(["instruction", "functions using it", "unlock alone"], rr))
+    P("")
+    # greedy: the group that adds the most, then the next on top of it (only groups that do not overlap)
+    pool = [(t, pats) for t, pats in GROUPS if t in GREEDY]
+    removed, cur, greedy = [], len(ok0), []
+    for _ in range(len(pool)):
+        best = None
+        for t, pats in pool:
+            okR, _, _ = closure(world, removed + pats)
+            gain = len(okR) - cur
+            if best is None or gain > best[0]:
+                best = (gain, t, pats, len(okR))
+        if best is None or best[0] <= 0:
+            break
+        greedy.append((best[1], best[0], best[3]))
+        removed += best[2]
+        cur = best[3]
+        pool = [(t, pats) for t, pats in pool if t != best[1]]
+    P("== greedy: the rule that adds the most, then the next on top of it ==")
+    P(md_table(["add", "newly accepted", "accepted in total"], greedy))
+    P("")
+    # how entangled the blockers are: distinct families (all RULE:* is one) among the effective blockers
+    def fams(u):
+        return {("RULE" if b.startswith("RULE") else b.split(":")[0] + ":" + b.split(":")[1] if b.split(":")[0] in ("CALL", "TAIL", "GLOBAL", "MEM", "FRAME", "PROFILE") else b.split(":")[0]) for b in eff[u]}
+    dist = Counter(len(fams(u)) for u in U)
+    P("== number of distinct blocker kinds per function (all RULE:* counted once) ==")
+    P(md_table(["kinds", "functions"], sorted(dist.items())))
+    one = Counter()
+    for u in U:
+        f = fams(u)
+        if len(f) == 1:
+            one[next(iter(f))] += 1
+    P("functions with exactly one kind: " + ", ".join(f"{k} {v}" for k, v in one.most_common()))
+    P("")
+    # fixtures
+    P("== fixture self-check (the classification against what the checker does with the fixtures) ==")
+    byname = {nm: u for u in U for nm in u.names}
+    bad = 0
+    if a.elf == DEFAULT_ELF:
+        for nm in FIXTURE_PROVED:
+            u = byname.get(nm)
+            good = u in ok0
+            bad += not good
+            P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u else 'missing'}")
+        for nm, b in FIXTURE_BLOCKED.items():
+            u = byname.get(nm)
+            good = bool(u and b in eff[u])
+            bad += not good
+            P(f"{nm}: {'has ' + b if good else 'does NOT have ' + b + ': ' + (str(sorted(eff[u])) if u else 'missing')}")
+        P("self-check: " + ("ok" if not bad else f"{bad} MISMATCHES"))
+    else:
+        P("(skipped: not the fixture ELF)")
+    P("")
+    # candidates
+    cand = sorted((u for u in ok0 if u.insns), key=lambda u: (u.size, u.addr))
+    trivial = [u for u in cand if len(u.insns) <= 2 and not u.mem and not u.has_call]
+    real = [u for u in cand if u not in trivial]
+    P(f"== candidates now: {len(cand)} functions with code, of which {len(trivial)} have at most 2 instructions and touch nothing (a `ret`, `li a0, N; ret`); {len(real)} are left ==")
+    P(f"with loops: {sum(1 for u in real if u.loops)}; with calls: {sum(1 for u in real if u.has_call)}; "
+      f"with argument-pointer access: {sum(1 for u in real if any(k.startswith('arg') for k in u.mem))}; "
+      f"with a frame: {sum(1 for u in real if u.frame_shape == 'standard')}")
+    rows = []
+    for u in real[: a.smallest]:
+        mem = ",".join(sorted(u.mem)) or "-"
+        callees = ",".join(sorted({v.name for v in u.callee_units})) or "-"
+        rows.append((u.name, f"{u.addr:#x}", u.size, len(u.insns), u.frame_shape, mem, callees, "loop" if u.loops else ""))
+    P(md_table(["function", "address", "bytes", "insns", "frame", "memory", "callees", "loops"], rows))
+    P("")
+    P("candidates through argument pointers: " + ", ".join(u.name for u in real if any(k.startswith("arg") for k in u.mem)))
+    P("candidates with calls: " + ", ".join(u.name for u in real if u.has_call))
+    print("\n".join(out))
+    if a.json:
+        recs = []
+        for u in U:
+            recs.append({
+                "name": u.name, "aliases": u.names[1:], "addr": u.addr, "size": u.size, "insns": len(u.insns),
+                "status": status[u], "own": sorted(u.own), "effective": sorted(eff[u]),
+                "frame": u.frame_shape, "frame_bytes": u.frame_size, "loops": u.loops,
+                "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
+                "screen": u.screen, "candidate_assuming": u in ok_asm,
+            })
+        with open(a.json, "w") as fh:
+            json.dump(recs, fh, indent=1)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
