@@ -331,3 +331,50 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 - AArch64：`lean/NoCompiler/A64/{Check,Spec,Sem}.lean`、`lean/NoCompiler/A64/Sound/Prog.lean`、コミット 4e8cc01d、c31db363、31967c2e、08dd3618、6fc3cea8、8c1ef034、50a28521
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-objdump`、`llvm-nm`、`nocompiler safe disasm`
 - CI：`.github/workflows/ci.yaml`、`.github/workflows/rv32-fixture.yaml`
+
+## U7 の完了
+
+2026-12-04。推奨案の (a)（フィールドなしの `rw` バイト列へのストア）を実装した。コミットは `lean(rv32/U7)` が 5 件、`rust(rv32/U7)` が 3 件、`docs(rv32/U7)` が 1 件。`77bd5d0f` 以降の差分は 23 ファイルで 1331 行の追加と 185 行の削除。
+
+### 規則と健全性
+
+- `Check.lean`：`Effect.store`、`Fn.storeOk`。ストアのアドレス `e = a + off` と幅 `w` について、ある借用の `mode = .rw` の範囲に対して `base ≤ e`、`e + w ≤ base + len` が成り立ち、`w > 1` なら `w ∣ e` が成り立つときに限り受理する。次の点は `succs` が現在の型 `S` をそのまま次の点へ渡す（フィールドなしなので `Holds` にメモリの条件がなく、ストアは型を変えない）。
+- `Sound/Store.lean`（66 行）：`store_sound`。`InstrOk P (.store ..) s` とアドレスの整列を、`storeOk`、`Holds`、借用の領域が `P.wr` に入ること（`hP`）から示す。`load_sound` と同じく `mem_region` で組む。
+- `borrowOk` は `mode` を見なくなった。読み込みは `ro` と `rw` のどちらからもできる（設計案は `ro` のみだったが、`rw` の範囲を読めないと `vListInitialise` のような関数以外で不便なため。`perm.rd ++ perm.wr` で証明が通る）。
+- `Sound/Entry.lean`：`perm_rd` を `perm_caps` に置き換えた。借用ごとに、領域が `perm.rd ++ perm.wr` に入り、`rw` なら `perm.wr` に入る。
+- `Sound/Ret.lean`：出口の `Separated` は、パラメータの値が入口と同じなので、入口の `Separated` から `separated_params` で示す。`separated_of_ro` は不要になり削除した。
+- `Frame.lean`（新規、41 行、`Sound.Main` からは import しない）：`Reach.inv`、`Reach.frame`、`VerifiedImg.frame`。検査済みの関数の実行は、権限が書き込みを許さないバイトを変えない。U9 が使う。
+
+### `pre_sat` の `Separated` と `Protected`
+
+`Fn.satOk` は、コードのイメージ `img` を受け取り、次を `decide +kernel` で検査する。
+
+- 借用の範囲が互いに離れている（どちらかが `rw` のもの。`Separated` の前提）。
+- コードのイメージがアドレス空間に収まる。
+- どの `rw` の範囲もコードのイメージと重ならない。
+- スタックの領域が `sp` より下で、コードのイメージと重ならない。
+
+`Fn.pre_sat` の主張に `Protected c ((Sig.spec f.sig T).perm a s)` を足した。`Protected` は書き込み可能なバイトがコードにない、という `VerifiedImg.hw` の前提である。`rw` の借用が入ったので、これは呼び出し元への本当の仮定になった。`mem_nat` の区間の議論に `mem_int` を足した。Rust の `witness.rs` は `witness::find(record, code)` になり、離れていることを `Formula::or` の選言として値の探索に加える。`lean.rs` の `pre_sat` と `proved` の文面は `Protected` を含み、`audit` の固定した文面も更新した。
+
+### 新しく `proved` になった関数
+
+`tests/rv32/fixtures/vListInitialiseItem.ann`、`vListInitialise.ann`（`bytes[20] rw`、`4 ∣ p`、`stack 0`）。手元（macOS arm64、`target/release/nocompiler safe prove`）の時間は、初回が `vListInitialiseItem` 3.5 s、`vListInitialise` 7.7 s、`nc_sum` 10.8 s、`nc_qmul` 6.8 s、`nc_pixel_index` 7.3 s。同じ関数を再実行すると 2〜11 秒の間で揺れる（`nc_qmul` は 6.8 s、11.0 s、2.1 s）。`nc_sum_contradiction.ann` は今も `REJECTED [sig]` で、Lean を走らせない。
+
+### テストと時間
+
+- `lake build NoCompiler`：成功。`TypedTests/RV32Store.lean` は `lake env lean` で 4.6 s（import を含む）、`RV32Sum.lean` は 11.5 s。
+- `rv32_check`：21 件成功（読み込みだけの `rw` の借用、ヒープとフィールドの借用、`ro` へのストア、範囲が 4 バイト短い、範囲の始まりがポインタより後、整列、フィールド、witness がコードと重なる、`rw` の範囲が 2 つ、`audit` の `Protected` を落とした文面）。
+- `rv32_lean`：Lean の 1 プロセスに複数のモジュールをまとめる形にした（同じ import を何度も読み込まない）。受理 11 件と拒否 19 件が Rust と Lean で一致し、偽造した witness（誤整列の `sp`、コードに重なる `rw` の範囲、重なる 2 つの `rw` の範囲、`0 < 0`）が Lean で `fn.satOk code wit = true` の失敗になる。約 34〜41 秒（以前は約 26 秒で受理 6 件）。
+- CLI（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`-p nocompiler-cli --test rv32`）：14 件成功、約 100 秒。`safe_prove_proves_firmware_functions` は 5 関数に増え（新しい `prove` は 2 回）、`safe_prove_riscv32_refuses_a_writable_range_over_the_code`（Lean なし）を足した。
+- CI の `core` の時間は、まだ測っていない（push していないため）。手元の RV32 の追加分は上記で、設計案の 3 分の枠は `rv32_lean` の増加（約 +10 秒）と CLI の `prove` 2 回（約 +15 秒）で収まる見込み。
+
+### 設計案との違い
+
+- 読み込みは `rw` の借用からも許す（`borrowOk` は `mode` を見ない）。
+- `Fn.satOk` の引数にコードのイメージが増えた。`Protected` はコードのバイトの範囲に依るため。スタックの領域とイメージの重なりも検査する。
+- 設計案の「Q8 は保留、共有の `Typed` は変えない」は守った。フィールドのある借用は、これまでどおり `[sig]` の範囲外として拒否する。
+
+### 未確認のこと
+
+- `rw` の借用は排他的であるという仮定（割り込みや他のタスクが範囲に触れない）は、`trust.md` に書いたが、検査はできない。`vListInitialise` の `List_t` が 20 バイトであることは、オフセットからの推定のまま。
+- CI の `core` の時間と、`rv32-fixture.yaml` の再実行は必要ない（フィクスチャの ELF は変えていない）。
