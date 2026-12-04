@@ -979,6 +979,84 @@ fn safe_prove_proves_a_closed_set_of_firmware_functions() {
     assert_eq!(rows.lines().count(), 3);
 }
 
+/// The six functions `scripts/rv32/coverage.py` found provable, proved by hand and now run here:
+/// four leaves given as one closed set (a set need not be connected, and one Lean run costs far
+/// less than four), and `__esp_sys_init_fn_init_libc_stdio` with its callee. Every line `proved`,
+/// status 0, no assumed callee. Needs Lean (see the tests above).
+#[test]
+fn safe_prove_proves_the_surveyed_firmware_functions() {
+    const TEST: &str = "safe_prove_proves_the_surveyed_firmware_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-survey");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 2] = [
+        &[
+            "regdma_link_get_next_continuous_wrapper",
+            "regdma_link_update_branch_continuous_next_wrapper",
+            "systimer_ticks_to_us",
+            "spi_flash_chip_winbond_probe",
+        ],
+        &[
+            "__esp_sys_init_fn_init_libc_stdio",
+            "esp_libc_init_global_stdio",
+        ],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let ledger = dir.path(&format!("{}.ledger.json", names[0]));
+        args.extend(["--ledger", &ledger]);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(
+                line.starts_with(&format!("{n}: proved (closed set of {}: ", names.len())),
+                "{line}"
+            );
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+        assert!(
+            !text.contains("checked") && !text.contains("NOT PROVED"),
+            "{text}"
+        );
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let fs = led["files"][0]["functions"].as_array().unwrap();
+        assert_eq!(fs.len(), names.len());
+        for (f, n) in fs.iter().zip(names) {
+            assert_eq!(f["name"], *n);
+            assert_eq!(f["status"], "proved", "{f}");
+            assert_eq!(f["evidence"]["callees_assumed"], serde_json::json!([]));
+        }
+    }
+}
+
 /// What is refused without Lean: a call to a function that is not in the set (the message names
 /// it, status 1), options that do not pair up, a function twice.
 #[test]

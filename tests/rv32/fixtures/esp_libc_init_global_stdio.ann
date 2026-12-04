@@ -1,5 +1,6 @@
 # esp_libc_init_global_stdio from esp32c61.elf (0x42005fd8, 2 bytes, flash): just `ret` in this
 # image. The callee of `__esp_sys_init_fn_init_libc_stdio.ann`'s closed set. Found by
-# `scripts/rv32/coverage.py`; not run by CI (docs/rv32/coverage.md).
+# `scripts/rv32/coverage.py`; run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`).
 #: fn esp_libc_init_global_stdio []
 #:   stack 0

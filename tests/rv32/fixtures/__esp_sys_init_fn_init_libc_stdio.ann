@@ -5,8 +5,8 @@
 #
 # Safety only. A closed set with `esp_libc_init_global_stdio.ann` (a function that is just `ret`
 # in this image): `--function __esp_sys_init_fn_init_libc_stdio --ann ...
-# --function esp_libc_init_global_stdio --ann ...`. Found by `scripts/rv32/coverage.py`; not run
-# by CI (docs/rv32/coverage.md).
+# --function esp_libc_init_global_stdio --ann ...`. Found by `scripts/rv32/coverage.py`; run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`).
 #: fn __esp_sys_init_fn_init_libc_stdio []
 #:   out  a0: int(0)
 #:   stack 16
