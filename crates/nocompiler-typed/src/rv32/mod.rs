@@ -1,4 +1,5 @@
-//! The RV32 (ESP32-C61, RV32IMC, ILP32) safety checker for one function of an ELF32 image.
+//! The RV32 (ESP32-C61, RV32IMC, ILP32) safety checker for the functions of an ELF32 image: one
+//! function, or a closed set of functions that call each other (U9b, [`check_set`]).
 //!
 //! The instructions are read straight from the ELF (`nocompiler_rv::rv32_elf::function`, the
 //! same parcels the Lean `NoCompiler.RV32.Code` holds); the annotations are a per-function

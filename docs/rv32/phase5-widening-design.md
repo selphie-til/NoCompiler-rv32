@@ -666,3 +666,92 @@ theorem Meets.congr_fetch {c c' : Code} {D : Dom} {entry : Word} {T : TokEnv} {�
 - U9b-1 の `Reach.bind` に当たる補題の前提、`Core.Reach.lift` の `hdet`（callee の `lost`、`gained` が caller のそれの部分集合）は変えていない。U9a では要らない。
 - Rust のイメージはまだ 1 関数 1 セグメントである。複数のシンボルからセグメントを作ること（`function` を複数回呼んで並べる）は U9b-3。
 - 重なるセグメントと、32 ビット命令がセグメントの境にまたがる場合は、`Code.fetch` が「なし」を返すだけで検査器は何も言わない。U9b でセグメントを作る側が、重ならないことを `Meets.of_seg` の仮定として示す。
+
+## U9b の完了
+
+2026-12-04。閉じた集合 (i)（呼び出し元と、推移的なすべての callee を同じ実行ですべて証明する）を実装した。結果は `proved`、仮定した callee はない（台帳の `callees_assumed: []`）。コミットは `lean(rv32/U9b-1)`、`lean(rv32/U9b-2)`、`lean(rv32/U9b-3)` 2 件、`rust(rv32/U9b-3)` 2 件、`docs(rv32/U9b)`（この記録を含む）。RV64 と AArch64 は変えていない。CI は走らせていない（push していない）。
+
+### 合成補題（U9b-1、`RV32/Call.lean`、信頼の根拠の外）
+
+callee の run は、callee の許可が呼び出し元の許可に入っていれば、呼び出し元の run の一部になる。`Perm.Nest Pg P`：callee の領域（読み書きの範囲とスタック領域）が呼び出し元の中にあり、スタック領域の下端と上端が `P` の中にある。`Step.nest_up`（`Pg` の許す `Step` は `P` の `Step`）と `Step.nest_down`（callee の run の状態から出る `P` の `Step` は `Pg` の `Step`。`Reach` が全後続を数えるのに要る）が部品。
+
+```lean
+theorem Reach.bind {c : Code} {Pg P : Perm} {Dg D : Dom} {Q₁ Q₂ : State → Prop} {s : State}
+    (h : Reach c Pg Dg Q₁ s) (hN : Pg.Nest P) (hD : Dg.sub D) (hsp : Pg.spOk (s.reg Reg.sp))
+    (k : ∀ s', Q₁ s' → Reach c P D Q₂ s') : Reach c P D Q₂ s
+
+theorem VerifiedImg.call {α : Type} {c : Code} {Dg D : Dom} {entry : Word} {sp : Spec α} {P : Perm}
+    {Q : State → Prop} {s : State} (hg : VerifiedImg c Dg entry sp) (a : α)
+    (he : Entry Dg entry s) (hpre : sp.pre a s) (hn : sp.stack ≤ (s.reg Reg.sp).toNat)
+    (hD : Dg.sub D) (hN : (sp.perm a s).Nest P)
+    (k : ∀ s', sp.Done a s s' → (∀ x, ¬ (sp.perm a s).writable x → s'.mem x = s.mem x) →
+      Reach c P D Q s') : Reach c P D Q s
+```
+
+havoc の条件（RV64 の `Core.Reach.lift` の `hdet`、callee の `lost`、`gained` が caller のそれの部分集合）の扱い：`Reach.bind` は `Pg.spOk (s.reg sp)` を run に沿って持ち回る。`Step` は結果の sp が `spOk` の範囲にあることを要るので、callee の run の sp は callee の下端と上端の間に留まる。その間では `Pg` と `P` の `lost`、`gained` は同じ集合になる（`Nest.lost_rev`、`Nest.gained_rev`）。だから `Nest.stackAt` などが、後続の集合が同じ（`nest_down`）ことと、許す集合が含まれる（`nest_up`）ことの両方に使える。`hdet` の形の仮定は足していない。
+
+手書きの 2 セグメント（`c.jal` で葉を呼ぶ関数）への当てはめは `TypedTests/RV32Call.lean` の前半（`jal_prog`、`caller_meets`）。別のファイルにはしていない。
+
+### 呼び出しの規則と健全性（U9b-2、`RV32/Check.lean`、`RV32/Sound/Call.lean`、`Prog.lean`）
+
+- `Fn.callees : List (Word × Sig × Dom)`（既定は空）、`Instr.effect` の `call`（`jal ra`、`jalr ra`）と `auipc rd imm`、`Fn.fullDom := f.dom ++ f.callees.flatMap (·.2.2)`。
+- 規則（`Fn.callAfter`）：
+
+```lean
+def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
+  match f.callTarget k S i with
+  | none => none
+  | some t =>
+    match f.callees.lookup t with
+    | none => none
+    | some (g, Dg) =>
+      match callInst S g with
+      | none => none
+      | some θ =>
+        if calleeSigOk g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
+            (g.inRegs.all fun p => match S.reg p.1 with
+              | some e => f.entEq S e (p.2.subst θ)
+              | none => false) &&
+            f.ent S (g.pre.subst θ) && f.callStackOk S g then
+          some (f.afterCall S g θ)
+        else none
+```
+
+  `callTarget` は `jal` の目標、または `jalr` で、レジスタの型が定数のときの `(定数 + off) & ~1`。`callInst` は callee の各パラメータ `y` に、`in` が `int(y)` と書くレジスタの型を当てる。`callStackOk` は sp が 16 の倍数、現在の sp が `sp₀` 以下、callee の `stack` が呼び出し元の `stack` に収まること。`afterCall` は `out` のレジスタに callee の型（`out` の変数は新しい変数）、`sp`、`gp`、`tp`、`s0`〜`s11` とスロットはそのまま、出口の制約を事実に足し、他のレジスタ（`ra` を含む）は型なし。`calleeSigOk`：capability なし、`partial` でない、`in` が `ra` でなく、すべての変数が範囲内。
+- 健全性：`call_sound`（`Reach c P D (fun s2 => Lands …) s`）は、jal/jalr を 1 歩進め、`VerifiedImg.call` で callee の run を呼び出し元の run に入れ、次の点の型を `Lands` で示す。`point_sound` に D と callee の `Meets` の仮定（`hcalls`）を足し、`Fn.check_sound_in`（一般の形）を作った。`Fn.check_sound` は callee なしの形で、引数が 1 つ増えた（`hnc : f.callees = []`）。生成する単独関数のモジュールは `fn.check_sound code T chk rfl` になった。
+- `Prog.ok c fs`：各 `f` が `f.check c`、その callee の表のすべての項が `fs` の後ろのどれかと入口、署名、全領域が同じ。呼び出し元が先で、自分や前の関数への呼び出しはない（再帰なし）。`Prog.sound`：`Prog.ok c fs = true → ∀ f ∈ fs, Meets c f.fullDom f.entry T f.sig`。`Prog.check_of_mem`（U9b-3）：`f ∈ fs` の各 `f` は `f.check c`。
+- `TypedTests/RV32Call.lean`（`lake env lean` で 3.2 s、15 s 以下）：`realtime_getres` と `esp_system_get_time_resolution` の実バイト（`espImg`、2 セグメント）で両方の `Meets`（`getres_meets`、`timeRes_meets`）、`jal` で葉を呼ぶ手書きの例、負例（callee のスタックが収まらない、`s0` を戻さない、表にない番地、sp が 16 の倍数でない、callee の領域が呼び出し元と交わる、ra の型がない）がすべて `check = false`。公理は標準の 3 つ。
+
+### セグメントの離れ（U9b-3、`RV32/Image.lean`）
+
+`Code.Disjoint c`：どのセグメントも 2^32 を越えず、どの 2 つも離れている（`Seg.allApart`）。`Code.exists_loaded c (h : c.Disjoint = true) : ∃ m, c.Loaded m`：離れていれば `findSome?` の `byteAt` で作るメモリがイメージを載せる。つまり `Code.Loaded` は成り立ちうる。生成するモジュールは `theorem disjoint : code.Disjoint = true := by decide +kernel` と `theorem loaded : ∃ m, code.Loaded m` を述べ、各関数の `proved_i` に `∃ m, code.Loaded m` を含める。離れていない（同じ関数の別名、重なった範囲）イメージではモジュールが Lean で通らない（`TypedTests` ではなく `crates/nocompiler-typed/tests/rv32_lean.rs` の `lean_decides_a_closed_set` が、同じセグメントを 2 つ入れたモジュールを Lean が拒否することを確かめる）。`satOkIn img D w` は `D = fullDom` で ra が全領域の外にあることを言い、`Fn.pre_sat_in` が `D` を取る（`Fn.pre_sat` は `D = f.dom` の系）。
+
+### Rust（U9b-3）
+
+- `rv32_elf::Image`（セグメントの列、`lean()`、`overlap()`）と `function_symbols`。
+- 検査器：規則を `check.rs` に移した（`call_after`、`after_call`、`call_stack_ok`、`callee_sig_ok`、`auipc`）。拒否は `[call]` で、命令の位置と理由を言う：集合にない関数（シンボル名が分かればそれを挙げ、`--function` を足すよう言う）、ROM の領域（`0x40000000`〜`0x407fffff`）、自分自身、値が定数でないレジスタ越しの呼び出し、capability か `partial` の callee、パラメータを運ぶ `in` のない callee、終わらない callee（`ensures false`。Lean の規則はこれを受理するが、Rust は拒否する。Rust は絞り込みなので安全側）、引数の型、入口の制約、スタックが合わない呼び出し。
+- `check_set`：各関数のバイトを読み、命令から呼び出しの番地を拾って（`call_targets`。`jal ra` と、`auipc` の定数を `jalr` が使うもの。これは表に入れる候補を選ぶだけで、実際の呼び出しは型で検査する）呼び出しの順（`callee_first_order`、循環は `REJECTED [set]`）で callee から検査し、callee の署名と全領域を呼び出し元の表に入れる。結果は呼び出し元が先（`Prog.ok` の順）。
+- `lean::set_module`、`lean::audit_set`：上の定理（`disjoint`、`chk`、`loaded`、各関数の `meets_i`、`pre_sat_i`、`proved_i`、全体の `proved`）の本文を固定し、監査する。`safe prove` が報告させる公理は `proved` の分。1 つの関数で呼び出しがないものは、これまでのモジュールと定理のまま。
+- 証人（`witness::find_in`）：読み書きの範囲とスタックを全セグメントから離し、ra を全関数の全領域の外にする。
+- CLI：`safe check|prove ELF --function A --ann A.ann --function B --ann B.ann …`。n 番目の `--function` が n 番目の `--ann` に対応する（数が違えば終了コード 3）。出力は関数ごとに 1 行（`checked` と `proved`）。台帳は関数ごとの項目に `callees_proved` と `callees_assumed: []`。
+- 固定ファイル：`tests/rv32/fixtures/{realtime_getres,monotonic_getres,esp_system_get_time_resolution}.ann`。
+
+### 実証（手元、macOS arm64）
+
+3 つの関数（`realtime_getres`、`monotonic_getres`、`esp_system_get_time_resolution`）を 1 つの集合として `safe prove` した結果は 3 行とも `proved`（`closed set of 3`、公理は標準の 3 つ、7.4 s。2 関数の集合は 2.7 s で、最初の冷えた実行は 26.6 s だった。時間の大半はファイルの読み込み）。モジュールは `rv32_set_realtime_getres.lean`（`--log-dir`）。既存の 5 関数は `safe prove` で `proved`（`nc_sum` 12.9 s、`nc_qmul` 1.9 s、`nc_pixel_index` 2.0 s、`vListInitialiseItem` 1.7 s、`vListInitialise` 1.9 s）、`nc_sum_contradiction.ann` は `REJECTED [sig]`（Lean は走らない）。集合に入れない呼び出しは `realtime_getres: REJECTED realtime_getres+0x16 (0x420058b2): [call] the call goes to `esp_system_get_time_resolution` (0x408002c4), which is not in the closed set: …`（終了コード 1）。
+
+### テストと時間（手元、macOS arm64）
+
+- `lake build`（全体、657 ジョブ）：通過（2 分 10 秒、差分のビルド）。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32`：16 件成功（テストの時間は約 24 s。追加は 2 件で、Lean を使うのは 3 関数の集合の 1 件だけ。CI で足すのはその約 7 s）。
+- `-p nocompiler-typed`：全スイート成功（`rv32_check` 32 件、`rv32_lean` 2 件で 38 s。追加は `lean_decides_a_closed_set` 約 11 s。ずれた sp の証人、重なったセグメント、表の領域が違う `Prog.ok` が Lean で通らないことを含む）。`-p nocompiler-rv --test rv32_elf`：15 件成功（追加 3 件、Lean を使うのは約 1 s）。
+- `cargo test --workspace --lib --bins`（約 37 s）、`cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 設計案との違い、残ること
+
+- callee の署名の形（`calleeSigOk`）は狭い：capability なし、`partial` でない、パラメータはすべて `in` のレジスタが `int(y)` として運ぶ。callee のスタックは呼び出し元の `stack` に収まる必要がある。
+- 末尾呼び出し、値が分からないレジスタ越しの呼び出し、ROM、終わらない関数への呼び出し、再帰は拒否する（前の決定どおり。(n1) の「型の事実で到達不能な経路だけ受理」は規則としては入っているが、`ensures false` の callee は Rust が先に拒否する）。ROM と周辺レジスタ、終わらない関数は U9c 以降。
+- `Fn.check_sound` の引数が 1 つ増えた（`hnc`）。callee のある関数の `Meets` は全領域（`fullDom`）で述べる。
+- 呼び出しの番地を拾う `call_targets` は命令を順に読む簡単な走査で、分岐の合流をまたいだ `auipc` の定数を拾いうる。外れても、表に使われない項が 1 つ増えるだけで、呼び出しの可否は型で決まる。
+- ELF の関数シンボルの境界（アドレスと大きさ）を関数のバイトとしている。同じ関数の別名は重なるので拒否する。`ET_REL`（再配置前）の関数は、番地が 0 から始まり呼び出しの再配置が未解決なので、集合に入れても意味がない（呼び出しのない関数だけ従来どおり）。
+- 実機の関数のうち、callee が閉じるもの（周辺レジスタ、ROM、`__assert_func` に触れない）に限る。本文の上の見積もり（36 関数、上限）はこの範囲のもの。

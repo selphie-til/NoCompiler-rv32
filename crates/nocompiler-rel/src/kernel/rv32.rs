@@ -1,8 +1,13 @@
-//! `nocompiler safe prove ELF [--target riscv32] --function SYM --ann FILE.ann`: the Lean proof
-//! that one function of an ESP32-C61 (RV32IMC) image is memory safe.
+//! `nocompiler safe prove ELF [--target riscv32] --function SYM --ann FILE.ann [--function ...]`:
+//! the Lean proof that the functions of an ESP32-C61 (RV32IMC) image are memory safe. One function
+//! that calls nothing is proved on its own; several given together are a closed set (unit U9b):
+//! every function one of them calls is another of them, the module is `lean::set_module`
+//! (`Prog.ok` and `Prog.sound` instead of `Fn.check_sound`, the segments' `Code.Disjoint`, a
+//! `meets_i`, `pre_sat_i` and `proved_i` for each, and `proved` for all), one Lean run proves them
+//! all, and no callee is assumed. What follows is the one-function case.
 //!
 //! The Rust checker (`nocompiler_typed::rv32`) decides the function first and is only a filter:
-//! a function it rejects is not sent to Lean. For an accepted one a witness is looked for
+//! a function it rejects is not sent to Lean (for a set, none of the set is). For an accepted one a witness is looked for
 //! (`rv32::witness::find`: an entry state satisfying the precondition); none means `REJECTED
 //! [sig] the precondition has no satisfying assignment found` and Lean is not run, because
 //! `Meets` would hold vacuously. Otherwise the module of `rv32::lean::module` is written: `def

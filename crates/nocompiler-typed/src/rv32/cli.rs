@@ -1,5 +1,6 @@
-//! `nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann [--export-lean OUT.lean]`:
-//! check one function of an ELF32 image against its `.ann` file.
+//! `nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann [--function ...]
+//! [--export-lean OUT.lean]`: check the functions of an ELF32 image (a closed set, when several are
+//! given) against their `.ann` files, the nth `--function` with the nth `--ann`.
 //!
 //! Output, one line per function, in the shape of the RV64 checker's:
 //!
