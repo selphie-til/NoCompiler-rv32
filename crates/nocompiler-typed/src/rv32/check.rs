@@ -13,7 +13,7 @@
 //!
 //! [`Fn::check`] is `Fn.check` of the Lean file, conjunct by conjunct and in the same order:
 //! `struct_ok` (`structOk`), `points_ok` (`pointsOk`), the entry `edge`, then `instr` at every
-//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`). A rejection names the
+//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `storeOk`). A rejection names the
 //! parcel offset and the rule. The Lean checker proves a record sound; this one decides the
 //! same record in Rust, with the quantifier-free Presburger procedure (`presburger::prove`) where
 //! Lean runs `STy.ent`. Where the two could differ (completeness of the entailment procedure and
@@ -25,7 +25,7 @@ use crate::lin::{Lin, Names, Var};
 use crate::presburger::{self, Verdict};
 use crate::sig::{CapKind, Sig};
 use crate::syntax::{FnKind, Mode};
-use nocompiler_rv::rv32::{BrOp, Decoded, IOp, Instr, LdOp, ROp, ShOp, decode_at};
+use nocompiler_rv::rv32::{BrOp, Decoded, IOp, Instr, LdOp, ROp, ShOp, StOp, decode_at};
 use nocompiler_rv::rv32_elf::Code;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -60,6 +60,8 @@ pub enum Rule {
     Rank,
     /// A load outside the borrowed ranges, or not aligned (`loadOk`).
     Load,
+    /// A store outside the borrowed read-write ranges, or not aligned (`storeOk`).
+    Store,
     /// The return: kept registers, `out` registers and the exit constraint (`retOk`).
     Ret,
 }
@@ -76,6 +78,7 @@ impl Rule {
             Rule::Edge => "edge",
             Rule::Rank => "rank",
             Rule::Load => "load",
+            Rule::Store => "store",
             Rule::Ret => "ret",
         }
     }
@@ -243,6 +246,8 @@ pub enum Effect {
     Jump(i32),
     Ret,
     Load(LdOp, u8, u8, i32),
+    /// `Store(op, rs1, rs2, off)`: the base is `rs1`; the stored value is not recorded.
+    Store(StOp, u8, u8, i32),
     Reject,
 }
 
@@ -262,6 +267,7 @@ pub fn effect(i: &Instr) -> Effect {
         Instr::Jal(rd, off) if rd.0 == 0 => Effect::Jump(off.signed()),
         Instr::Jalr(rd, rs1, off) if rd.0 == 0 && rs1.0 == 1 && off.signed() == 0 => Effect::Ret,
         Instr::Load(op, rd, rs1, off) => Effect::Load(op, rd.0, rs1.0, off.signed()),
+        Instr::Store(op, rs1, rs2, off) => Effect::Store(op, rs1.0, rs2.0, off.signed()),
         _ => Effect::Reject,
     }
 }
@@ -825,6 +831,62 @@ impl Fn {
         Ok(())
     }
 
+    /// A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is
+    /// aligned to its width (`storeOk`). Err names what failed.
+    fn store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
+        let mut why = String::from("there is no borrowed read-write byte range");
+        let mut inside = false;
+        for b in &self.sig.borrow {
+            let CapKind::Bytes {
+                base, len, mode, ..
+            } = &b.kind
+            else {
+                continue;
+            };
+            if *mode != Mode::Rw {
+                continue;
+            }
+            let lo = Formula::le(base, e);
+            let hi = e
+                .add_const(i128::from(w))
+                .zip(base.add(len))
+                .and_then(|(a, b)| Formula::le(&a, &b));
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => {
+                    if !self.ent(s, &lo) {
+                        why = format!(
+                            "the address {} is not known to be at or above the range's start {}",
+                            self.show_lin(e),
+                            self.show_lin(base)
+                        );
+                    } else if !self.ent(s, &hi) {
+                        why = format!(
+                            "the {w}-byte store at {} is not known to end inside the range [{}, {} + {})",
+                            self.show_lin(e),
+                            self.show_lin(base),
+                            self.show_lin(base),
+                            self.show_lin(len)
+                        );
+                    } else {
+                        inside = true;
+                        break;
+                    }
+                }
+                _ => why = "overflow".into(),
+            }
+        }
+        if !inside {
+            return Err(why);
+        }
+        if w != 1 && !self.ent(s, &Formula::Dvd(i128::from(w), e.clone())) {
+            return Err(format!(
+                "the address {} is not known to be a multiple of {w} (a misaligned access gets the machine stuck)",
+                self.show_lin(e)
+            ));
+        }
+        Ok(())
+    }
+
     /// The type after writing `rd` by `form` (`writeTy`).
     fn write_ty(&self, s: &Ty, rd: u8, form: Form) -> Ty {
         match form_ty(s, form) {
@@ -881,12 +943,28 @@ impl Fn {
                 }
                 Ok(vec![(next, self.write_ty(s, rd, Form::Any))])
             }
+            Effect::Store(op, rs1, _, off) => {
+                let Some(a) = s.reg(rs1) else {
+                    return Err(Reject::at(
+                        Rule::Store,
+                        k,
+                        format!("{} has no type, so the address is unknown", reg_name(rs1)),
+                    ));
+                };
+                let e = a
+                    .add_const(i128::from(off))
+                    .ok_or_else(|| Reject::at(Rule::Store, k, "overflow"))?;
+                if side && let Err(m) = self.store_ok(s, &e, op.width()) {
+                    return Err(Reject::at(Rule::Store, k, m));
+                }
+                Ok(vec![(next, s.clone())])
+            }
             Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
             Effect::Reject => Err(Reject::at(
                 Rule::Profile,
                 k,
                 format!(
-                    "`{}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, loads, branches, jal x0, ret)",
+                    "`{}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, loads, stores, branches, jal x0, ret)",
                     d.instr.asm(self.pc_of(k))
                 ),
             )),
@@ -989,8 +1067,8 @@ impl Fn {
 
     // ---- structure ----
 
-    /// A borrow of the profile: an unguarded read-only byte range without fields, over
-    /// parameters (`borrowOk`).
+    /// A borrow of the profile: an unguarded byte range, read-only or read-write, without
+    /// fields, not on the heap, over parameters (`borrowOk`).
     fn borrow_ok(&self, b: &crate::sig::SigCap) -> Result<(), String> {
         let params = &self.sig.params;
         if b.guard != Formula::True {
@@ -1003,14 +1081,11 @@ impl Fn {
             CapKind::Bytes {
                 base,
                 len,
-                mode,
                 heap,
                 fields,
                 u8s,
+                ..
             } => {
-                if *mode != Mode::Ro {
-                    return Err("only read-only borrows are in the profile (no stores yet)".into());
-                }
                 if *heap || !fields.is_empty() || !u8s.is_empty() {
                     return Err("heap capabilities and fields are outside the profile".into());
                 }

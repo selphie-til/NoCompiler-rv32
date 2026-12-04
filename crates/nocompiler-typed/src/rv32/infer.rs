@@ -172,7 +172,7 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
         let mut v = succ_targets(k, d);
         if matches!(
             effect(&d.instr),
-            Effect::Write(..) | Effect::Load(..) | Effect::Branch(..)
+            Effect::Write(..) | Effect::Load(..) | Effect::Store(..) | Effect::Branch(..)
         ) {
             v.push(next);
         }
