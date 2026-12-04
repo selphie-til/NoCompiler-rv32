@@ -4,7 +4,15 @@
 //! every function one of them calls is another of them, the module is `lean::set_module`
 //! (`Prog.ok` and `Prog.sound` instead of `Fn.check_sound`, the segments' `Code.Disjoint`, a
 //! `meets_i`, `pre_sat_i` and `proved_i` for each, and `proved` for all), one Lean run proves them
-//! all, and no callee is assumed. What follows is the one-function case.
+//! all, and no callee is assumed.
+//!
+//! `--assume SYM=FILE.ann` (unit U9c) names a callee that is not proved: its bytes join the image,
+//! the signature is the `.ann`'s, `rv32::assume::screen` refuses it if its disassembly visibly
+//! touches a peripheral window, calls out or has no return path, and the module (`Prog.okA`,
+//! `Prog.soundA`) states `meets_i`, `proved_i` and `proved` under the hypothesis `hA : ∀ p ∈
+//! assumed, Meets code p.2.2 p.1 T p.2.1`. The result is `proved_assuming (assumes SYM@ADDR: SIG;
+//! ...)`, the row's `result` is `proved_assuming` and the ledger lists `callees_assumed`; nothing
+//! checks the hypothesis. What follows is the one-function case.
 //!
 //! The Rust checker (`nocompiler_typed::rv32`) decides the function first and is only a filter:
 //! a function it rejects is not sent to Lean (for a set, none of the set is). For an accepted one a witness is looked for
@@ -54,7 +62,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const TARGET_NOTE: &str =
-    "--target, --function and --ann name one function of a riscv32 ELF32 image";
+    "--target, --function, --ann and --assume name functions of a riscv32 ELF32 image";
 
 fn is_rv32_elf(file: &str) -> bool {
     std::fs::read(file).ok().and_then(|b| Target::of_elf(&b)) == Some(Target::Riscv32)
@@ -68,7 +76,8 @@ fn usage(msg: impl std::fmt::Display) -> Option<ExitCode> {
 /// `None` when the arguments are not about a riscv32 image (the other targets go on as before).
 pub(super) fn run(a: &Args, o: &Opts) -> Option<ExitCode> {
     if !a.files.iter().any(|f| is_rv32_elf(f)) {
-        if !a.function.is_empty() || !a.ann.is_empty() || a.target.is_some() {
+        if !a.function.is_empty() || !a.ann.is_empty() || !a.assume.is_empty() || a.target.is_some()
+        {
             return usage(format!(
                 "{TARGET_NOTE}; {} is not one",
                 a.files.first().map_or("", String::as_str)
@@ -108,7 +117,7 @@ struct Entry<'a> {
 }
 
 fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
-    let set = match cli::load_set(file, &a.function, &a.ann) {
+    let set = match cli::load_set(file, &a.function, &a.ann, &a.assume) {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -122,7 +131,14 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
         .iter()
         .map(|m| Entry {
             name: &m.record.name,
-            callees: m.record.callees.iter().map(|c| c.name.clone()).collect(),
+            // the callees proved in the same run (an assumed one is listed apart)
+            callees: m
+                .record
+                .callees
+                .iter()
+                .filter(|c| !set.assumed.iter().any(|a| a.name == c.name))
+                .map(|c| c.name.clone())
+                .collect(),
         })
         .collect();
     let n = set.members.len();
@@ -187,7 +203,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
             })
             .collect();
         let first = ident(&a.function[0]);
-        let (id, text, audit) = if n == 1 {
+        let (id, text, audit) = if n == 1 && set.assumed.is_empty() {
             let m = &set.members[0];
             let id = format!("fn_{first}");
             let text = lean::module(
@@ -201,13 +217,35 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
             (id, text, audit)
         } else {
             let id = format!("set_{first}");
-            let text = lean::set_module(&parts, &set.image, &format!("RV32Prove.{id}"));
-            let audit = lean::audit_set(&text, n);
+            let text =
+                lean::set_module(&parts, &set.assumed, &set.image, &format!("RV32Prove.{id}"));
+            let audit = lean::audit_set(&text, n, &set.assumed);
             (id, text, audit)
         };
         let theorem = format!("RV32Prove.{id}.proved");
-        let result = lean_row(o, &text, audit, &id, &theorem);
+        let mut result = lean_row(o, &text, audit, &id, &theorem);
         proved = result.get("result").and_then(Value::as_str) == Some("proved");
+        // a theorem with a hypothesis about callees is `proved_assuming`, and says which
+        let assuming = proved && !set.assumed.is_empty();
+        if assuming {
+            result.insert("result".into(), json!("proved_assuming"));
+            result.insert(
+                "assumes".into(),
+                Value::Array(
+                    set.assumed
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "name": c.name,
+                                "address": format!("{:#010x}", c.code.base),
+                                "signature": c.sig_text,
+                                "bytes": 2 * c.code.halves.len(),
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+        }
         for e in &entries {
             let mut row = Map::from_iter([
                 ("file".into(), json!(rel(file))),
@@ -221,6 +259,15 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
             rows.push(("checked", row));
         }
         if proved {
+            let word = if assuming {
+                "proved_assuming"
+            } else {
+                "proved"
+            };
+            let assumes = cli::assumes_note(&set.assumed);
+            let assumes = assumes
+                .strip_prefix("; ")
+                .map_or(String::new(), |t| format!("{t}; "));
             let axioms = result
                 .get("axioms")
                 .and_then(Value::as_array)
@@ -242,7 +289,8 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     String::new()
                 } else {
                     format!(
-                        "closed set of {n}: {}{}; ",
+                        "{} set of {n}: {}{}; ",
+                        if assuming { "proved" } else { "closed" },
                         a.function.join(", "),
                         if e.callees.is_empty() {
                             String::new()
@@ -252,7 +300,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     )
                 };
                 println!(
-                    "{}: proved ({closed}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
+                    "{}: {word} ({assumes}{closed}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
                     e.name
                 );
             }
@@ -351,13 +399,21 @@ fn lean_row(
 fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Result<(), String> {
     let mut funcs = Vec::new();
     for (status, row) in rows {
-        let proved = row.get("result").and_then(Value::as_str) == Some("proved");
+        let result = row.get("result").and_then(Value::as_str);
+        let assuming = result == Some("proved_assuming");
+        let proved = result == Some("proved") || assuming;
         let name = row.get("function").cloned().unwrap_or(Value::Null);
         let mut e = Map::new();
         e.insert("name".into(), name);
         e.insert(
             "status".into(),
-            json!(if proved { "proved" } else { status }),
+            json!(if assuming {
+                "proved_assuming"
+            } else if proved {
+                "proved"
+            } else {
+                status
+            }),
         );
         let mut kernel = Map::new();
         for key in ["result", "seconds", "peak_kb"] {
@@ -372,13 +428,18 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
                 json!({
                     "lean_module": "nocompiler safe prove --target riscv32 (the functions' bytes from the ELF)",
                     "theorem": format!(
-                        "{} : for every function of the set, Meets code fn.fullDom fn.entry T fn.sig ∧ (∃ a s, Entry fn.fullDom fn.entry s ∧ (Sig.spec fn.sig T).pre a s ∧ Protected code ..) ∧ (∃ m, code.Loaded m)",
-                        row["theorem"].as_str().unwrap_or("")
+                        "{} : {}for every function of the set, Meets code fn.fullDom fn.entry T fn.sig ∧ (∃ a s, Entry fn.fullDom fn.entry s ∧ (Sig.spec fn.sig T).pre a s ∧ Protected code ..) ∧ (∃ m, code.Loaded m)",
+                        row["theorem"].as_str().unwrap_or(""),
+                        if assuming {
+                            "for every T, if (hA : ∀ p ∈ assumed, Meets code p.2.2 p.1 T p.2.1), then "
+                        } else {
+                            ""
+                        }
                     ),
                     "axioms": row.get("axioms"),
                     "set": row.get("set"),
                     "callees_proved": row.get("callees"),
-                    "callees_assumed": [],
+                    "callees_assumed": row.get("assumes").cloned().unwrap_or(json!([])),
                 }),
             );
         }
@@ -387,7 +448,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that touches a peripheral, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;

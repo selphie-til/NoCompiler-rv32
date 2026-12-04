@@ -8,11 +8,15 @@
 //! `lean.rs` writes that record as a Lean module, which the Lean checker decides again
 //! (`tests/rv32_lean.rs`) and, when accepted, turns into `Meets` with `Fn.check_sound`.
 //!
+//! A callee whose contract is assumed instead of proved (U9c, [`check_set_assuming`], [`assume`])
+//! has its bytes in the image and its signature from its `.ann`; the result is then `proved_assuming`.
+//!
 //! `checked` here means this crate's checker accepts; it is not a proof. The proof is the Lean
 //! module (`--export-lean`), and `safe prove` for riscv32 (`nocompiler-rel`'s `kernel/rv32.rs`)
 //! has the kernel check it and audits the axioms; only that is `proved`.
 
 pub mod ann;
+pub mod assume;
 pub mod check;
 pub mod cli;
 pub mod infer;
@@ -41,6 +45,9 @@ pub enum Failure {
     /// The functions named together are not a closed set a proof can be about (a name twice,
     /// segments that overlap, functions that call each other in a cycle).
     Set(String),
+    /// An assumed callee (U9c) that cannot be assumed: no bytes in the image, the screen of
+    /// [`assume`] refuses it, or nothing in the set calls it.
+    Assume { name: String, msg: String },
     /// The `.ann` file parses but no record can be made from it.
     Record {
         /// The function's address, for the offsets in the rejections.
@@ -64,6 +71,30 @@ pub struct SetChecked {
     /// The members, callers first: the order of the Lean `Prog` (a function's callees all come
     /// after it, `Prog.ok`).
     pub members: Vec<Checked>,
+    /// The callees whose contracts are assumed (U9c), in the order given. Their segments follow
+    /// the members' in `image`.
+    pub assumed: Vec<Assumed>,
+}
+
+/// A callee whose contract is assumed, not proved (unit U9c): its bytes are a segment of the
+/// image, its signature is the one in its `.ann`, and nothing checks that the bytes meet it.
+pub struct Assumed {
+    pub name: String,
+    pub code: Code,
+    pub sig: crate::sig::Sig,
+    /// The signature as the `.ann` header wrote it, on one line, for the output.
+    pub sig_text: String,
+}
+
+impl Assumed {
+    /// `SYM@0xADDR: fn SYM [..] in .. out ..`, as the output lists an assumption.
+    pub fn show(&self) -> String {
+        format!("{}@{:#010x}: {}", self.name, self.code.base, self.sig_text)
+    }
+
+    pub fn dom(&self) -> check::Dom {
+        assume::dom(&self.code)
+    }
 }
 
 /// A failure of one function of a set (named), or of the set (the name is empty).
@@ -153,6 +184,18 @@ pub fn callee_first_order(edges: &[Vec<usize>]) -> Result<Vec<usize>, Vec<usize>
 /// its callers' tables), and the result lists them callers first. A cycle among the calls, a name
 /// twice, or overlapping segments is [`Failure::Set`].
 pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetError> {
+    check_set_assuming(elf, fns, &[])
+}
+
+/// [`check_set`] with callees whose contracts are assumed (`assumed`: name and `.ann` text; only
+/// the signature of the `.ann` is read). Each is screened ([`assume::screen`]) and must be called
+/// by some function of the set; its bytes join the image, and a call to it is checked like a call
+/// to a proved function, with the signature of its `.ann` and its own bytes as the region.
+pub fn check_set_assuming(
+    elf: &[u8],
+    fns: &[(&str, &str)],
+    assumed: &[(&str, &str)],
+) -> Result<SetChecked, SetError> {
     let set = |m: String| (String::new(), Failure::Set(m));
     let mut names: BTreeSet<&str> = BTreeSet::new();
     for (n, _) in fns {
@@ -166,16 +209,70 @@ pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetErro
             .map_err(|e| (n.to_string(), Failure::Elf(e)))?;
         codes.push(c);
     }
+    // the assumed callees: their bytes, the screen, and the signature of the `.ann`
+    let mut acodes: Vec<Code> = Vec::new();
+    let mut asigs: Vec<(crate::sig::Sig, String)> = Vec::new();
+    for (n, text) in assumed {
+        if !names.insert(n) {
+            return Err((
+                n.to_string(),
+                Failure::Assume {
+                    name: n.to_string(),
+                    msg: "it is also named as a function of the set, or assumed twice; a callee is proved or assumed, not both".into(),
+                },
+            ));
+        }
+        let refuse = |msg: String| {
+            (
+                n.to_string(),
+                Failure::Assume {
+                    name: n.to_string(),
+                    msg,
+                },
+            )
+        };
+        let c = nocompiler_rv::rv32_elf::function(elf, n).map_err(|e| {
+            refuse(format!(
+                "its bytes cannot be read from the image ({e}); an assumed callee needs its own bytes in the ELF, which a ROM function does not have"
+            ))
+        })?;
+        assume::screen(&c)
+            .map_err(|m| refuse(format!("{m}. What the screen checks: {}", assume::WHAT)))?;
+        let a = ann::parse(text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
+        let sig = infer::signature(n, &a).map_err(|rejects| {
+            (
+                n.to_string(),
+                Failure::Record {
+                    entry: c.base,
+                    rejects,
+                },
+            )
+        })?;
+        let sig_text = a
+            .header
+            .iter()
+            .map(|h| h.text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        acodes.push(c);
+        asigs.push((sig, sig_text));
+    }
+    let all: Vec<(&str, &Code)> = fns
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(assumed.iter().map(|(n, _)| *n))
+        .zip(codes.iter().chain(&acodes))
+        .collect();
     let image = Image {
-        segs: codes.clone(),
+        segs: codes.iter().chain(&acodes).cloned().collect(),
     };
     if let Some((i, j)) = image.overlap() {
         return Err(set(if i == j {
-            format!("`{}` wraps around the address space", fns[i].0)
+            format!("`{}` wraps around the address space", all[i].0)
         } else {
             format!(
                 "the code of `{}` ({:#010x}) and of `{}` ({:#010x}) overlaps; the segments of a proof's image must be apart",
-                fns[i].0, codes[i].base, fns[j].0, codes[j].base
+                all[i].0, all[i].1.base, all[j].0, all[j].1.base
             )
         }));
     }
@@ -197,6 +294,34 @@ pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetErro
                 .collect()
         })
         .collect();
+    // the assumed callees each function calls (the callees of the set's functions are above)
+    let a_by_entry: BTreeMap<u32, usize> = acodes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.base, i))
+        .collect();
+    let a_edges: Vec<Vec<usize>> = codes
+        .iter()
+        .map(|c| {
+            call_targets(c)
+                .into_iter()
+                .filter_map(|t| a_by_entry.get(&t).copied())
+                .collect()
+        })
+        .collect();
+    if let Some(j) = (0..acodes.len()).find(|j| !a_edges.iter().any(|e| e.contains(j))) {
+        let n = assumed[j].0;
+        return Err((
+            n.to_string(),
+            Failure::Assume {
+                name: n.to_string(),
+                msg: format!(
+                    "no function of the set calls it ({:#010x}); an assumption that nothing uses is refused so that `proved_assuming` lists only contracts the result depends on",
+                    acodes[j].base
+                ),
+            },
+        ));
+    }
     let order = callee_first_order(&edges).map_err(|cyc| {
         set(format!(
             "the functions call each other in a cycle: {}; recursion is not supported (the closed set has no cycle)",
@@ -217,7 +342,7 @@ pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetErro
     let mut done: BTreeMap<usize, Checked> = BTreeMap::new();
     for &i in &order {
         let (name, _) = fns[i];
-        let callees: Vec<check::Callee> = edges[i]
+        let mut callees: Vec<check::Callee> = edges[i]
             .iter()
             .map(|j| {
                 let m = &done[j];
@@ -229,6 +354,12 @@ pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetErro
                 }
             })
             .collect();
+        callees.extend(a_edges[i].iter().map(|j| check::Callee {
+            name: assumed[*j].0.to_string(),
+            entry: acodes[*j].base,
+            sig: asigs[*j].0.clone(),
+            dom: assume::dom(&acodes[*j]),
+        }));
         let code = codes[i].clone();
         let record = infer::build_in(&code, name, &anns[i], callees, symbols.clone()).map_err(
             |rejects| {
@@ -256,10 +387,29 @@ pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetErro
         .rev()
         .map(|i| done.remove(i).expect("every function was checked"))
         .collect();
+    let assumed: Vec<Assumed> = assumed
+        .iter()
+        .zip(acodes)
+        .zip(asigs)
+        .map(|(((n, _), code), (sig, sig_text))| Assumed {
+            name: n.to_string(),
+            code,
+            sig,
+            sig_text,
+        })
+        .collect();
     let image = Image {
-        segs: members.iter().map(|m| m.code.clone()).collect(),
+        segs: members
+            .iter()
+            .map(|m| m.code.clone())
+            .chain(assumed.iter().map(|a| a.code.clone()))
+            .collect(),
     };
-    Ok(SetChecked { image, members })
+    Ok(SetChecked {
+        image,
+        members,
+        assumed,
+    })
 }
 
 /// Check the function `name` given as parcels (`Code`) against the `.ann` text: what

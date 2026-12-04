@@ -1070,6 +1070,277 @@ fn safe_check_and_prove_refuse_a_call_outside_the_set() {
     );
 }
 
+/// A callee whose contract is assumed (unit U9c): `realtime_getres` is proved with
+/// `esp_system_get_time_resolution` named by `--assume`, so its bytes are in the image but nothing
+/// proves them. The result is `proved_assuming`, the output and the ledger list the assumption, and
+/// the module states the hypothesis. Needs Lean.
+#[test]
+fn safe_prove_assuming_a_callee_says_proved_assuming() {
+    const TEST: &str = "safe_prove_assuming_a_callee_says_proved_assuming";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-assuming");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let (rt, callee) = (
+        fixture_ann("realtime_getres"),
+        fixture_ann("esp_system_get_time_resolution"),
+    );
+    let assume = format!("esp_system_get_time_resolution={callee}");
+    // the Rust checker says what it assumed
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "realtime_getres",
+        "--ann",
+        &rt,
+        "--assume",
+        &assume,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("realtime_getres: checked (") && text.contains("; assumes esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0)"),
+        "{text}"
+    );
+    let ledger = dir.path("assuming.ledger.json");
+    let rows = dir.path("rows.jsonl");
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "realtime_getres",
+        "--ann",
+        &rt,
+        "--assume",
+        &assume,
+        "--ledger",
+        &ledger,
+        "--out",
+        &rows,
+        "--log-dir",
+        &logs,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("realtime_getres: proved_assuming (assumes esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0; "),
+        "{text}"
+    );
+    assert!(
+        text.contains("theorem RV32Prove.set_realtime_getres.proved; axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+    assert!(!text.contains(": proved ("), "not plain `proved`: {text}");
+    // the module the kernel checked: the hypothesis, in the theorem statements
+    let module =
+        std::fs::read_to_string(Path::new(&logs).join("rv32_set_realtime_getres.lean")).unwrap();
+    assert_eq!(module.matches("{ base := 0x").count(), 2, "two segments");
+    let hyp = "(hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets code p.2.2 p.1 T p.2.1)";
+    assert_eq!(module.matches(hyp).count(), 3, "meets_0, proved_0, proved");
+    assert!(module.contains(
+        "theorem chk : NoCompiler.RV32.Prog.okA code assumed prog = true := by decide +kernel"
+    ));
+    assert!(module.contains("(0x408002c4#32, asig_0, [(0x408002c4#32, 6)])"));
+    assert!(!module.contains("sorry") && !module.contains("native_decide"));
+    // the ledger: `proved_assuming`, the assumption listed, nothing proved with it
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let f = &led["files"][0]["functions"][0];
+    assert_eq!(f["status"], "proved_assuming", "{f}");
+    assert_eq!(f["kernel"]["result"], "proved_assuming");
+    assert_eq!(
+        f["evidence"]["callees_assumed"],
+        serde_json::json!([{
+            "name": "esp_system_get_time_resolution",
+            "address": "0x408002c4",
+            "signature": "fn esp_system_get_time_resolution [] out a0: int(1000) stack 0",
+            "bytes": 6
+        }])
+    );
+    assert_eq!(f["evidence"]["callees_proved"], serde_json::json!([]));
+    assert!(
+        f["evidence"]["theorem"]
+            .as_str()
+            .unwrap()
+            .contains("if (hA : ∀ p ∈ assumed, Meets code p.2.2 p.1 T p.2.1)"),
+        "{f}"
+    );
+    let rows = std::fs::read_to_string(&rows).unwrap();
+    let row: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    assert_eq!(row["result"], "proved_assuming");
+    assert_eq!(row["assumes"][0]["name"], "esp_system_get_time_resolution");
+}
+
+/// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a
+/// peripheral address, a call), no bytes in the image (a ROM function), nothing in the set calling
+/// it, a name that is also a function of the set, and a value that is not `SYM=FILE.ann`.
+#[test]
+fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
+    let elf = fixture_elf();
+    let rt = fixture_ann("realtime_getres");
+    let sum = fixture_ann("nc_sum");
+    let callee = fixture_ann("esp_system_get_time_resolution");
+    let dir = Scratch::new("assume-refused");
+    let ann_for = |name: &str| {
+        let f = dir.path(&format!("{name}.ann"));
+        std::fs::write(
+            &f,
+            format!("#: fn {name} []\n#:   out a0: int\n#:   stack 0\n"),
+        )
+        .unwrap();
+        format!("{name}={f}")
+    };
+    let run = |cmd: &str, extra: &[&str]| {
+        let mut args = vec!["safe", cmd, &elf as &str];
+        args.extend_from_slice(extra);
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        (out.status.code(), all)
+    };
+    for cmd in ["check", "prove"] {
+        // reads a peripheral register (`lui a5, 0x60096`): refused, and the message says what the
+        // screen checks and that it is no proof
+        let a = ann_for("rtc_clk_xtal_freq_get");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("rtc_clk_xtal_freq_get: REJECTED [assume] `lui` at 0x40800d6a (+0x0) builds 0x60096000, in the peripheral registers' window")
+                && all.contains("What the screen checks:")
+                && all.contains("not a proof"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains("proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+        // calls another function
+        let a = ann_for("check_lock_nonzero");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("check_lock_nonzero: REJECTED [assume] the `jal` at")
+                && all.contains("it is a call"),
+            "{cmd}: {all}"
+        );
+        // a ROM function: no bytes in the image
+        let a = ann_for("esp_rom_printf");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains(
+                "esp_rom_printf: REJECTED [assume] its bytes cannot be read from the image"
+            ) && all.contains("a ROM function does not have"),
+            "{cmd}: {all}"
+        );
+        // a callee that passes the screen but that no function of the set calls
+        let c = format!("esp_system_get_time_resolution={callee}");
+        let (code, all) = run(
+            cmd,
+            &["--function", "nc_sum", "--ann", &sum, "--assume", &c],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains(
+                "esp_system_get_time_resolution: REJECTED [assume] no function of the set calls it"
+            ),
+            "{cmd}: {all}"
+        );
+        // proved and assumed at once
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--function",
+                "esp_system_get_time_resolution",
+                "--ann",
+                &callee,
+                "--assume",
+                &c,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("REJECTED [assume]") && all.contains("proved or assumed, not both"),
+            "{cmd}: {all}"
+        );
+        // not SYM=FILE.ann
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                "esp_system_get_time_resolution",
+            ],
+        );
+        assert_eq!(code, Some(3), "{cmd}: {all}");
+        assert!(all.contains("--assume takes SYM=FILE.ann"), "{cmd}: {all}");
+    }
+    // the refusal of the call itself points at both ways out
+    let (code, all) = run("check", &["--function", "realtime_getres", "--ann", &rt]);
+    assert_eq!(code, Some(1), "{all}");
+    assert!(
+        all.contains("or `--assume esp_system_get_time_resolution=FILE.ann` to assume its contract (the result is then `proved_assuming`)"),
+        "{all}"
+    );
+}
+
 /// A read-write range that the precondition puts over the function's own code (`p = 0x4200b278`,
 /// `vListInitialise`'s address) can hold, and the checker accepts the stores into it, but then the
 /// permission is not `Protected` on the code, the premise of the machine theorem: `safe prove`

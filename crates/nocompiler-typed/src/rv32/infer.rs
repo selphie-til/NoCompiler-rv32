@@ -65,27 +65,9 @@ struct Resolved {
     decreases: Option<Lin>,
 }
 
-/// Build the record of the function `name` (code `code`) from its `.ann`, for a function that
-/// calls nothing (a call is then refused: no function is in its table).
-pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
-    build_in(code, name, ann, vec![], vec![])
-}
-
-/// Build the record of the function `name` (code `code`) from its `.ann`, with the table of the
-/// functions it may call (`callees`) and the names of the image's function symbols (`symbols`,
-/// for the message of a refused call).
-pub fn build_in(
-    code: &Code,
-    name: &str,
-    ann: &Ann,
-    callees: Vec<Callee>,
-    symbols: Vec<(u32, String)>,
-) -> Result<Fn, Rejects> {
-    let size = code.halves.len();
-    let entry = code.base;
-    let mut errs: Rejects = Vec::new();
-
-    // ---- the signature ----
+/// The signature in the header of the `.ann` of the function `name`, resolved, with the names it
+/// numbered (the variables of the rest of the record come after them).
+fn header_sig(name: &str, ann: &Ann) -> Result<(sig::Sig, Names), Rejects> {
     let [header] = ann.header.as_slice() else {
         return Err(vec![ann_err(
             1,
@@ -128,6 +110,37 @@ pub fn build_in(
         Target::Riscv32,
     )
     .map_err(|m| vec![ann_err(header.line, m)])?;
+    Ok((sig, names))
+}
+
+/// The signature of the function `name` from its `.ann` header alone. An assumed callee (U9c)
+/// has no body that is checked, so only this is read of its `.ann`.
+pub fn signature(name: &str, ann: &Ann) -> Result<sig::Sig, Rejects> {
+    header_sig(name, ann).map(|(sig, _)| sig)
+}
+
+/// Build the record of the function `name` (code `code`) from its `.ann`, for a function that
+/// calls nothing (a call is then refused: no function is in its table).
+pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
+    build_in(code, name, ann, vec![], vec![])
+}
+
+/// Build the record of the function `name` (code `code`) from its `.ann`, with the table of the
+/// functions it may call (`callees`) and the names of the image's function symbols (`symbols`,
+/// for the message of a refused call).
+pub fn build_in(
+    code: &Code,
+    name: &str,
+    ann: &Ann,
+    callees: Vec<Callee>,
+    symbols: Vec<(u32, String)>,
+) -> Result<Fn, Rejects> {
+    let size = code.halves.len();
+    let entry = code.base;
+    let mut errs: Rejects = Vec::new();
+
+    // ---- the signature ----
+    let (sig, mut names) = header_sig(name, ann)?;
     let sig_scope: Scope = sig
         .params
         .iter()

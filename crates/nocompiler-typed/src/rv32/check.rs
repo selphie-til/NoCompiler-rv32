@@ -1143,10 +1143,10 @@ impl Fn {
                 "the call goes to {t:#010x}, this function itself; a recursive call is not supported (the closed set has no cycle)"
             ),
             Some(n) => format!(
-                "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run"
+                "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run, or `--assume {n}=FILE.ann` to assume its contract (the result is then `proved_assuming`)"
             ),
             None if ROM.contains(&t) => format!(
-                "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): a ROM function has no bytes or size in the image, so a call to it cannot be proved",
+                "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): a ROM function has no bytes or size in the image, so a call to it can neither be proved nor assumed",
                 ROM.start, ROM.end
             ),
             None => format!(

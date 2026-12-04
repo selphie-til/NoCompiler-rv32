@@ -80,6 +80,10 @@ pub struct CheckArgs {
     /// format, labels `.L<sym>_<hex offset>`).
     #[arg(long, value_name = "FILE.ann")]
     ann: Vec<String>,
+    /// riscv32: a callee whose contract is assumed, not proved (`SYM=FILE.ann`: the `.ann` holds
+    /// its signature). The result then depends on that contract holding for the callee's bytes.
+    #[arg(long, value_name = "SYM=FILE.ann")]
+    assume: Vec<String>,
 }
 
 impl CheckArgs {
@@ -280,9 +284,9 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
         .and_then(|b| Target::of_elf(&b))
         == Some(Target::Riscv32);
     if !is_rv32_elf {
-        if !args.function.is_empty() || !args.ann.is_empty() {
+        if !args.function.is_empty() || !args.ann.is_empty() || !args.assume.is_empty() {
             eprintln!(
-                "--function and --ann name a function of a riscv32 ELF32 image; {} is not one",
+                "--function, --ann and --assume name a function of a riscv32 ELF32 image; {} is not one",
                 args.file
             );
             return Some(ExitCode::from(2));
@@ -323,6 +327,7 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
         file: &args.file,
         functions: &args.function,
         anns: &args.ann,
+        assumes: &args.assume,
         export_lean: args.export_lean.as_deref(),
     }))
 }

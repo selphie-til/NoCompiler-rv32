@@ -25,12 +25,18 @@ pub const NEEDS_FUNCTION: &str = "riscv32: safe check takes functions of an ELF3
 /// What it says when the `--function` and `--ann` options do not pair up.
 pub const UNPAIRED: &str = "riscv32: give each --function SYM its own --ann FILE.ann (the nth --function goes with the nth --ann)";
 
+/// What it says of an `--assume` value that is not `SYM=FILE.ann`.
+pub const BAD_ASSUME: &str =
+    "riscv32: --assume takes SYM=FILE.ann (the callee's name and the .ann file with its signature)";
+
 /// What the command line gave for a riscv32 check.
 pub struct Request<'a> {
     pub file: &'a str,
     /// The functions of the closed set and their `.ann` files, paired by position.
     pub functions: &'a [String],
     pub anns: &'a [String],
+    /// `SYM=FILE.ann` for each callee whose contract is assumed (U9c).
+    pub assumes: &'a [String],
     pub export_lean: Option<&'a str>,
 }
 
@@ -65,6 +71,7 @@ pub fn load_set(
     file: &str,
     functions: &[String],
     anns: &[String],
+    assumes: &[String],
 ) -> Result<super::SetChecked, ExitCode> {
     if functions.is_empty() || functions.len() != anns.len() {
         return Err(invalid(UNPAIRED));
@@ -85,13 +92,42 @@ pub fn load_set(
         .map(String::as_str)
         .zip(texts.iter().map(String::as_str))
         .collect();
+    let mut assumed_names = Vec::new();
+    let mut assumed_files = Vec::new();
+    let mut assumed_texts = Vec::new();
+    for a in assumes {
+        let Some((sym, path)) = a
+            .split_once('=')
+            .filter(|(s, p)| !s.is_empty() && !p.is_empty())
+        else {
+            return Err(invalid(BAD_ASSUME));
+        };
+        match std::fs::read_to_string(path) {
+            Ok(t) => assumed_texts.push(t),
+            Err(e) => return Err(invalid(format!("{path}: {e}"))),
+        }
+        assumed_names.push(sym.to_string());
+        assumed_files.push(path.to_string());
+    }
+    let assumed_pairs: Vec<(&str, &str)> = assumed_names
+        .iter()
+        .map(String::as_str)
+        .zip(assumed_texts.iter().map(String::as_str))
+        .collect();
     let ann_of = |name: &str| {
         functions
             .iter()
             .position(|f| f == name)
-            .map_or("", |i| anns[i].as_str())
+            .map(|i| anns[i].as_str())
+            .or_else(|| {
+                assumed_names
+                    .iter()
+                    .position(|f| f == name)
+                    .map(|i| assumed_files[i].as_str())
+            })
+            .unwrap_or("")
     };
-    match super::check_set(&elf, &pairs) {
+    match super::check_set_assuming(&elf, &pairs, &assumed_pairs) {
         Ok(c) => Ok(c),
         Err((function, Failure::Elf(e))) => Err(invalid(format!("{file}: {function}: {e}"))),
         Err((function, Failure::Ann(e))) => Err(invalid(format!(
@@ -100,6 +136,10 @@ pub fn load_set(
             e.line,
             e.msg
         ))),
+        Err((_, Failure::Assume { name, msg })) => {
+            println!("{name}: REJECTED [assume] {msg}");
+            Err(ExitCode::from(1))
+        }
         Err((_, Failure::Set(m))) => {
             println!("REJECTED [set] {m}");
             Err(ExitCode::from(1))
@@ -125,6 +165,16 @@ pub fn load_set(
     }
 }
 
+/// `; assumes SYM@ADDR: SIG; ...` for the callees the result of the run assumes, or nothing: the
+/// theorem of a run is one, under the contracts of all of them.
+pub fn assumes_note(assumed: &[super::Assumed]) -> String {
+    if assumed.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = assumed.iter().map(|a| a.show()).collect();
+    format!("; assumes {}", list.join("; "))
+}
+
 /// Print the rejections of a checked function, one line each.
 pub fn print_rejects(function: &str, checked: &super::Checked) {
     for r in &checked.outcome.rejects {
@@ -134,7 +184,7 @@ pub fn print_rejects(function: &str, checked: &super::Checked) {
 
 pub fn run(req: &Request) -> ExitCode {
     let started = std::time::Instant::now();
-    let set = match load_set(req.file, req.functions, req.anns) {
+    let set = match load_set(req.file, req.functions, req.anns, req.assumes) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -152,8 +202,9 @@ pub fn run(req: &Request) -> ExitCode {
         };
         if m.outcome.accepted() {
             println!(
-                "{name}: checked ({} queries, {micros} µs)",
-                m.record.queries.get()
+                "{name}: checked ({} queries, {micros} µs{})",
+                m.record.queries.get(),
+                assumes_note(&set.assumed)
             );
         } else {
             ok = false;
@@ -190,7 +241,7 @@ fn export(set: &super::SetChecked, out: &str) -> Result<(), ExitCode> {
             }
         }
     }
-    let text = if set.members.len() == 1 {
+    let text = if set.members.len() == 1 && set.assumed.is_empty() {
         super::lean::module(
             &first.record,
             &first.code,
@@ -210,7 +261,7 @@ fn export(set: &super::SetChecked, out: &str) -> Result<(), ExitCode> {
         })
         .collect::<Option<Vec<_>>>()
     {
-        super::lean::set_module(&parts, &set.image, &module)
+        super::lean::set_module(&parts, &set.assumed, &set.image, &module)
     } else {
         eprintln!(
             "a set module is only written when every function is accepted and has a witness; {out} is not written"

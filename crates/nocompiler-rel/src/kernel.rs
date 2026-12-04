@@ -76,6 +76,11 @@ pub struct Args {
     /// format, as for `safe check`).
     #[arg(long, value_name = "FILE.ann")]
     ann: Vec<String>,
+    /// riscv32: a callee whose contract is assumed, not proved: `SYM=FILE.ann`, the `.ann` holding
+    /// its signature. The result is `proved_assuming`: it holds if the callee's bytes meet that
+    /// signature, which nothing checks.
+    #[arg(long, value_name = "SYM=FILE.ann")]
+    assume: Vec<String>,
     /// riscv32: the target, checked against the image's (it is read from the image).
     #[arg(long, value_parser = |v: &str| nocompiler_typed::target::Target::parse(v).ok_or("expected riscv64, aarch64 or riscv32"))]
     target: Option<nocompiler_typed::target::Target>,

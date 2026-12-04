@@ -580,7 +580,10 @@ fn lean_decides_what_rust_decides() {
 /// `Prog.ok` on the set's image, the segments are disjoint, and `proved` has the standard axioms
 /// only. Three modules must fail: a witness with a misaligned sp, an image whose segments overlap
 /// (`Code.Disjoint` is false), and a table whose callee's region is not the callee's (`Prog.ok`
-/// is false).
+/// is false). The same file has the module of `realtime_getres` with the callee assumed (U9c):
+/// accepted, its `proved` has the hypothesis and the standard axioms; and two that must fail, a
+/// table whose assumed region is not the callee's (`Prog.okA` is false) and the closed-set theorem
+/// `Prog.ok` stated for a function whose callee is not in the list.
 #[test]
 fn lean_decides_a_closed_set() {
     let Some(lake) = common::lake_or_skip("lean_decides_a_closed_set") else {
@@ -625,8 +628,8 @@ fn lean_decides_a_closed_set() {
             })
             .collect()
     };
-    let ok = lean::set_module(&parts(), &set.image, "SetOk");
-    assert_eq!(lean::audit_set(&ok, 2), Ok(()));
+    let ok = lean::set_module(&parts(), &[], &set.image, "SetOk");
+    assert_eq!(lean::audit_set(&ok, 2, &[]), Ok(()));
     // 1. a misaligned sp in the first function's witness
     let sp = format!("sp := 0x{:08x}#32", ws[0].sp);
     assert!(ok.contains(&sp));
@@ -636,17 +639,51 @@ fn lean_decides_a_closed_set() {
     // 2. an image with a segment twice: two segments that overlap
     let mut doubled = set.image.clone();
     doubled.segs.push(doubled.segs[0].clone());
-    let overlap = lean::set_module(&parts(), &doubled, "SetOverlap");
+    let overlap = lean::set_module(&parts(), &[], &doubled, "SetOverlap");
     // 3. a callee table that gives the callee a region that is not its own
     let wrong = ok
         .replacen("[(0x408002c4#32, 6)]", "[(0x408002c4#32, 4)]", 1)
         .replace("SetOk", "SetWrongDom");
     assert_ne!(wrong, ok);
+    // 4. the caller alone, its callee assumed
+    let rt = fixture("realtime_getres");
+    let callee = fixture("esp_system_get_time_resolution");
+    let aset = nocompiler_typed::rv32::check_set_assuming(
+        &elf,
+        &[("realtime_getres", rt.as_str())],
+        &[("esp_system_get_time_resolution", callee.as_str())],
+    )
+    .unwrap();
+    assert!(aset.members[0].outcome.accepted());
+    let aw = witness::find_in(&aset.members[0].record, &aset.image).unwrap();
+    let aparts = [lean::Member {
+        f: &aset.members[0].record,
+        witness: &aw,
+    }];
+    let assuming = lean::set_module(&aparts, &aset.assumed, &aset.image, "SetAssuming");
+    assert_eq!(lean::audit_set(&assuming, 1, &aset.assumed), Ok(()));
+    // 5. the assumed region is not the callee's
+    let wrong_assumed = assuming
+        .replacen("[(0x408002c4#32, 6)]", "[(0x408002c4#32, 4)]", 1)
+        .replace("SetAssuming", "SetAssumedWrongDom");
+    assert_ne!(wrong_assumed, assuming);
+    // 6. the closed-set `chk` for a function whose callee is not in the list
+    let no_assumed = assuming
+        .replace("Prog.okA code assumed prog", "Prog.ok code prog")
+        .replace("SetAssuming", "SetNoAssumed");
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );
     let mut ranges = Vec::new();
-    for m in [&ok, &skewed, &overlap, &wrong] {
+    for m in [
+        &ok,
+        &skewed,
+        &overlap,
+        &wrong,
+        &assuming,
+        &wrong_assumed,
+        &no_assumed,
+    ] {
         let body: String = m
             .lines()
             .filter(|l| !l.starts_with("import "))
@@ -689,5 +726,31 @@ fn lean_decides_a_closed_set() {
             .any(|m| m.contains("Prog.ok code prog = true")),
         "a wrong region in the table: {:?}",
         errors(3)
+    );
+    assert!(
+        errors(4).is_empty(),
+        "the set with an assumed callee: {:?}",
+        errors(4)
+    );
+    assert!(
+        run.output.contains(
+            "'SetAssuming.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ),
+        "{}",
+        run.output
+    );
+    assert!(
+        errors(5)
+            .iter()
+            .any(|m| m.contains("Prog.okA code assumed prog = true")),
+        "a wrong assumed region: {:?}",
+        errors(5)
+    );
+    assert!(
+        errors(6)
+            .iter()
+            .any(|m| m.contains("Prog.ok code prog = true")),
+        "an assumed callee taken for a proved one: {:?}",
+        errors(6)
     );
 }

@@ -747,8 +747,8 @@ fn the_text_audit_of_a_set_module() {
             witness: w,
         })
         .collect();
-    let text = lean::set_module(&parts, &s.image, "RV32Prove.set");
-    assert_eq!(lean::audit_set(&text, 2), Ok(()));
+    let text = lean::set_module(&parts, &[], &s.image, "RV32Prove.set");
+    assert_eq!(lean::audit_set(&text, 2, &[]), Ok(()));
     // the module says which function calls which, through the table
     assert!(
         text.contains("callees := [(0x408002c4#32, sig_1, [(0x408002c4#32, 6)])]"),
@@ -756,7 +756,7 @@ fn the_text_audit_of_a_set_module() {
     );
     let bad = |from: &str, to: &str| {
         assert!(text.contains(from), "{from:?}");
-        lean::audit_set(&text.replacen(from, to, 1), 2).unwrap_err()
+        lean::audit_set(&text.replacen(from, to, 1), 2, &[]).unwrap_err()
     };
     assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
     // the segments' disjointness, the checker and the loaded image are each needed
@@ -788,7 +788,98 @@ fn the_text_audit_of_a_set_module() {
         .contains("other theorems")
     );
     // one function's theorems are not another's: a module of two audited as one of three
-    assert!(lean::audit_set(&text, 3).is_err());
+    assert!(lean::audit_set(&text, 3, &[]).is_err());
+}
+
+/// `realtime_getres` with the IRAM function it calls assumed (U9c), not in the set.
+fn assuming_set() -> SetChecked {
+    let rt = ann("realtime_getres");
+    let callee = ann(CALLEE);
+    nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[("realtime_getres", rt.as_str())],
+        &[(CALLEE, callee.as_str())],
+    )
+    .unwrap_or_else(|(n, _)| panic!("{n}: the set is refused"))
+}
+
+#[test]
+fn an_assumed_callee_is_in_the_image_and_the_table_but_not_in_the_set() {
+    let s = assuming_set();
+    assert_eq!(s.members.len(), 1);
+    assert!(s.members[0].outcome.accepted());
+    assert_eq!(s.assumed.len(), 1);
+    assert_eq!(
+        s.assumed[0].show(),
+        "esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0"
+    );
+    // the callee's bytes are a segment, apart from the caller's
+    assert_eq!(s.image.segs.len(), 2);
+    assert_eq!(s.image.overlap(), None);
+    // the caller's table has it, with its own bytes as the region
+    let c = &s.members[0].record.callees[0];
+    assert_eq!(
+        (c.name.as_str(), c.entry, c.dom.clone()),
+        (CALLEE, 0x408002c4, vec![(0x408002c4, 6)])
+    );
+    // the same name as a function of the set is the closed set's business, not an assumption
+    let rt = ann("realtime_getres");
+    let callee = ann(CALLEE);
+    let both = nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[("realtime_getres", rt.as_str()), (CALLEE, callee.as_str())],
+        &[(CALLEE, callee.as_str())],
+    );
+    assert!(matches!(both, Err((_, Failure::Assume { .. }))));
+}
+
+#[test]
+fn the_text_audit_pins_the_assumption() {
+    use nocompiler_typed::rv32::{lean, witness};
+    let s = assuming_set();
+    let w = witness::find_in(&s.members[0].record, &s.image).unwrap();
+    let parts = [lean::Member {
+        f: &s.members[0].record,
+        witness: &w,
+    }];
+    let text = lean::set_module(&parts, &s.assumed, &s.image, "RV32Prove.set");
+    assert_eq!(lean::audit_set(&text, 1, &s.assumed), Ok(()));
+    assert_eq!(text.matches(lean::ASSUME_HYP).count(), 3, "{text}");
+    // the same text is not a module of a closed set, and a closed set's is not this
+    assert!(lean::audit_set(&text, 1, &[]).is_err());
+    let bad = |from: &str, to: &str| {
+        assert!(text.contains(from), "{from:?}");
+        lean::audit_set(&text.replacen(from, to, 1), 1, &s.assumed).unwrap_err()
+    };
+    // the hypothesis dropped from a theorem, or weakened
+    assert!(bad(lean::ASSUME_HYP, "").contains("meets_0"));
+    assert!(
+        bad(
+            "(hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets code p.2.2 p.1 T p.2.1)",
+            "(hA : ∀ p ∈ assumed, True)"
+        )
+        .contains("meets_0")
+    );
+    // the list of assumed callees and their signatures are as the checker wrote them
+    assert!(bad("def assumed :", "def assumed_other :").contains("assumed"));
+    assert!(
+        bad(
+            "asig_0, [(0x408002c4#32, 6)]",
+            "asig_0, [(0x408002c4#32, 4)]"
+        )
+        .contains("assumed")
+    );
+    assert!(
+        bad(
+            "outRegs := [(10, (e (1000) []))]",
+            "outRegs := [(10, (e (7) []))]"
+        )
+        .contains("asig_0")
+    );
+    // the checker uses the list, and the soundness lemma takes the hypothesis
+    assert!(bad("Prog.okA code assumed prog", "Prog.okA code [] prog").contains("chk"));
+    assert!(bad("Prog.soundA code T assumed hA prog chk fn_0", "sorry").contains("sorry"));
+    assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
 }
 
 #[test]
