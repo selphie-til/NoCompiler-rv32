@@ -217,9 +217,14 @@ function with `stack 0` that never moves sp, are still steps (`TypedTests/RV32Sp
 that a subtraction wraps below 0 is a number near 2^32, above the top, so that instruction is not a step. An
 sp that an addition wraps past 2^32 to a small number passes the bound; every byte of the region is then
 accessible as at or above sp, and nothing was havoced for the bytes that were. The model accepts that case
-only under the assumption below: an interrupt writes below the sp as a number, and an address below a small
-sp that is itself near 0 is not memory this function or its caller uses (a wrapping save area would need the
-stack region within a save area's size of address 0, which no RAM of the ESP32-C61 is). A raise past the
+only under the assumption that an interrupt writes below the sp as a number, which the hardware does not do
+when the save area below a small sp wraps to just under 2^32: with `sp0` near 2^32 (say `0xFFFFFFF0`) and
+`addi sp, sp, 16`, sp becomes 0, the save area lands on the stack region, and a slot the model keeps may
+have been overwritten. So the condition is that the stack region does not lie within a save area's size of
+2^32 (or of 0). That no RAM of the ESP32-C61 is there is an ISA fact not checked against the TRM. The way to
+close it in the theorem is a lower bound, `spOk` also requiring `P.stk.base.toNat ≤ sp.toNat` (with
+`stack ≤ sp0` the region does not wrap, so sp then stays numerically inside `[base, top]`); that changes
+`Step` beyond what U8-6 decided and is left for a decision. A raise past the
 top by `addi` or a load into sp is excluded either way: the checker's sp rule gives only `sp0 + c`, `c ≤ 0`
 (a result above the top is not a step, and `Raise.raise_not_meets` shows `addi sp, 16` at the entry does not
 meet a signature).
