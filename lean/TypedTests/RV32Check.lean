@@ -167,8 +167,8 @@ def pixelTypes : List (Nat × Ty) :=
   let S2 := (T0.setReg a5 (.var 30)).addFacts (word 30)
   let S5 := (S2.setReg a5 (.var 31)).addFacts (word 31)
   let S7 : Ty := ⟨(S5.setReg a5 (.lit 5)).regs, [.tt], .search, []⟩
-  let S9 := (S7.setReg a1 (.var 30)).addFacts (word 30)
-  let S10 := S9.setReg a0 ⟨0, [(1, 0), (1, 30)]⟩
+  let S9 := S7.setReg a1 ⟨0, [(5, 1)]⟩
+  let S10 := S9.setReg a0 ⟨0, [(1, 0), (5, 1)]⟩
   let S11 : Ty := ⟨keptTy, [.tt], .search, []⟩
   let S12 := S11.setReg a0 (.lit (-1))
   [(0, T0), (2, S2), (3, S2), (5, S5), (6, S5), (7, S7), (9, S9), (10, S10), (11, S11), (12, S12)]

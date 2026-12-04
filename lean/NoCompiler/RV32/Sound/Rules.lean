@@ -1,6 +1,7 @@
 import NoCompiler.RV32.Sound.Load
 import NoCompiler.RV32.Sound.Store
 import NoCompiler.RV32.Sound.Stack
+import NoCompiler.RV32.Sound.Arith
 
 /-
 Lemma 2 for RV32, instruction by instruction: from a state the point's type describes, the
@@ -158,45 +159,29 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
     (h : Holds f ι0 S s ι) {i : Instr} {rd : Reg} {form : Form} (he : i.effect = .write rd form)
     (len : Nat) :
     InstrOk P i s ∧ ∃ v, exec i len s = some ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 len)) ∧
-      ∀ e, form.ty S = some e → HasInt ι v e := by
+      form.Writes s v := by
   cases i with
+  | lui rd' imm =>
+    simp only [Instr.effect, Effect.write.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    exact ⟨trivial, _, rfl, rfl⟩
   | iop op rd' rs1 imm =>
-    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;>
+    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
-      | (obtain ⟨rfl, rfl⟩ := he
-         exact ⟨trivial, _, rfl, fun e hty => by
-           simp only [Form.ty, Option.map_eq_some_iff] at hty
-           obtain ⟨a, ha, rfl⟩ := hty
-           exact hasInt_add (h.reg ha) (hasInt_signExtend ι imm)⟩)
-      | (obtain ⟨rfl, rfl⟩ := he
-         exact ⟨trivial, _, rfl, fun e hty => by simp [Form.ty] at hty⟩)
-      | (cases he)
+      | exact ⟨trivial, _, rfl, rfl⟩
+      | exact ⟨trivial, _, rfl, trivial⟩
+      | exact ⟨trivial, _, rfl, bool32_le _⟩
   | shift op rd' rs1 sh =>
-    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;>
+    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
-      | (obtain ⟨rfl, rfl⟩ := he
-         exact ⟨trivial, _, rfl, fun e hty => by
-           simp only [Form.ty, Option.map_eq_some_iff] at hty
-           obtain ⟨a, ha, rfl⟩ := hty
-           exact hasInt_shl (h.reg ha) _⟩)
-      | (obtain ⟨rfl, rfl⟩ := he
-         exact ⟨trivial, _, rfl, fun e hty => by simp [Form.ty] at hty⟩)
-      | (cases he)
+      | exact ⟨trivial, _, rfl, rfl⟩
+      | exact ⟨trivial, _, rfl, trivial⟩
   | rop op rd' rs1 rs2 =>
-    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;>
+    cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
-      | (obtain ⟨rfl, rfl⟩ := he
-         exact ⟨trivial, _, rfl, fun e hty => by
-           simp only [Form.ty] at hty
-           split at hty
-           · rename_i a b ha hb
-             cases hty
-             exact hasInt_add (h.reg ha) (h.reg hb)
-           · cases hty⟩)
-      | (obtain ⟨rfl, rfl⟩ := he
-         exact ⟨trivial, _, rfl, fun e hty => by simp [Form.ty] at hty⟩)
-      | (cases he)
-  | lui rd imm => simp [Instr.effect] at he
+      | exact ⟨trivial, _, rfl, rfl⟩
+      | exact ⟨trivial, _, rfl, trivial⟩
+      | exact ⟨trivial, _, rfl, bool32_le _⟩
   | auipc rd imm => simp [Instr.effect] at he
   | jal rd off => rw [effect_jal] at he; split at he <;> (try split at he) <;> cases he
   | jalr rd rs1 off => rw [effect_jalr] at he; split at he <;> (try split at he) <;> cases he
@@ -215,17 +200,16 @@ theorem writeTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f ι0 S s ι) (rd : Reg) (hne : rd ≠ Reg.sp) {form : Form}
-    {v : Word} (hv : ∀ e, form.ty S = some e → HasInt ι v e) :
+    {v : Word} (hv : form.Writes s v) :
     ∃ ι', Holds f ι0 (f.writeTy S rd form) (s.setReg rd v) ι' ∧ ∀ x < f.fresh, ι' x = ι x := by
+  have hx1 : S.maxVar < f.freshAt S := by unfold Fn.freshAt; omega
+  have hx2 : f.fresh ≤ f.freshAt S := by unfold Fn.freshAt; omega
+  obtain ⟨t, hv', hf⟩ := Form.sound (regsFresh_of_holds h hx1) hv
+  have h' := h.fresh hx1 hx2 hpf hgv t
   unfold Fn.writeTy
-  split
-  · rename_i e he
-    exact ⟨ι, h.setReg rd hne (hv e he), fun _ _ => rfl⟩
-  · have h' := h.fresh (x := f.freshAt S) (by unfold Fn.freshAt; omega) (by unfold Fn.freshAt; omega)
-      hpf hgv v.toNat
-    refine ⟨_, h'.setAny rd hne (by simp [setVal]), fun x hx => ?_⟩
-    have : x ≠ f.freshAt S := by unfold Fn.freshAt; omega
-    simp [setVal, this]
+  refine ⟨setVal ι (f.freshAt S) t, (h'.setReg rd hne hv').addFacts hf, fun y hy => ?_⟩
+  have : y ≠ f.freshAt S := by unfold Fn.freshAt; omega
+  simp [setVal, this]
 
 /-- `x = y` exactly when their types are congruent modulo 2^32. -/
 theorem eqMod32_holds {ι : Val} {x y : Word} {a b : IExpr} (hx : HasInt ι x a) (hy : HasInt ι y b) :
@@ -290,9 +274,9 @@ theorem loadTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
       ∀ x < f.fresh, ι' x = ι x := by
   unfold Fn.loadTy
   cases op <;> first
-    | exact writeTy_holds hpf hgv h rd hne (form := .any) (fun e he => by simp [Form.ty] at he)
+    | exact writeTy_holds hpf hgv h rd hne (form := .any) trivial
     | (cases hsl : f.slotTy S e with
-       | none => exact writeTy_holds hpf hgv h rd hne (form := .any) (fun e he => by simp [Form.ty] at he)
+       | none => exact writeTy_holds hpf hgv h rd hne (form := .any) trivial
        | some v => exact ⟨ι, h.setReg rd hne (hslot v hsl), fun _ _ => rfl⟩)
 
 /-- A step that leaves sp where it was loses no byte (`Perm.Havoc.eq_of_sp`): whatever the havoc
@@ -335,7 +319,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
   cases he : d.instr.effect with
   | write rd form =>
     rw [he] at hs
-    obtain ⟨hok, v, hex, hty⟩ := write_sound (P := P) h he d.len
+    obtain ⟨hok, v, hex, hval⟩ := write_sound (P := P) h he d.len
     by_cases hrd : rd = Reg.sp
     · subst hrd
       simp only [↓reduceIte] at hs
@@ -363,7 +347,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               obtain ⟨x', hx', hev⟩ := offOf_sound hoff ι
               have hx'x : x' = x := by rw [hx] at hx'; exact (Option.some.inj hx').symm
               subst hx'x
-              have hv := hty e hf
+              have hv := Form.ty_sound (fun r e hr => h.reg hr) hval hf
               unfold HasInt at hv
               rw [State.reg_setReg_self s (by decide) v]
               have hx0 := hsp x' hx
@@ -373,7 +357,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               refine ⟨⟨by omega, by omega⟩, fun q hq => ?_⟩
               have : c ≤ q.1 := by simpa using (List.mem_filter.1 hq).2
               omega
-            have h2 := h1.setReg_gen Reg.sp (hty e hf) hnew
+            have h2 := h1.setReg_gen Reg.sp (Form.ty_sound (fun r e hr => h.reg hr) hval hf) hnew
             have hspok : P.spOk (((s.setReg Reg.sp v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg
                 Reg.sp) := by
               obtain ⟨x, hx⟩ := hspv
@@ -399,7 +383,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               obtain ⟨x', hx', hev⟩ := offOf_sound hoff ι
               have hx'x : x' = x := by rw [hx] at hx'; exact (Option.some.inj hx').symm
               subst hx'x
-              have hv := hty e hf
+              have hv := Form.ty_sound (fun r e hr => h.reg hr) hval hf
               unfold HasInt at hv
               have hsp1 : ((s.setReg Reg.sp v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = v :=
                 State.reg_setReg_self s (by decide) v
@@ -414,7 +398,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           · simp [hc] at hs
     · simp only [hrd, ↓reduceIte, Option.some.injEq] at hs
       subst hs
-      obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd hty
+      obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd hval
       have hs1 : ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
         rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
       refine ⟨hok, _, hex, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hs1
@@ -469,7 +453,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           subst hs
           obtain ⟨hok, hal⟩ := load_sound hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hl
           obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd (form := .any)
-            (v := loadVal op s.mem (ea s rs1 off)) (fun e he => by simp [Form.ty] at he)
+            (v := loadVal op s.mem (ea s rs1 off)) trivial
           rw [hi]
           have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
               (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by

@@ -97,7 +97,8 @@ def eqMod32 (a b : IExpr) : Constr := .dvd (2 ^ 32) (a.sub b)
 /-! ## The rule table -/
 
 /-- How the value an instruction writes is typed: as a linear form of the operands' types, or as
-    an unknown word. `write_sound` (RV32/Sound/Rules.lean) says what each means of the word. -/
+    a fresh variable `x` with facts about it (`Form.tyx`). `Form.Val` (RV32/Sound/Arith.lean) says
+    what each means of the word; `Form.sound` proves it. -/
 inductive Form
   /-- `rs1 + sext(imm)`. -/
   | addi (rs1 : Reg) (imm : BitVec 12)
@@ -105,6 +106,28 @@ inductive Form
   | add (rs1 rs2 : Reg)
   /-- `rs1 << sh`. -/
   | slli (rs1 : Reg) (sh : BitVec 5)
+  /-- The constant `w` (`lui`). -/
+  | const (w : Word)
+  /-- `rs1 - rs2`. -/
+  | sub (rs1 rs2 : Reg)
+  /-- `rs1 << (rs2 mod 32)`. -/
+  | sll (rs1 rs2 : Reg)
+  /-- `rs1 >> (rs2 mod 32)`. -/
+  | srl (rs1 rs2 : Reg)
+  /-- `rs1 * rs2`. -/
+  | mul (rs1 rs2 : Reg)
+  /-- `rs1 ^ sext(imm)`. -/
+  | xori (rs1 : Reg) (imm : BitVec 12)
+  /-- `rs1 & sext(imm)`. -/
+  | andi (rs1 : Reg) (imm : BitVec 12)
+  /-- `rs1 & rs2`. -/
+  | and (rs1 rs2 : Reg)
+  /-- `rs1 >> sh`. -/
+  | srli (rs1 : Reg) (sh : BitVec 5)
+  /-- `rs1 % rs2` unsigned (`rs1` when `rs2` is 0). -/
+  | remu (rs1 rs2 : Reg)
+  /-- 0 or 1: the signed and unsigned comparisons. -/
+  | bool
   /-- No linear form: an unknown word. -/
   | any
   deriving DecidableEq, Repr
@@ -133,13 +156,34 @@ inductive Effect
 
 /-- The rule table. -/
 def Instr.effect : Instr → Effect
+  | .lui rd imm => .write rd (.const (imm.setWidth 32 <<< 12))
   | .iop .addi rd rs1 imm => .write rd (.addi rs1 imm)
-  | .rop .add rd rs1 rs2 => .write rd (.add rs1 rs2)
+  | .iop .slti rd _ _ => .write rd .bool
+  | .iop .sltiu rd _ _ => .write rd .bool
+  | .iop .xori rd rs1 imm => .write rd (.xori rs1 imm)
+  | .iop .ori rd _ _ => .write rd .any
+  | .iop .andi rd rs1 imm => .write rd (.andi rs1 imm)
   | .shift .slli rd rs1 sh => .write rd (.slli rs1 sh)
-  | .shift .srli rd _ _ => .write rd .any
-  | .iop .sltiu rd _ _ => .write rd .any
-  | .rop .mul rd _ _ => .write rd .any
+  | .shift .srli rd rs1 sh => .write rd (.srli rs1 sh)
+  | .shift .srai rd _ _ => .write rd .any
+  | .rop .add rd rs1 rs2 => .write rd (.add rs1 rs2)
+  | .rop .sub rd rs1 rs2 => .write rd (.sub rs1 rs2)
+  | .rop .sll rd rs1 rs2 => .write rd (.sll rs1 rs2)
+  | .rop .slt rd _ _ => .write rd .bool
+  | .rop .sltu rd _ _ => .write rd .bool
+  | .rop .xor rd _ _ => .write rd .any
+  | .rop .srl rd rs1 rs2 => .write rd (.srl rs1 rs2)
+  | .rop .sra rd _ _ => .write rd .any
+  | .rop .or rd _ _ => .write rd .any
+  | .rop .and rd rs1 rs2 => .write rd (.and rs1 rs2)
+  | .rop .mul rd rs1 rs2 => .write rd (.mul rs1 rs2)
   | .rop .mulh rd _ _ => .write rd .any
+  | .rop .mulhsu rd _ _ => .write rd .any
+  | .rop .mulhu rd _ _ => .write rd .any
+  | .rop .div rd _ _ => .write rd .any
+  | .rop .divu rd _ _ => .write rd .any
+  | .rop .rem rd _ _ => .write rd .any
+  | .rop .remu rd rs1 rs2 => .write rd (.remu rs1 rs2)
   | .branch op rs1 rs2 off => .branch op rs1 rs2 (off.signExtend 32)
   | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else if rd = Reg.ra then .call else .reject
   | .jalr rd rs1 off =>
@@ -147,9 +191,16 @@ def Instr.effect : Instr → Effect
   | .auipc rd imm => .auipc rd imm
   | .load op rd rs1 off => .load op rd rs1 off
   | .store op rs1 rs2 off => .store op rs1 rs2 off
-  | _ => .reject
 
-/-- The type of the written value, if it is a linear form of types the point has. -/
+/-- The constant a type says a register has: no variable in it. -/
+def litOf (e : Option IExpr) : Option Int :=
+  e.bind fun e => if e.terms.isEmpty then some e.const else none
+
+/-- The facts `0 ≤ x < 2^32` of an unknown word. -/
+def wordFacts (x : Var) : List Constr := [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32))]
+
+/-- The type of the written value, if it is a linear form of types the point has (exact: the word is
+    that expression modulo 2^32). The sp rule needs this. -/
 def Form.ty (S : Ty) : Form → Option IExpr
   | .addi rs1 imm => (S.reg rs1).map fun a => a.add (.lit imm.toInt)
   | .add rs1 rs2 =>
@@ -157,7 +208,79 @@ def Form.ty (S : Ty) : Form → Option IExpr
     | some a, some b => some (a.add b)
     | _, _ => none
   | .slli rs1 sh => (S.reg rs1).map fun a => a.smul (2 ^ sh.toNat)
-  | .any => none
+  | .const w => some (.lit w.toNat)
+  | .sub rs1 rs2 =>
+    match S.reg rs1, S.reg rs2 with
+    | some a, some b => some (a.sub b)
+    | _, _ => none
+  | .sll rs1 rs2 =>
+    match S.reg rs1, litOf (S.reg rs2) with
+    | some a, some c => some (a.smul (2 ^ (c % 32).toNat))
+    | _, _ => none
+  | .mul rs1 rs2 =>
+    match S.reg rs1, litOf (S.reg rs2) with
+    | some a, some c => some (a.smul c)
+    | _, _ =>
+      match litOf (S.reg rs1), S.reg rs2 with
+      | some c, some b => some (b.smul c)
+      | _, _ => none
+  | .xori rs1 imm => if imm.toInt = -1 then (S.reg rs1).map fun a => (IExpr.lit (-1)).sub a else none
+  | _ => none
+
+/-- `x` is `a mod 2^k`: `0 ≤ x < 2^k` and `2^k ∣ a - x`. -/
+def lowTy (a : Option IExpr) (x : Var) (k : Nat) : IExpr × List Constr :=
+  match a with
+  | some a => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k)), .dvd (2 ^ k) (a.sub (.var x))])
+  | none => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k))])
+
+/-- The `k ≤ 32` with `c = 2^k - 1` (a mask of the low bits), if any. -/
+def lowK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ k - 1
+/-- The `k ≤ 32` with `c = 2^32 - 2^k` (a mask of the high bits), if any. -/
+def highK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ 32 - 2 ^ k
+
+/-- The type of `u & c`, `u` of type `a`, `0 ≤ c < 2^32`: a mask of the low `k` bits gives `u mod 2^k`;
+    a mask `-2^k` gives `u - (u mod 2^k)`, a multiple of `2^k`; any other mask a value at most `c`. -/
+def maskTy (a : Option IExpr) (x : Var) (c : Nat) : IExpr × List Constr :=
+  match lowK c with
+  | some k => lowTy a x k
+  | none =>
+    match highK c, a with
+    | some k, some a =>
+      (a.sub (.var x), [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k)), .dvd (2 ^ k) (a.sub (.var x))])
+    | _, _ => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit c)])
+
+/-- The type of `u % c` unsigned, `u` of type `a`, `0 < c < 2^32`: for a power of two `c = 2^k` as
+    `u mod 2^k`, otherwise a value below `c`. -/
+def remuTy (a : Option IExpr) (x : Var) (c : Nat) : IExpr × List Constr :=
+  if c = 0 then (.var x, wordFacts x) else
+  match lowK (c - 1) with
+  | some k => lowTy a x k
+  | none => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit (c - 1))])
+
+/-- The type of the written value and the facts about the fresh variable `x` that it uses
+    (`x` is not a variable of the point's type). A linear form has no facts. -/
+def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
+  match form.ty S with
+  | some e => (e, [])
+  | none =>
+    match form with
+    | .srli _ sh => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - sh.toNat)))])
+    | .srl _ rs2 =>
+      match litOf (S.reg rs2) with
+      | some c => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - (c % 32).toNat)))])
+      | none => (.var x, wordFacts x)
+    | .andi rs1 imm => maskTy (S.reg rs1) x (imm.toInt % 2 ^ 32).toNat
+    | .and rs1 rs2 =>
+      match litOf (S.reg rs2), litOf (S.reg rs1) with
+      | some c, _ => maskTy (S.reg rs1) x (c % 2 ^ 32).toNat
+      | none, some c => maskTy (S.reg rs2) x (c % 2 ^ 32).toNat
+      | none, none => (.var x, wordFacts x)
+    | .remu rs1 rs2 =>
+      match litOf (S.reg rs2) with
+      | some c => remuTy (S.reg rs1) x (c % 2 ^ 32).toNat
+      | none => (.var x, wordFacts x)
+    | .bool => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit 1)])
+    | _ => (.var x, wordFacts x)
 
 /-- What a branch tells the two successors: `beq` and `bne` between registers whose types are
     known say that the two are, or are not, equal modulo 2^32. The others tell nothing. -/
@@ -375,11 +498,11 @@ def slotsAfter (S : Ty) (e : IExpr) (w : Nat) (v : Option IExpr) : List (Int × 
 /-- The type of the slot a 4-byte load at `e` reads, if it is one. -/
 def slotTy (S : Ty) (e : IExpr) : Option IExpr := (f.offOf e).bind fun c => S.slots.lookup c
 
-/-- The type after writing `rd` by `form`. -/
+/-- The type after writing `rd` by `form`: the form's type, and the facts about the fresh
+    variable it may use. -/
 def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
-  match form.ty S with
-  | some e => S.setReg rd e
-  | none => S.setAny rd (f.freshAt S)
+  let r := form.tyx S (f.freshAt S)
+  (S.setReg rd r.1).addFacts r.2
 
 /-- The type after a load from the stack into `rd`: the slot's type for a 4-byte load of a slot,
     otherwise an unknown word. -/
