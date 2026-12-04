@@ -83,7 +83,7 @@ What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the 
 | --- | --- | --- |
 | Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words, in CI's `core` job (LLVM 18; the encodings older llvm-mc decodes against the spec are accepted by class and counted). The Rust mirror (`crates/nocompiler-rv/src/rv32.rs`) is compared with Lean on 1,085,584 inputs (`tests/rv32_decode.rs`). Not proved. |
 | Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Compared with qemu-riscv32 on 48 seeded random programs over the whole profile, compressed forms included, in CI (`crates/nocompiler-rv/tests/rv32_semantics.rs`). Misaligned accesses are not compared: the model has no step for them. |
-| The step relations | `RV32/Step.lean` (`Step`, `HwStep`, `Perm`, `InstrOk`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). The permission is `rd`, `wr` and the stack region `stk` as a field of its own; since unit U8 an access to a byte of `stk` is allowed only if the byte is not below the sp of the state before the instruction, and (U8-5, U8-6) the bytes of `stk` that an instruction moves across the sp, in either direction, may hold any value afterwards (`Perm.lost`, `Perm.gained`, `Perm.Havoc`), and an instruction whose result has sp above the entry sp is not a step (`Perm.spOk`; see "Accesses below sp" below). |
+| The step relations | `RV32/Step.lean` (`Step`, `HwStep`, `Perm`, `InstrOk`) | By reading. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). The permission is `rd`, `wr` and the stack region `stk` as a field of its own; since unit U8 an access to a byte of `stk` is allowed only if the byte is not below the sp of the state before the instruction, and (U8-5, U8-6) the bytes of `stk` that an instruction moves across the sp, in either direction, may hold any value afterwards (`Perm.lost`, `Perm.gained`, `Perm.Havoc`), and an instruction whose result has sp outside `[base, top]` of the stack region (the entry sp is `top`) is not a step (`Perm.spOk`; see "Accesses below sp" below). |
 | Result definitions | `RV32/Spec.lean` (`Dom`, `Reach`, `Exec`, `Entry`, `Preserved`, `Spec`, `Done`, `VerifiedImg`), `Core/Reach.lean` | By reading. A run returns to the entry `ra` (2-aligned, outside the code) with sp, gp, tp and s0 to s11 as on entry (sp 16-aligned at entry); no exit status, so no `onExit`. Not stated in `Spec` (so not trusted): the memory frame. It is a theorem in `RV32/Frame.lean`, `VerifiedImg.frame`: a run of a verified function leaves every byte the permission does not let it write as it was. That is what a caller will use (unit U9); no `proved` result states it yet. |
 | The meaning of a signature | `RV32/Sem.lean` (`Meets`) with `Typed/Lang.lean` and the machine-free definitions of `Typed/Sem.lean` | By reading against D1–D5 of the soundness proof at 32 bits: `int(e)` modulo 2^32, capability ranges in `[0, 2^32]`, a word field is read as a 4-byte aligned word (the syntax says 8 bytes; this reading is provisional until question 8 of docs/rv32/phase4-design.md is decided, and the first checker rejects fields and tokens). A hand-written proof (`TypedTests/RV32Spec.lean`) shows `c.jr ra` meets the empty signature. |
 | The image is in memory and nothing writable overlaps it | `Code.Loaded`, `Protected`, `aligned c.base 2` (`RV32/Adequacy.lean`) | Hypotheses of `VerifiedImg.hw`; proved once for every program. Assumptions about the loader, the caller and the hardware, not checked against the ESP32-C61 TRM. Flash code run in place (XIP): `Code.Loaded` says that the bytes the hart fetches from `c.base` are the bytes of the ELF image and stay so while the function runs; the model does not say what a store to such an address does. IRAM code: `Code.Loaded` says that the whole image was in IRAM when the function was entered. `Protected` is a hypothesis that the signature's writable regions and the stack region avoid the code bytes. With a read-write borrow (unit U7) it is a real condition on the caller (the range the caller passes must not overlap the code), not the empty one it was for read-only borrows; `pre_sat` shows that an entry state with it exists, and a read-write range that the precondition pins on the code makes `safe prove` refuse (`no satisfying assignment found`). A read-write borrow also means exclusive: nothing else, including an interrupt handler or another task, may touch the range during the call; `Separated` says only that the borrowed ranges of this call are apart. Writes to the code by anything else (another task, an interrupt handler, DMA) and an instruction cache that misses a write are outside the theorem. |
@@ -182,8 +182,9 @@ def Perm.gained (P : Perm) (sp sp' x : Word) : Prop := ¬ P.stackAt sp x ∧ P.s
 
 /-- The top of the stack region, `base + size`: the entry sp for a region made by `Spec.stackRegion`. -/
 def Perm.top (P : Perm) : Word := P.stk.base + BitVec.ofNat 32 P.stk.size
-/-- `sp` is not above the top of the stack region, compared as numbers, as `stackAt` compares. -/
-def Perm.spOk (P : Perm) (sp : Word) : Prop := sp.toNat ≤ P.top.toNat
+/-- `sp` is not above the top of the stack region (U8-6) and, since the wrap-around fix, not below its
+    base either: compared as numbers, as `stackAt` compares. -/
+def Perm.spOk (P : Perm) (sp : Word) : Prop := P.stk.base.toNat ≤ sp.toNat ∧ sp.toNat ≤ P.top.toNat
 
 structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
   regs : s'.regs = s₁.regs
@@ -207,27 +208,23 @@ below sp. At the entry sp equals the top, so every byte of the region is below s
 makes the bytes it reaches arbitrary (`TypedTests/RV32Frame.lean`, `Lower.lower_not_meets`: `addi sp, -16`
 then a read of a word nothing stored does not meet a signature that gives s0 back).
 
-The comparison and the wrap-around. `spOk` compares `sp.toNat` with `top.toNat`, the order `stackAt`,
-`lost` and `gained` use, so one order decides the accesses, the havoc and the bound. `top` is
+The comparison and the wrap-around. `spOk` compares `sp.toNat` with `base.toNat` and `top.toNat`, the order
+`stackAt`, `lost` and `gained` use, so one order decides the accesses, the havoc and the bounds. `top` is
 `stk.base + size` in `Word` arithmetic, which is the entry sp for `Spec.perm` whatever `stack` is
-(`sp0 - n + n`, the wrap-around cancels, `Spec.top_of_stk`); it equals the number `base.toNat + size`
-when the region does not wrap, which `Sig.Pre` gives (`stack ≤ sp0`). The bound is `≤`: an instruction
-that leaves sp equal to the entry sp is a step, so a function that returns with sp as it was, and a
-function with `stack 0` that never moves sp, are still steps (`TypedTests/RV32Spec.lean`, `meets`). An sp
-that a subtraction wraps below 0 is a number near 2^32, above the top, so that instruction is not a step. An
-sp that an addition wraps past 2^32 to a small number passes the bound; every byte of the region is then
-accessible as at or above sp, and nothing was havoced for the bytes that were. The model accepts that case
-only under the assumption that an interrupt writes below the sp as a number, which the hardware does not do
-when the save area below a small sp wraps to just under 2^32: with `sp0` near 2^32 (say `0xFFFFFFF0`) and
-`addi sp, sp, 16`, sp becomes 0, the save area lands on the stack region, and a slot the model keeps may
-have been overwritten. So the condition is that the stack region does not lie within a save area's size of
-2^32 (or of 0). That no RAM of the ESP32-C61 is there is an ISA fact not checked against the TRM. The way to
-close it in the theorem is a lower bound, `spOk` also requiring `P.stk.base.toNat ≤ sp.toNat` (with
-`stack ≤ sp0` the region does not wrap, so sp then stays numerically inside `[base, top]`); that changes
-`Step` beyond what U8-6 decided and is left for a decision. A raise past the
-top by `addi` or a load into sp is excluded either way: the checker's sp rule gives only `sp0 + c`, `c ≤ 0`
-(a result above the top is not a step, and `Raise.raise_not_meets` shows `addi sp, 16` at the entry does not
-meet a signature).
+(`sp0 - n + n`, the wrap-around cancels, `Spec.top_of_stk`); with `stack ≤ sp0`, which `Sig.Pre` gives, the
+region does not wrap and `base.toNat = sp0 - stack`. The upper bound is `≤`: an instruction that leaves sp
+equal to the entry sp is a step, so a function that returns with sp as it was, and a function with `stack 0`
+that never moves sp, are still steps (`TypedTests/RV32Spec.lean`, `meets`). The lower bound closes the wrap:
+an sp that a subtraction wraps below 0 is a number near 2^32, above the top, and an sp that an addition
+wraps past 2^32 to a small number (say `sp0 = 0xFFFFFFF0` and `addi sp, sp, 16` giving 0), like an sp
+lowered below the bottom of the region, is below the base, so none of them is a step: the run is stuck and
+`Meets` fails (`TypedTests/RV32Frame.lean`: `Stuck.raise_wrap_not_meets`, `Stuck.lower_below_base_not_meets`,
+`Raise.raise_not_meets`). With the upper bound alone the wrap case passed, every byte of the region counted
+as at or above sp, and a slot kept its value although on hardware the save area below a small sp wraps to
+just under 2^32; that residual (which rested on the unchecked fact that no RAM of the ESP32-C61 is there) is
+closed, and no longer an assumption. sp is thus always within `[sp0 - stack, sp0]` as a number, and the
+interrupt's save area is assumed to lie below the current sp within the stack of the task, as the next list
+says. The checker's sp rule gives only `sp0 + c`, `-stack ≤ c ≤ 0`, so it never relied on the wrap.
 
 The machine and the frame are as after U8-5. `HwStep` is still deterministic and has no interrupts; where
 `Step` allows an instruction at all, the machine's result is one of the results it allows (the no-havoc
@@ -237,8 +234,9 @@ their statements; `Step.toHw` still says `∃ s₁, HwStep s s₁ ∧ P.Havoc s 
 the lost and the gained ones, are bytes of `P.stk`, which `Perm.writable` holds whole, so `Step.frame`
 and `VerifiedImg.frame` are as before. `Step.inv` now also returns `P.spOk (s₁.reg Reg.sp)`.
 
-What the soundness proof of the checker uses. `Holds` carries two more facts: the current sp is not above
-`sp0` (`spLe`, from which `spOk` follows) and every slot is at or above the current sp (`slotsAbove`, so a
+What the soundness proof of the checker uses. `Holds` carries two more facts: the current sp is within
+`[sp0 - stack, sp0]` (`spLe`, from which `spOk` follows; the lower half comes from the sp rule's `-stack ≤ c`)
+and every slot is at or above the current sp (`slotsAbove`, so a
 kept slot is neither lost nor gained when sp moves). Both are properties of the checker's rules (the sp
 rule gives `sp0 + c` with `c ≤ 0` and drops the slots below the new sp), not extra premises of the theorem.
 

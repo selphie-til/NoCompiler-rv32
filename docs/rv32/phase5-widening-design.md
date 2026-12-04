@@ -495,7 +495,7 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
 
 ## U8-6 の完了
 
-2026-12-04。AGENTS.md の判断「割り込みの残る穴」（U8-5 の後に残った 2 つの穴を U9 の前に定理で閉じる）を実装した。U8-5 の記録 `64b0b71c` 以降のコミットは `lean(rv32/U8-6)` 3 件と `docs(rv32/U8-6)` 1 件。Rust は変えていない（記録の形、検査器の規則とも不変）。CI は走らせていない（push していない）。
+2026-12-04。AGENTS.md の判断「割り込みの残る穴」（U8-5 の後に残った 2 つの穴を U9 の前に定理で閉じる）を実装した。U8-5 の記録 `64b0b71c` 以降のコミットは `lean(rv32/U8-6)` 4 件と `docs(rv32/U8-6)` 4 件（`sp の一周` の決定 `e2292b02` を含む。下の「sp の一周（下限）」）。Rust は変えていない（記録の形、検査器の規則とも不変）。CI は走らせていない（push していない）。
 
 ### 信頼の根拠の変更
 
@@ -530,7 +530,7 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
 
 範囲と比較。
 
-- (1) 上限。`top` は `stk.base + size` を `Word` の足し算で取った値で、`Spec.perm` の領域では `sp₀ - n + n` なので、`n` が何でも入口の sp に等しい（ラップが打ち消し合う。`Spec.top_of_stk`）。比較は `stackAt`、`lost`、`gained` と同じ数としての順序（`toNat`）で、`≤`。入口の sp に等しい sp は許す（`stack 0` で sp を動かさない関数、sp を戻して返る関数）。0 未満へ引き算でラップした sp は 2^32 に近い数で、上限より上なので止まる。2^32 を超えて足し算でラップし、小さい数になった sp は上限を通る。このときは領域のバイトがすべて「sp 以上」になり、すでにそうだったバイトは havoc されない。モデルはこれを、割り込みが sp より「数として」下に書くことを仮定して受け入れる。実機では、`sp₀` が 2^32 に近い（例 `0xFFFFFFF0`）と `addi sp, sp, 16` で sp が 0 になり、退避領域が 2^32 の手前（スタック領域）へラップするので、モデルが残すスロットが書き換わりうる。条件は、スタック領域が 2^32（と 0）から退避領域の大きさ以内にないこと。ESP32-C61 の RAM がそこにないことは ISA の事実で、TRM では確かめていない。定理で閉じるには `spOk` に下限 `P.stk.base.toNat ≤ sp.toNat` を足す（`stack ≤ sp₀` で領域はラップしないので、sp は数として `[base, top]` の中に留まる）。これは U8-6 の決定を超える `Step` の変更なので、決定を待つ（推奨）。`Sig.Pre` の `stack ≤ sp₀` があるので領域自体はラップしない。
+- (1) 上限。`top` は `stk.base + size` を `Word` の足し算で取った値で、`Spec.perm` の領域では `sp₀ - n + n` なので、`n` が何でも入口の sp に等しい（ラップが打ち消し合う。`Spec.top_of_stk`）。比較は `stackAt`、`lost`、`gained` と同じ数としての順序（`toNat`）で、`≤`。入口の sp に等しい sp は許す（`stack 0` で sp を動かさない関数、sp を戻して返る関数）。0 未満へ引き算でラップした sp は 2^32 に近い数で、上限より上なので止まる。2^32 を超えて足し算でラップし、小さい数になった sp は上限を通る。このときは領域のバイトがすべて「sp 以上」になり、すでにそうだったバイトは havoc されない。モデルはこれを、割り込みが sp より「数として」下に書くことを仮定して受け入れる。実機では、`sp₀` が 2^32 に近い（例 `0xFFFFFFF0`）と `addi sp, sp, 16` で sp が 0 になり、退避領域が 2^32 の手前（スタック領域）へラップするので、モデルが残すスロットが書き換わりうる。条件は、スタック領域が 2^32（と 0）から退避領域の大きさ以内にないこと。ESP32-C61 の RAM がそこにないことは ISA の事実で、TRM では確かめていない。定理で閉じるには `spOk` に下限 `P.stk.base.toNat ≤ sp.toNat` を足す（`stack ≤ sp₀` で領域はラップしないので、sp は数として `[base, top]` の中に留まる）。これは U8-6 の決定を超える `Step` の変更なので、決定を待つ（推奨）。**（決定 `e2292b02` で下限を足して閉じた。下の「sp の一周」。以下 (1) の記述は下限を足す前のもの）**`Sig.Pre` の `stack ≤ sp₀` があるので領域自体はラップしない。
 - (2) 下げるとき。`gained` は「古い sp では `stackAt` でなく、新しい sp では `stackAt`」、つまりスタック領域のバイト `x` で `新 sp ≤ x < 旧 sp`。`lost` と合わせて `Havoc.mem` は、sp をまたいだバイトを両方向で解放する。sp が変わらなければ何も動かない（`Perm.Havoc.eq_of_sp` は両方の場合を扱う）。入口では領域の全バイトが sp より下なので、最初の `addi sp, -16` が届いたバイトを任意の値にする。
 
 ### 妥当性とフレーム
@@ -564,5 +564,22 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
 ### 設計案との違い、残ること
 
 - 検査器（Rust も Lean も）は変えていない。U8-5 のあと、検査器のスロットの規則（`relower` の拒否）は健全性の証明に必要な部分で、定理の穴を塞ぐ部分ではない。U8-6 でも同じで、入口の sp より上へ上げる sp の書き込み（`c ≤ 0`）の拒否は、定理だけでも成り立つ。
-- 前提（`trust.md`）：割り込みの退避領域が `stack n` の外（`[sp₀ - n, sp₀)` より下）にあること、red zone を使わないこと、割り込みが sp より数として下にだけ書くこと。足し算で 2^32 を超えてラップした sp を通す穴は、上の「(1) 上限」の仮定に頼る。
+- 前提（`trust.md`）：割り込みの退避領域が `stack n` の外（`[sp₀ - n, sp₀)` より下）にあること、red zone を使わないこと、割り込みが sp より数として下にだけ書くこと。（足し算でラップした sp を通す穴は、下の「sp の一周」で閉じた。）
 - U9 の注意：`Core.Reach.lift` の `hdet` は、callee の `lost` と `gained` が caller の `lost` と `gained` の部分集合であることを要る。callee の `top` は呼び出し時の caller の sp で、caller の `top` 以下なので、callee の `spOk` は caller の `spOk` を含意するはずだが、これは確かめていない（推測）。
+
+### sp の一周（下限、決定 `e2292b02`）
+
+上限だけの `spOk` には穴が残っていた。`sp₀` が 2^32 に近い（例 `0xFFFFFFF0`）と `addi sp, sp, 16` で sp が 0 になり、これは上限以下なので通る。モデルでは領域の全バイトが「sp 以上」になりスロットが残るが、実機では割り込みの退避領域が 2^32 の手前（スタック領域）へラップして重なりうる。決定どおり、下限を足した。
+
+```lean
+-- 前（上の「信頼の根拠の変更」の `spOk`）
+def Perm.spOk (P : Perm) (sp : Word) : Prop := sp.toNat ≤ P.top.toNat
+-- 後
+def Perm.spOk (P : Perm) (sp : Word) : Prop := P.stk.base.toNat ≤ sp.toNat ∧ sp.toNat ≤ P.top.toNat
+```
+
+- `Sig.Pre` の `stack ≤ sp₀` で領域はラップせず、`base.toNat = sp₀ - stack`。sp は常に数として `[sp₀ - stack, sp₀]` にある。足し算で 2^32 を超えてラップした sp、引き算で 0 を割った sp、領域の下端より下へ下げた sp は、どれも `Step` にならない（止まる）。「ラップの穴は ISA の事実（RAM の位置）に頼る」という前提は不要になり、`trust.md` から外した。
+- `Holds.spLe` を「`sp ≤ sp₀` かつ `sp₀ - stack ≤ sp`」に強めた（`Sound/Basic.lean`）。下半分は sp の規則の `-stack ≤ c` と、入口の `sp = sp₀` から出る。ほかの規則は sp を変えない。`Spec.spOk_of_bounds`（`Spec.lean`）が `spOk` を 2 つの不等式から作る。`Holds.sp_le_entry` は `Holds.sp_in_bounds` に替えた。`Step.inv` や適合性とフレームの主張は変わらない。
+- 実証（`TypedTests/RV32Frame.lean`、`lake env lean` で 6.5 s）。`Stuck.first_stuck`：最初の命令の結果の sp が `spOk` を満たさなければ、そのコードは署名を満たさない。`Stuck.raise_wrap_not_meets`：`sp₀ = 0xFFFFFFF0`、`c.addi sp, 16; ret`、`stack 16`。結果の sp は 0 で、上限以下だが下端 `0xFFFFFFE0` より下なので `Step` がない（上限だけなら `Step` があった）。`Stuck.lower_below_base_not_meets`：`c.addi sp, -32; ret`、`stack 16`、sp が下端より下。公理は `propext`、`Quot.sound`。
+- 手元の結果：`lake build` 通過、grep は 4 件、`safe prove` は 5 関数が `proved`（`nc_sum` 18.3 s、`nc_qmul` 10.1 s、`nc_pixel_index` 3.7 s、`vListInitialiseItem` 16.4 s、`vListInitialise` 10.5 s。同じ手元で上の値より遅いのは実行時の負荷による）、`nc_sum_contradiction.ann` は `REJECTED [sig]`、CLI の rv32 は 14 件、`nocompiler-typed`、workspace の lib/bins、fmt、clippy は問題なし。
+- 残る前提：割り込みの退避領域が `stack n` の外にあること、red zone を使わないこと、割り込みが sp より数として下にだけ書くこと。ラップは上の下限で閉じた。
