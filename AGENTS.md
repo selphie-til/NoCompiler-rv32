@@ -131,13 +131,13 @@ scripts/rv32/check-decode.py
 
 | remote | 先 | 用途 |
 | --- | --- | --- |
-| `origin` | `selphie-til/NoCompiler-rv32`（private） | 作業先。push と CI はここ |
+| `origin` | `selphie-til/NoCompiler-rv32`（2026-12-05 から public） | 作業先。push と CI はここ |
 | `upstream` | `h5i-dev/NoCompiler` | 本家の取り込み（fetch のみ） |
 | `public-fork` | `selphie-til/NoCompiler`（公開フォーク） | 使わない（push を無効化） |
 
 `v*` タグを push すると `release.yaml` がリリースを作るので、タグは push しない。
 
-CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`）で動く。private リポジトリでは GitHub Actions の実行時間が課金枠を消費し、手動実行は macOS を含む全ジョブを走らせるため、実行前に人間に確認する。
+CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`）で動く。手動実行は macOS を含む全ジョブを走らせるため、実行前に人間に確認する（2026-12-04 までの private 期間は実行時間が課金枠を消費した）。
 
 | フェーズ | 内容 | 状態 |
 | --- | --- | --- |
@@ -233,3 +233,4 @@ Rust 1.96.1、Lean 4.35.0。
 | 2026-12-04 | 次に広げる規則 | 完了（2026-12-04、U10、[`docs/rv32/u10-arith.md`](docs/rv32/u10-arith.md)。CI run `47339964722` で検証のジョブはすべて成功。結果をまとめる `rust-typed` だけが Actions の無料枠切れで起動しなかった）。算術命令の規則をそろえる（U10）。信頼の根拠は変えない | 推定で候補が 77 から 106 に増え、他のどの規則の前提にもなる |
 | 2026-12-04 | 測定で証明した 6 関数 | CI のテスト（`safe_prove_proves_firmware_functions`）に入れる | 今後の変更でも実際のファームウェアの関数が証明できることを確かめ続けるため |
 | 2026-12-04 | Actions の無料枠切れ | 枠が回復するまで作業を止める。push もしない | 課金はしない方針のため。再開時は、次に広げる規則（周辺レジスタ、読み出したポインタ、グローバル変数など。[`docs/rv32/coverage.md`](docs/rv32/coverage.md)）を選ぶところから |
+| 2026-12-05 | 作業先の公開範囲 | `selphie-til/NoCompiler-rv32` を public にし、作業を再開する（2026-12-03 の「private ミラーに移す」と 2026-12-04 の「作業を止める」を覆す） | public リポジトリでは標準の GitHub-hosted runner が無料のため |
