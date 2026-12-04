@@ -94,7 +94,7 @@ def dummyCap : Typed.Cap := { kind := .token "" }
     stack below sp, sp 16-aligned, ra 2-aligned and outside the code; every read-write range
     disjoint from every other capability's; every segment of the image `img` not wrapping around
     the address space, and every read-write range and the stack region clear of each segment. -/
-def satOk (img : Code) (w : Wit) : Bool :=
+def satOkIn (img : Code) (D : Dom) (w : Wit) : Bool :=
   let σ := f.sig
   let ι := w.val
   let s := w.state σ f.entry
@@ -111,7 +111,7 @@ def satOk (img : Code) (w : Wit) : Bool :=
         (w.sp.toNat : Int) ≤ x.base.eval ι)
     | .token _ => false) &&
   decide (aligned w.sp 16) && decide (aligned w.ra 2) &&
-  decide (¬ Dom.mem [(f.entry, 2 * f.size)] w.ra) &&
+  decide (¬ Dom.mem D w.ra) &&
   (List.range σ.entryCaps.length).all (fun i => (List.range σ.entryCaps.length).all (fun j =>
     i == j || !(σ.entryCaps.getD i dummyCap).exclusive ||
       capsDisj ι (σ.entryCaps.getD i dummyCap) (σ.entryCaps.getD j dummyCap))) &&
@@ -123,6 +123,9 @@ def satOk (img : Code) (w : Wit) : Bool :=
     | .token _ => false) &&
   img.segs.all (fun g => decide (σ.stack = 0 ∨ w.sp.toNat ≤ g.base.toNat ∨
     g.base.toNat + 2 * g.halves.size + σ.stack ≤ w.sp.toNat))
+
+/-- The witness's tests for the function's own region. -/
+def satOk (img : Code) (w : Wit) : Bool := f.satOkIn img f.dom w
 
 end Fn
 
@@ -159,16 +162,16 @@ theorem fp_bytes {ι : Val} {F : TokFp} {c : Typed.Cap} {x : Typed.BytesCap} (hg
     `Meets` uses) with the signature's precondition, for every meaning of tokens, and nothing the
     permission of that run lets the function write is a byte of the image `c` (`Protected`: the
     premise of `VerifiedImg.hw`). -/
-theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w : Wit)
-    (hw : f.satOk c w = true) :
+theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (D : Dom) (w : Wit)
+    (hw : f.satOkIn c D w = true) :
     ∃ (a : Typed.Val × TokFp) (s : State),
-      Entry [(f.entry, 2 * f.size)] f.entry s ∧ (Sig.spec f.sig T).pre a s ∧
+      Entry D f.entry s ∧ (Sig.spec f.sig T).pre a s ∧
         Protected c ((Sig.spec f.sig T).perm a s) := by
   unfold Fn.check at hchk
   simp only [Bool.and_eq_true] at hchk
   obtain ⟨⟨⟨hst, -⟩, -⟩, -⟩ := hchk
   have hs := (structOk_spec hst).1
-  unfold Fn.satOk at hw
+  unfold Fn.satOkIn at hw
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hw
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hpre⟩, hrng⟩, hstk⟩, hdis⟩, hsp⟩, hra⟩, hD⟩, hsep⟩, hwrap⟩, hprot⟩,
     hprotk⟩ := hw
@@ -270,5 +273,13 @@ theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w
       rw [hy1] at a1
       have := hprotk g hgs
       omega
+
+/-- The same for the function's own region. -/
+theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w : Wit)
+    (hw : f.satOk c w = true) :
+    ∃ (a : Typed.Val × TokFp) (s : State),
+      Entry [(f.entry, 2 * f.size)] f.entry s ∧ (Sig.spec f.sig T).pre a s ∧
+        Protected c ((Sig.spec f.sig T).perm a s) :=
+  f.pre_sat_in c T hchk f.dom w hw
 
 end NoCompiler.RV32

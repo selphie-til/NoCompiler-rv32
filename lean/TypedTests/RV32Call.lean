@@ -265,6 +265,19 @@ theorem getres_meets (T : TokEnv) : Meets espImg getres.fullDom 0x4200589c T get
 theorem timeRes_meets (T : TokEnv) : Meets espImg timeRes.fullDom 0x408002c4 T resSig :=
   Prog.sound espImg T [getres, timeRes] esp_prog timeRes (by simp)
 
+/-- The two segments are apart, so some memory holds the image (`Code.Loaded` is not vacuous). -/
+theorem esp_loaded : ∃ m, espImg.Loaded m := Code.exists_loaded espImg (by decide +kernel)
+
+/-- info: 'TypedTests.RV32Call.esp_loaded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms esp_loaded
+
+/-- Segments that overlap, or that wrap around the address space, are not disjoint. -/
+example : (Code.mk [⟨0x42000000, #[0x8082, 0x8082]⟩, ⟨0x42000002, #[0x8082]⟩]).Disjoint = false := by
+  decide +kernel
+example : (Code.mk [⟨0xfffffffe, #[0x8082, 0x8082]⟩]).Disjoint = false := by decide +kernel
+example : imgJal.Disjoint = true := by decide +kernel
+
 /-- info: 'TypedTests.RV32Call.getres_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms getres_meets
