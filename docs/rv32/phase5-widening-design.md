@@ -379,3 +379,63 @@ CI の `core` ジョブは 40 分の上限（`.github/workflows/ci.yaml:29`）�
 - `rw` の借用は排他的であるという仮定（割り込みや他のタスクが範囲に触れない）は、`trust.md` に書いたが、検査はできない。`vListInitialise` の `List_t` が 20 バイトであることは、オフセットからの推定のまま。
 - CI の `core` の時間は測っていない（push していないため）。`ci.yaml` の「RV32 CLI」は `cargo test -p nocompiler-cli --test rv32` を実行するだけで、関数名を並べていないので、新しい 2 関数の `safe prove` も同じ手順で走る。
 - `rv32-fixture.yaml` の再実行は要らない（フィクスチャの ELF は変えていない）。
+
+## U8 の完了
+
+2026-12-04。推奨案の (b)（sp を入口の sp の線形式で追い、4 バイトのスロットを持つ）と、「現在の sp より下」の (i)（定理で述べる）を実装した。`77bd5d0f` ではなく U7 の記録 `ad2fcd8b` 以降の差分は、コミット 4 件（`lean(rv32/U8-1)`、`lean(rv32/U8-2)`、`rust(rv32/U8-3)`、`docs(rv32/U8-4)`）。`lean` と `crates` の差分は 24 ファイルで 1536 行の追加と 170 行の削除。CI は走らせていない（push していない）。
+
+### 信頼の根拠の変更（U8-1）
+
+`RV32/Step.lean` の `Perm` に `stk : Region` を足し、`Spec.perm` はスタック領域を `wr` に入れず `stk` に入れる。`InstrOk` は命令の前の状態の sp を読み、スタック領域のバイトは sp 以上のものだけを許す。定義の前後は [`trust.md`](../isa/trust.md) の「Accesses below sp」にある。`Perm.writable` は sp に依らず、`Protected` とメモリのフレーム（`Step.frame`、`VerifiedImg.frame`）はこれを読む。`HwStep` は権限を見ないので、妥当性定理の主張は変わらない。
+
+### 規則と健全性（U8-2）
+
+- `Check.lean`：`Ty.slots : List (Int × IExpr)`（`sp₀ + c` の 4 バイトの語が `int(e)`）、`spVar`、`spFacts`、`offOf`、`stackOk`、`slotsAfter`、`slotTy`、`loadTy`。`succs` に次の 3 つを足した。
+  - sp の書き込み：型が `sp₀ + c` の形（`offOf`）で `−stack ≤ c ≤ 0` のときだけ受理する。ほかの形、sp へのロードは拒否する。新しい sp より下のスロットを捨てる。
+  - ロード：借用の範囲に入らなければ `stackOk`。通れば、`lw` がスロットに当たればその型、それ以外は未知の語。
+  - ストア：借用の `rw` の範囲に入らなければ `stackOk`。通れば `slotsAfter`（重なるスロットを捨て、4 バイトで位置が分かれば `(c, rs2 の型)` を足す）。
+  - `stackOk e w`：`sp₀ − stack ≤ sp`、`sp ≤ e`、`e + w ≤ sp₀`、`w ∣ e`（`w > 1`）。`spFacts`（`0 ≤ sp₀ < 2^32`、`16 ∣ sp₀`、`stack ≤ sp₀`）は `globFacts` に入れず、この問い合わせにだけ足す。`retOk` は変えない。
+- `Sound/Basic.lean`：`Holds` に `slots` を足した。各スロットは `−stack ≤ c`、`c + 4 ≤ 0`、`read32 mem (sp₀ + c)` が `int(e)`。`Holds.setReg`、`addFacts`、`fresh`、`sub_sound` を直した。
+- `Sound/Stack.lean`（新規、347 行）：`read32_writeLE_of_apart`、`read32_writeLE_self`、`offOf_sound`、`spFacts_holds`、`stack_access`（`stackOk` が通れば、アドレスは `[sp₀ − stack, sp₀)` で現在の sp 以上、整列している）、`wr_clear`（`Sig.Pre` の「能力はスタック領域と交わらない」から、`wr` の領域はスタック領域と交わらない）、`Holds.store_out`（借用へのストアはスロットを壊さない）、`Holds.store_stack`（スタックへのストアの後の `slotsAfter` が成り立つ）、`load_stack_sound`、`store_stack_sound`。
+- `Sound/Rules.lean`：`succs_sound` が sp の規則、スタックのロードとストアを扱う。`Sound/Main.lean`：`point_sound` が `hsp`（`sp₀` の変数の値）を `entryVal_reg` から作って渡す。`Sound/Entry.lean`：`init_holds` の `slots` は空。
+- `TypedTests/RV32Frame.lean`（258 行、`lake env lean` で 6.1 s）：`frame`（`c.addi sp, -16`、`c.swsp ra, 12(sp)`、`c.swsp s0, 8(sp)`、本体、`c.lwsp s0, 8(sp)`、`c.lwsp ra, 12(sp)`、`c.addi sp, 16`、`ret`）と `loop`（本体はスロットを読むだけのループ。スロットはループの頭の型に入る）が `Meets` とメモリのフレーム（`frame_frame`）を得る。公理は標準の 3 つ。`pre_sat` の witness も `satOk` で通る。負例は `check = false` で、`instr` が拒否する点を名指しする。
+  - `below`：`sw s0, -4(sp)` が現在の sp より下（`stack 32` で、スタック領域の外ではないことを確かめる）。
+  - `afterRestore`：sp を戻した後に `lw s0, -8(sp)`（`stackOk` の `sp ≤ e` で拒否）。
+  - `relower`：sp を戻し、また下げて `lw s0, 8(sp)`。アクセスはスタック領域の中で現在の sp 以上なので `stackOk` は通る。スロットは sp を上げたときに捨てられているので s0 は未知の語になり、`retOk` が拒否する。点 4 の `instr` は `true`、点 6 の（`ret`）が `false`。s0 が戻ったと書いた記録は点 4 で拒否される。
+  - `byteOver`：スロットの語の上への 1 バイトのストアがスロットを捨てる。
+  - `noRestore`：`c.lwsp s0` を `c.nop` にすると `retOk` が拒否する。
+  - `tooBig`：`stack 8` で 16 バイトのフレームは sp の規則が拒否する。
+  - `misaligned`：`sw ra, 10(sp)` は `sp₀ − 6` で、整列で拒否する。
+  - ループのスロットを型から落とした記録は、ループの外の `lw s0` と本体の `lw a4` の点で拒否される。
+
+### Rust（U8-3）
+
+- `check.rs`：`Ty.slots`、`Rule::Sp`、`sp_var`、`sp_facts`、`off_of`、`stack_ok`、`slots_after`、`slot_ty`、`load_ty`、`sub` のスロットの節、`succs` の sp、ロード、ストアの規則。`side = false`（記録を作るとき）は、拒否される sp の書き込みやスタックアクセスにも型を返す（後で `check` が拒否する）。`stack > 0` のときだけ、拒否の文面にスタックの理由を足す（`stack 0` の既存の文面は変えない）。
+- `infer.rs`：スロットを辺に沿って受け継ぐ。注釈のある点（ループの頭、`join`）では、前向きの辺がそろって持つスロットを残す。後ろ向きの辺が変えずに戻さないスロットは、頭から捨てて前向きの計算をやり直す（最大 8 回）。注釈にスロットを書く構文は足していない（`stack N` は既に書ける）。
+- `lean.rs`：記録の `slots` を出力する。`mod.rs`：`check_code`（手書きの parcel 列を受け取る入口。`check_function` はこれを呼ぶ）。
+- `tests/frames/mod.rs`（新規）が U8-2 と同じ parcel 列と `.ann` を持ち、`rv32_check.rs`（4 件追加）と `rv32_lean.rs`（受理 2 件と拒否 7 件を追加）が使う。Rust の拒否は、規則名、parcel の位置、文面の一部を確かめる。`rv32_lean` は Rust と Lean が受理 13 件、拒否 23 件で一致し、witness を誤整列の sp に変えると Lean が拒否する。
+
+### 新しく `proved` になった関数
+
+なし。設計案のとおり、U8 だけで新しく証明できる実ファームウェアの関数はない。既存の 5 関数（`nc_sum`、`nc_qmul`、`nc_pixel_index`、`vListInitialiseItem`、`vListInitialise`）は `proved` のまま（手元で 1.7〜2.7 s）。`nc_sum_contradiction.ann` は今も `REJECTED [sig]`。
+
+### テストと時間（手元、macOS arm64）
+
+- `lake build`（全体、RV32 の `Check.lean` を変えた後の増分）：3 分 5 秒、643 ジョブ。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
+- `TypedTests` の `lake env lean`：`RV32Frame` 6.1 s、`RV32Sum` 13.2 s（U8 の前の `ad2fcd8b` では同じ手元で 12.2 s）、`RV32Store` 2.6 s（同 1.9 s）、`RV32Check` 3.3 s（同 3.3 s）。
+- `rv32_check`：25 件成功。`rv32_lean`：35 秒（受理 13 件、拒否 23 件）。CLI（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`-p nocompiler-cli --test rv32`）：14 件成功、テスト本体 22.7 秒。`cargo test -p nocompiler-typed` は全体で成功。`cargo test --workspace --lib --bins` は成功、`cargo fmt --check`、`cargo clippy -D warnings` は問題なし。
+
+### 設計案との違い
+
+- `spFacts` は `globFacts` に入れず、`stackOk` の問い合わせにだけ足す。入れると、スタックを使わない関数の全部の問い合わせが重くなり、`Sig.Pre` の根拠（`sp₀` は 16 の倍数で `stack` 以上）を使わない証明の `Holds.glob` の議論も変わるため。
+- sp の書き込みは、`offOf` の形で `−stack ≤ c ≤ 0` のものだけを許す。設計案の「`addi sp, sp, imm` の後の型」より狭く、`add sp, sp, a0` や sp へのロードは `[sp]` で拒否する。
+- スロットには `θ` で置き換える辺の探索を足していない。スロットの型は入口の値の変数（保護された変数）か、ループの前から変わらない式で、頭の型へのスロットは前向きの辺の一致で決める。
+- `Holds.slots` にスロットの範囲（`−stack ≤ c`、`c + 4 ≤ 0`）を入れ、別の well-formedness の不変条件を作らなかった。
+- 設計案の変更ファイルのうち `Load.lean`（U8-1 で `Perm` の形に合わせて直した）、`Sat.lean`（同）、`Ret.lean`（変えていない）。
+
+### 未確認のこと、空いていること
+
+- **割り込みの穴**。定理が除くのは、アクセスの時点で現在の sp より下にあるバイトだけである。「スロットに書く、sp を上げる、sp をまた下げる、スロットを読む」は、どのアクセスも現在の sp より下ではないのでモデルは許す。実機では、sp を上げている間に割り込みがそのバイトを書き換えうる。これを `proved` から外しているのは検査器のスロットの規則（`relower` の拒否）だけで、検査器は信頼の根拠ではない。`trust.md` に書いた。選択肢は、割り込みをモデル化する（現在の sp より下を書き換える遷移）か、`Step` で sp を上げる命令のときにその下を havoc するか。決定が要る。
+- タスクのスタックに、署名の `stack n` に割り込みの退避領域を足した余裕があること、ESP-IDF の GCC が red zone を使わないことは確かめていない（設計案のまま）。
+- `ci.yaml` の `core` の時間は測っていない。`TypedTests/RV32Frame.lean` は `lake build` に入るので、`core` の `lake build` が約 6 秒伸びる。
+- Rust の `off_of` は正規化した `Lin` で、Lean の `offOf` は項の並びを見る。正規化で打ち消し合う項（負の係数）を持つ型では、Rust が受理して Lean が拒否しうる。`rv32_lean` の例ではそうならなかった。

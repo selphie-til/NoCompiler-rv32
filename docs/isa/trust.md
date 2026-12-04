@@ -129,7 +129,8 @@ program that stores a word at `sp - 4`, raises sp above it, lowers sp again and 
 touches a byte below the current sp at the moment of an access, so the model accepts it, while an
 interrupt between the two sp moves may have overwritten the word. What keeps a saved register
 restored from such a word out of a `proved` result is the checker's slot discipline (raising sp drops
-the slots above the old sp, `Fn.succs`), and the checker is not trusted. The theorem alone does not
+the slots below the new sp, `Fn.succs`; `TypedTests/RV32Frame.lean` has the refused sequence,
+`relower`), and the checker is not trusted. The theorem alone does not
 exclude it. The statement "the result holds under interrupts" is therefore not made; open options
 are modelling interrupts (a step that rewrites the bytes below sp) or a havoc of those bytes in
 `Step`. The stack the signature's `stack n` gives must also leave room for what an interrupt saves
@@ -185,5 +186,5 @@ behavior and fidelity to physical hardware remain outside the theorem.
 - AArch64: no exceptions, interrupts or MMIO. The checker does not check natural alignment of
   `ldr`/`str` (see [environment.md](environment.md)).
 - There is no automated axiom audit over every declaration. `safe prove` for RV32 audits the one theorem it reports, `proved`, transitively (`Lean.collectAxioms`); it uses `meets` and `pre_sat`.
-- RV32: the profile is a leaf function with loads from borrowed byte ranges and stores into borrowed read-write byte ranges, none with fields (docs/rv32/phase4-design.md, docs/rv32/phase5-widening-design.md, unit U7); stack stores, a stack frame, calls, fields, heap borrows and tokens are rejected. The Lean `Meets` has no memory frame; `VerifiedImg.frame` proves it separately and no `proved` result states it yet (see the table above).
+- RV32: the profile is a leaf function with loads from borrowed byte ranges and stores into borrowed read-write byte ranges, none with fields (docs/rv32/phase4-design.md, docs/rv32/phase5-widening-design.md, unit U7), and a stack frame: sp moved by `addi sp, sp, d` to the entry sp plus an offset in `[-stack, 0]`, 4-byte slots saved at an offset from the entry sp and read back, accesses in the stack region at or above the current sp (unit U8); calls, fields, heap borrows and tokens are rejected. The Lean `Meets` has no memory frame; `VerifiedImg.frame` proves it separately and no `proved` result states it yet (see the table above).
 - RV32: that a `proved` function is the code the board runs is the assumption `Code.Loaded` and the environment assumptions above; neither is checked against the ESP32-C61 TRM or by running on the board.
