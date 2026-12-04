@@ -11,8 +11,8 @@ RV32Check.lean as one `Code`.
 * the image fetches in each segment (`Code.fetch`), and nowhere between them;
 * `Meets` of each function, proved on the image of its own segment, holds on the image of both
   (`Meets.of_seg`, from the image-agreement lemma `Meets.congr_fetch`), with nothing re-checked;
-* `Protected` and `Loaded` are about each segment, not about the span between them: a region of
-  SRAM that lies between the two segments may be written, and a region that overlaps either
+* `Protected` and `Loaded` are about each segment, not about the span between them: a region
+  that lies between the two segments may be written, and a region that overlaps either
   segment may not.
 -/
 namespace TypedTests.RV32Image
@@ -28,7 +28,7 @@ example : twoCode.fetch 0x4200627c = some ⟨.jalr 0 1 0, 2⟩ := by decide
 example : twoCode.fetch 0x40801888 = some ⟨.iop .sltiu a5 a0 5, 4⟩ := by decide
 example : twoCode.fetch 0x408018a0 = some ⟨.jalr 0 1 0, 2⟩ := by decide
 /-- Between the segments, and past the end of each, there is no instruction. -/
-example : twoCode.fetch 0x3fc80000 = none := by decide
+example : twoCode.fetch 0x40a00000 = none := by decide
 example : twoCode.fetch 0x4200627e = none := by decide
 example : twoCode.fetch 0x408018a2 = none := by decide
 /-- The last parcel of a segment is not the first half of an instruction that goes on in another. -/
@@ -67,26 +67,26 @@ theorem pixel_meets_two (T : TokEnv) : Meets twoCode [(0x40801888, 26)] 0x408018
 
 /-! ## `Protected` and `Loaded` are per segment -/
 
-/-- A permission that lets a run write 64 bytes of SRAM, between the two segments, and has no
-    stack. -/
-def sramPerm : Perm := { rd := [], wr := [⟨0x3fc80000, 64⟩], stk := ⟨0x3fc80100, 0⟩ }
+/-- A permission that lets a run write 64 bytes between the two segments (0x40a00000, past the
+    IRAM segment and before the flash one), and has no stack. -/
+def gapPerm : Perm := { rd := [], wr := [⟨0x40a00000, 64⟩], stk := ⟨0x40a00100, 0⟩ }
 
-/-- Writable memory between the segments is not code. An image of one span from the first segment
-    to the last would contain it. -/
-theorem sram_protected : Protected twoCode sramPerm := by
+/-- Writable memory between the segments is not code. An image of one span from the IRAM segment
+    to the flash one would contain it. -/
+theorem gap_protected : Protected twoCode gapPerm := by
   rintro x hx ⟨g, hg, hm⟩
   simp only [twoCode, qmulCode, pixelCode, Code.single, List.mem_append,
     List.mem_singleton] at hg
   unfold Perm.writable at hx
-  simp only [sramPerm, List.mem_singleton, exists_eq_left, Region.mem] at hx
+  simp only [gapPerm, List.mem_singleton, exists_eq_left, Region.mem] at hx
   rcases hg with rfl | rfl <;> rcases hx with hx | hx
   · change (x - 0x4200626e).toNat < 2 * 8 at hm; bv_omega
-  · change (x - 0x4200626e).toNat < 2 * 8 at hm; change (x - 0x3fc80100).toNat < 0 at hx; omega
+  · change (x - 0x4200626e).toNat < 2 * 8 at hm; change (x - 0x40a00100).toNat < 0 at hx; omega
   · change (x - 0x40801888).toNat < 2 * 13 at hm; bv_omega
-  · change (x - 0x40801888).toNat < 2 * 13 at hm; change (x - 0x3fc80100).toNat < 0 at hx; omega
+  · change (x - 0x40801888).toNat < 2 * 13 at hm; change (x - 0x40a00100).toNat < 0 at hx; omega
 
 /-- A permission that lets a run write the first 4 bytes of the IRAM segment is not protected. -/
-theorem iram_unprotected : ¬ Protected twoCode { sramPerm with wr := [⟨0x40801888, 4⟩] } := by
+theorem iram_unprotected : ¬ Protected twoCode { gapPerm with wr := [⟨0x40801888, 4⟩] } := by
   intro h
   refine h 0x40801888 (Or.inl ⟨⟨0x40801888, 4⟩, List.mem_singleton_self _, by
     show (0x40801888 - 0x40801888 : Word).toNat < 4; decide⟩) ⟨pixelCode.segs[0], by

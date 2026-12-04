@@ -583,3 +583,84 @@ def Perm.spOk (P : Perm) (sp : Word) : Prop := P.stk.base.toNat ≤ sp.toNat ∧
 - 実証（`TypedTests/RV32Frame.lean`、`lake env lean` で 6.5 s）。`Stuck.first_stuck`：最初の命令の結果の sp が `spOk` を満たさなければ、そのコードは署名を満たさない。`Stuck.raise_wrap_not_meets`：`sp₀ = 0xFFFFFFF0`、`c.addi sp, 16; ret`、`stack 16`。結果の sp は 0 で、上限以下だが下端 `0xFFFFFFE0` より下なので `Step` がない（上限だけなら `Step` があった）。`Stuck.lower_below_base_not_meets`：`c.addi sp, -32; ret`、`stack 16`、sp が下端より下。公理は `propext`、`Quot.sound`。
 - 手元の結果：`lake build` 通過、grep は 4 件、`safe prove` は 5 関数が `proved`（`nc_sum` 18.3 s、`nc_qmul` 10.1 s、`nc_pixel_index` 3.7 s、`vListInitialiseItem` 16.4 s、`vListInitialise` 10.5 s。同じ手元で上の値より遅いのは実行時の負荷による）、`nc_sum_contradiction.ann` は `REJECTED [sig]`、CLI の rv32 は 14 件、`nocompiler-typed`、workspace の lib/bins、fmt、clippy は問題なし。
 - 残る前提：割り込みの退避領域が `stack n` の外にあること、red zone を使わないこと、割り込みが sp より数として下にだけ書くこと。ラップは上の下限で閉じた。
+
+## U9a の完了
+
+2026-12-04。U9 の最初の単位（セグメントの列の `Code`、イメージの一致の補題、生成する `def code` の形）を実装した。コミットは `lean(rv32/U9a)` 1 件、`rust(rv32/U9a)` 1 件、`docs(rv32/U9a)`（この記録）。検査器の規則、`Meets`、`Spec`、`Step` の関係（`Step`、`HwStep`、`Perm`）は変えていない。CI は走らせていない（push していない）。
+
+### 信頼の根拠の変更（`RV32/Step.lean`）
+
+```lean
+-- 前
+structure Code where
+  base : Word
+  halves : Array Half
+def Code.fetch (c : Code) (pc : Word) : Option Decoded :=
+  let off := (pc - c.base).toNat
+  if off % 2 = 0 then c.halves[off / 2]?.bind fun lo => decodeAt lo c.halves[off / 2 + 1]? else none
+def Code.mem (c : Code) (x : Word) : Prop := (x - c.base).toNat < 2 * c.halves.size
+def Code.Loaded (c : Code) (m : Word → Byte) : Prop :=
+  ∀ i (h : i < c.halves.size), read16 m (c.base + BitVec.ofNat 32 (2 * i)) = c.halves[i]
+-- 後
+structure Seg where
+  base : Word
+  halves : Array Half
+def Seg.fetch / Seg.mem / Seg.Loaded   -- 前の Code の 3 つの定義そのまま、Seg について
+structure Code where
+  segs : List Seg
+def Code.fetch (c : Code) (pc : Word) : Option Decoded := c.segs.findSome? fun g => g.fetch pc
+def Code.mem (c : Code) (x : Word) : Prop := ∃ g ∈ c.segs, g.mem x
+def Code.Loaded (c : Code) (m : Word → Byte) : Prop := ∀ g ∈ c.segs, g.Loaded m
+```
+
+- `Protected c P := ∀ x, P.writable x → ¬ c.mem x`（式は変えず、`c.mem` が全セグメントの和になったので、どのセグメントのバイトも書き込めない、という意味になる）。`aligned c.base 2`（`Step.toHw`、`Exec.hw_safe`、`VerifiedImg.hw` の前提）は `Code.Aligned c := ∀ g ∈ c.segs, aligned g.base 2` に替えた。
+- 重なりの扱い：セグメントの重なりを禁じず、先頭から見て命令が取れた最初のセグメントを採る（`findSome?`）。理由は、健全性が重なりを要らないこと。`fetch` が採ったセグメントは `Loaded` により載っているので `Code.fetchMem_eq` は通る。重なる 2 つが食い違えば `Loaded` が偽になり、定理の前提が成り立たない（空虚になるが偽にはならない）。禁止すると、すべての補題に離散性の仮定が付く。U9b の Rust は、別々のシンボルからセグメントを作るので重ならず、重なりは `Code.fetch_eq_of_disjoint` の仮定として、使う所で述べる。
+- 32 ビット命令の後半の parcel は同じセグメントの次の parcel に限る。セグメントの末尾の前半は命令にならない（`TypedTests/RV32Image.lean` に例）。
+- 1 セグメントのイメージは前と同じ振る舞い：`Seg.fetch`、`Seg.mem`、`Seg.Loaded` は前の `Code` の定義そのもの。既存のテストは `Code.single base halves`（`RV32/Image.lean`、信頼の根拠の外）と `Code.setHalf` で書き直した。証明は、`TypedTests/RV32Adequacy.lean` の `loaded`（セグメントを 1 つ取り出す 3 行を足した）と `aligned_base` を除いて変えていない。
+
+### イメージの一致の補題（`RV32/Image.lean`、新規、信頼の根拠の外）
+
+```lean
+theorem Step.iff_of_fetch {c c' : Code} {P : Perm} {s s' : State}
+    (h : c.fetch s.pc = c'.fetch s.pc) : Step c P s s' ↔ Step c' P s s'
+
+theorem VerifiedImg.congr_fetch {α : Type} {c c' : Code} {D : Dom} {entry : Word} {sp : Spec α}
+    (h : ∀ pc, D.mem pc → c.fetch pc = c'.fetch pc) (hv : VerifiedImg c D entry sp) :
+    VerifiedImg c' D entry sp
+
+theorem Meets.congr_fetch {c c' : Code} {D : Dom} {entry : Word} {T : TokEnv} {σ : Typed.Sig}
+    (h : ∀ pc, D.mem pc → c.fetch pc = c'.fetch pc) (hm : Meets c D entry T σ) :
+    Meets c' D entry T σ
+```
+
+`Reach.congr_fetch` と `Exec.congr_fetch` が途中の補題。`Core.Reach.lift` は使えない（その `hs` は `inD` に関係なく全状態で成り立つことを要るが、`Step` は `D` の外の pc では画像に依る）ので、`Reach` の帰納法で直接示した。U9b が使う形として、あと 4 つ：
+
+- `Meets.of_seg`：`g ∈ c.segs`、`D` に他のどのセグメントも触れない、`Meets ⟨[g]⟩ D …` から `Meets c D …`。1 つの関数を自分のセグメントだけで検査し、callee や caller と並べたイメージへ移す。
+- `Code.fetch_eq_of_disjoint`、`Code.fetch_eq_of_only`、`Seg.fetch_eq_none_of_not_mem`：その部品。
+
+`TypedTests/RV32Image.lean`：`nc_qmul`（フラッシュ `0x4200626e`）と `nc_pixel_index`（IRAM `0x40801888`）を 1 つの 2 セグメントのイメージにし、それぞれの `Meets`（`qmul_meets`、`pixel_meets`）を `Meets.of_seg` で移す（公理は標準の 3 つ）。`fetch` は両方のセグメントで命令を返し、間の SRAM と各セグメントの終わりの先では `none`。`Protected` は、2 つのセグメントの間（`0x40a00000`）の 64 バイトを書き込める許可で成り立ち、IRAM のセグメントに重なる許可では成り立たない。前者は、2 つを含む連続した 1 つの範囲のイメージでは成り立たない（範囲が間を含む）。
+
+### 変えた定理の主張
+
+- `Adequacy.lean`：`Protected` の式は同じ。`Code.loaded_preserved` は `Seg.loaded_preserved` から。`Step.toHw`、`Exec.hw_safe`、`VerifiedImg.hw` の `hb : aligned c.base 2` が `hb : c.Aligned`。`Code.fetchMem_eq`（`Step.lean`）は `Seg.fetchMem_eq` から。ほかの主張（`HwStep.toStep`、`hw_run`、`hw_final`、`hw_terminates`、`Step.loaded`、`Step.frame`、`Frame.lean`）は文面が同じ。
+- `Sound/Sat.lean`：`satOk` はイメージのセグメントごとに、アドレス空間に収まること、読み書きの範囲と離れていること、スタック領域と離れていることを調べる。`pre_sat` の主張は同じ（`Protected c …` は全セグメント）。1 セグメントでは前の式と同じ。
+- `Sound/Word.lean`：`fetch_len` は `Seg.fetch_len` から。
+
+### Rust
+
+- `Code.lean()`（`nocompiler-rv/src/rv32_elf.rs`）：`({ segs := [{ base := 0x…#32, halves := #[…] }] } : NoCompiler.RV32.Code)`。Rust の `Code`（1 つの関数のバイト）は変えず、1 セグメントのイメージの描画とした。`witness.rs` の `image` は `segments` に替え、`Protected` の検査と離れの事実（`apart_facts`）をセグメントごとに回す。1 セグメントなので結果は同じ。
+- `lean.rs` の定理の文面（`chk`、`meets`、`pre_sat`、`proved`）は同じ。`safe prove` の監査はモジュールの文面を比べるので、`def code` の行だけが変わる。
+
+### テストと時間（手元、macOS arm64）
+
+- `lake build`（全体、647 ジョブ）：通過。`TypedTests/RV32Image.lean` は `lake env lean` で約 0.5 s。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
+- `safe prove`：`nc_sum`（12.6 s）、`nc_qmul`（1.8 s）、`nc_pixel_index`（1.9 s）、`vListInitialiseItem`（1.6 s）、`vListInitialise`（1.7 s）が `proved`（公理は標準の 3 つ）。`nc_sum_contradiction.ann` は `REJECTED [sig]`（Lean は走らない）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32`：14 件成功（約 23 s）。`-p nocompiler-typed`：全スイート成功（約 78 s、`rv32_lean` 35 s）。`-p nocompiler-rv`：`rv32_elf` の 12 件（Lean が `code.lean()` を受理し、`Code.fetch` が Rust の復号と同じ長さを返す 2 件を含む）と、`rv32_semantics` の Lean だけの 4 件は成功。`decode`（`decoder_agrees_with_llvm_mc`、手元の LLVM 23 によるベースラインの失敗）と、`rv32_semantics` の qemu の 2 件（`ld.lld`、qemu がないので、`NOCOMPILER_REQUIRE_RV32_ORACLES=1` では失敗、なしでは `SKIPPED`）は手元では測れていない（未実行、合格に数えない。CI の `core` で走る）。
+- `scripts/rv32/check-decode.py`：通過（32 ビット 100000 件、圧縮 28492 件、差 0）。
+- `cargo test --workspace --lib --bins`（約 36 s）、`cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 設計案との違い、残ること
+
+- U9b-1 の `Reach.bind` に当たる補題の前提、`Core.Reach.lift` の `hdet`（callee の `lost`、`gained` が caller のそれの部分集合）は変えていない。U9a では要らない。
+- Rust のイメージはまだ 1 関数 1 セグメントである。複数のシンボルからセグメントを作ること（`function` を複数回呼んで並べる）は U9b-3。
+- 重なるセグメントと、32 ビット命令がセグメントの境にまたがる場合は、`Code.fetch` が「なし」を返すだけで検査器は何も言わない。U9b でセグメントを作る側が、重ならないことを `Meets.of_seg` の仮定として示す。
