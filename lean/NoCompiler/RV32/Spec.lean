@@ -18,9 +18,10 @@ every execution
   taken only inside the permission, see `Step`), and terminates;
 * touches only `reads`, `writes` and, of the `stack` bytes below the entry sp, those not below
   the current sp (`Perm.stackAt`: an access below the sp of the state it is made in is stuck);
-  a stack byte that an instruction puts below the sp takes any value there (`Perm.lost`, `Step`),
-  so what a later access reads back is a value the run stored while the byte was not below sp, or
-  an arbitrary one;
+  a stack byte that an instruction moves across the sp, in either direction, takes any value
+  (`Perm.lost`, `Perm.gained`, `Step`), so what a later access reads back is a value the run stored
+  while the byte was not below sp, or an arbitrary one; an instruction that leaves sp above the
+  entry sp (`Perm.spOk`) is stuck;
 * returns with sp, gp, tp and s0 to s11 as they were (`Preserved`), and the postcondition.
 
 Unlike RV64's, an RV32 state has no exit status (there is no ECALL), so a run either returns
@@ -33,7 +34,8 @@ come with the adequacy file.
 
 The environment assumed (one thread of control, interrupts that write only below the current
 sp, no DMA into the memory the function holds) is in docs/isa/trust.md. What the model says of sp
-is `Perm.stackAt` (the accesses) and `Perm.lost` (the bytes that go below sp); a stack byte that was
+is `Perm.stackAt` (the accesses), `Perm.lost` and `Perm.gained` (the bytes that go below sp, and
+those that come back from below) and `Perm.spOk` (sp at most the entry sp); a stack byte that was
 below sp between a store and a load of it reads back as an arbitrary value (trust.md).
 -/
 namespace NoCompiler.RV32

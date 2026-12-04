@@ -30,6 +30,8 @@ The refused programs, each by one reason (`check = false`, and the `instr` of th
   (`relower`). The filter is not a gap in the trusted base: `Step` lets the slot take any value when sp
   is raised past it (U8-5), so the code does not meet the signature (`Relower.relower_not_meets`);
 * the saved slot overwritten by one byte (`byteOver`);
+* (the theorem, not the checker, excludes two more since U8-6: sp above the entry sp,
+  `Raise.raise_not_meets`, and a read of what a lowering of sp reaches, `Lower.lower_not_meets`)
 * s0 not restored (`noRestore`);
 * the frame larger than `stack` (`frame` with `stack 8`);
 * a misaligned word store (`misaligned`).
@@ -279,11 +281,11 @@ theorem next_step {c : Code} {P : Perm} {D : Dom} {Q : State → Prop} {s s' : S
   | done hq => exact absurd hd hq.1
   | step _ _ hall => exact hall _ hs
 
-theorem step_addi {P : Perm} {s : State} {imm : BitVec 12}
+theorem step_addi {c : Code} {P : Perm} {s : State} {imm : BitVec 12}
     (hP : P.stk = Spec.stackRegion start 16)
     (hle : ((addiSp s imm).reg Reg.sp).toNat ≤ (start.reg Reg.sp).toNat)
-    (hf : relowerCode.fetch s.pc = some ⟨.iop .addi Reg.sp Reg.sp imm, 2⟩) :
-    Step relowerCode P s (addiSp s imm) :=
+    (hf : c.fetch s.pc = some ⟨.iop .addi Reg.sp Reg.sp imm, 2⟩) :
+    Step c P s (addiSp s imm) :=
   .exec hf trivial rfl (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; exact hle)
     (Perm.Havoc.refl _ _ _)
 
@@ -360,6 +362,123 @@ theorem relower_not_meets (T : TokEnv) :
 #print axioms relower_not_meets
 
 end Relower
+
+/-! ## The theorem excludes an sp above the entry sp, and a read of what lowering sp reaches (U8-6)
+
+Two more things `Step` says since U8-6, each shown by code that does not meet the signature of `frame`
+(`sigOf 16`):
+
+* `Raise.raise_not_meets`: `c.addi sp, 16` takes sp to the entry sp plus 16, above the top of the stack
+  region. That result is not a `Step`, so the run is stuck on the first instruction and `Meets` fails.
+  (Returning with sp equal to the entry sp stays allowed, with `stack 0` too: `TypedTests.RV32Spec.meets`.)
+* `Lower.lower_not_meets`: `c.addi sp, -16`, `c.lwsp s0, 8(sp)`, `c.addi sp, 16`, `ret`. The load reads
+  a word of the stack region at or above the new sp that nothing stored: the lowering of sp brought it
+  from below sp, where an interrupt may have written it, so `Step` lets it hold any value, and a run in
+  which the word is 1 ends with s0 = 1, not as at the entry (0 here). -/
+namespace Raise
+open Relower
+
+/-- `c.addi sp, 16`, `ret`. -/
+def raiseCode : Code := { base := 0x42000000, halves := #[0x0141, 0x8082] }
+
+theorem raise_not_meets (T : TokEnv) : ¬ Meets raiseCode D entry T (sigOf 16) := by
+  intro h
+  have hr := h ((fun _ => 0), fun _ => []) start start_entry (start_pre T)
+  have hP : ((NoCompiler.RV32.Sig.spec (sigOf 16) T).perm ((fun _ => 0), fun _ => []) start).stk =
+      Spec.stackRegion start 16 := rfl
+  unfold Exec NoCompiler.Core.Exec at hr
+  cases hr with
+  | done hq => exact absurd (show D.mem start.pc by decide) hq.1
+  | step _ hex _ =>
+    obtain ⟨s', hs⟩ := hex
+    cases hs with
+    | exec hf _ hx hsp _ =>
+      have hf' : raiseCode.fetch start.pc = some ⟨.iop .addi Reg.sp Reg.sp 16, 2⟩ := by decide
+      rw [hf'] at hf
+      cases hf
+      have hx' : exec (.iop .addi Reg.sp Reg.sp 16) 2 start = some (addiSp start 16) := rfl
+      have e : addiSp start 16 = _ := Option.some.inj (hx'.symm.trans hx)
+      rw [← e] at hsp
+      unfold Perm.spOk at hsp
+      rw [Spec.top_of_stk hP] at hsp
+      exact absurd hsp (by decide)
+
+/-- info: 'TypedTests.RV32Frame.Raise.raise_not_meets' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms raise_not_meets
+
+end Raise
+
+namespace Lower
+open Relower
+
+/-- `c.addi sp, -16`, `c.lwsp s0, 8(sp)`, `c.addi sp, 16`, `ret`. -/
+def lowerCode : Code := { base := 0x42000000, halves := #[0x1141, 0x4422, 0x0141, 0x8082] }
+
+def t1 : State := addiSp start (-16)
+/-- What `Step` allows after the lowering: the byte at `sp₀ - 8`, which the lowering brings from below
+    the stack pointer, is 1. -/
+def t1' : State := { t1 with mem := fun x => if x = sp0 - 8 then 1 else t1.mem x }
+/-- `c.lwsp s0, 8(sp)`: s0 is the word at `sp₀ - 8`. -/
+def t2 : State := (t1'.setReg 8 (loadVal .lw t1'.mem (ea t1' Reg.sp 8))).setPc (t1'.pc + 2)
+def t3 : State := addiSp t2 16
+def t4 : State := t3.setPc (t3.reg Reg.ra)
+
+theorem step_lower {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
+    (hf : lowerCode.fetch start.pc = some ⟨.iop .addi Reg.sp Reg.sp (-16), 2⟩) :
+    Step lowerCode P start t1' :=
+  .exec hf trivial rfl (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide)
+    ⟨rfl, rfl, fun x _ hg => by
+      show (if x = sp0 - 8 then 1 else t1.mem x) = t1.mem x
+      by_cases hxe : x = sp0 - 8
+      · exfalso
+        subst hxe
+        refine hg ⟨?_, ?_⟩
+        · show ¬ (P.stk.mem _ ∧ _)
+          rw [hP]
+          decide
+        · show P.stk.mem _ ∧ _
+          rw [hP]
+          decide
+      · exact ite_eq_right_iff.2 (fun h => absurd h hxe)⟩
+
+theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
+    (hf : lowerCode.fetch t1'.pc = some ⟨.load .lw 8 Reg.sp 8, 2⟩) :
+    Step lowerCode P t1' t2 :=
+  .exec hf (fun i hi => Or.inr (by
+    show P.stk.mem _ ∧ _
+    rw [hP]
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [LdOp.width] at hi; omega
+    rcases this with rfl | rfl | rfl | rfl <;> decide)) rfl
+    (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide) (Perm.Havoc.refl _ _ _)
+
+/-- **`lowerCode` does not meet the signature of `frame`.** The word it reads at `sp₀ - 8` was never
+    stored; lowering sp brought it from below the stack pointer, so a run in which it holds 1 ends with
+    s0 = 1, but the signature gives s0 back as it was at the entry (0 here). -/
+theorem lower_not_meets (T : TokEnv) : ¬ Meets lowerCode D entry T (sigOf 16) := by
+  intro h
+  have hr := h ((fun _ => 0), fun _ => []) start start_entry (start_pre T)
+  have hP : ((NoCompiler.RV32.Sig.spec (sigOf 16) T).perm ((fun _ => 0), fun _ => []) start).stk =
+      Spec.stackRegion start 16 := rfl
+  have r1 := next_step hr (by decide) (step_lower hP (by decide))
+  have r2 := next_step r1 (by decide) (step_load hP (by decide))
+  have r3 := next_step r2 (by decide)
+    (step_addi (P := _) (imm := 16) (s := t2) (c := lowerCode) hP (by decide) (by decide))
+  have r4 := next_step r3 (by decide) (.exec (d := ⟨.jalr 0 1 0, 2⟩) (by decide) trivial
+    (TypedTests.RV32Spec.exec_ret t3 (by decide))
+    (by unfold Perm.spOk; rw [Spec.top_of_stk hP]; decide) (Perm.Havoc.refl _ _ _))
+  unfold Exec NoCompiler.Core.Exec at r4
+  cases r4 with
+  | done hq =>
+    have hs0 := hq.2.2.1 8 (by decide)
+    exact absurd hs0 (by decide)
+  | step hd _ _ => exact absurd hd (by show ¬ D.mem _; decide)
+
+/-- info: 'TypedTests.RV32Frame.Lower.lower_not_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms lower_not_meets
+
+end Lower
 
 /-- A byte store into the saved word: the slot is dropped, the load of it is an unknown word, and s0
     is not restored. -/

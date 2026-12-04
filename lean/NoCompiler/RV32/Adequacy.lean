@@ -21,9 +21,10 @@ for every program. This file is not part of the trusted base: the definitions a 
 are `HwStep` and `fetchMem` (RV32/Step.lean), `Code.Loaded` and `Protected` below.
 
 `HwStep` is deterministic and has no interrupts. `Step` also lets the bytes of the stack region that
-an instruction puts below the sp take any value (`Perm.Havoc`, RV32/Step.lean). The machine's result
-is always one of the results `Step` allows (`HwStep.toStep`: the no-havoc choice), so the theorems
-above hold of the machine as they did; and a `Step` is a machine step but for those bytes
+an instruction moves across the sp take any value (`Perm.Havoc`, RV32/Step.lean), and has no result
+whose sp is above the top of the stack region (`Perm.spOk`). Where `Step` allows an instruction at all,
+the machine's result is one of the results it allows (`HwStep.toStep`: the no-havoc choice), so the
+theorems above hold of the machine as they did; and a `Step` is a machine step but for those bytes
 (`Step.toHw`). The frame (`Step.frame`) does not change: the bytes `Step` may havoc are bytes of the
 stack region, which `P.writable` holds whole.
 
@@ -134,7 +135,7 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
   | shift op rd rs1 sh => cases h; exact mem_eq (State.setReg_mem ..)
   | rop op rd rs1 rs2 => cases h; exact mem_eq (State.setReg_mem ..)
 
-/-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`) are bytes of
+/-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`, `Perm.gained`) are bytes of
     the stack region, which `P.writable` holds whole, so the frame does not depend on the havoc. -/
 theorem Step.frame {c : Code} {P : Perm} {s s' : State} (h : Step c P s s') :
     ∀ x, ¬ P.writable x → s'.mem x = s.mem x := by
