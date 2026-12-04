@@ -102,7 +102,7 @@ theorem frame_check : frame.check frameCode = true := by decide +kernel
     below the entry sp, never below the sp of the moment, never gets stuck, terminates, and returns to
     `ra` with sp, gp, tp and s0 to s11 as on entry. -/
 theorem frame_meets (T : TokEnv) : Meets frameCode [(0x42000000, 20)] 0x42000000 T (sigOf 16) :=
-  frame.check_sound frameCode T frame_check
+  frame.check_sound frameCode T frame_check rfl
 
 /-- info: 'TypedTests.RV32Frame.frame_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -161,7 +161,7 @@ def loopFn : Fn :=
 theorem loop_check : loopFn.check loopCode = true := by decide +kernel
 
 theorem loop_meets (T : TokEnv) : Meets loopCode [(0x42000000, 22)] 0x42000000 T loopSig :=
-  loopFn.check_sound loopCode T loop_check
+  loopFn.check_sound loopCode T loop_check rfl
 
 /-- info: 'TypedTests.RV32Frame.loop_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

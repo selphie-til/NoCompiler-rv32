@@ -14,10 +14,12 @@ open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 /-! ### The rule table, inverted -/
 
 theorem effect_jal (rd : Reg) (off : BitVec 21) :
-    (Instr.jal rd off).effect = if rd = 0 then .jump (off.signExtend 32) else .reject := rfl
+    (Instr.jal rd off).effect =
+      if rd = 0 then .jump (off.signExtend 32) else if rd = Reg.ra then .call else .reject := rfl
 
 theorem effect_jalr (rd rs1 : Reg) (off : BitVec 12) :
-    (Instr.jalr rd rs1 off).effect = if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else .reject := rfl
+    (Instr.jalr rd rs1 off).effect =
+      if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else if rd = Reg.ra then .call else .reject := rfl
 
 theorem effect_branch {i : Instr} {op : BrOp} {rs1 rs2 : Reg} {off : Word}
     (h : i.effect = .branch op rs1 rs2 off) : ∃ off', i = .branch op rs1 rs2 off' ∧ off = off'.signExtend 32 := by
@@ -26,8 +28,8 @@ theorem effect_branch {i : Instr} {op : BrOp} {rs1 rs2 : Reg} {off : Word}
     simp only [Instr.effect, Effect.branch.injEq] at h
     obtain ⟨rfl, rfl, rfl, rfl⟩ := h
     exact ⟨_, rfl, rfl⟩
-  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
-  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> (try split at h) <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> (try split at h) <;> cases h
   | lui rd imm => simp [Instr.effect] at h
   | auipc rd imm => simp [Instr.effect] at h
   | load op' rd rs1' imm => simp [Instr.effect] at h
@@ -44,8 +46,8 @@ theorem effect_jump {i : Instr} {off : Word}
     rw [effect_jal] at h
     split at h
     · rename_i hr; subst hr; cases h; exact ⟨_, rfl, rfl⟩
-    · cases h
-  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+    · split at h <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> (try split at h) <;> cases h
   | lui rd imm => simp [Instr.effect] at h
   | auipc rd imm => simp [Instr.effect] at h
   | load op' rd rs1' imm => simp [Instr.effect] at h
@@ -58,8 +60,8 @@ theorem effect_load {i : Instr} {op : LdOp} {rd rs1 : Reg} {off : BitVec 12}
     (h : i.effect = .load op rd rs1 off) : i = .load op rd rs1 off := by
   cases i with
   | branch op' rs1' rs2' off' => simp [Instr.effect] at h
-  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
-  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> (try split at h) <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> (try split at h) <;> cases h
   | lui rd imm => simp [Instr.effect] at h
   | auipc rd imm => simp [Instr.effect] at h
   | load op' rd' rs1' imm =>
@@ -75,8 +77,8 @@ theorem effect_store {i : Instr} {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12}
     (h : i.effect = .store op rs1 rs2 off) : i = .store op rs1 rs2 off := by
   cases i with
   | branch op' rs1' rs2' off' => simp [Instr.effect] at h
-  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
-  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> (try split at h) <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> (try split at h) <;> cases h
   | lui rd imm => simp [Instr.effect] at h
   | auipc rd imm => simp [Instr.effect] at h
   | load op' rd rs1' imm => simp [Instr.effect] at h
@@ -91,14 +93,58 @@ theorem effect_store {i : Instr} {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12}
 theorem effect_ret {i : Instr} (h : i.effect = .ret) : i = .jalr 0 1 0 := by
   cases i with
   | branch op' rs1' rs2' off' => simp [Instr.effect] at h
-  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> (try split at h) <;> cases h
   | jalr rd rs1' off' =>
     rw [effect_jalr] at h
     split at h
     · rename_i hr; obtain ⟨rfl, rfl, rfl⟩ := hr; rfl
-    · cases h
+    · split at h <;> cases h
   | lui rd imm => simp [Instr.effect] at h
   | auipc rd imm => simp [Instr.effect] at h
+  | load op' rd rs1' imm => simp [Instr.effect] at h
+  | store op' rs1' rs2' imm => simp [Instr.effect] at h
+  | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
+
+theorem effect_call {i : Instr} (h : i.effect = .call) :
+    (∃ off, i = .jal Reg.ra off) ∨ ∃ rs1 off, i = .jalr Reg.ra rs1 off := by
+  cases i with
+  | branch op' rs1' rs2' off' => simp [Instr.effect] at h
+  | jal rd off' =>
+    rw [effect_jal] at h
+    split at h
+    · cases h
+    · rename_i hr
+      split at h
+      · rename_i hra; subst hra; exact .inl ⟨_, rfl⟩
+      · cases h
+  | jalr rd rs1' off' =>
+    rw [effect_jalr] at h
+    split at h
+    · cases h
+    · split at h
+      · rename_i hra; subst hra; exact .inr ⟨_, _, rfl⟩
+      · cases h
+  | lui rd imm => simp [Instr.effect] at h
+  | auipc rd imm => simp [Instr.effect] at h
+  | load op' rd rs1' imm => simp [Instr.effect] at h
+  | store op' rs1' rs2' imm => simp [Instr.effect] at h
+  | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
+
+theorem effect_auipc {i : Instr} {rd : Reg} {imm : BitVec 20} (h : i.effect = .auipc rd imm) :
+    i = .auipc rd imm := by
+  cases i with
+  | branch op' rs1' rs2' off' => simp [Instr.effect] at h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> (try split at h) <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> (try split at h) <;> cases h
+  | lui rd imm => simp [Instr.effect] at h
+  | auipc rd' imm' =>
+    simp only [Instr.effect, Effect.auipc.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    rfl
   | load op' rd rs1' imm => simp [Instr.effect] at h
   | store op' rs1' rs2' imm => simp [Instr.effect] at h
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
@@ -152,8 +198,8 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
       | (cases he)
   | lui rd imm => simp [Instr.effect] at he
   | auipc rd imm => simp [Instr.effect] at he
-  | jal rd off => rw [effect_jal] at he; split at he <;> cases he
-  | jalr rd rs1 off => rw [effect_jalr] at he; split at he <;> cases he
+  | jal rd off => rw [effect_jal] at he; split at he <;> (try split at he) <;> cases he
+  | jalr rd rs1 off => rw [effect_jalr] at he; split at he <;> (try split at he) <;> cases he
   | branch op rs1 rs2 off => simp [Instr.effect] at he
   | load op rd rs1 imm => simp [Instr.effect] at he
   | store op rs1 rs2 imm => simp [Instr.effect] at he
@@ -281,6 +327,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
+    (hnc : d.instr.effect ≠ Effect.call)
     {outs : List (Nat × Ty)} (hs : f.succs k S d = some outs) :
     InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ P.spOk (s1.reg Reg.sp) ∧
       ∀ s', P.Havoc s s1 s' → Lands f ι0 ι s' outs := by
@@ -492,6 +539,26 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
             exact Fn.pcOf_len k hlen
         · simp only [hl, hst, Bool.false_eq_true, ↓reduceIte] at hs
           cases hs
+  | call => exact absurd he hnc
+  | auipc rd imm =>
+    rw [he] at hs
+    have hi := effect_auipc he
+    by_cases hrd : rd = Reg.sp
+    · simp [hrd] at hs
+    · simp only [hrd, ↓reduceIte, Option.some.injEq] at hs
+      subst hs
+      rw [hi]
+      have hv : HasInt ι (s.pc + imm.setWidth 32 <<< 12)
+          (.lit ((f.pcOf k + imm.setWidth 32 <<< 12).toNat : Int)) := by
+        rw [hpc]; simp [HasInt, IExpr.eval_lit]
+      have hs1 : ((s.setReg rd (s.pc + imm.setWidth 32 <<< 12)).setPc
+          (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
+        rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
+      refine ⟨trivial, (s.setReg rd (s.pc + imm.setWidth 32 <<< 12)).setPc (s.pc + BitVec.ofNat 32 d.len),
+        by simp [exec], spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hs1
+          ⟨_, List.mem_singleton_self _, ?_, ι, (h.setReg rd hrd hv).setPc _, fun _ _ => rfl⟩⟩
+      simp only [State.setPc, hpc]
+      exact Fn.pcOf_len k hlen
   | ret => rw [he] at hs; cases hs
   | reject => rw [he] at hs; cases hs
 

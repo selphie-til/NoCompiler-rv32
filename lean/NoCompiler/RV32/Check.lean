@@ -44,6 +44,17 @@ known `sp₀ + c` records a slot, a 4-byte load at a slot gives the register the
 drops the slots below it, any other store overlapping a slot drops it. This is how a callee-saved
 register is saved and restored. `retOk` is unchanged.
 
+Calls (U9b): `jal ra`, `c.jal`, and `auipc ra` followed by `jalr ra` through the constant it made,
+to a callee in the function's table (`Fn.callees`: entry address, signature, code region). The callee is
+verified in the same run (a closed set of functions, `Prog`, RV32/Sound/Prog.lean) and its region is
+apart from this function's. At the call the callee's `in` registers have the types its signature asks
+for (a parameter is the type of the register that carries it), its entry constraint follows, sp is
+16-aligned, and the callee's stack fits in what is left of this function's (`callStackOk`). After it
+returns, sp, gp, tp and s0 to s11 keep their types and the slots stay; the `out` registers have the
+callee's types and the exit constraint is a fact; every other register is an unknown word. `auipc rd`
+gives `rd` a constant. Tail calls and calls through a register of unknown value are refused, and so is
+a callee with a capability or a partial signature.
+
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
 namespace NoCompiler.RV32
@@ -108,6 +119,10 @@ inductive Effect
   | jump (off : Word)
   /-- `jalr x0, 0(ra)`: return. -/
   | ret
+  /-- `jal ra, off` or `jalr ra, off(rs1)`: a call, checked by `Fn.callAfter`. -/
+  | call
+  /-- `auipc rd, imm`: `rd` is the constant `pc + (imm << 12)`. -/
+  | auipc (rd : Reg) (imm : BitVec 20)
   /-- A load of `op.width` bytes, `rd := mem[rs1 + off]`, continuing at the next instruction. -/
   | load (op : LdOp) (rd rs1 : Reg) (off : BitVec 12)
   /-- A store of `op.width` bytes, `mem[rs1 + off] := rs2`, continuing at the next instruction. -/
@@ -126,8 +141,10 @@ def Instr.effect : Instr → Effect
   | .rop .mul rd _ _ => .write rd .any
   | .rop .mulh rd _ _ => .write rd .any
   | .branch op rs1 rs2 off => .branch op rs1 rs2 (off.signExtend 32)
-  | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else .reject
-  | .jalr rd rs1 off => if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else .reject
+  | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else if rd = Reg.ra then .call else .reject
+  | .jalr rd rs1 off =>
+    if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else if rd = Reg.ra then .call else .reject
+  | .auipc rd imm => .auipc rd imm
   | .load op rd rs1 off => .load op rd rs1 off
   | .store op rs1 rs2 off => .store op rs1 rs2 off
   | _ => .reject
@@ -169,6 +186,9 @@ structure Fn where
   /-- Fresh variables are allocated from here up. -/
   fresh : Nat
   entryCerts : CertMode := .search
+  /-- The callees a call may go to: the entry address, the signature, and the code region (the
+      callee's own and those of its callees, which the callee is verified in). -/
+  callees : List (Word × Sig × Dom) := []
   deriving Repr
 
 /-- Point `k` lies in the loop's interval. -/
@@ -368,6 +388,107 @@ def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty :=
   | .lw, some v => S.setReg rd v
   | _, _ => f.writeTy S rd .any
 
+end Fn
+
+/-! ### Calls -/
+
+/-- The regions `D` and `E` are apart: their ranges do not wrap and no range of one meets one of
+    the other. -/
+def Dom.apart (D E : Dom) : Bool :=
+  D.all fun r => E.all fun q =>
+    decide (r.1.toNat + r.2 ≤ 2 ^ 32) && decide (q.1.toNat + q.2 ≤ 2 ^ 32) &&
+      (decide (r.1.toNat + r.2 ≤ q.1.toNat) || decide (q.1.toNat + q.2 ≤ r.1.toNat))
+
+/-- The shape of a callee's signature that a call can use: no capabilities, not partial, `in`
+    registers other than ra (which the call overwrites) over its parameters, and every variable of
+    the entry and exit constraints and of the `out` registers in scope. -/
+def calleeSigOk (g : Sig) : Bool :=
+  g.borrow.isEmpty && g.take.isEmpty && g.give.isEmpty && !g.isPartial &&
+  (g.inRegs.all fun p => p.1 != Reg.ra && p.2.vars.all g.params.contains) &&
+  g.pre.vars.all g.params.contains &&
+  (g.outRegs.all fun p => p.2.vars.all fun y => g.params.contains y || g.outVars.contains y) &&
+  g.post.vars.all (fun y => g.params.contains y || g.outVars.contains y) &&
+  decide g.outVars.Nodup && decide g.params.Nodup &&
+  (g.outVars.all fun y => !g.params.contains y)
+
+/-- The value of the callee's parameter `y`: the type of the register that its `in` clause gives as
+    `int(y)`. (Not trusted: `callAfter` checks the entry conditions under the result.) -/
+def callInst0 (S : Ty) (g : Sig) (y : Var) : Option IExpr :=
+  match g.inRegs.find? (fun p => p.2.asVar == some y) with
+  | some (r, _) => S.reg r
+  | none => none
+
+/-- The values of the parameters `ys`, if every one has one. -/
+def instOf (S : Ty) (g : Sig) : List Var → Option Subst
+  | [] => some []
+  | y :: ys =>
+    match callInst0 S g y with
+    | some e => (instOf S g ys).map ((y, e) :: ·)
+    | none => none
+
+def callInst (S : Ty) (g : Sig) : Option Subst := instOf S g g.params
+
+namespace Fn
+variable (f : Fn)
+
+/-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
+    `jal`'s, or `jalr`'s when the register is a known constant. -/
+def callTarget (k : Nat) (S : Ty) : Instr → Option Word
+  | .jal _ off => some (f.pcOf k + off.signExtend 32)
+  | .jalr _ rs1 off =>
+    (S.reg rs1).bind fun e =>
+      if e.terms.isEmpty then some ((BitVec.ofInt 32 e.const + off.signExtend 32) &&& ~~~1) else none
+  | _ => none
+
+/-- The stack at a call: the sp is 16-aligned, not above `sp₀`, and the callee's stack
+    (`g.stack` bytes below it) lies inside this function's. -/
+def callStackOk (S : Ty) (g : Sig) : Bool :=
+  match f.spVar, S.reg Reg.sp with
+  | some x, some es =>
+    let S1 := S.addFacts f.spFacts
+    f.ent S1 (.le (((IExpr.var x).add (.lit (-(f.sig.stack : Int)))).add (.lit g.stack)) es) &&
+    f.ent S1 (.le es (.var x)) && f.ent S1 (.dvd 16 es)
+  | _, _ => false
+
+/-- The type after a call returns: the callee's `out` registers have its types (its `out` variables
+    renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, no other register is typed; the
+    callee's exit constraint is a fact; the slots stay (the callee does not touch the stack above
+    the sp it was called with). -/
+def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
+  let x := f.freshAt S
+  let ρ : Subst := θ ++ g.outVars.zipIdx.map fun (p : Var × Nat) => (p.1, IExpr.var (x + p.2))
+  { regs := g.outRegs.map (fun p => (p.1, p.2.subst ρ)) ++ S.regs.filter (fun p => preservedRegs.contains p.1)
+    facts := g.post.subst ρ :: S.facts
+    certs := S.certs
+    slots := S.slots }
+
+/-- The type after the call instruction `i` at point `k` of type `S`, if the call is allowed: the
+    target is a callee of the table, at an even address, in a region apart from this function's,
+    the callee's signature has the shape of `calleeSigOk`, its `in` registers have the types it
+    asks for, its entry constraint follows, and the stack fits (`callStackOk`). -/
+def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
+  match f.callTarget k S i with
+  | none => none
+  | some t =>
+    match f.callees.lookup t with
+    | none => none
+    | some (g, Dg) =>
+      match callInst S g with
+      | none => none
+      | some θ =>
+        if calleeSigOk g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
+            (g.inRegs.all fun p => match S.reg p.1 with
+              | some e => f.entEq S e (p.2.subst θ)
+              | none => false) &&
+            f.ent S (g.pre.subst θ) && f.callStackOk S g then
+          some (f.afterCall S g θ)
+        else none
+
+end Fn
+
+namespace Fn
+variable (f : Fn)
+
 /-- The successors of the instruction `d` at point `k` (type `S`) with the types after it; `none`
     rejects it. The next instruction is `d.len / 2` parcels on. -/
 def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
@@ -409,6 +530,10 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
         some [(k + d.len / 2, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })]
       else none
     | none => none
+  | .call => (f.callAfter k S d.instr).map fun S' => [(k + d.len / 2, S')]
+  | .auipc rd imm =>
+    if rd = Reg.sp then none
+    else some [(k + d.len / 2, S.setReg rd (.lit ((f.pcOf k + imm.setWidth 32 <<< 12).toNat)))]
   | .ret => none
   | .reject => none
 
@@ -503,6 +628,24 @@ def pointsOk (c : Code) : Bool := f.starts c f.size 0 == some (f.types.map (·.1
 def check (c : Code) : Bool :=
   f.structOk && f.pointsOk c && f.edge none f.initTy 0 && (List.range f.size).all (f.instr c)
 
+/-- The code region of the function and of every callee it calls (each callee's entry in the table
+    holds its own full region). -/
+def fullDom : Dom := f.dom ++ f.callees.flatMap (·.2.2)
+
 end Fn
+
+/-! ### A closed set of functions -/
+
+/-- A closed set: every function is accepted on the image `c`, and every callee in its table is one
+    of the functions after it (same entry, same signature, and the callee's full region), so the
+    callers come first and a call never goes back to a caller or to itself. Each function then
+    meets its signature on its full region (`Prog.sound`, RV32/Sound/Prog.lean), and nothing is
+    assumed of any callee. -/
+def Prog.ok (c : Code) : List Fn → Bool
+  | [] => true
+  | f :: fs =>
+    f.check c &&
+    (f.callees.all fun p => fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) &&
+    Prog.ok c fs
 
 end NoCompiler.RV32

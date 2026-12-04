@@ -76,11 +76,11 @@ theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S :
     exact hv.word_eq (hasInt_var ι _ x0 hx)
   · cases this
 
-theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}
-    {s0 : State} (he : Entry f.dom f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+theorem ret_sound {f : Fn} {D : Dom} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}
+    {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
     {S : Ty} {s : State} {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι)
     (hr : f.retOk S = true) :
-    ¬ InD f.dom (s.setPc (s.reg Reg.ra)) ∧
+    ¬ InD D (s.setPc (s.reg Reg.ra)) ∧
       (Sig.spec f.sig T).Done (ιp, F) s0 (s.setPc (s.reg Reg.ra)) := by
   obtain ⟨hs, hrv, hn, -, hout, -⟩ := structOk_spec hst
   obtain ⟨-, -, hcaps, hsep, -⟩ := hpre

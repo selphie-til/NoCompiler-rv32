@@ -99,7 +99,7 @@ theorem sum_check : sum.check sumCode = true := by decide +kernel
     borrowed read-only, it stays inside its 26 bytes and the 4n bytes it borrows, never gets stuck,
     terminates, and returns to `ra` with the callee-saved registers as on entry. -/
 theorem sum_meets (T : TokEnv) : Meets sumCode [(0x42006254, 26)] 0x42006254 T sumSig :=
-  sum.check_sound sumCode T sum_check
+  sum.check_sound sumCode T sum_check rfl
 
 /-- info: 'TypedTests.RV32Sum.sum_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -186,7 +186,7 @@ def rwFn : Fn := { sum with sig := { sumSig with borrow := [borrowOf p (n.smul 4
 theorem sum_rw : rwFn.check sumCode = true := by decide +kernel
 example : rwFn.structOk = true := by decide +kernel
 theorem sum_rw_meets (T : TokEnv) : Meets sumCode [(0x42006254, 26)] 0x42006254 T rwFn.sig :=
-  rwFn.check_sound sumCode T sum_rw
+  rwFn.check_sound sumCode T sum_rw rfl
 
 /-- A capability that lets the caller pass the whole address space is fine as a claim, but one with
     a range that is not tied to parameters is not: `bytes[4q]` with `q` unbound. -/

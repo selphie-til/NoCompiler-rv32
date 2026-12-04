@@ -71,7 +71,7 @@ theorem item_check : item.check itemCode = true := by decide +kernel
     (the store at 16 to 19), never gets stuck, terminates, and returns to `ra` with the callee-saved
     registers as on entry. -/
 theorem item_meets (T : TokEnv) : Meets itemCode [(0x4200b28c, 6)] 0x4200b28c T listSig :=
-  item.check_sound itemCode T item_check
+  item.check_sound itemCode T item_check rfl
 
 /-- info: 'TypedTests.RV32Store.item_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -119,7 +119,7 @@ def list : Fn :=
 theorem list_check : list.check listCode = true := by decide +kernel
 
 theorem list_meets (T : TokEnv) : Meets listCode [(0x4200b278, 20)] 0x4200b278 T listSig :=
-  list.check_sound listCode T list_check
+  list.check_sound listCode T list_check rfl
 
 /-- info: 'TypedTests.RV32Store.list_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
