@@ -96,6 +96,9 @@ RV32（ESP32-C61）の関数は ELF から切り出して検査・証明する�
 target/release/nocompiler safe check tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann
 target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann [--mem 4G] [--timeout SECS] [--log-dir DIR]
 NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32   # `safe prove` の 3 関数を含む。Lean（`lake build` 済みの `lean/`）が要る
+# 呼び出しを含む関数：閉じた集合を一度に証明する（`proved`）。呼び出し先を仮定するときは --assume（`proved_assuming`、終了コードは 0）
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function realtime_getres --ann tests/rv32/fixtures/realtime_getres.ann --function esp_system_get_time_resolution --ann tests/rv32/fixtures/esp_system_get_time_resolution.ann
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function realtime_getres --ann tests/rv32/fixtures/realtime_getres.ann --assume esp_system_get_time_resolution=tests/rv32/fixtures/esp_system_get_time_resolution.ann
 ```
 
 仕様は [`docs/typed/cli.md`](docs/typed/cli.md)、仮定は [`docs/isa/trust.md`](docs/isa/trust.md) の RV32 の節。
@@ -218,10 +221,10 @@ Rust 1.96.1、Lean 4.35.0。
 | 2026-12-04 | Phase 4 の後の方向 | 検査器を広げる。ストア（U7）、スタックフレーム（U8）、関数呼び出し（U9）を 1 つずつ設計し、判断を仰ぐ | 実機の関数のほとんどはフレームか呼び出しを持つ |
 | 2026-12-04 | Phase 6 前半 | `nc_*` の 3 関数の `proved` で完了と記録する | |
 | 2026-12-04 | 前提が矛盾した署名 | 前提を満たす入口状態が存在することの証拠を、生成するモジュールに定理として加える。次の作業の最初に行う（完了 2026-12-04、`pre_sat`。[`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md) の「pre_sat の完了」） | 矛盾した `.ann` でも `proved` になり、結果が空虚になるため |
-| 2026-12-04 | U7〜U9 の順序 | U7（ストア）→ U8（フレーム）→ U9（呼び出し）。各単位で CI を通してから次へ | [`docs/rv32/phase5-widening-design.md`](docs/rv32/phase5-widening-design.md) |
-| 2026-12-04 | U7 のフィールドと Q8 | 書き込み可能なバイト範囲もフィールドなしに限る。Q8 は保留。共有の Typed は変えない | |
-| 2026-12-04 | 現在の sp より下 | 「現在の sp より下には触らない」を定理で述べる（RV32 の Step/Spec の変更） | 割り込みがそこに書き込むため |
-| 2026-12-04 | U9 の方針 | コードをセグメントのリストにする（RV32 の信頼の根拠の変更）。閉じた集合を `proved`、その後に実際のバイト列上の契約を仮定する `proved_assuming`。ROM を呼ぶものと、到達しうる戻らない関数への呼び出しは拒否する | 呼び出し先の契約が空虚になる経路 P1〜P5 を避けるため |
+| 2026-12-04 | U7〜U9 の順序 | 完了（2026-12-04、U9c の CI run `47309542681`）。U7（ストア）→ U8（フレーム）→ U9（呼び出し）。各単位で CI を通してから次へ | [`docs/rv32/phase5-widening-design.md`](docs/rv32/phase5-widening-design.md) |
+| 2026-12-04 | U7 のフィールドと Q8 | 完了（2026-12-04、U7）。書き込み可能なバイト範囲もフィールドなしに限る。Q8 は保留。共有の Typed は変えない | |
+| 2026-12-04 | 現在の sp より下 | 完了（2026-12-04、U8-1）。「現在の sp より下には触らない」を定理で述べる（RV32 の Step/Spec の変更） | 割り込みがそこに書き込むため |
+| 2026-12-04 | U9 の方針 | 完了（2026-12-04、U9a〜U9c、CI run `47309542681`）。コードをセグメントのリストにする（RV32 の信頼の根拠の変更）。閉じた集合を `proved`、その後に実際のバイト列上の契約を仮定する `proved_assuming`。ROM を呼ぶものと、到達しうる戻らない関数への呼び出しは拒否する | 呼び出し先の契約が空虚になる経路 P1〜P5 を避けるため |
 | 2026-12-04 | 割り込みと sp の上げ下げ | 完了（2026-12-04、U8-5、CI run `47267606172`）。sp を上げる命令の後、新しい sp より下になったバイトを任意の値とする（RV32 の Step の変更）。U8-1 の「現在の sp より下には触らない」に加える | sp を上げて下げ直す間に割り込みが書き換えたスロットを読む経路を、検査器の規則ではなく定理で除くため |
 | 2026-12-04 | 割り込みの残る穴 | 完了（2026-12-04、U8-6、CI run `47279790591`）。U9 の前に U8-6 として定理で閉じる。(1) sp をスタック領域の上端（入口の sp）より上げる命令はステップとして認めない。(2) sp を下げたときも、新しく sp 以上になったスタックのバイトを任意の値とする | 検査器の規則ではなく定理で、割り込みが sp より下に書く環境を扱うため |
 | 2026-12-04 | sp の一周 | 完了（2026-12-04、U8-6、CI run `47279790591`）。Step の `spOk` に下限（スタック領域の下端以上）も加える（U8-6 の続き） | sp が 2^32 をまたいで 0 に戻ると、モデルではスロットが残るが実機では割り込みの退避領域と重なりうるため |

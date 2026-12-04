@@ -760,6 +760,8 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
 
 ## U9c の完了
 
+CI run `47309542681`（`8b5fcfca`）で全ジョブ成功（`core` 24 分）。
+
 2026-12-04。callee の契約を証明せずに仮定する (ii) を実装した。結果は `proved_assuming`。コミットは `lean(rv32/U9c)`、`rust(rv32/U9c)`、`docs(rv32/U9c)`（この記録を含む）。RV64 と AArch64 は変えていない。CI は走らせていない（push していない）ので、`core` の時間は未測定。
 
 ### 定理の形（`RV32/Check.lean`、`RV32/Sound/Prog.lean`、信頼の根拠の外）
