@@ -1,9 +1,11 @@
 import NoCompiler.RV32.Sound.Load
+import NoCompiler.RV32.Sound.Store
 
 /-
 Lemma 2 for RV32, instruction by instruction: from a state the point's type describes, the
 instruction the rule table names is allowed by the permission, does not fault, and lands at one of
-the rule's successors with the successor's type describing the new state.
+the rule's successors with the successor's type describing the new state. A store changes the
+memory, which `Holds` does not speak of, so its successor's type is its own.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -64,6 +66,23 @@ theorem effect_load {i : Instr} {op : LdOp} {rd rs1 : Reg} {off : BitVec 12}
     obtain ⟨rfl, rfl, rfl, rfl⟩ := h
     rfl
   | store op' rs1' rs2' imm => simp [Instr.effect] at h
+  | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
+  | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
+
+theorem effect_store {i : Instr} {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12}
+    (h : i.effect = .store op rs1 rs2 off) : i = .store op rs1 rs2 off := by
+  cases i with
+  | branch op' rs1' rs2' off' => simp [Instr.effect] at h
+  | jal rd off' => rw [effect_jal] at h; split at h <;> cases h
+  | jalr rd rs1' off' => rw [effect_jalr] at h; split at h <;> cases h
+  | lui rd imm => simp [Instr.effect] at h
+  | auipc rd imm => simp [Instr.effect] at h
+  | load op' rd rs1' imm => simp [Instr.effect] at h
+  | store op' rs1' rs2' imm =>
+    simp only [Instr.effect, Effect.store.injEq] at h
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+    rfl
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
@@ -211,7 +230,8 @@ theorem Holds.setPc {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
 
 theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
-    (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → BytesCap.region ιp x ∈ P.rd)
+    (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
+      BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr))
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
@@ -271,12 +291,33 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
       by_cases hl : f.loadOk S (a.add (.lit off.toInt)) op.width = true
       · simp only [hl, ↓reduceIte, Option.some.injEq] at hs
         subst hs
-        obtain ⟨hok, hal⟩ := load_sound hsig h hι hP hra hl
+        obtain ⟨hok, hal⟩ := load_sound hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hl
         obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd (form := .any)
           (v := loadVal op s.mem (ea s rs1 off)) (fun e he => by simp [Form.ty] at he)
         rw [hi]
         refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
           ?_, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
+        · simp [exec, hal]
+        · simp only [State.setPc, hpc]
+          exact Fn.pcOf_len k hlen
+      · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hs
+        cases hs
+  | store op rs1 rs2 off =>
+    rw [he] at hs
+    dsimp only at hs
+    have hi := effect_store he
+    cases hra : S.reg rs1 with
+    | none => rw [hra] at hs; cases hs
+    | some a =>
+      rw [hra] at hs
+      by_cases hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true
+      · simp only [hl, ↓reduceIte, Option.some.injEq] at hs
+        subst hs
+        obtain ⟨hok, hal⟩ := store_sound hsig h hι (fun b hb x hk hm => (hP b hb x hk).2 hm) hra hl
+        rw [hi]
+        refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+          (s.pc + BitVec.ofNat 32 d.len), ?_, _, List.mem_singleton_self _, ?_, ι,
+          h.of_regs (fun _ => rfl), fun _ _ => rfl⟩
         · simp [exec, hal]
         · simp only [State.setPc, hpc]
           exact Fn.pcOf_len k hlen

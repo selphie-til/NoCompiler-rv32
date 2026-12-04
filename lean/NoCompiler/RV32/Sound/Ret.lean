@@ -28,12 +28,30 @@ theorem exec_ret (s : State) (len : Nat) (h : aligned (s.reg 1) 2) :
   simp only [exec, State.setReg, hr, jumpTo]
   simp [h]
 
-/-- Capabilities none of which is exclusive are separated. -/
-theorem separated_of_ro {cs : List Typed.Cap} (h : ∀ c ∈ cs, c.exclusive = false) (ι : Val)
-    (F : TokFp) : Separated ι F cs := by
-  intro i j hi hj _ hex
-  rw [h _ (List.getElem_mem hi)] at hex
-  cases hex
+/-- The footprint of a capability of the signature depends on the parameters only. -/
+theorem fp_params {f : Fn} (hs : f.sigOk = true) {ι ι' : Val}
+    (h : ∀ y ∈ f.sig.params, ι y = ι' y) (F : TokFp) {c : Typed.Cap} (hc : c ∈ f.sig.entryCaps)
+    (x : Word) : Cap.fp ι F c x ↔ Cap.fp ι' F c x := by
+  rw [entryCaps_eq hs] at hc
+  obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
+  obtain ⟨hg, y, hk, -, -, -, hbv, hlv⟩ := cap_shape hs hb
+  have hreg : ∀ ι : Val, Cap.regions ι F b.cap = [BytesCap.region ι y] := by
+    intro ι
+    simp [Cap.regions, hg, hk, Typed.Constr.eval]
+  have e : BytesCap.region ι y = BytesCap.region ι' y := by
+    unfold BytesCap.region
+    rw [eval_params hbv h, eval_params hlv h]
+  unfold Cap.fp
+  rw [hreg ι, hreg ι', e]
+
+/-- A valuation that agrees with another on the parameters keeps the capabilities separated:
+    they mention parameters only. -/
+theorem separated_params {f : Fn} (hs : f.sigOk = true) {ι ι' : Val}
+    (h : ∀ y ∈ f.sig.params, ι y = ι' y) {F : TokFp} (hsep : Separated ι F f.sig.entryCaps) :
+    Separated ι' F f.sig.entryCaps := by
+  intro i j hi hj hne hex x hx hy
+  exact hsep i j hi hj hne hex x ((fp_params hs h F (List.getElem_mem hi) x).2 hx)
+    ((fp_params hs h F (List.getElem_mem hj) x).2 hy)
 
 /-- The kept registers hold their entry values where `retOk` says so. -/
 theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S : Ty} {s : State}
@@ -65,7 +83,7 @@ theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F
     ¬ InD f.dom (s.setPc (s.reg Reg.ra)) ∧
       (Sig.spec f.sig T).Done (ιp, F) s0 (s.setPc (s.reg Reg.ra)) := by
   obtain ⟨hs, hrv, hn, -, hout, -⟩ := structOk_spec hst
-  obtain ⟨-, -, hcaps, -⟩ := hpre
+  obtain ⟨-, -, hcaps, hsep, -⟩ := hpre
   obtain ⟨-, -, -, -, -, hor, hpv, hov⟩ := sigOk_spec hs
   unfold Fn.retOk at hr
   simp only [Bool.and_eq_true, List.all_eq_true, and_assoc] at hr
@@ -93,11 +111,6 @@ theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F
   have hpar' : ∀ y ∈ f.sig.params, ι' y = ιp y := fun y hy => by
     have hny : y ∉ f.sig.outVars := fun hm => hov y hm hy
     simp [ι', hny]
-  have hex : ∀ c ∈ f.sig.exitCaps, c.exclusive = false := fun c hc => by
-    rw [exitCaps_eq hs, entryCaps_eq hs] at hc
-    obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
-    obtain ⟨-, x, -, -, -, he, -⟩ := cap_shape hs hb
-    exact he
   refine ⟨ι', F, fun x hx => by simp [ι', hx], ?_, ?_, ?_, ?_, ?_, fun r hr _ => hr⟩
   · intro p hp
     have := ho p hp
@@ -124,7 +137,8 @@ theorem ret_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F
     have e1 : x.base.eval ι' = x.base.eval ιp := eval_params hbv hpar'
     have e2 : x.len.eval ι' = x.len.eval ιp := eval_params hlv hpar'
     omega
-  · exact separated_of_ro hex _ _
+  · rw [exitCaps_eq hs]
+    exact separated_params hs (fun y hy => (hpar' y hy).symm) hsep
   · intro c hc; rw [fresh_nil hs] at hc; cases hc
 
 end NoCompiler.RV32

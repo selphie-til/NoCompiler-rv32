@@ -14,10 +14,10 @@ theorem vars_lit (c : Int) : (IExpr.lit c).vars = [] := rfl
 
 /-! ### The structural conditions, unpacked -/
 
-/-- What `Fn.borrowOk` says of a borrow: an unguarded read-only byte range over parameters, without
-    fields (on entry or on exit). -/
+/-- What `Fn.borrowOk` says of a borrow: an unguarded byte range (read-only or read-write) over
+    parameters, not on the heap, without fields (on entry or on exit). -/
 theorem borrowOk_spec {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b = true) :
-    b.cap.guard = .tt ∧ b.outFields = [] ∧ ∃ x, b.cap.kind = .bytes x ∧ x.mode = .ro ∧
+    b.cap.guard = .tt ∧ b.outFields = [] ∧ ∃ x, b.cap.kind = .bytes x ∧
       x.heap = false ∧ x.fields = [] ∧ (∀ y ∈ x.base.vars, y ∈ σ.params) ∧
       (∀ y ∈ x.len.vars, y ∈ σ.params) := by
   unfold Fn.borrowOk at h
@@ -26,8 +26,8 @@ theorem borrowOk_spec {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b 
   | bytes x =>
     simp only [hk, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff, Bool.not_eq_true',
       List.all_eq_true, List.contains_iff_mem, and_assoc] at h
-    obtain ⟨hg, ho, hm, hh, hf, hb, hl⟩ := h
-    exact ⟨hg, ho, x, rfl, hm, hh, hf, hb, hl⟩
+    obtain ⟨hg, ho, hh, hf, hb, hl⟩ := h
+    exact ⟨hg, ho, x, rfl, hh, hf, hb, hl⟩
 
 theorem sigOk_spec {f : Fn} (h : f.sigOk = true) :
     (∀ b ∈ f.sig.borrow, Fn.borrowOk f.sig b = true) ∧ f.sig.take = [] ∧ f.sig.give = [] ∧
@@ -66,7 +66,7 @@ theorem globFacts_vars {f : Fn} (hs : f.sigOk = true) :
   simp only [Fn.globFacts, List.mem_cons, List.mem_flatMap] at hp
   rcases hp with rfl | ⟨b, hbm, hp⟩
   · exact param_protected (hpv y hy)
-  · obtain ⟨-, -, x, hk, -, -, -, hbv, hlv⟩ := borrowOk_spec (hb b hbm)
+  · obtain ⟨-, -, x, hk, -, -, hbv, hlv⟩ := borrowOk_spec (hb b hbm)
     apply param_protected
     unfold Fn.capFactsOf at hp
     rw [hk] at hp
@@ -85,7 +85,7 @@ theorem entryCaps_eq {f : Fn} (hs : f.sigOk = true) : f.sig.entryCaps = f.sig.bo
 
 theorem exitCap_eq {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b = true) :
     b.exitCap = b.cap := by
-  obtain ⟨hg, ho, x, hk, -, -, hf, -⟩ := borrowOk_spec h
+  obtain ⟨hg, ho, x, hk, -, hf, -⟩ := borrowOk_spec h
   obtain ⟨⟨g, k⟩, out⟩ := b
   simp only at hk ho
   subst hk ho
@@ -120,29 +120,44 @@ theorem cap_valid_iff {T : TokEnv} {ι : Val} {F : TokFp} {m : Word → Byte} {c
   unfold Cap.valid
   simp [hg, hk, hf, hh, Constr.holds, Constr.eval]
 
-/-- A capability of the profile is a read-only byte range: its footprint is its range, it is not
-    exclusive. -/
+/-- A capability of the profile is a byte range: its footprint is its range, and it is exclusive
+    exactly when it is read-write. -/
 theorem cap_shape {f : Fn} (hs : f.sigOk = true) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow) :
     b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] ∧
-      b.cap.exclusive = false ∧ (∀ y ∈ x.base.vars, y ∈ f.sig.params) ∧
+      b.cap.exclusive = (x.mode == .rw) ∧ (∀ y ∈ x.base.vars, y ∈ f.sig.params) ∧
       (∀ y ∈ x.len.vars, y ∈ f.sig.params) := by
   obtain ⟨hbo, -⟩ := sigOk_spec hs
-  obtain ⟨hg, -, x, hk, hm, hh, hf, hbv, hlv⟩ := borrowOk_spec (hbo b hb)
-  exact ⟨hg, x, hk, hh, hf, by simp [Typed.Cap.exclusive, hk, hm], hbv, hlv⟩
+  obtain ⟨hg, -, x, hk, hh, hf, hbv, hlv⟩ := borrowOk_spec (hbo b hb)
+  exact ⟨hg, x, hk, hh, hf, by simp [Typed.Cap.exclusive, hk], hbv, hlv⟩
 
-/-- The permission of the signature reads each borrowed capability's range. -/
-theorem perm_rd {f : Fn} (hs : f.sigOk = true) (T : TokEnv) (ιp : Val) (F : TokFp) (s0 : State) :
+/-- The permission of the signature covers each borrowed capability's range: readable, and
+    writable when the borrow is read-write. -/
+theorem perm_caps {f : Fn} (hs : f.sigOk = true) (T : TokEnv) (ιp : Val) (F : TokFp) (s0 : State) :
     ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
-      BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).rd := by
+      BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).rd ++
+        ((Sig.spec f.sig T).perm (ιp, F) s0).wr ∧
+      (x.mode = .rw → BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).wr) := by
   intro b hb x hk
   obtain ⟨hg, x', hk', -, -, hex, -⟩ := cap_shape hs hb
   rw [hk] at hk'
   cases hk'
-  show _ ∈ Sig.readRegions f.sig ιp F
-  unfold Sig.readRegions
-  rw [entryCaps_eq hs]
-  refine List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨List.mem_map.2 ⟨b, hb, rfl⟩, by simp [hex]⟩, ?_⟩
-  simp [Cap.regions, hg, hk, Typed.Constr.eval]
+  have hreg : BytesCap.region ιp x ∈ Cap.regions ιp F b.cap := by
+    simp [Cap.regions, hg, hk, Typed.Constr.eval]
+  have hent : b.cap ∈ f.sig.entryCaps := by
+    rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hb, rfl⟩
+  cases hm : x.mode with
+  | ro =>
+    have hro : b.cap.exclusive = false := by simp [hex, hm]
+    have hr : BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).rd := by
+      show _ ∈ Sig.readRegions f.sig ιp F
+      exact List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨hent, by simp [hro]⟩, hreg⟩
+    exact ⟨List.mem_append_left _ hr, fun h => nomatch h⟩
+  | rw =>
+    have hrw : b.cap.exclusive = true := by simp [hex, hm]
+    have hw : BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).wr := by
+      show _ ∈ Sig.writeRegions f.sig ιp F ++ _
+      exact List.mem_append_left _ (List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨hent, hrw⟩, hreg⟩)
+    exact ⟨List.mem_append_right _ hw, fun _ => hw⟩
 
 /-! ### The entry valuation -/
 

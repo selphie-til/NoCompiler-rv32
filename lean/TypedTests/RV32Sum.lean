@@ -167,7 +167,7 @@ theorem sum_spin : spinFn.check spinCode = false := by decide +kernel
 example : (List.range 12).all (spinFn.instr spinCode) = true := by decide +kernel
 example : spinFn.instr spinCode 12 = false := by decide +kernel
 
-/-- A store: the `lw` is a `c.sw a3, 0(a3)`. Stores are not in the profile. -/
+/-- A store: the `lw` is a `c.sw a3, 0(a3)`. The borrow is read-only, so no range can be written. -/
 def storeCode : Code := { sumCode with halves := sumCode.halves.set! 9 0xc294 }
 example : storeCode.fetch 0x42006266 = some ⟨.store .sw a3 a3 0, 2⟩ := by decide
 theorem sum_store : sum.check storeCode = false := by decide +kernel
@@ -180,10 +180,13 @@ example : wildCode.fetch 0x42006266 = some ⟨.load .lw a3 a4 0, 2⟩ := by deci
 theorem sum_wild : sum.check wildCode = false := by decide +kernel
 example : sum.instr wildCode 9 = false := by decide +kernel
 
-/-- A read-write borrow is outside the profile (stores come later). -/
+/-- A read-write borrow is in the profile (unit U7); the loads of `nc_sum` read it as well as a
+    read-only one, and the function still has no store. -/
 def rwFn : Fn := { sum with sig := { sumSig with borrow := [borrowOf p (n.smul 4) .rw] } }
-theorem sum_rw : rwFn.check sumCode = false := by decide +kernel
-example : rwFn.structOk = false := by decide +kernel
+theorem sum_rw : rwFn.check sumCode = true := by decide +kernel
+example : rwFn.structOk = true := by decide +kernel
+theorem sum_rw_meets (T : TokEnv) : Meets sumCode [(0x42006254, 26)] 0x42006254 T rwFn.sig :=
+  rwFn.check_sound sumCode T sum_rw
 
 /-- A capability that lets the caller pass the whole address space is fine as a claim, but one with
     a range that is not tied to parameters is not: `bytes[4q]` with `q` unbound. -/

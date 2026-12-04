@@ -17,10 +17,11 @@ theorem mem_region {a : Word} {B E L : Int} {i : Nat} (hB : 0 ≤ B) (hBE : B �
   simp only [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofInt, ha]
   omega
 
-/-- The load rule: the instruction is allowed by the permission and does not fault on alignment. -/
+/-- The load rule: the instruction is allowed by the permission and does not fault on alignment.
+    A borrowed range is readable whether it is read-only or read-write (`hP`). -/
 theorem load_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm}
     (hs : f.sigOk = true) (h : Holds f ι0 S s ι) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
-    (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → BytesCap.region ιp x ∈ P.rd)
+    (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → BytesCap.region ιp x ∈ P.rd ++ P.wr)
     {op : LdOp} {rd rs1 : Reg} {off : BitVec 12} {a : IExpr}
     (ha : S.reg rs1 = some a) (hl : f.loadOk S (a.add (.lit off.toInt)) op.width = true) :
     InstrOk P (.load op rd rs1 off) s ∧ aligned (ea s rs1 off) op.width := by
@@ -50,7 +51,7 @@ theorem load_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P :
     omega
   simp only [IExpr.eval_add, IExpr.eval_lit] at hw c1 c2
   refine ⟨fun i hi => ?_, ?_⟩
-  · refine ⟨_, List.mem_append_left _ (hP b hb x hk), ?_⟩
+  · refine ⟨_, hP b hb x hk, ?_⟩
     exact mem_region (L := x.len.eval ιp) (by omega) (by omega) (by omega) (by omega) hw
   · rcases halign with h1 | h1
     · unfold aligned; rw [h1]; exact Nat.mod_one _

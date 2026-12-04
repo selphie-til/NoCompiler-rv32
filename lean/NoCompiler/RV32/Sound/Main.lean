@@ -87,7 +87,7 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
         have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
           rw [h.prot y (param_protected hy)]; exact entryVal_param hn ιp s0 hy
         obtain ⟨hok, s1, hex, p, hp, hpc', ι', h', hlow⟩ :=
-          succs_sound hs hι (perm_rd hs T ιp F s0) hpf hgv hev h hpc hlen hsu
+          succs_sound hs hι (perm_caps hs T ιp F s0) hpf hgv hev h hpc hlen hsu
         refine Core.Reach.one hd ⟨s1, .exec hf' hok hex⟩ ?_
         intro s' hst'
         have := step_det hf' hst'

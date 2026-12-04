@@ -2,8 +2,9 @@ import NoCompiler.RV32.Sem
 import NoCompiler.Typed.CheckBase
 
 /-
-The Lean checker for typed RV32 (ILP32): registers, branches, loops, and loads from read-only
-borrowed byte ranges (phase4-design.md, units U3 and U4).
+The Lean checker for typed RV32 (ILP32): registers, branches, loops, loads from borrowed byte
+ranges and stores to read-write ones (phase4-design.md, units U3 and U4; phase5-widening-design.md,
+unit U7).
 
 The record and the edge discipline are those of the RISC-V checker (NoCompiler/Typed/Check.lean) and
 the AArch64 one (NoCompiler/A64/Check.lean): a type before every instruction, each instruction's rule
@@ -16,8 +17,9 @@ The data shape:
 
 * `Ty`: the type of a point, the registers' value types (a register not listed is any word; x0 is
   always `0`) and facts. No flags (RISC-V compares inside the branch) and no capabilities: the
-  borrowed ranges are the signature's and never change (no stores), so what they say of the address
-  space is a global fact (`Fn.globFacts`, with the entry constraint) that every entailment reads.
+  borrowed ranges are the signature's and never change (they have no fields, so a store cannot
+  change what a capability says), so what they say of the address space is a global fact
+  (`Fn.globFacts`, with the entry constraint) that every entailment reads.
 * `Fn`: the record. The points are parcel indices, `pcOf k = entry + 2k` (so a function may start at
   an address that is 2 mod 4, as nc_qmul does), `size` is the number of 16-bit parcels, and `types`
   has an entry for the first parcel of each instruction and for no other. `loops` are intervals of
@@ -27,11 +29,12 @@ The data shape:
 
 The profile: `addi`, `add` and `slli`, whose result the type tracks as a linear form; `srli`, `sltiu`,
 `mul` and `mulh`, whose result is an unknown word; `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
-is an unknown word and whose address must lie inside a borrowed read-only byte range and be
-aligned (`loadOk`); `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (the first two give facts); `jal x0`;
+is an unknown word and whose address must lie inside a borrowed byte range and be aligned
+(`loadOk`); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
+be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (the first two give facts); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
-its source and lowers the loop's measure. No stores, no calls, no frame, and a signature that
-borrows read-only byte ranges and takes and gives nothing.
+its source and lowers the loop's measure. No calls, no frame, and a signature that borrows byte
+ranges (read-only or read-write, without fields) and takes and gives nothing.
 
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
@@ -96,6 +99,8 @@ inductive Effect
   | ret
   /-- A load of `op.width` bytes, `rd := mem[rs1 + off]`, continuing at the next instruction. -/
   | load (op : LdOp) (rd rs1 : Reg) (off : BitVec 12)
+  /-- A store of `op.width` bytes, `mem[rs1 + off] := rs2`, continuing at the next instruction. -/
+  | store (op : StOp) (rs1 rs2 : Reg) (off : BitVec 12)
   /-- Outside the profile. -/
   | reject
   deriving DecidableEq, Repr
@@ -113,6 +118,7 @@ def Instr.effect : Instr → Effect
   | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else .reject
   | .jalr rd rs1 off => if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else .reject
   | .load op rd rs1 off => .load op rd rs1 off
+  | .store op rs1 rs2 off => .store op rs1 rs2 off
   | _ => .reject
 
 /-- The type of the written value, if it is a linear form of types the point has. -/
@@ -282,6 +288,17 @@ def loadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
+/-- A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is aligned
+    to its width (the machine gets stuck on a misaligned one). The capability's range lies in the
+    address space by `globFacts`. Nothing is recorded of the stored value: a borrowed range has no
+    fields, so what a capability says does not depend on the bytes in it. -/
+def storeOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  (f.sig.borrow.any fun b => match b.cap.kind with
+    | .bytes x => x.mode == .rw && f.ent S (.le x.base e) &&
+        f.ent S (.le (e.add (.lit w)) (x.base.add x.len))
+    | .token _ => false) &&
+  (w == 1 || f.ent S (.dvd w e))
+
 /-- The type after writing `rd` by `form`. -/
 def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
   match form.ty S with
@@ -304,6 +321,11 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
       if f.loadOk S (a.add (.lit off.toInt)) op.width then
         some [(k + d.len / 2, f.writeTy S rd .any)]
       else none
+    | none => none
+  | .store op rs1 _ off =>
+    match S.reg rs1 with
+    | some a =>
+      if f.storeOk S (a.add (.lit off.toInt)) op.width then some [(k + d.len / 2, S)] else none
     | none => none
   | .ret => none
   | .reject => none
@@ -345,17 +367,17 @@ def instr (c : Code) (k : Nat) : Bool :=
 
 /-! ### Structure -/
 
-/-- A borrow of the profile: an unguarded read-only byte range without fields (so its validity does
-    not depend on the memory and it is never exclusive), over parameters. -/
+/-- A borrow of the profile: an unguarded byte range, read-only or read-write, without fields (so
+    its validity does not depend on the memory), not on the heap, over parameters. -/
 def borrowOk (σ : Sig) (b : Borrow) : Bool :=
   b.cap.guard == .tt && b.outFields.isEmpty &&
   match b.cap.kind with
-  | .bytes x => x.mode == .ro && !x.heap && x.fields.isEmpty &&
+  | .bytes x => !x.heap && x.fields.isEmpty &&
       x.base.vars.all σ.params.contains && x.len.vars.all σ.params.contains
   | .token _ => false
 
-/-- The signature stays inside this profile: only read-only byte ranges borrowed, nothing taken or
-    given, not `partial`, and every variable in scope. -/
+/-- The signature stays inside this profile: only byte ranges borrowed, nothing taken or given,
+    not `partial`, and every variable in scope. -/
 def sigOk : Bool :=
   let σ := f.sig
   σ.borrow.all (borrowOk σ) && σ.take.isEmpty && σ.give.isEmpty && !σ.isPartial &&
