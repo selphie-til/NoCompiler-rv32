@@ -757,3 +757,69 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
 - 呼び出しの番地を拾う `call_targets` は命令を順に読む簡単な走査で、分岐の合流をまたいだ `auipc` の定数を拾いうる。外れても、表に使われない項が 1 つ増えるだけで、呼び出しの可否は型で決まる。
 - ELF の関数シンボルの境界（アドレスと大きさ）を関数のバイトとしている。同じ関数の別名は重なるので拒否する。`ET_REL`（再配置前）の関数は、番地が 0 から始まり呼び出しの再配置が未解決なので、集合に入れても意味がない（呼び出しのない関数だけ従来どおり）。
 - 実機の関数のうち、callee が閉じるもの（周辺レジスタ、ROM、`__assert_func` に触れない）に限る。本文の上の見積もり（36 関数、上限）はこの範囲のもの。
+
+## U9c の完了
+
+2026-12-04。callee の契約を証明せずに仮定する (ii) を実装した。結果は `proved_assuming`。コミットは `lean(rv32/U9c)`、`rust(rv32/U9c)`、`docs(rv32/U9c)`（この記録を含む）。RV64 と AArch64 は変えていない。CI は走らせていない（push していない）ので、`core` の時間は未測定。
+
+### 定理の形（`RV32/Check.lean`、`RV32/Sound/Prog.lean`、信頼の根拠の外）
+
+```lean
+def Prog.okA (c : Code) (A : List (Word × Typed.Sig × Dom)) : List Fn → Bool
+  | [] => true
+  | f :: fs =>
+    f.check c &&
+    (f.callees.all fun p =>
+      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) ||
+      (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2 == p.2.2)) &&
+    Prog.okA c A fs
+
+theorem Prog.soundA (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom))
+    (hA : ∀ p ∈ A, Meets c p.2.2 p.1 T p.2.1) :
+    ∀ (fs : List Fn), Prog.okA c A fs = true → ∀ f ∈ fs, Meets c f.fullDom f.entry T f.sig
+```
+
+`Prog.sound` は `A = []` の系になった（`Prog.ok_eq_okA`）。閉じた集合の生成物の文面は変わらない。証明は `Prog.sound` と同じ形で、callee の表の項が `fs` にあれば `Prog.soundA` の帰納法の仮定、`A` にあれば `hA` を使う。`Fn.check_sound_in` と `VerifiedImg.call` はそのままで、仮定した callee の領域は `fullDom` に入り、バイトは `code` のセグメントなので、`Code.Disjoint`、`Code.exists_loaded`、`Dom.apart`（呼び出し元の領域と callee の領域が離れている）、`pre_sat_in`（`Prog.checkA_of_mem`）が閉じた集合と同じに働く。生成するモジュールの文（`lean::set_module`）は次のとおり。`hA` は `meets_i`、`proved_i`、`proved` の文にだけあり、`pre_sat_i` にはない。
+
+```lean
+def assumed : List (NoCompiler.RV32.Word × NoCompiler.Typed.Sig × NoCompiler.RV32.Dom) :=
+  [(0x408002c4#32, asig_0, [(0x408002c4#32, 6)])]
+theorem chk : NoCompiler.RV32.Prog.okA code assumed prog = true := by decide +kernel
+theorem meets_0 (T : NoCompiler.RV32.TokEnv)
+    (hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets code p.2.2 p.1 T p.2.1) :
+    NoCompiler.RV32.Meets code fn_0.fullDom fn_0.entry T fn_0.sig :=
+  NoCompiler.RV32.Prog.soundA code T assumed hA prog chk fn_0 (by simp [prog])
+```
+
+テキストの監査（`lean::audit_set(text, n, assumed)`）は、`hA` の文（`lean::ASSUME_HYP`）を 3 つの定理に逐語で固定し、`def assumed` と各 `def asig_k` を検査器が書いたとおりの文面で 1 回ずつ要る。`asig_k` は `.ann` のヘッダから解いた署名で、出力に出す `SYM@ADDR: SIG` と同じ元から作る。
+
+### TypedTests と取り外しの例
+
+`lean/TypedTests/RV32Call.lean` に追加（`lake env lean` で 2.8 s から 6.8 s）：`realtime_getres` を `esp_system_get_time_resolution` を仮定して受理する `assuming_ok : Prog.okA espImg timeResAssumed [getres] = true`、`getres_assuming`（`hA` を開いたままの `Meets`）、`timeRes_assumption`（同じバイトの閉じた集合の `Meets`、`timeRes_meets`、から `hA` を示す）、`getres_discharged`（`hA` を外した無条件の結果）。負例は `Prog.okA` が偽になる 4 つ（仮定なし、署名違い、領域違い、番地違い）。公理は標準の 3 つ。つまり、実在の callee について `hA` は偽ではなく、閉じた集合の経路で外せる。
+
+### Rust と CLI
+
+- `--assume SYM=FILE.ann`（`safe check` と `safe prove`。複数可）。`--function`/`--ann` の位置による対応を変えないために別のオプションにした（指示の例 `--assume SYM --ann SYM.ann` からの逸脱）。`FILE.ann` はヘッダの署名だけを読み、以降は無視する（`infer::signature`）。`=` の無い値は終了コード 3。
+- 出力：`NAME: proved_assuming (assumes SYM@0x408002c4: fn SYM [] out a0: int(1000) stack 0; [proved set of N: ...; calls ...; ]theorem ...; axioms ...; T s)`。仮定は 1 回の定理の仮定なので、実行の全関数が同じ語と同じ一覧を持つ。終了コードは `proved` と同じ 0（呼び出し側が仮定を名指ししているため。語を見ない呼び出し側は仮定を区別できない）。`--out` の行は `result: proved_assuming` と `assumes`（`name`、`address`、`signature`、`bytes`）、台帳は `status: proved_assuming` と `evidence.callees_assumed` に同じ項目、`callees_proved` はその実行で証明した callee だけ。
+- 仮定した callee の使われ方：そのバイトを `Image` の最後のセグメントにし、呼び出し元の表に `(名前、入口、署名、自分のバイトだけの領域)` を入れる。仮定した callee を呼ぶ関数がない（`call_targets` で見つからない）と `[assume] no function of the set calls it` で拒否する。`--function` と `--assume` の同名、ELF にバイトがない callee（ROM。関数シンボルがない、大きさ 0）も拒否する。ROM の番地への呼び出しは `[call]` のまま拒否する。
+- 発見法（`rv32::assume::screen`、証明ではなく、定理の一部でもない）。callee のシンボルの範囲の命令について、次をすべて見る。(1) すべての parcel が RV32IMC の命令にデコードできる（リテラルプール、データ、モデルにない命令、CSR は拒否）、(2) `lui`/`auipc` が `0x60000000..0x7fffffff`（周辺レジスタの窓。ESP32-C61 の周辺は `0x600cffff` まで）の定数を作らない、(3) 呼び出し（`jal`/`jalr` でリンクするもの）と、`ret`（`jalr x0, 0(ra)`）以外のレジスタ経由のジャンプがない、(4) 分岐とジャンプの行き先がシンボルの中の命令の先頭で、制御が末尾から外へ落ちない、(5) 入口から `ret` に着ける経路があり、入口から着ける全命令から `ret` に着ける（無限ループ、トラップ、`j .` を拒否）。見えないもの：ポインタ越しの周辺レジスタ、RAM から読んだ番地、終わるが終わらないかもしれないループ、署名にない領域へのアクセス、`stack` の値の誤り。(5) は到達可能性という命令の並びの性質で、「必ず戻る」の証明ではない。
+- フィクスチャでの拒否：`rtc_clk_xtal_freq_get`（`lui a5, 0x60096`）は周辺、`check_lock_nonzero`、`esp_clk_xtal_freq`、`__assert_func` は呼び出しがある、`abort` はレジスタ経由の `jalr`、`esp_rom_printf` はバイトがない。「戻る経路がない」の拒否はフィクスチャの実関数では確かめていない（呼び出しも周辺もなく戻らない関数が見つかっていない）。手書きの parcel 列の単体テスト（`rv32::assume::tests`）で確かめた。
+
+### テストと時間（手元、macOS arm64）
+
+- `lake build`（657 ジョブ、差分）：通過（1 分 18 秒）。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32`：18 件成功（22〜29 s。追加は 2 件で、Lean を使う `safe_prove_assuming_a_callee_says_proved_assuming` が単独で約 13 s（Lean の確認、`safe check`、`safe prove` 1 回）、Lean を使わない拒否のテストが 0.2 s）。
+- `-p nocompiler-typed`：全スイート成功（`rv32_check` 34 件（追加 `an_assumed_callee_is_in_the_image_and_the_table_but_not_in_the_set` と `the_text_audit_pins_the_assumption`）、`rv32_lean` 2 件で約 40 s。`lean_decides_a_closed_set` に、仮定した callee のモジュール（受理）、仮定の領域違い、閉じた集合の `chk` に仮定した callee を載せたもの、の 3 つを同じ Lean の実行に足した）、単体テスト `rv32::assume::tests` 5 件。`-p nocompiler-rv --test rv32_elf`：15 件成功。
+- `cargo test --workspace --lib --bins`（75 s）、`cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+- `safe prove`：単独の 5 関数（`nc_sum`、`nc_qmul`、`nc_pixel_index`、`vListInitialise`、`vListInitialiseItem`）と 3 関数の閉じた集合は `proved`、`nc_sum_contradiction.ann` は `REJECTED [sig]`（終了コード 1、Lean は走らない）。`realtime_getres` を `--assume esp_system_get_time_resolution=...` で `proved_assuming`（2.3 s、冷えた初回は 12.9 s）。`realtime_getres` と `monotonic_getres` を同じ仮定で `proved_assuming`（2 関数）。
+- CI への追加は、Lean を使うテストの約 13 s、`rv32_lean` の追加分（約 1〜2 s）、`TypedTests/RV32Call.lean` の約 4 s で、合わせて 20 s 弱と見込む（未測定）。
+
+### 設計案との違い、残ること
+
+- CLI の形が違う：`--assume SYM=FILE.ann`。理由は上のとおり。
+- 発見法は、仮定した callee が呼び出しを持つことを拒否する（設計案は「周辺レジスタに触れず必ず戻る」だけ）。callee の契約は callee 自身のバイトの上で述べるので、呼び出しがあると `Meets` の領域が足りず仮定が偽になるため。callee が呼び出しを持つ関数は、その callee も `--function` か `--assume` で与える形にはならない。
+- 仮定した callee の署名は `callee_sig_ok`（capability なし、`partial` でない、`in` が `int(y)` で運ぶ）に従う。呼び出し元の規則は閉じた集合と同じなので、callee の署名が借用を持つ関数は呼び出せない。
+- `proved_assuming` の仮定は、道具が確かめない。P4（終わらない）と P5（周辺レジスタ）の callee では偽になり、結果は空虚になる。発見法で見える場合だけ拒否する。
+- 仮定の一覧は定理の外に出る：出力と台帳に並ぶ `SYM@ADDR: SIG` は Rust が `.ann` から作ったもので、監査は Lean の `def assumed` と `asig_k` をその文面に固定するので、出力と定理の仮定はずれない。ただし、出力の `SIG` の文字列は `.ann` のヘッダの写しで、Lean の署名（`asig_k`）の整形ではない。
+- `Meets` の `T`（トークンの意味）は定理の `T` と仮定の `T` が同じ。仮定した callee は `T` に依らない署名しか持てない（トークンのない署名）ので、実用上は問題にならない見込み（確かめていない）。
+- 仮定した callee どうしの呼び出し（callee が別の仮定した callee を呼ぶ）、callee の callee を仮定の領域に含めること、末尾呼び出しとレジスタ経由の呼び出しは扱わない。

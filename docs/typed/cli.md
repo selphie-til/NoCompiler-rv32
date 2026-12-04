@@ -53,7 +53,7 @@ The calls a function makes are found in its instructions (`jal ra`, `c.jal`, `au
 A call that is not in the set is refused with status 1, at the call instruction, rule `[call]`, and the message says why:
 
 ```text
-realtime_getres: REJECTED realtime_getres+0x16 (0x420058b2): [call] the call goes to `esp_system_get_time_resolution` (0x408002c4), which is not in the closed set: add `--function esp_system_get_time_resolution --ann FILE.ann` so that it is proved in the same run
+realtime_getres: REJECTED realtime_getres+0x16 (0x420058b2): [call] the call goes to `esp_system_get_time_resolution` (0x408002c4), which is not in the closed set: add `--function esp_system_get_time_resolution --ann FILE.ann` so that it is proved in the same run, or `--assume esp_system_get_time_resolution=FILE.ann` to assume its contract (the result is then `proved_assuming`)
 ```
 
 The other `[call]` messages are a call into the ROM region (`0x40000000` to `0x407fffff`), a call to the function itself, a call through a register that is not a known constant, a callee whose signature a call cannot use (a capability, `partial`, a parameter no `in` register carries), a callee that never returns (`ensures false`), and a call whose argument types, entry constraint or stack do not follow. Two functions that call each other, a function named twice, and functions whose bytes overlap (two names of one function) are `REJECTED [set] ...` with status 1. If any function of the set is rejected, `safe prove` sends none of them to Lean.
@@ -95,6 +95,21 @@ esp_system_get_time_resolution: proved (closed set of 3: ...; theorem ...; 7.4 s
 ```
 
 No callee is assumed (the ledger has `callees_assumed: []` and, for each function, the callees proved with it in `callees_proved`); what a call means is in [trust.md](../isa/trust.md#a-closed-set-of-functions-unit-u9b-2026-12-04). A function that calls nothing and is given alone is proved as before.
+
+A callee can be assumed instead of proved (unit U9c): `--assume SYM=FILE.ann` (repeatable; `SYM` is the callee's function symbol, `FILE.ann` holds its signature in the same format as a function's `.ann`, and anything after the header is ignored). It is a separate option from `--function`/`--ann` so that the pairing of those is unchanged. `safe check` accepts it too and prints `; assumes ...` after `checked`.
+
+```text
+$ nocompiler safe prove esp32c61.elf --function realtime_getres --ann realtime_getres.ann \
+      --assume esp_system_get_time_resolution=esp_system_get_time_resolution.ann
+realtime_getres: proved_assuming (assumes esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0; theorem RV32Prove.set_realtime_getres.proved; axioms propext, Classical.choice, Quot.sound; 2.3 s)
+```
+
+With two or more proved functions the `proved set of N: ...; calls ...` part of the closed-set line follows the assumption list.
+
+
+`proved_assuming` is a different word from `proved`: it means "if each listed callee, run on its own bytes, meets its listed signature". Nothing checks that; the exit status is 0 as for `proved` (the caller named the assumption), so a script that must not rely on an assumption has to look for the word. Every function of the run gets the word and the whole list, because one theorem states them all under one hypothesis. `--out` rows have `result: proved_assuming` and `assumes` (`name`, `address`, `signature`, `bytes`). The ledger entry has `status: proved_assuming` and `evidence.callees_assumed` with the same objects (`callees_proved` lists only the callees proved in the run). The meaning, the theorem text and what the contract may get wrong are in [trust.md](../isa/trust.md#an-assumed-callee-proved_assuming-unit-u9c-2026-12-04).
+
+Before anything is proved an assumed callee is refused (`NAME: REJECTED [assume] ...`, status 1; Lean is not run) if its bytes are not in the ELF (a ROM function), if it is also named as a function of the set, if no function of the set calls it, or if the Rust screen (`rv32::assume::screen`) finds, in its disassembly, an instruction that does not decode, a `lui`/`auipc` that builds an address in the peripheral window `0x60000000..0x7fffffff`, a call or a jump through a register other than `ret`, a branch or jump out of the symbol (or control running off its end), no reachable `ret`, or a reachable instruction from which no `ret` is reachable. The message names the instruction and repeats what the screen checks. The screen is a heuristic on the disassembly: it is not a proof, and a callee that passes can still break its contract. A value that is not `SYM=FILE.ann` is status 3.
 
 `proved` is a different word from `checked` on purpose: `checked` is the Rust checker alone, with no Lean. `--out` appends the JSON row (`file`, `function`, `target`, `theorem`, `result`, `seconds`, `peak_kb` (Linux only), `axioms`, `returncode`, `error`). `--log-dir` keeps Lean's log and the module (`rv32_fn_<sym>.log`, `rv32_fn_<sym>.lean`; `rv32_set_<sym>.*` for a set, named after the first function). `--out` has one row per function. `--ledger` writes the ledger of the other targets for these functions, one entry each: `status` is `proved`, `checked` (Lean did not prove it) or `rejected` (the Rust checker rejects it, or no entry state satisfies the precondition), with `kernel` and, for `proved`, `evidence` (the theorem, its axioms, `callees_assumed: []`). `--ledger-from` is refused for riscv32 (status 3): it rebuilds a ledger from RV64 and AArch64 results. What a `proved` result assumes is in [the RV32 section of trust.md](../isa/trust.md#trusted-rv32).
 
