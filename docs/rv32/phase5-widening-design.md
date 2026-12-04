@@ -586,6 +586,8 @@ def Perm.spOk (P : Perm) (sp : Word) : Prop := P.stk.base.toNat ≤ sp.toNat ∧
 
 ## U9a の完了
 
+CI run `47284511239`（`2d289328`）で全ジョブ成功（`core` 18 分）。
+
 2026-12-04。U9 の最初の単位（セグメントの列の `Code`、イメージの一致の補題、生成する `def code` の形）を実装した。コミットは `lean(rv32/U9a)` 1 件、`rust(rv32/U9a)` 1 件、`docs(rv32/U9a)`（この記録）。検査器の規則、`Meets`、`Spec`、`Step` の関係（`Step`、`HwStep`、`Perm`）は変えていない。CI は走らせていない（push していない）。
 
 ### 信頼の根拠の変更（`RV32/Step.lean`）
