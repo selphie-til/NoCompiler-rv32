@@ -12,9 +12,9 @@ use super::check::{First, Fn, Loop, Outcome, Ty};
 use super::witness::Witness;
 use crate::formula::Formula;
 use crate::lin::Lin;
-use crate::sig::{CapKind, SigCap};
+use crate::sig::{CapKind, Sig, SigCap};
 use crate::syntax::Mode;
-use nocompiler_rv::rv32_elf::Code;
+use nocompiler_rv::rv32_elf::{Code, Image};
 use std::fmt::Write as _;
 
 /// The theorem that the Lean checker accepts the record on the code, decided by the kernel.
@@ -23,7 +23,7 @@ pub const CHK_THEOREM: &str = "theorem chk : fn.check code = true := by decide +
 /// The statement `safe prove` stands on (decision Q6 of docs/rv32/phase4-design.md): the function
 /// whose bytes are `code` meets its signature `fn.sig`, for every meaning `T` of its tokens,
 /// with the code region `[(entry, 2 * size)]`, by `Fn.check_sound` from `chk`.
-pub const MEETS_THEOREM: &str = "theorem meets (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig :=\n  fn.check_sound code T chk";
+pub const MEETS_THEOREM: &str = "theorem meets (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig :=\n  fn.check_sound code T chk rfl";
 
 /// The statement that `meets` is not vacuous: for every meaning `T` of tokens, some state is an
 /// entry state of the function (in the code region `meets` uses) and satisfies the precondition
@@ -217,7 +217,11 @@ fn lp(l: &Loop) -> String {
 
 /// `Sig`.
 fn sig(f: &Fn) -> String {
-    let s = &f.sig;
+    sig_term(&f.sig)
+}
+
+/// `Sig`, from the resolved signature.
+fn sig_term(s: &Sig) -> String {
     let params: Vec<String> = s.params.iter().map(|v| v.0.to_string()).collect();
     let outv: Vec<String> = s.out_vars.iter().map(|v| v.0.to_string()).collect();
     let ins: Vec<(u8, Lin)> = s.ins.iter().map(|(r, e)| (r.0, e.clone())).collect();
@@ -377,4 +381,232 @@ pub fn module(
     }
     let _ = writeln!(s, "\nend {module}");
     s
+}
+
+// ---- a closed set of functions (U9b) ----
+
+/// `Code.Disjoint`: the segments of the image are pairwise apart and none wraps around the
+/// address space, decided by the kernel. Without it two segments could disagree about a byte, no
+/// memory would hold the image, and `Meets` would hold vacuously.
+pub const DISJOINT_THEOREM: &str = "theorem disjoint : code.Disjoint = true := by decide +kernel";
+
+/// Some memory holds the whole image (`Code.Loaded`), from `disjoint`.
+pub const LOADED_THEOREM: &str =
+    "theorem loaded : ∃ m, code.Loaded m :=\n  NoCompiler.RV32.Code.exists_loaded code disjoint";
+
+/// Every function of the list is accepted on the image, and every callee in a table is a later
+/// function of the list with the same entry, signature and full region (`Prog.ok`), decided by the
+/// kernel.
+pub const SET_CHK_THEOREM: &str =
+    "theorem chk : NoCompiler.RV32.Prog.ok code prog = true := by decide +kernel";
+
+fn meets_stmt(i: usize) -> String {
+    format!("NoCompiler.RV32.Meets code fn_{i}.fullDom fn_{i}.entry T fn_{i}.sig")
+}
+
+fn pre_sat_stmt(i: usize) -> String {
+    format!(
+        "∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n      NoCompiler.RV32.Entry fn_{i}.fullDom fn_{i}.entry s ∧\n        (NoCompiler.RV32.Sig.spec fn_{i}.sig T).pre a s ∧\n        NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn_{i}.sig T).perm a s)"
+    )
+}
+
+fn proved_stmt(i: usize) -> String {
+    format!(
+        "{} ∧\n      ({}) ∧\n      ∃ m, code.Loaded m",
+        meets_stmt(i),
+        pre_sat_stmt(i)
+    )
+}
+
+/// The function `i` meets its signature on its full region, from `chk` by `Prog.sound`.
+pub fn set_meets_theorem(i: usize) -> String {
+    format!(
+        "theorem meets_{i} (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  NoCompiler.RV32.Prog.sound code T prog chk fn_{i} (by simp [prog])",
+        meets_stmt(i)
+    )
+}
+
+/// Some entry state of the function `i` satisfies its precondition, by `Fn.pre_sat_in` on the
+/// witness `wit_i`, which the kernel checks.
+pub fn set_pre_sat_theorem(i: usize) -> String {
+    format!(
+        "theorem pre_sat_{i} (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  fn_{i}.pre_sat_in code T (NoCompiler.RV32.Prog.check_of_mem code prog chk fn_{i} (by simp [prog]))\n    fn_{i}.fullDom wit_{i} (by decide +kernel)",
+        pre_sat_stmt(i)
+    )
+}
+
+/// What `proved` is for the function `i`: the three together, so that the axioms Lean reports
+/// cover all.
+pub fn set_proved_theorem(i: usize) -> String {
+    format!(
+        "theorem proved_{i} (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  ⟨meets_{i} T, pre_sat_{i} T, loaded⟩",
+        proved_stmt(i)
+    )
+}
+
+/// The one theorem `safe prove` audits for a set: every function's `proved_i`.
+pub fn set_proved_all_theorem(n: usize) -> String {
+    let stmts: Vec<String> = (0..n).map(|i| format!("({})", proved_stmt(i))).collect();
+    let mut proof = format!("proved_{} T", n - 1);
+    for i in (0..n - 1).rev() {
+        proof = format!("⟨proved_{i} T, {proof}⟩");
+    }
+    format!(
+        "theorem proved (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  {proof}",
+        stmts.join(" ∧\n    ")
+    )
+}
+
+/// The theorems of a set module of `n` functions, in the order the module states them.
+fn set_theorems(n: usize) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("disjoint".to_string(), DISJOINT_THEOREM.to_string()),
+        ("chk".to_string(), SET_CHK_THEOREM.to_string()),
+        ("loaded".to_string(), LOADED_THEOREM.to_string()),
+    ];
+    for i in 0..n {
+        v.push((format!("meets_{i}"), set_meets_theorem(i)));
+        v.push((format!("pre_sat_{i}"), set_pre_sat_theorem(i)));
+        v.push((format!("proved_{i}"), set_proved_theorem(i)));
+    }
+    v.push(("proved".to_string(), set_proved_all_theorem(n)));
+    v
+}
+
+/// [`audit`] for the module of a closed set of `n` functions: nothing banned, and exactly the
+/// theorems [`set_module`] writes (the same ones for each function, indexed), each once.
+pub fn audit_set(text: &str, n: usize) -> Result<(), String> {
+    if n == 0 {
+        return Err("a set module has at least one function".into());
+    }
+    if let Some(w) = BANNED.iter().find(|w| has_word(text, w)) {
+        return Err(format!("the generated module contains `{w}`"));
+    }
+    let theorems = set_theorems(n);
+    for (what, theorem) in &theorems {
+        if text.matches(theorem.as_str()).count() != 1 {
+            return Err(format!("the generated module lacks its `{what}` theorem"));
+        }
+    }
+    if text.matches("theorem ").count() != theorems.len() {
+        return Err(
+            "the generated module states other theorems than disjoint, chk, loaded and meets, pre_sat, proved for each function"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// A function of a set module, with the witness that its precondition can hold.
+pub struct Member<'a> {
+    pub f: &'a Fn,
+    pub witness: &'a Witness,
+}
+
+/// `Dom`: `[(base, bytes), ...]`.
+fn dom(d: &[(u32, u64)]) -> String {
+    let v: Vec<String> = d
+        .iter()
+        .map(|(b, n)| format!("(0x{b:08x}#32, {n})"))
+        .collect();
+    format!("[{}]", v.join(", "))
+}
+
+/// The Lean module for a closed set of accepted functions (`members`, callers first, each with
+/// its witness) on the image `image`: the records, `Prog.ok` decided by the kernel, the image's
+/// segments disjoint, and for each function `meets_i`, `pre_sat_i` and `proved_i`; `proved` is
+/// all of them (what `safe prove` audits). Names are `fn_i`, `sig_i`, `types_i` and `wit_i` for
+/// the function at index `i`.
+pub fn set_module(members: &[Member], image: &Image, module: &str) -> String {
+    let n = members.len();
+    let mut s = String::new();
+    let names: Vec<String> = members.iter().map(|m| comment_safe(&m.f.name)).collect();
+    let _ = writeln!(
+        s,
+        "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n\n/-\nGenerated by `nocompiler safe check|prove --target riscv32` (crates/nocompiler-typed/src/rv32/lean.rs).\nA closed set of functions: {}.\nThe records are decided again by the Lean checker (`Prog.ok`), the image's segments are disjoint,\nand `Prog.sound` turns the accepted set into `Meets` for each function, with no callee assumed.\nNothing here is trusted: the kernel checks every line.\n-/\nnamespace {module}\n",
+        names.join(", ")
+    );
+    let _ = writeln!(
+        s,
+        "private def e (c : Int) (ts : List (Int × Nat)) : NoCompiler.Typed.IExpr := ⟨c, ts⟩\n"
+    );
+    let _ = writeln!(s, "def code : NoCompiler.RV32.Code := {}\n", image.lean());
+    for (i, m) in members.iter().enumerate() {
+        let _ = writeln!(s, "def sig_{i} : NoCompiler.Typed.Sig := {}\n", sig(m.f));
+    }
+    for (i, m) in members.iter().enumerate() {
+        let f = m.f;
+        let reg_var: Vec<String> = f
+            .reg_var
+            .iter()
+            .map(|(r, v)| format!("({r}, {})", v.0))
+            .collect();
+        let loops: Vec<String> = f.loops.iter().map(lp).collect();
+        let _ = writeln!(s, "def types_{i} : List (Nat × NoCompiler.RV32.Ty) := [");
+        for (j, (k, t)) in f.types.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "  ({k}, {}){}",
+                ty(t),
+                if j + 1 < f.types.len() { "," } else { "" }
+            );
+        }
+        let _ = writeln!(s, "]\n");
+        let callees: Vec<String> = f
+            .callees
+            .iter()
+            .map(|c| {
+                // the callee's signature is the one `sig_j` of the member it is
+                let sig_name = members
+                    .iter()
+                    .position(|m2| m2.f.entry == c.entry && m2.f.name == c.name)
+                    .map(|j| format!("sig_{j}"))
+                    .unwrap_or_else(|| sig_term(&c.sig));
+                format!("(0x{:08x}#32, {sig_name}, {})", c.entry, dom(&c.dom))
+            })
+            .collect();
+        let _ = writeln!(
+            s,
+            "def fn_{i} : NoCompiler.RV32.Fn :=\n  {{ sig := sig_{i}, entry := 0x{:08x}#32, size := {}, regVar := [{}],\n    loops := [{}], types := types_{i}, fresh := {},\n    callees := [{}] }}\n",
+            f.entry,
+            f.size,
+            reg_var.join(", "),
+            loops.join(", "),
+            f.fresh,
+            callees.join(", ")
+        );
+    }
+    let list: Vec<String> = (0..n).map(|i| format!("fn_{i}")).collect();
+    let _ = writeln!(
+        s,
+        "def prog : List NoCompiler.RV32.Fn := [{}]\n",
+        list.join(", ")
+    );
+    let _ = writeln!(
+        s,
+        "/-- The segments are pairwise apart. -/\n{DISJOINT_THEOREM}\n\n/-- Every function is accepted, and every callee is a later function of the list. -/\n{SET_CHK_THEOREM}\n\n/-- Some memory holds the whole image. -/\n{LOADED_THEOREM}\n"
+    );
+    for (i, m) in members.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "/-- `{}` meets its signature on its full region, for every meaning of tokens. -/\n{}\n\n/-- The witness: a valuation of the parameters, an sp and an ra. -/\n{}\n\n/-- `meets_{i}` is not vacuous: some entry state satisfies the precondition. -/\n{}\n\n/-- All three. -/\n{}\n",
+            names[i],
+            set_meets_theorem(i),
+            wit_n(m.witness, i),
+            set_pre_sat_theorem(i),
+            set_proved_theorem(i)
+        );
+    }
+    let _ = writeln!(
+        s,
+        "/-- Every function of the set. -/\n{}\n",
+        set_proved_all_theorem(n)
+    );
+    let _ = writeln!(s, "#print axioms proved\nend {module}");
+    s
+}
+
+/// `wit` for the function `i`.
+fn wit_n(w: &Witness, i: usize) -> String {
+    wit(w).replacen("def wit :", &format!("def wit_{i} :"), 1)
 }

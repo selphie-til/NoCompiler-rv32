@@ -63,6 +63,9 @@ pub enum Rule {
     Rank,
     /// sp written with anything but the entry sp plus an offset in `[-stack, 0]` (`succs`).
     Sp,
+    /// A call that the call rule refuses (`callAfter`): a target outside the closed set, a callee
+    /// whose entry conditions do not follow, a stack that does not fit.
+    Call,
     /// A load outside the borrowed ranges and the stack frame, or not aligned (`loadOk`, `stackOk`).
     Load,
     /// A store outside the borrowed read-write ranges and the stack frame, or not aligned
@@ -84,6 +87,7 @@ impl Rule {
             Rule::Edge => "edge",
             Rule::Rank => "rank",
             Rule::Sp => "sp",
+            Rule::Call => "call",
             Rule::Load => "load",
             Rule::Store => "store",
             Rule::Ret => "ret",
@@ -269,6 +273,10 @@ pub enum Effect {
     Branch(BrOp, u8, u8, i32),
     Jump(i32),
     Ret,
+    /// `jal ra, off` or `jalr ra, off(rs1)`: a call, checked by [`Fn::call_after`].
+    Call,
+    /// `auipc rd, imm`: `rd` is the constant `pc + (imm << 12)`; the immediate is the raw 20 bits.
+    Auipc(u8, u32),
     Load(LdOp, u8, u8, i32),
     /// `Store(op, rs1, rs2, off)`: the base is `rs1`; the stored value is not recorded.
     Store(StOp, u8, u8, i32),
@@ -289,7 +297,10 @@ pub fn effect(i: &Instr) -> Effect {
         Instr::ROp(ROp::Mulh, rd, _, _) => Effect::Write(rd.0, Form::Any),
         Instr::Branch(op, rs1, rs2, off) => Effect::Branch(op, rs1.0, rs2.0, off.signed()),
         Instr::Jal(rd, off) if rd.0 == 0 => Effect::Jump(off.signed()),
+        Instr::Jal(rd, _) if rd.0 == 1 => Effect::Call,
         Instr::Jalr(rd, rs1, off) if rd.0 == 0 && rs1.0 == 1 && off.signed() == 0 => Effect::Ret,
+        Instr::Jalr(rd, _, _) if rd.0 == 1 => Effect::Call,
+        Instr::Auipc(rd, imm) => Effect::Auipc(rd.0, imm.value),
         Instr::Load(op, rd, rs1, off) => Effect::Load(op, rd.0, rs1.0, off.signed()),
         Instr::Store(op, rs1, rs2, off) => Effect::Store(op, rs1.0, rs2.0, off.signed()),
         _ => Effect::Reject,
@@ -339,6 +350,23 @@ fn reg_name(r: u8) -> &'static str {
     crate::isa::Reg(r).name()
 }
 
+/// A code region (`Dom`): `(base, bytes)` ranges.
+pub type Dom = Vec<(u32, u64)>;
+
+/// A callee in a function's table (`Fn.callees`): its entry, its signature and its full code
+/// region (its own parcels and those of its callees).
+#[derive(Clone, Debug)]
+pub struct Callee {
+    pub name: String,
+    pub entry: u32,
+    pub sig: Sig,
+    pub dom: Dom,
+}
+
+/// The ROM is mapped below the IRAM (`0x40800000`) in the ESP32-C61 address space; a call into
+/// it is refused, because the ROM's bytes, sizes and stack use are not in the ELF.
+pub const ROM: std::ops::Range<u32> = 0x4000_0000..0x4080_0000;
+
 /// What `Lean`'s `Fn` has, with the names of the variables for diagnostics.
 #[derive(Clone, Debug)]
 pub struct Fn {
@@ -358,6 +386,11 @@ pub struct Fn {
     pub names: Names,
     /// Entailment queries asked (for the report).
     pub queries: Cell<u64>,
+    /// The functions a call may go to (`callees`): the ones of the closed set that this
+    /// function calls, each with its full code region.
+    pub callees: Vec<Callee>,
+    /// The names of the function symbols of the image, for the diagnostics of a refused call.
+    pub symbols: Vec<(u32, String)>,
 }
 
 type R<T> = Result<T, Reject>;
@@ -365,6 +398,20 @@ type R<T> = Result<T, Reject>;
 impl Fn {
     pub fn pc_of(&self, k: usize) -> u32 {
         self.entry.wrapping_add((2 * k) as u32)
+    }
+
+    /// The code region: the function's own parcels (`Fn.dom`).
+    pub fn dom(&self) -> Dom {
+        vec![(self.entry, 2 * self.size as u64)]
+    }
+
+    /// The code region of the function and of every callee (`Fn.fullDom`).
+    pub fn full_dom(&self) -> Dom {
+        let mut d = self.dom();
+        for c in &self.callees {
+            d.extend(c.dom.iter().copied());
+        }
+        d
     }
 
     pub fn ty_at(&self, k: usize) -> Option<&Ty> {
@@ -1062,6 +1109,272 @@ impl Fn {
         }
     }
 
+    // ---- calls (U9b) ----
+
+    /// The address a call at point `k` goes to: `jal`'s, or `jalr`'s when the register is a known
+    /// constant (`callTarget`). Err says why not.
+    fn call_target(&self, k: usize, s: &Ty, i: &Instr) -> Result<u32, String> {
+        match *i {
+            Instr::Jal(_, off) => Ok(self.pc_of(k).wrapping_add(off.signed() as u32)),
+            Instr::Jalr(_, rs1, off) => match s.reg(rs1.0) {
+                Some(e) if e.terms.is_empty() => {
+                    let c = e.konst.rem_euclid(TWO32) as u32;
+                    Ok(c.wrapping_add(off.signed() as u32) & !1)
+                }
+                Some(e) => Err(format!(
+                    "the call goes through {}, whose value {} is not a known constant (a call through a register of unknown value is not supported)",
+                    reg_name(rs1.0),
+                    self.show_lin(&e)
+                )),
+                None => Err(format!(
+                    "the call goes through {}, which has no type here",
+                    reg_name(rs1.0)
+                )),
+            },
+            _ => Err("not a call".into()),
+        }
+    }
+
+    /// Why a call to `t` is not to a function of the closed set.
+    fn outside_msg(&self, t: u32) -> String {
+        let named = self.symbols.iter().find(|(a, _)| *a == t).map(|(_, n)| n);
+        match named {
+            Some(n) if n == &self.name => format!(
+                "the call goes to {t:#010x}, this function itself; a recursive call is not supported (the closed set has no cycle)"
+            ),
+            Some(n) => format!(
+                "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run"
+            ),
+            None if ROM.contains(&t) => format!(
+                "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): a ROM function has no bytes or size in the image, so a call to it cannot be proved",
+                ROM.start, ROM.end
+            ),
+            None => format!(
+                "the call goes to {t:#010x}, which is not the entry of a function symbol of the image, and not in the closed set"
+            ),
+        }
+    }
+
+    /// The shape of a callee's signature that a call can use (`calleeSigOk`). Err says what is
+    /// outside it.
+    fn callee_sig_ok(g: &Sig) -> Result<(), String> {
+        if !(g.borrow.is_empty() && g.take.is_empty() && g.give.is_empty()) {
+            return Err(
+                "it has a capability (borrow, take or give), which a call does not support".into(),
+            );
+        }
+        if g.partial {
+            return Err("it is `partial`".into());
+        }
+        let mut scope: std::collections::BTreeSet<Var> = g.params.iter().copied().collect();
+        let in_params = |vs: &std::collections::BTreeSet<Var>| vs.iter().all(|v| scope.contains(v));
+        for (r, e) in &g.ins {
+            if r.0 == 1 {
+                return Err("it takes an argument in ra, which the call overwrites".into());
+            }
+            if !e.vars().all(|v| scope.contains(&v)) {
+                return Err("an `in` register mentions a variable that is not a parameter".into());
+            }
+        }
+        let mut pre = std::collections::BTreeSet::new();
+        for f in &g.pre {
+            f.vars(&mut pre);
+        }
+        if !in_params(&pre) {
+            return Err("its entry constraint mentions a variable that is not a parameter".into());
+        }
+        scope.extend(g.out_vars.iter().copied());
+        let mut post = std::collections::BTreeSet::new();
+        for f in &g.post {
+            f.vars(&mut post);
+        }
+        if !g
+            .outs
+            .iter()
+            .all(|(_, e)| e.vars().all(|v| scope.contains(&v)))
+            || !post.iter().all(|v| scope.contains(v))
+        {
+            return Err(
+                "its exit mentions a variable that is neither a parameter nor an `out` variable"
+                    .into(),
+            );
+        }
+        let nodup =
+            |v: &[Var]| v.iter().collect::<std::collections::BTreeSet<_>>().len() == v.len();
+        if !nodup(&g.out_vars)
+            || !nodup(&g.params)
+            || g.out_vars.iter().any(|y| g.params.contains(y))
+        {
+            return Err("a parameter or `out` variable appears twice".into());
+        }
+        Ok(())
+    }
+
+    /// The values of the callee's parameters: the type of the register that its `in` clause
+    /// gives as `int(y)` (`callInst`). Err names the parameter that has none.
+    fn call_inst(s: &Ty, g: &Sig) -> Result<Subst, String> {
+        let mut theta = Subst::new();
+        for y in &g.params {
+            let name = || {
+                g.src_names
+                    .get(y)
+                    .cloned()
+                    .unwrap_or_else(|| format!("v{}", y.0))
+            };
+            let Some((r, _)) = g.ins.iter().find(|(_, e)| e.as_var() == Some(*y)) else {
+                return Err(format!(
+                    "the callee's parameter `{}` is not given by an `in` register as `int({})`",
+                    name(),
+                    name()
+                ));
+            };
+            let Some(e) = s.reg(r.0) else {
+                return Err(format!(
+                    "{} carries the callee's parameter `{}` and has no type here",
+                    reg_name(r.0),
+                    name()
+                ));
+            };
+            theta.insert(*y, e);
+        }
+        Ok(theta)
+    }
+
+    /// The stack at a call: sp is 16-aligned, not above `sp0`, and the callee's stack (`stack`
+    /// bytes below it) lies inside this function's (`callStackOk`). Err names what failed.
+    fn call_stack_ok(&self, s: &Ty, g: &Sig) -> Result<(), String> {
+        let (Some(x), Some(es)) = (self.sp_var(), s.reg(SP)) else {
+            return Err("sp has no type".into());
+        };
+        let s1 = s.add_facts(self.sp_facts());
+        let vx = Lin::var(x);
+        let fits = vx
+            .add_const(-self.sig.stack)
+            .and_then(|l| l.add_const(g.stack))
+            .and_then(|l| Formula::le(&l, &es));
+        if !fits.is_some_and(|f| self.ent(&s1, &f)) {
+            return Err(format!(
+                "the callee's stack ({} bytes below the current sp) is not known to fit in this function's `stack {}`",
+                g.stack, self.sig.stack
+            ));
+        }
+        if !Formula::le(&es, &vx).is_some_and(|f| self.ent(&s1, &f)) {
+            return Err("sp is not known to be at or below the entry sp".into());
+        }
+        if !self.ent(&s1, &Formula::Dvd(16, es)) {
+            return Err("sp is not known to be a multiple of 16 at the call".into());
+        }
+        Ok(())
+    }
+
+    /// The type after a call returns (`afterCall`): the callee's `out` registers have its types
+    /// (its `out` variables renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, the
+    /// exit constraint is a fact, the slots stay.
+    fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<Ty> {
+        let x = self.fresh_at(s).0;
+        let mut rho = theta.clone();
+        for (i, y) in g.out_vars.iter().enumerate() {
+            rho.entry(*y).or_insert_with(|| Lin::var(Var(x + i as u32)));
+        }
+        let mut regs: Vec<(u8, Lin)> = Vec::new();
+        for (r, e) in &g.outs {
+            regs.push((r.0, Self::subst_lin(e, &rho)?));
+        }
+        regs.extend(
+            s.regs
+                .iter()
+                .filter(|(r, _)| KEPT[1..].contains(r))
+                .cloned(),
+        );
+        let post = Self::subst_formula(&Formula::and(g.post.clone()), &rho)?;
+        let mut facts = vec![post];
+        facts.extend(s.facts.iter().cloned());
+        Ok(Ty {
+            regs,
+            facts,
+            slots: s.slots.clone(),
+        })
+    }
+
+    /// The type after the call instruction `i` at point `k` of type `s`, if the call is allowed
+    /// (`callAfter`): the target is a callee of the table, at an even address, in a region apart
+    /// from this function's, its signature has the shape of `calleeSigOk`, its `in` registers
+    /// have the types it asks for, its entry constraint follows, and the stack fits. With `side`
+    /// false only what the type after the call needs is looked for (the record builder).
+    fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
+        let bad = |m: String| Reject::at(Rule::Call, k, m);
+        let t = self.call_target(k, s, i).map_err(bad)?;
+        let Some(c) = self.callees.iter().find(|c| c.entry == t) else {
+            return Err(bad(self.outside_msg(t)));
+        };
+        let g = &c.sig;
+        let theta = Self::call_inst(s, g).map_err(bad)?;
+        if !side {
+            return self.after_call(s, g, &theta);
+        }
+        Self::callee_sig_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` has a signature a call cannot use: {m}",
+                c.name
+            ))
+        })?;
+        if g.no_return() {
+            return Err(bad(format!(
+                "the callee `{}` never returns (its exit constraint is false); a call to it is refused",
+                c.name
+            )));
+        }
+        if t % 2 != 0 {
+            return Err(bad(format!("the call target {t:#010x} is odd")));
+        }
+        let apart = self.dom().iter().all(|&(b, n)| {
+            c.dom.iter().all(|&(b2, n2)| {
+                u64::from(b) + n <= 1 << 32
+                    && u64::from(b2) + n2 <= 1 << 32
+                    && (u64::from(b) + n <= u64::from(b2) || u64::from(b2) + n2 <= u64::from(b))
+            })
+        });
+        if !apart {
+            return Err(bad(format!(
+                "the code of the callee `{}` overlaps this function's",
+                c.name
+            )));
+        }
+        for (r, e) in &g.ins {
+            let want = Self::subst_lin(e, &theta)?;
+            match s.reg(r.0) {
+                Some(v) if self.ent_eq(s, &v, &want) => {}
+                Some(v) => {
+                    return Err(bad(format!(
+                        "{} is {} at the call, the callee `{}` needs {} (mod 2^32)",
+                        reg_name(r.0),
+                        self.show_lin(&v),
+                        c.name,
+                        self.show_lin(&want)
+                    )));
+                }
+                None => {
+                    return Err(bad(format!(
+                        "{} has no type at the call, the callee `{}` needs {}",
+                        reg_name(r.0),
+                        c.name,
+                        self.show_lin(&want)
+                    )));
+                }
+            }
+        }
+        let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
+        if !self.ent(s, &pre) {
+            return Err(bad(format!(
+                "the callee `{}`'s entry constraint {} does not follow at the call",
+                c.name,
+                self.show_formula(&pre)
+            )));
+        }
+        self.call_stack_ok(s, g).map_err(bad)?;
+        self.after_call(s, g, &theta)
+    }
+
     /// The successors of the instruction `d` at point `k` (type `s`) with the types after it
     /// (`succs`). With `side` false the side condition of a load is not checked: the record
     /// builder uses that to still produce a record that the checker then rejects.
@@ -1196,12 +1509,27 @@ impl Fn {
                     }
                 }
             }
+            Effect::Call => Ok(vec![(next, self.call_after(k, s, &d.instr, side)?)]),
+            Effect::Auipc(rd, imm) => {
+                if rd == SP {
+                    if !side {
+                        return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                    }
+                    return Err(Reject::at(
+                        Rule::Sp,
+                        k,
+                        "sp is written by auipc, so it is not the entry sp plus an offset",
+                    ));
+                }
+                let v = self.pc_of(k).wrapping_add(imm << 12);
+                Ok(vec![(next, s.set_reg(rd, Lin::konst(i128::from(v))))])
+            }
             Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
             Effect::Reject => Err(Reject::at(
                 Rule::Profile,
                 k,
                 format!(
-                    "`{}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, loads, stores, branches, jal x0, ret)",
+                    "`{}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, auipc, loads, stores, branches, jal x0, ret, and calls: jal ra, jalr ra)",
                     d.instr.asm(self.pc_of(k))
                 ),
             )),

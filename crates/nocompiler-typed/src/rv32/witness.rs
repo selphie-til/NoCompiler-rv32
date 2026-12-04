@@ -33,7 +33,7 @@ use crate::lin::{Lin, Var};
 use crate::presburger::{self, Verdict};
 use crate::sig::CapKind;
 use crate::syntax::Mode;
-use nocompiler_rv::rv32_elf::Code;
+use nocompiler_rv::rv32_elf::{Code, Image};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What `safe prove` says when no witness exists (the rule is `[sig]`).
@@ -185,16 +185,31 @@ fn model(facts: &[Formula], vars: &[Var]) -> Option<Val> {
     Some(v)
 }
 
-/// The segments of the image the function's `Code` makes, each `(base, bytes)`: what `Protected`
-/// is about, one segment at a time (`Code` is a list of segments in Lean; the function's own image
-/// has one).
-fn segments(code: &Code) -> Vec<(i128, i128)> {
-    vec![(i128::from(code.base), 2 * code.halves.len() as i128)]
+/// The segments of an image, each `(base, bytes)`: what `Protected` is about, one segment at a
+/// time (`Code` is a list of segments in Lean; a single function's image has one).
+fn segments(image: &Image) -> Vec<(i128, i128)> {
+    image
+        .ranges()
+        .into_iter()
+        .map(|(b, n)| (i128::from(b), i128::from(n)))
+        .collect()
 }
 
 /// `Fn.satOk` of the Lean file, for the valuation `v`, sp and ra, with `code` the image the
-/// writable bytes must stay clear of.
+/// writable bytes must stay clear of: a function that calls nothing.
 pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), String> {
+    check_in(f, v, sp, ra, &single(code))
+}
+
+fn single(code: &Code) -> Image {
+    Image {
+        segs: vec![code.clone()],
+    }
+}
+
+/// `Fn.satOkIn` for the region `D = fullDom`: the same, over the segments of `image`, with ra
+/// outside the whole region of the function and its callees.
+pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), String> {
     let ev = |l: &Lin| eval_lin(l, v).ok_or_else(|| "overflow".to_string());
     // the entry registers: ra, sp, then the first `in` of a register, else 0
     let reg = |r: u8| -> Option<u32> {
@@ -226,7 +241,7 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), Strin
     if stack > sp as i128 {
         return Err("the stack does not fit below sp".into());
     }
-    let segs = segments(code);
+    let segs = segments(image);
     let mut ranges: Vec<(i128, i128, bool)> = Vec::new();
     for c in f.sig.borrow.iter().chain(&f.sig.take) {
         let CapKind::Bytes {
@@ -270,17 +285,18 @@ pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), Strin
     if sp % 16 != 0 || ra % 2 != 0 {
         return Err("sp or ra misaligned".into());
     }
-    let off = ra.wrapping_sub(f.entry) as i128;
-    if off < 2 * f.size as i128 {
-        return Err("ra is inside the code".into());
+    for (b, n) in f.full_dom() {
+        if (ra.wrapping_sub(b) as u64) < n {
+            return Err("ra is inside the code".into());
+        }
     }
     Ok(())
 }
 
 /// The facts that keep the read-write ranges apart from the other ranges and from every segment, as
 /// disjunctions of integer intervals (`Separated` and `Protected`).
-fn apart_facts(f: &Fn, code: &Code) -> Option<Vec<Formula>> {
-    let segs = segments(code);
+fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
+    let segs = segments(image);
     let ranges: Vec<(&Lin, &Lin, bool)> = f
         .sig
         .borrow
@@ -323,6 +339,13 @@ fn apart_facts(f: &Fn, code: &Code) -> Option<Vec<Formula>> {
 /// Find a witness for the accepted record `f` of the code `code`, or say why not (`Err` starts
 /// with [`NONE_FOUND`]).
 pub fn find(f: &Fn, code: &Code) -> Result<Witness, String> {
+    find_in(f, &single(code))
+}
+
+/// Find a witness for the accepted record `f`, run in the image `image` (the segments of its
+/// closed set): the read-write ranges and the stack keep clear of every segment, and ra is outside
+/// the region of the function and its callees.
+pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
     let none = |why: &str| format!("{NONE_FOUND} ({why})");
     let mut facts = f.glob_facts();
     if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
@@ -330,7 +353,7 @@ pub fn find(f: &Fn, code: &Code) -> Result<Witness, String> {
             "the entry constraint and the borrowed ranges contradict each other",
         ));
     }
-    let apart = apart_facts(f, code).ok_or_else(|| none("overflow"))?;
+    let apart = apart_facts(f, image).ok_or_else(|| none("overflow"))?;
     facts.extend(apart);
     if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
         return Err(none(
@@ -343,7 +366,23 @@ pub fn find(f: &Fn, code: &Code) -> Result<Witness, String> {
     }
     let vars: Vec<Var> = vars.into_iter().collect();
     let v = model(&facts, &vars).ok_or_else(|| none("no value found for the parameters"))?;
-    let ra = f.entry.wrapping_add(2 * f.size as u32);
+    // ra: the end of the function's own code if that is outside the whole region, else the end of
+    // another segment, else the first address after all of them
+    let mut ras: Vec<u32> = vec![f.entry.wrapping_add(2 * f.size as u32)];
+    for (b, n) in image.ranges() {
+        if let Ok(e) = u32::try_from(b + n) {
+            ras.push(e);
+        }
+    }
+    let ra = ras
+        .into_iter()
+        .find(|ra| {
+            ra % 2 == 0
+                && f.full_dom()
+                    .iter()
+                    .all(|&(b, n)| (ra.wrapping_sub(b) as u64) >= n)
+        })
+        .ok_or_else(|| none("no address outside the code for ra"))?;
     let mut sps: Vec<u32> = vec![0x4082_0000];
     let stack = f.sig.stack.max(0);
     let mut ends = vec![];
@@ -364,7 +403,7 @@ pub fn find(f: &Fn, code: &Code) -> Result<Witness, String> {
     sps.push(0xffff_fff0);
     let mut last = String::new();
     for sp in sps {
-        match check(f, &v, sp, ra, code) {
+        match check_in(f, &v, sp, ra, image) {
             Ok(()) => {
                 let vals = v.iter().map(|(x, c)| (*x, *c)).collect();
                 return Ok(Witness { vals, sp, ra });

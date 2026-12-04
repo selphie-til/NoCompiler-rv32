@@ -19,13 +19,17 @@ use std::process::ExitCode;
 pub const TEXT_UNSUPPORTED: &str = "riscv32: typed assembly text is not checked; check one function of an ELF32 image: nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann";
 
 /// What `safe check` says of an RV32 ELF given without the function and its annotations.
-pub const NEEDS_FUNCTION: &str = "riscv32: safe check takes one function of an ELF32 image: give --function SYM and --ann FILE.ann";
+pub const NEEDS_FUNCTION: &str = "riscv32: safe check takes functions of an ELF32 image: give --function SYM and --ann FILE.ann (once for each function of the closed set)";
+
+/// What it says when the `--function` and `--ann` options do not pair up.
+pub const UNPAIRED: &str = "riscv32: give each --function SYM its own --ann FILE.ann (the nth --function goes with the nth --ann)";
 
 /// What the command line gave for a riscv32 check.
 pub struct Request<'a> {
     pub file: &'a str,
-    pub function: &'a str,
-    pub ann: &'a str,
+    /// The functions of the closed set and their `.ann` files, paired by position.
+    pub functions: &'a [String],
+    pub anns: &'a [String],
     pub export_lean: Option<&'a str>,
 }
 
@@ -52,23 +56,55 @@ fn print_reject(name: &str, entry: u32, r: &check::Reject) {
     }
 }
 
-/// The function of an ELF32 image and its `.ann`, read and checked by the Rust checker; `Err`
-/// is the status to exit with (3 for an input that makes no record, 1 for rejections the
-/// checker found while building the record; the message is already printed).
-pub fn load(file: &str, function: &str, ann: &str) -> Result<super::Checked, ExitCode> {
+/// The functions of an ELF32 image and their `.ann` files, read and checked by the Rust checker
+/// as one closed set; `Err` is the status to exit with (3 for an input that makes no record, 1
+/// for rejections the checker found while building a record or for a set that cannot be one; the
+/// message is already printed).
+pub fn load_set(
+    file: &str,
+    functions: &[String],
+    anns: &[String],
+) -> Result<super::SetChecked, ExitCode> {
+    if functions.is_empty() || functions.len() != anns.len() {
+        return Err(invalid(UNPAIRED));
+    }
     let elf = match std::fs::read(file) {
         Ok(b) => b,
         Err(e) => return Err(invalid(format!("{file}: {e}"))),
     };
-    let ann_text = match std::fs::read_to_string(ann) {
-        Ok(t) => t,
-        Err(e) => return Err(invalid(format!("{ann}: {e}"))),
+    let mut texts = Vec::new();
+    for ann in anns {
+        match std::fs::read_to_string(ann) {
+            Ok(t) => texts.push(t),
+            Err(e) => return Err(invalid(format!("{ann}: {e}"))),
+        }
+    }
+    let pairs: Vec<(&str, &str)> = functions
+        .iter()
+        .map(String::as_str)
+        .zip(texts.iter().map(String::as_str))
+        .collect();
+    let ann_of = |name: &str| {
+        functions
+            .iter()
+            .position(|f| f == name)
+            .map_or("", |i| anns[i].as_str())
     };
-    match super::check_function(&elf, function, &ann_text) {
+    match super::check_set(&elf, &pairs) {
         Ok(c) => Ok(c),
-        Err(Failure::Elf(e)) => Err(invalid(format!("{file}: {function}: {e}"))),
-        Err(Failure::Ann(e)) => Err(invalid(format!("{ann}:{}: [annotation] {}", e.line, e.msg))),
-        Err(Failure::Record { entry, rejects: rs }) => {
+        Err((function, Failure::Elf(e))) => Err(invalid(format!("{file}: {function}: {e}"))),
+        Err((function, Failure::Ann(e))) => Err(invalid(format!(
+            "{}:{}: [annotation] {}",
+            ann_of(&function),
+            e.line,
+            e.msg
+        ))),
+        Err((_, Failure::Set(m))) => {
+            println!("REJECTED [set] {m}");
+            Err(ExitCode::from(1))
+        }
+        Err((function, Failure::Record { entry, rejects: rs })) => {
+            let ann = ann_of(&function);
             let mut syntax = false;
             for r in &rs {
                 match r.line {
@@ -80,7 +116,7 @@ pub fn load(file: &str, function: &str, ann: &str) -> Result<super::Checked, Exi
                             .unwrap_or_default();
                         eprintln!("{ann}:{line}: [{}] {}{at}", r.rule.as_str(), r.msg);
                     }
-                    None => print_reject(function, entry, r),
+                    None => print_reject(&function, entry, r),
                 }
             }
             Err(ExitCode::from(if syntax { 3 } else { 1 }))
@@ -97,47 +133,88 @@ pub fn print_rejects(function: &str, checked: &super::Checked) {
 
 pub fn run(req: &Request) -> ExitCode {
     let started = std::time::Instant::now();
-    let checked = match load(req.file, req.function, req.ann) {
+    let set = match load_set(req.file, req.functions, req.anns) {
         Ok(c) => c,
         Err(code) => return code,
     };
     let micros = started.elapsed().as_micros();
-    if let Some(out) = req.export_lean {
-        let module = format!("RV32Export.{}", ident(req.function));
-        let witness = if checked.outcome.accepted() {
-            match super::witness::find(&checked.record, &checked.code) {
-                Ok(w) => Some(w),
-                Err(why) => {
-                    eprintln!(
-                        "{}: [sig] {why}; the exported module has no pre_sat",
-                        req.function
-                    );
-                    None
-                }
-            }
-        } else {
-            None
+    if let Some(out) = req.export_lean
+        && let Err(code) = export(&set, out)
+    {
+        return code;
+    }
+    // the lines come in the order the functions were given
+    let mut ok = true;
+    for name in req.functions {
+        let Some(m) = set.members.iter().find(|m| &m.record.name == name) else {
+            continue;
         };
-        let text = super::lean::module(
-            &checked.record,
-            &checked.code,
-            &checked.outcome,
-            witness.as_ref(),
-            &module,
-        );
-        if let Err(e) = std::fs::write(out, text) {
-            return invalid(format!("{out}: {e}"));
+        if m.outcome.accepted() {
+            println!(
+                "{name}: checked ({} queries, {micros} µs)",
+                m.record.queries.get()
+            );
+        } else {
+            ok = false;
+            print_rejects(name, m);
         }
     }
-    if checked.outcome.accepted() {
-        println!(
-            "{}: checked ({} queries, {micros} µs)",
-            req.function,
-            checked.record.queries.get()
-        );
+    if ok {
         ExitCode::SUCCESS
     } else {
-        print_rejects(req.function, &checked);
         ExitCode::from(1)
     }
+}
+
+/// Write the Lean module of the set to `out`: the module of `lean::module` for one function that
+/// calls nothing, `lean::set_module` otherwise (all accepted, each with a witness; if not, the
+/// module has no `pre_sat` or is not written, and the reason is printed).
+fn export(set: &super::SetChecked, out: &str) -> Result<(), ExitCode> {
+    let first = &set.members[0];
+    let module = format!("RV32Export.{}", ident(&first.record.name));
+    let mut witnesses = Vec::new();
+    for m in &set.members {
+        if !m.outcome.accepted() {
+            witnesses.push(None);
+            continue;
+        }
+        match super::witness::find_in(&m.record, &set.image) {
+            Ok(w) => witnesses.push(Some(w)),
+            Err(why) => {
+                eprintln!(
+                    "{}: [sig] {why}; the exported module has no pre_sat",
+                    m.record.name
+                );
+                witnesses.push(None);
+            }
+        }
+    }
+    let text = if set.members.len() == 1 {
+        super::lean::module(
+            &first.record,
+            &first.code,
+            &first.outcome,
+            witnesses[0].as_ref(),
+            &module,
+        )
+    } else if let Some(parts) = set
+        .members
+        .iter()
+        .zip(&witnesses)
+        .map(|(m, w)| {
+            w.as_ref().map(|witness| super::lean::Member {
+                f: &m.record,
+                witness,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    {
+        super::lean::set_module(&parts, &set.image, &module)
+    } else {
+        eprintln!(
+            "a set module is only written when every function is accepted and has a witness; {out} is not written"
+        );
+        return Ok(());
+    };
+    std::fs::write(out, text).map_err(|e| invalid(format!("{out}: {e}")))
 }

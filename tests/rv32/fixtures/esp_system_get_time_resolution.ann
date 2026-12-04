@@ -1,0 +1,11 @@
+# esp_system_get_time_resolution from esp32c61.elf (0x408002c4, 6 bytes, IRAM): the resolution of
+# the system clock in nanoseconds.
+#
+#   esp_system_get_time_resolution():  a0 := 1000; ret
+#
+# A leaf with no argument. Its `out` is the constant 1000, which `realtime_getres` and
+# `monotonic_getres` (flash) read after the call: a closed-set proof states it once and uses it
+# in both callers.
+#: fn esp_system_get_time_resolution []
+#:   out    a0: int(1000)
+#:   stack  0

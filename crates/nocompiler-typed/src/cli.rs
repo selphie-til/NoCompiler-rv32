@@ -72,12 +72,14 @@ pub struct CheckArgs {
     pub(crate) lean_dir: Option<String>,
     #[arg(long, default_value = "natural")]
     loops: LoopMode,
-    /// riscv32: the function of the ELF32 image to check (FILE is the image).
+    /// riscv32: a function of the ELF32 image to check (FILE is the image). Repeat it, with an
+    /// `--ann` each, to check a closed set: every function the others call is in the set.
     #[arg(long, value_name = "SYM")]
-    function: Option<String>,
-    /// riscv32: the function's annotations (`safe annotate` format, labels `.L<sym>_<hex offset>`).
+    function: Vec<String>,
+    /// riscv32: the annotations of the function given at the same position (`safe annotate`
+    /// format, labels `.L<sym>_<hex offset>`).
     #[arg(long, value_name = "FILE.ann")]
-    ann: Option<String>,
+    ann: Vec<String>,
 }
 
 impl CheckArgs {
@@ -270,7 +272,7 @@ fn read_source(file: &str) -> Result<String, ExitCode> {
     })
 }
 
-/// `safe check` for riscv32: one function of an ELF32 image with its `.ann`. `None` when the
+/// `safe check` for riscv32: the functions of an ELF32 image (a closed set) with their `.ann` files. `None` when the
 /// arguments are not about riscv32 at all (the other targets go on as before).
 fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
     let is_rv32_elf = std::fs::read(&args.file)
@@ -278,7 +280,7 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
         .and_then(|b| Target::of_elf(&b))
         == Some(Target::Riscv32);
     if !is_rv32_elf {
-        if args.function.is_some() || args.ann.is_some() {
+        if !args.function.is_empty() || !args.ann.is_empty() {
             eprintln!(
                 "--function and --ann name a function of a riscv32 ELF32 image; {} is not one",
                 args.file
@@ -296,9 +298,12 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
             t.as_str()
         )));
     }
-    let (Some(function), Some(ann)) = (&args.function, &args.ann) else {
+    if args.function.is_empty() || args.ann.is_empty() {
         return Some(input_error(crate::rv32::cli::NEEDS_FUNCTION));
-    };
+    }
+    if args.function.len() != args.ann.len() {
+        return Some(input_error(crate::rv32::cli::UNPAIRED));
+    }
     let ignored = [
         ("--prove", args.prove),
         ("--certs", args.certs),
@@ -316,8 +321,8 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
     }
     Some(crate::rv32::cli::run(&crate::rv32::cli::Request {
         file: &args.file,
-        function,
-        ann,
+        functions: &args.function,
+        anns: &args.ann,
         export_lean: args.export_lean.as_deref(),
     }))
 }

@@ -22,7 +22,8 @@ const REFUSAL: &str =
 /// What `safe check` says of a riscv32 typed assembly text, and of an ELF32 given without
 /// `--function` and `--ann`.
 const TEXT_REFUSAL: &str = "riscv32: typed assembly text is not checked; check one function of an ELF32 image: nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann";
-const NEEDS_FUNCTION: &str = "riscv32: safe check takes one function of an ELF32 image: give --function SYM and --ann FILE.ann";
+const NEEDS_FUNCTION: &str =
+    "riscv32: safe check takes functions of an ELF32 image: give --function SYM and --ann FILE.ann";
 
 const C_SOURCE: &str = r#"
 __attribute__((section(".flash.text"))) unsigned sum(const unsigned *p, unsigned n) {
@@ -869,6 +870,203 @@ fn safe_prove_proves_firmware_functions() {
         stdout(&out).starts_with("nc_qmul: proved ("),
         "{}",
         stdout(&out)
+    );
+}
+
+/// A closed set (U9b): `realtime_getres` and `monotonic_getres` (flash) call
+/// `esp_system_get_time_resolution` (IRAM). Given together they are proved in one Lean run: a
+/// `proved` line each, no assumed callee in the ledger.
+#[test]
+fn safe_prove_proves_a_closed_set_of_firmware_functions() {
+    const TEST: &str = "safe_prove_proves_a_closed_set_of_firmware_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-set");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let names = [
+        "realtime_getres",
+        "monotonic_getres",
+        "esp_system_get_time_resolution",
+    ];
+    let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str];
+    for (n, a) in names.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let ledger = dir.path("set.ledger.json");
+    let rows = dir.path("rows.jsonl");
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    args.extend(["--ledger", &ledger, "--out", &rows, "--log-dir", &logs]);
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for (n, line) in names.iter().zip(&lines) {
+        assert!(
+            line.starts_with(&format!("{n}: proved (closed set of 3: ")),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "theorem RV32Prove.set_realtime_getres.proved; axioms propext, Classical.choice, Quot.sound; "
+            ),
+            "{line}"
+        );
+    }
+    assert!(
+        lines[0].contains("calls esp_system_get_time_resolution"),
+        "{text}"
+    );
+    assert!(!lines[2].contains("calls "), "{text}");
+    assert!(
+        !text.contains("checked") && !text.contains("NOT PROVED"),
+        "{text}"
+    );
+    // the module the kernel checked: the three segments, their disjointness, the table, `Prog.ok`
+    let module =
+        std::fs::read_to_string(Path::new(&logs).join("rv32_set_realtime_getres.lean")).unwrap();
+    assert_eq!(module.matches("{ base := 0x").count(), 3, "three segments");
+    assert!(module.contains("theorem disjoint : code.Disjoint = true := by decide +kernel"));
+    assert!(
+        module.contains(
+            "theorem chk : NoCompiler.RV32.Prog.ok code prog = true := by decide +kernel"
+        )
+    );
+    assert!(
+        module.contains("callees := [(0x408002c4#32, sig_"),
+        "the table"
+    );
+    assert!(!module.contains("sorry") && !module.contains("native_decide"));
+    // the ledger: proved, with the callee proved in the same run and none assumed
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let fs = led["files"][0]["functions"].as_array().unwrap();
+    assert_eq!(fs.len(), 3);
+    for (f, n) in fs.iter().zip(&names) {
+        assert_eq!(f["name"], *n);
+        assert_eq!(f["status"], "proved");
+        assert_eq!(
+            f["evidence"]["callees_assumed"],
+            serde_json::json!([]),
+            "{f}"
+        );
+        assert_eq!(f["evidence"]["axioms"].as_array().unwrap().len(), 3);
+    }
+    assert_eq!(
+        fs[0]["evidence"]["callees_proved"],
+        serde_json::json!(["esp_system_get_time_resolution"])
+    );
+    assert_eq!(fs[2]["evidence"]["callees_proved"], serde_json::json!([]));
+    let rows = std::fs::read_to_string(&rows).unwrap();
+    assert_eq!(rows.lines().count(), 3);
+}
+
+/// What is refused without Lean: a call to a function that is not in the set (the message names
+/// it, status 1), options that do not pair up, a function twice.
+#[test]
+fn safe_check_and_prove_refuse_a_call_outside_the_set() {
+    let elf = fixture_elf();
+    let (rt, callee) = (
+        fixture_ann("realtime_getres"),
+        fixture_ann("esp_system_get_time_resolution"),
+    );
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "realtime_getres",
+            "--ann",
+            &rt,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("realtime_getres: REJECTED realtime_getres+0x16 (0x420058b2): [call] the call goes to `esp_system_get_time_resolution` (0x408002c4), which is not in the closed set: add `--function esp_system_get_time_resolution"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+        // two functions and one annotation
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "realtime_getres",
+            "--function",
+            "esp_system_get_time_resolution",
+            "--ann",
+            &rt,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{cmd}: {all}");
+        assert!(
+            all.contains("give each --function SYM its own --ann"),
+            "{cmd}: {all}"
+        );
+        // a function twice
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "esp_system_get_time_resolution",
+            "--ann",
+            &callee,
+            "--function",
+            "esp_system_get_time_resolution",
+            "--ann",
+            &callee,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("REJECTED [set] `esp_system_get_time_resolution` is named twice"),
+            "{cmd}: {all}"
+        );
+    }
+    // with the callee the Rust checker accepts the set (status 0, a line each)
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "realtime_getres",
+        "--ann",
+        &rt,
+        "--function",
+        "esp_system_get_time_resolution",
+        "--ann",
+        &callee,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.starts_with("realtime_getres: checked ("), "{text}");
+    assert!(
+        text.contains("\nesp_system_get_time_resolution: checked ("),
+        "{text}"
     );
 }
 

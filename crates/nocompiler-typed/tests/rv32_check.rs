@@ -6,7 +6,9 @@
 //! No tool is needed: the ELF and the `.ann` files are in the repository.
 
 use nocompiler_typed::rv32::check::{First, Rule};
-use nocompiler_typed::rv32::{Checked, Failure, check_code, check_function};
+use nocompiler_typed::rv32::{
+    Checked, Failure, SetChecked, SetError, check_code, check_function, check_set,
+};
 use std::path::{Path, PathBuf};
 
 #[path = "frames/mod.rs"]
@@ -646,4 +648,237 @@ fn the_slot_filter_alone_refuses_the_read_after_sp_is_lowered_again() {
     let c = hand("relower", 16);
     assert!(c.outcome.rejects.iter().all(|r| r.rule == Rule::Ret));
     assert_eq!(c.outcome.rejects.len(), 1);
+}
+
+// ---- a closed set of functions (U9b) ----
+
+const CALLEE: &str = "esp_system_get_time_resolution";
+
+fn set_of(fns: &[(&str, String)]) -> Result<SetChecked, SetError> {
+    let pairs: Vec<(&str, &str)> = fns.iter().map(|(n, a)| (*n, a.as_str())).collect();
+    check_set(&elf(), &pairs)
+}
+
+fn named(names: &[&'static str]) -> Vec<(&'static str, String)> {
+    names.iter().map(|n| (*n, ann(n))).collect()
+}
+
+/// The first rejection of a set that is made and refused: (function, rule, byte offset, message).
+fn set_refused(fns: &[(&str, String)]) -> (String, Rule, Option<u32>, String) {
+    match set_of(fns) {
+        Ok(s) => {
+            let m = s
+                .members
+                .iter()
+                .find(|m| !m.outcome.accepted())
+                .expect("the set was accepted");
+            let r = &m.outcome.rejects[0];
+            (m.record.name.clone(), r.rule, r.offset, r.msg.clone())
+        }
+        Err((name, Failure::Record { rejects, .. })) => (
+            name,
+            rejects[0].rule,
+            rejects[0].offset,
+            rejects[0].msg.clone(),
+        ),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn a_closed_set_is_checked_with_its_callee_after_its_callers() {
+    // given callee first; the result lists the callers first (the order of `Prog.ok`)
+    let s = set_of(&named(&[CALLEE, "realtime_getres", "monotonic_getres"])).unwrap();
+    for m in &s.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+    let order: Vec<&str> = s.members.iter().map(|m| m.record.name.as_str()).collect();
+    assert_eq!(order.last(), Some(&CALLEE), "{order:?}");
+    let get = |n: &str| s.members.iter().find(|m| m.record.name == n).unwrap();
+    // each caller's table has the callee, with the callee's full region
+    for n in ["realtime_getres", "monotonic_getres"] {
+        let f = &get(n).record;
+        assert_eq!(f.callees.len(), 1, "{n}");
+        assert_eq!(f.callees[0].name, CALLEE);
+        assert_eq!(f.callees[0].entry, 0x408002c4);
+        assert_eq!(f.full_dom(), vec![(f.entry, 38), (0x408002c4, 6)], "{n}");
+    }
+    assert!(get(CALLEE).record.callees.is_empty());
+    assert_eq!(s.image.segs.len(), 3);
+    assert_eq!(s.image.overlap(), None);
+    // a witness for each, in the image of all three: ra is outside every region
+    for m in &s.members {
+        let w = nocompiler_typed::rv32::witness::find_in(&m.record, &s.image)
+            .unwrap_or_else(|e| panic!("{}: {e}", m.record.name));
+        for (b, n) in m.record.full_dom() {
+            assert!(u64::from(w.ra.wrapping_sub(b)) >= n, "{}", m.record.name);
+        }
+    }
+}
+
+#[test]
+fn functions_that_call_nothing_make_a_set_of_their_own() {
+    let s = set_of(&named(&["nc_sum", "nc_qmul"])).unwrap();
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    assert_eq!(s.members.len(), 2);
+    assert!(s.members.iter().all(|m| m.record.callees.is_empty()));
+}
+
+#[test]
+fn the_text_audit_of_a_set_module() {
+    use nocompiler_typed::rv32::{lean, witness};
+    let s = set_of(&named(&["realtime_getres", CALLEE])).unwrap();
+    let ws: Vec<_> = s
+        .members
+        .iter()
+        .map(|m| witness::find_in(&m.record, &s.image).unwrap())
+        .collect();
+    let parts: Vec<lean::Member> = s
+        .members
+        .iter()
+        .zip(&ws)
+        .map(|(m, w)| lean::Member {
+            f: &m.record,
+            witness: w,
+        })
+        .collect();
+    let text = lean::set_module(&parts, &s.image, "RV32Prove.set");
+    assert_eq!(lean::audit_set(&text, 2), Ok(()));
+    // the module says which function calls which, through the table
+    assert!(
+        text.contains("callees := [(0x408002c4#32, sig_1, [(0x408002c4#32, 6)])]"),
+        "{text}"
+    );
+    let bad = |from: &str, to: &str| {
+        assert!(text.contains(from), "{from:?}");
+        lean::audit_set(&text.replacen(from, to, 1), 2).unwrap_err()
+    };
+    assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
+    // the segments' disjointness, the checker and the loaded image are each needed
+    assert!(bad("theorem disjoint", "theorem disjoint_other").contains("disjoint"));
+    assert!(bad("code.Disjoint = true", "code.Disjoint = false").contains("disjoint"));
+    assert!(bad("theorem loaded", "theorem loaded_other").contains("loaded"));
+    assert!(bad("Prog.ok code prog = true", "Prog.ok code [] = true").contains("chk"));
+    assert!(bad("Prog.sound code T prog chk fn_0", "sorry").contains("sorry"));
+    // a weaker `Meets` for one function, a dropped `pre_sat`, another theorem
+    assert!(
+        bad(
+            "fn_1.fullDom fn_1.entry T fn_1.sig",
+            "fn_1.dom fn_1.entry T fn_1.sig"
+        )
+        .contains("meets_1")
+    );
+    assert!(
+        bad(
+            "⟨meets_0 T, pre_sat_0 T, loaded⟩",
+            "⟨meets_0 T, sorry, loaded⟩"
+        )
+        .contains("sorry")
+    );
+    assert!(
+        bad(
+            "\ntheorem chk",
+            "\ntheorem extra : True := trivial\ntheorem chk"
+        )
+        .contains("other theorems")
+    );
+    // one function's theorems are not another's: a module of two audited as one of three
+    assert!(lean::audit_set(&text, 3).is_err());
+}
+
+#[test]
+fn a_call_outside_the_set_is_refused_and_says_which_function() {
+    let (name, rule, off, msg) = set_refused(&named(&["realtime_getres"]));
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("realtime_getres", Rule::Call, Some(0x16))
+    );
+    assert!(msg.contains(CALLEE) && msg.contains("--function"), "{msg}");
+    // the same for a function given to `check_function` alone
+    assert!(matches!(
+        run("monotonic_getres", &ann("monotonic_getres")),
+        Err(Failure::Record { rejects, .. }) if rejects[0].rule == Rule::Call
+    ));
+}
+
+#[test]
+fn a_call_into_the_rom_is_refused() {
+    // realtime_getres with its `auipc`/`jalr` pointing at 0x4000003c (the ROM's `ets_delay_us`):
+    // auipc ra, 0xfdffa; jalr ra, 1934(ra)
+    let mut code = nocompiler_rv::rv32_elf::function(&elf(), "realtime_getres").unwrap();
+    code.halves[9..13].copy_from_slice(&[0xa097, 0xfdff, 0x80e7, 0x78e0]);
+    let e = check_code(code, "realtime_getres", &ann("realtime_getres"))
+        .err()
+        .unwrap();
+    let Failure::Record { rejects, .. } = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(
+        (rejects[0].rule, rejects[0].offset),
+        (Rule::Call, Some(0x16))
+    );
+    assert!(rejects[0].msg.contains("ROM region"), "{}", rejects[0].msg);
+    assert!(rejects[0].msg.contains("0x4000003c"), "{}", rejects[0].msg);
+}
+
+#[test]
+fn a_call_the_rule_refuses_names_why() {
+    let caller = ann("realtime_getres");
+    let callee = ann(CALLEE);
+    // the callee never returns
+    let never = mutate(
+        &callee,
+        "#:   stack  0",
+        "#:   ensures false\n#:   stack  0",
+    );
+    let (name, rule, off, msg) =
+        set_refused(&[("realtime_getres", caller.clone()), (CALLEE, never)]);
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("realtime_getres", Rule::Call, Some(0x16))
+    );
+    assert!(msg.contains("never returns"), "{msg}");
+    // its stack is more than the caller has
+    let big = mutate(&callee, "#:   stack  0", "#:   stack  32");
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, big)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("not known to fit"), "{msg}");
+    // it asks for a parameter that no register of the caller has at the call
+    let wants = mutate(
+        &callee,
+        "#: fn esp_system_get_time_resolution []\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a1: int(q)\n",
+    );
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, wants)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("has no type"), "{msg}");
+    // an entry constraint that does not follow: a0 is the caller's `p`, a multiple of 4
+    let pre = mutate(
+        &callee,
+        "#: fn esp_system_get_time_resolution []\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a0: int(q)\n#:   where  q = 5\n",
+    );
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, pre)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("entry constraint"), "{msg}");
+    // a callee with a capability
+    let cap = mutate(
+        &callee,
+        "#: fn esp_system_get_time_resolution []\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a0: int(q)\n#:   borrow q ↦ bytes[4] ro\n",
+    );
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller), (CALLEE, cap)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("capability"), "{msg}");
+}
+
+#[test]
+fn a_set_names_each_function_once() {
+    let e = set_of(&named(&["nc_sum", "nc_sum"])).err().unwrap();
+    assert!(matches!(e, (_, Failure::Set(m)) if m.contains("twice")));
 }

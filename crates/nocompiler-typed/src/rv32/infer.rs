@@ -21,7 +21,7 @@
 //! so that the checker can say why.
 
 use super::ann::{Ann, AnnText};
-use super::check::{Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of};
+use super::check::{Callee, Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of};
 use crate::formula::Formula;
 use crate::isa::Reg;
 use crate::lin::{Lin, Names, Var};
@@ -65,8 +65,22 @@ struct Resolved {
     decreases: Option<Lin>,
 }
 
-/// Build the record of the function `name` (code `code`) from its `.ann`.
+/// Build the record of the function `name` (code `code`) from its `.ann`, for a function that
+/// calls nothing (a call is then refused: no function is in its table).
 pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
+    build_in(code, name, ann, vec![], vec![])
+}
+
+/// Build the record of the function `name` (code `code`) from its `.ann`, with the table of the
+/// functions it may call (`callees`) and the names of the image's function symbols (`symbols`,
+/// for the message of a refused call).
+pub fn build_in(
+    code: &Code,
+    name: &str,
+    ann: &Ann,
+    callees: Vec<Callee>,
+    symbols: Vec<(u32, String)>,
+) -> Result<Fn, Rejects> {
     let size = code.halves.len();
     let entry = code.base;
     let mut errs: Rejects = Vec::new();
@@ -172,7 +186,12 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
         let mut v = succ_targets(k, d);
         if matches!(
             effect(&d.instr),
-            Effect::Write(..) | Effect::Load(..) | Effect::Store(..) | Effect::Branch(..)
+            Effect::Write(..)
+                | Effect::Load(..)
+                | Effect::Store(..)
+                | Effect::Branch(..)
+                | Effect::Call
+                | Effect::Auipc(..)
         ) {
             v.push(next);
         }
@@ -200,9 +219,11 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
         insns
             .iter()
             .filter(|(k, _)| body.contains(k))
-            .filter_map(|(_, d)| match effect(&d.instr) {
-                Effect::Write(rd, _) | Effect::Load(_, rd, _, _) => Some(rd),
-                _ => None,
+            .flat_map(|(_, d)| match effect(&d.instr) {
+                Effect::Write(rd, _) | Effect::Load(_, rd, _, _) | Effect::Auipc(rd, _) => vec![rd],
+                // a call leaves only sp, gp, tp and s0 to s11 as they were (`afterCall`)
+                Effect::Call => (1u8..32).filter(|r| !KEPT[1..].contains(r)).collect(),
+                _ => vec![],
             })
             .collect()
     };
@@ -330,6 +351,8 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
         fresh,
         names,
         queries: Cell::new(0),
+        callees,
+        symbols,
     };
 
     // ---- the types, forward ----
@@ -379,15 +402,24 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
                 },
             };
             // the successors, for the points after this one (the side conditions are checked later)
-            if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject)
-                && let Ok(outs) = f0.succs(*k, &ty, d, false)
-            {
-                for (kp, sp) in outs {
-                    if kp > *k {
-                        incoming.entry(kp).or_default().push(sp);
-                    } else {
-                        backs.push((kp, sp));
+            if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject) {
+                match f0.succs(*k, &ty, d, false) {
+                    Ok(outs) => {
+                        for (kp, sp) in outs {
+                            if kp > *k {
+                                incoming.entry(kp).or_default().push(sp);
+                            } else {
+                                backs.push((kp, sp));
+                            }
+                        }
                     }
+                    // a call that has no type after it (no such callee, a parameter with no
+                    // register) cannot be told apart from dead code below: say it here
+                    Err(r) if matches!(effect(&d.instr), Effect::Call) => {
+                        errs.push(r);
+                        break;
+                    }
+                    Err(_) => {}
                 }
             }
             types.push((*k, ty));

@@ -68,12 +68,14 @@ pub struct Args {
     log_dir: Option<String>,
     #[arg(long, hide = true)]
     checker: Option<String>,
-    /// riscv32: the function of the ELF32 image to prove (FILE is the image).
+    /// riscv32: a function of the ELF32 image to prove (FILE is the image). Repeat it, with an
+    /// `--ann` each, to prove a closed set: every function the others call is in the set.
     #[arg(long, value_name = "SYM")]
-    function: Option<String>,
-    /// riscv32: the function's annotations (`safe annotate` format, as for `safe check`).
+    function: Vec<String>,
+    /// riscv32: the annotations of the function given at the same position (`safe annotate`
+    /// format, as for `safe check`).
     #[arg(long, value_name = "FILE.ann")]
-    ann: Option<String>,
+    ann: Vec<String>,
     /// riscv32: the target, checked against the image's (it is read from the image).
     #[arg(long, value_parser = |v: &str| nocompiler_typed::target::Target::parse(v).ok_or("expected riscv64, aarch64 or riscv32"))]
     target: Option<nocompiler_typed::target::Target>,

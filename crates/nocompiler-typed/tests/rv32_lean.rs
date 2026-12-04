@@ -575,3 +575,119 @@ fn lean_decides_what_rust_decides() {
     assert_eq!(accepted, 13);
     assert!(rejected >= 27, "{rejected}");
 }
+
+/// A closed set of functions (U9b): `realtime_getres` and the IRAM function it calls. Lean decides
+/// `Prog.ok` on the set's image, the segments are disjoint, and `proved` has the standard axioms
+/// only. Three modules must fail: a witness with a misaligned sp, an image whose segments overlap
+/// (`Code.Disjoint` is false), and a table whose callee's region is not the callee's (`Prog.ok`
+/// is false).
+#[test]
+fn lean_decides_a_closed_set() {
+    let Some(lake) = common::lake_or_skip("lean_decides_a_closed_set") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let p = lean_check(&lake, &probe);
+    if !p.ok {
+        common::rv32_missing(
+            "lean_decides_a_closed_set",
+            &format!(
+                "the built Lean project (cd lean && lake build NoCompiler): {}",
+                p.output.trim()
+            ),
+        );
+        return;
+    }
+    let elf = std::fs::read(common::root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap();
+    let names = ["realtime_getres", "esp_system_get_time_resolution"];
+    let anns: Vec<String> = names.iter().map(|n| fixture(n)).collect();
+    let pairs: Vec<(&str, &str)> = names
+        .iter()
+        .copied()
+        .zip(anns.iter().map(String::as_str))
+        .collect();
+    let set = nocompiler_typed::rv32::check_set(&elf, &pairs).unwrap();
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    let ws: Vec<witness::Witness> = set
+        .members
+        .iter()
+        .map(|m| witness::find_in(&m.record, &set.image).unwrap())
+        .collect();
+    let parts = || -> Vec<lean::Member> {
+        set.members
+            .iter()
+            .zip(&ws)
+            .map(|(m, w)| lean::Member {
+                f: &m.record,
+                witness: w,
+            })
+            .collect()
+    };
+    let ok = lean::set_module(&parts(), &set.image, "SetOk");
+    assert_eq!(lean::audit_set(&ok, 2), Ok(()));
+    // 1. a misaligned sp in the first function's witness
+    let sp = format!("sp := 0x{:08x}#32", ws[0].sp);
+    assert!(ok.contains(&sp));
+    let skewed = ok
+        .replacen(&sp, &format!("sp := 0x{:08x}#32", ws[0].sp | 1), 1)
+        .replace("SetOk", "SetSkewed");
+    // 2. an image with a segment twice: two segments that overlap
+    let mut doubled = set.image.clone();
+    doubled.segs.push(doubled.segs[0].clone());
+    let overlap = lean::set_module(&parts(), &doubled, "SetOverlap");
+    // 3. a callee table that gives the callee a region that is not its own
+    let wrong = ok
+        .replacen("[(0x408002c4#32, 6)]", "[(0x408002c4#32, 4)]", 1)
+        .replace("SetOk", "SetWrongDom");
+    assert_ne!(wrong, ok);
+    let mut text = String::from(
+        "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
+    );
+    let mut ranges = Vec::new();
+    for m in [&ok, &skewed, &overlap, &wrong] {
+        let body: String = m
+            .lines()
+            .filter(|l| !l.starts_with("import "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let start = text.lines().count() + 1;
+        text.push_str(&body);
+        ranges.push(start..text.lines().count() + 1);
+    }
+    let file = dir.path().join("Set.lean");
+    std::fs::write(&file, &text).unwrap();
+    let run = lean_check(&lake, &file);
+    let msgs = messages(&run.output);
+    let errors = |i: usize| -> Vec<&str> {
+        msgs.iter()
+            .filter(|(n, m)| ranges[i].contains(n) && m.contains(": error"))
+            .map(|(_, m)| m.as_str())
+            .collect()
+    };
+    assert!(errors(0).is_empty(), "the accepted set: {:?}", errors(0));
+    assert!(
+        run.output
+            .contains("'SetOk.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"),
+        "{}",
+        run.output
+    );
+    assert!(
+        errors(1).iter().any(|m| m.contains("satOkIn")),
+        "a misaligned sp: {:?}",
+        errors(1)
+    );
+    assert!(
+        errors(2).iter().any(|m| m.contains("code.Disjoint = true")),
+        "overlapping segments: {:?}",
+        errors(2)
+    );
+    assert!(
+        errors(3)
+            .iter()
+            .any(|m| m.contains("Prog.ok code prog = true")),
+        "a wrong region in the table: {:?}",
+        errors(3)
+    );
+}

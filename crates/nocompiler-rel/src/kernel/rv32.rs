@@ -40,7 +40,7 @@ use super::{Args, Opts, ident, rel, run_job};
 use nocompiler_typed::{
     lean_runtime,
     prove::{AxiomPolicy, Evidence},
-    rv32::{cli, lean, witness},
+    rv32::{Checked, cli, lean, witness},
     target::Target,
 };
 use serde_json::{Map, Value, json};
@@ -63,7 +63,7 @@ fn usage(msg: impl std::fmt::Display) -> Option<ExitCode> {
 /// `None` when the arguments are not about a riscv32 image (the other targets go on as before).
 pub(super) fn run(a: &Args, o: &Opts) -> Option<ExitCode> {
     if !a.files.iter().any(|f| is_rv32_elf(f)) {
-        if a.function.is_some() || a.ann.is_some() || a.target.is_some() {
+        if !a.function.is_empty() || !a.ann.is_empty() || a.target.is_some() {
             return usage(format!(
                 "{TARGET_NOTE}; {} is not one",
                 a.files.first().map_or("", String::as_str)
@@ -88,94 +88,195 @@ pub(super) fn run(a: &Args, o: &Opts) -> Option<ExitCode> {
             "riscv32: --ledger-from rebuilds a ledger from RV64 and AArch64 results; use --ledger with the proof",
         ));
     }
-    let (Some(function), Some(ann)) = (&a.function, &a.ann) else {
+    if a.function.is_empty() || a.ann.is_empty() {
         return Some(cli::invalid(
-            "riscv32: safe prove takes one function of an ELF32 image: give --function SYM and --ann FILE.ann",
+            "riscv32: safe prove takes functions of an ELF32 image: give --function SYM and --ann FILE.ann (once for each function of the closed set)",
         ));
-    };
-    Some(prove(a, o, file, function, ann))
+    }
+    Some(prove(a, o, file))
 }
 
-fn prove(a: &Args, o: &Opts, file: &str, function: &str, ann: &str) -> ExitCode {
-    let checked = match cli::load(file, function, ann) {
-        Ok(c) => c,
+/// One function of the set, as the output and the rows have it.
+struct Entry<'a> {
+    name: &'a str,
+    callees: Vec<String>,
+}
+
+fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
+    let set = match cli::load_set(file, &a.function, &a.ann) {
+        Ok(s) => s,
         Err(code) => return code,
     };
-    let witness = checked
-        .outcome
-        .accepted()
-        .then(|| witness::find(&checked.record, &checked.code));
-    let (status, row) = if let Some(Err(why)) = &witness {
-        // the Rust checker accepts, but no entry state satisfies the precondition: whatever Lean
+    // the functions in the order they were given
+    let given: Vec<&Checked> = a
+        .function
+        .iter()
+        .filter_map(|n| set.members.iter().find(|m| &m.record.name == n))
+        .collect();
+    let entries: Vec<Entry> = given
+        .iter()
+        .map(|m| Entry {
+            name: &m.record.name,
+            callees: m.record.callees.iter().map(|c| c.name.clone()).collect(),
+        })
+        .collect();
+    let n = set.members.len();
+    let mut rows: Vec<(&'static str, Map<String, Value>)> = Vec::new();
+    let mut proved = false;
+    let rejected = set.members.iter().any(|m| !m.outcome.accepted());
+    let witnesses: Vec<Result<witness::Witness, String>> = set
+        .members
+        .iter()
+        .map(|m| {
+            if m.outcome.accepted() {
+                witness::find_in(&m.record, &set.image)
+            } else {
+                Err(String::new())
+            }
+        })
+        .collect();
+    if rejected {
+        // some function is rejected by the Rust checker: the set is not sent to Lean (a caller's
+        // `Prog.ok` needs every callee accepted)
+        for m in &given {
+            if m.outcome.accepted() {
+                println!(
+                    "{}: checked, but not sent to Lean (another function of the set is rejected)",
+                    m.record.name
+                );
+            } else {
+                cli::print_rejects(&m.record.name, m);
+                println!(
+                    "{}: not proved (the Rust checker rejects it; Lean was not run)",
+                    m.record.name
+                );
+            }
+            rows.push(("rejected", rejected_row(file, &m.record.name)));
+        }
+    } else if let Some((m, why)) = set
+        .members
+        .iter()
+        .zip(&witnesses)
+        .find_map(|(m, w)| w.as_ref().err().map(|e| (m, e)))
+    {
+        // the Rust checker accepts, but no entry state satisfies a precondition: whatever Lean
         // proved would hold vacuously, so it is not run
-        println!("{function}: REJECTED [sig] {why}");
-        println!("{function}: not proved (the precondition cannot hold; Lean was not run)");
-        ("rejected", rejected_row(file, function))
-    } else if let Some(Ok(w)) = &witness {
-        let id = format!("fn_{}", ident(function));
-        let text = lean::module(
-            &checked.record,
-            &checked.code,
-            &checked.outcome,
-            Some(w),
-            &format!("RV32Prove.{id}"),
-        );
-        let theorem = format!("RV32Prove.{id}.proved");
-        let mut row = Map::from_iter([
-            ("file".into(), json!(rel(file))),
-            ("function".into(), json!(function)),
-            ("target".into(), json!("riscv32")),
-            ("theorem".into(), json!(theorem)),
-        ]);
-        let result = lean_row(o, &text, &id, &theorem);
-        row.extend(result);
-        ("checked", row)
-    } else {
-        cli::print_rejects(function, &checked);
-        println!("{function}: not proved (the Rust checker rejects it; Lean was not run)");
-        ("rejected", rejected_row(file, function))
-    };
-    let proved = row.get("result").and_then(Value::as_str) == Some("proved");
-    if proved {
-        let axioms = row
-            .get("axioms")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let peak = row
-            .get("peak_kb")
-            .and_then(Value::as_u64)
-            .map(|kb| format!(", peak {} MB", kb >> 10))
-            .unwrap_or_default();
+        println!("{}: REJECTED [sig] {why}", m.record.name);
         println!(
-            "{function}: proved (theorem {}; axioms {}; {:.1} s{peak})",
-            row["theorem"].as_str().unwrap_or(""),
-            if axioms.is_empty() {
+            "{}: not proved (the precondition cannot hold; Lean was not run)",
+            m.record.name
+        );
+        for e in &entries {
+            rows.push(("rejected", rejected_row(file, e.name)));
+        }
+    } else {
+        let parts: Vec<lean::Member> = set
+            .members
+            .iter()
+            .zip(&witnesses)
+            .filter_map(|(m, w)| {
+                w.as_ref().ok().map(|witness| lean::Member {
+                    f: &m.record,
+                    witness,
+                })
+            })
+            .collect();
+        let first = ident(&a.function[0]);
+        let (id, text, audit) = if n == 1 {
+            let m = &set.members[0];
+            let id = format!("fn_{first}");
+            let text = lean::module(
+                &m.record,
+                &m.code,
+                &m.outcome,
+                witnesses[0].as_ref().ok(),
+                &format!("RV32Prove.{id}"),
+            );
+            let audit = lean::audit(&text);
+            (id, text, audit)
+        } else {
+            let id = format!("set_{first}");
+            let text = lean::set_module(&parts, &set.image, &format!("RV32Prove.{id}"));
+            let audit = lean::audit_set(&text, n);
+            (id, text, audit)
+        };
+        let theorem = format!("RV32Prove.{id}.proved");
+        let result = lean_row(o, &text, audit, &id, &theorem);
+        proved = result.get("result").and_then(Value::as_str) == Some("proved");
+        for e in &entries {
+            let mut row = Map::from_iter([
+                ("file".into(), json!(rel(file))),
+                ("function".into(), json!(e.name)),
+                ("target".into(), json!("riscv32")),
+                ("theorem".into(), json!(theorem)),
+                ("set".into(), json!(a.function)),
+                ("callees".into(), json!(e.callees)),
+            ]);
+            row.extend(result.clone());
+            rows.push(("checked", row));
+        }
+        if proved {
+            let axioms = result
+                .get("axioms")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let peak = result
+                .get("peak_kb")
+                .and_then(Value::as_u64)
+                .map(|kb| format!(", peak {} MB", kb >> 10))
+                .unwrap_or_default();
+            let secs = result.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
+            let axioms = if axioms.is_empty() {
                 "none".to_string()
             } else {
                 axioms.join(", ")
-            },
-            row.get("seconds").and_then(Value::as_f64).unwrap_or(0.0),
-        );
-    } else if status == "checked" {
-        println!(
-            "{function}: NOT PROVED ({}): {}",
-            row.get("result").and_then(Value::as_str).unwrap_or("?"),
-            row.get("error").and_then(Value::as_str).unwrap_or("")
-        );
+            };
+            for e in &entries {
+                let closed = if n == 1 {
+                    String::new()
+                } else {
+                    format!(
+                        "closed set of {n}: {}{}; ",
+                        a.function.join(", "),
+                        if e.callees.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; calls {}", e.callees.join(", "))
+                        }
+                    )
+                };
+                println!(
+                    "{}: proved ({closed}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
+                    e.name
+                );
+            }
+        } else {
+            for e in &entries {
+                println!(
+                    "{}: NOT PROVED ({}): {}",
+                    e.name,
+                    result.get("result").and_then(Value::as_str).unwrap_or("?"),
+                    result.get("error").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+        }
     }
     if let Some(path) = &a.out {
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .and_then(|mut fh| writeln!(fh, "{}", Value::Object(row.clone())));
+            .and_then(|mut fh| {
+                rows.iter()
+                    .try_for_each(|(_, row)| writeln!(fh, "{}", Value::Object(row.clone())))
+            });
         if let Err(e) = written {
             return cli::invalid(format!("{path}: {e}"));
         }
     }
     if let Some(path) = &a.ledger
-        && let Err(e) = write_ledger(path, status, &row)
+        && let Err(e) = write_ledger(path, &rows)
     {
         eprintln!("{e}");
         return ExitCode::from(1);
@@ -199,8 +300,14 @@ fn rejected_row(file: &str, function: &str) -> Map<String, Value> {
 
 /// Audit the text, run it in Lean as `kernel.rs` runs every proof, and classify the result:
 /// the row's `result`, `seconds`, `peak_kb`, `axioms`, `returncode` and `error`.
-fn lean_row(o: &Opts, text: &str, id: &str, theorem: &str) -> Map<String, Value> {
-    if let Err(why) = lean::audit(text) {
+fn lean_row(
+    o: &Opts,
+    text: &str,
+    audit: Result<(), String>,
+    id: &str,
+    theorem: &str,
+) -> Map<String, Value> {
+    if let Err(why) = audit {
         return Map::from_iter([
             ("result".into(), json!("audit-failed")),
             ("error".into(), json!(why)),
@@ -232,42 +339,51 @@ fn lean_row(o: &Opts, text: &str, id: &str, theorem: &str) -> Map<String, Value>
     run_job(o, &f, &evidence, &format!("rv32_{id}"), Map::new())
 }
 
-/// The ledger of one riscv32 function, in the shape of the other targets': the Rust checker's
-/// status, marked proved when the kernel proved it.
-fn write_ledger(path: &str, status: &str, row: &Map<String, Value>) -> Result<(), String> {
-    let proved = row.get("result").and_then(Value::as_str) == Some("proved");
-    let name = row.get("function").cloned().unwrap_or(Value::Null);
-    let mut e = Map::new();
-    e.insert("name".into(), name);
-    e.insert(
-        "status".into(),
-        json!(if proved { "proved" } else { status }),
-    );
-    let mut kernel = Map::new();
-    for key in ["result", "seconds", "peak_kb"] {
-        if let Some(v) = row.get(key).filter(|v| !v.is_null()) {
-            kernel.insert(key.into(), v.clone());
-        }
-    }
-    e.insert("kernel".into(), Value::Object(kernel));
-    if proved {
+/// The ledger of the riscv32 functions of one run, in the shape of the other targets': the Rust
+/// checker's status for each, marked proved when the kernel proved it. A proved function lists
+/// the callees it was proved with (`callees_proved`, all in the same run) and no assumed one
+/// (`callees_assumed`).
+fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Result<(), String> {
+    let mut funcs = Vec::new();
+    for (status, row) in rows {
+        let proved = row.get("result").and_then(Value::as_str) == Some("proved");
+        let name = row.get("function").cloned().unwrap_or(Value::Null);
+        let mut e = Map::new();
+        e.insert("name".into(), name);
         e.insert(
-            "evidence".into(),
-            json!({
-                "lean_module": "nocompiler safe prove --target riscv32 (the function's bytes from the ELF)",
-                "theorem": format!(
-                    "{} : Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧ ∃ a s, Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧ (Sig.spec fn.sig T).pre a s",
-                    row["theorem"].as_str().unwrap_or("")
-                ),
-                "axioms": row.get("axioms"),
-                "callees_assumed": [],
-            }),
+            "status".into(),
+            json!(if proved { "proved" } else { status }),
         );
+        let mut kernel = Map::new();
+        for key in ["result", "seconds", "peak_kb"] {
+            if let Some(v) = row.get(key).filter(|v| !v.is_null()) {
+                kernel.insert(key.into(), v.clone());
+            }
+        }
+        e.insert("kernel".into(), Value::Object(kernel));
+        if proved {
+            e.insert(
+                "evidence".into(),
+                json!({
+                    "lean_module": "nocompiler safe prove --target riscv32 (the functions' bytes from the ELF)",
+                    "theorem": format!(
+                        "{} : for every function of the set, Meets code fn.fullDom fn.entry T fn.sig ∧ (∃ a s, Entry fn.fullDom fn.entry s ∧ (Sig.spec fn.sig T).pre a s ∧ Protected code ..) ∧ (∃ m, code.Loaded m)",
+                        row["theorem"].as_str().unwrap_or("")
+                    ),
+                    "axioms": row.get("axioms"),
+                    "set": row.get("set"),
+                    "callees_proved": row.get("callees"),
+                    "callees_assumed": [],
+                }),
+            );
+        }
+        funcs.push(Value::Object(e));
     }
+    let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Fn.check_sound with a kernel proof of fn.check on the function's bytes (standard axioms only), stating Meets for every token meaning, together with a kernel proof that some entry state satisfies the precondition (so Meets is not vacuous); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
-        "files": [{ "file": row.get("file"), "target": "riscv32", "functions": [Value::Object(e)] }],
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
+        "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))
