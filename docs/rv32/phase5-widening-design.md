@@ -484,8 +484,8 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
 ### テストと時間（手元、macOS arm64）
 
 - `lake build`（全体、`Step.lean` を変えた後の増分）：約 14 秒。`TypedTests.RV32Frame` は `lake env lean` で 5.7 s。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
-- `safe prove`：`nc_sum`（40.6 s、初回で `lake` の生成物を作った分を含む）、`nc_qmul`（1.8 s）、`nc_pixel_index`（1.9 s）、`vListInitialiseItem`（1.5 s）、`vListInitialise`（1.7 s）が `proved`（公理は標準の 3 つ）。`nc_sum_contradiction.ann` は `REJECTED [sig]`。
-- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32`：14 件成功。`cargo test -p nocompiler-typed`：成功。ワークスペースのテスト、`cargo fmt --check`、`cargo clippy` の結果は下の追記。
+- `safe prove`：`nc_sum`（40.6 s）、`nc_qmul`（1.8 s）、`nc_pixel_index`（1.9 s）、`vListInitialiseItem`（1.5 s）、`vListInitialise`（1.7 s）が `proved`（公理は標準の 3 つ）。`nc_sum_contradiction.ann` は `REJECTED [sig]`。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32`：14 件成功。`cargo test -p nocompiler-typed`：成功。`cargo test --workspace --lib --bins` は全スイート成功、`cargo fmt --check` と `cargo clippy -D warnings` は問題なし。
 
 ### 残ること
 
