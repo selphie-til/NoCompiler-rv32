@@ -21,7 +21,7 @@ every execution
   a stack byte that an instruction moves across the sp, in either direction, takes any value
   (`Perm.lost`, `Perm.gained`, `Step`), so what a later access reads back is a value the run stored
   while the byte was not below sp, or an arbitrary one; an instruction that leaves sp above the
-  entry sp (`Perm.spOk`) is stuck;
+  entry sp or below the bottom of the stack region (`Perm.spOk`) is stuck;
 * returns with sp, gp, tp and s0 to s11 as they were (`Preserved`), and the postcondition.
 
 Unlike RV64's, an RV32 state has no exit status (there is no ECALL), so a run either returns
@@ -35,7 +35,7 @@ come with the adequacy file.
 The environment assumed (one thread of control, interrupts that write only below the current
 sp, no DMA into the memory the function holds) is in docs/isa/trust.md. What the model says of sp
 is `Perm.stackAt` (the accesses), `Perm.lost` and `Perm.gained` (the bytes that go below sp, and
-those that come back from below) and `Perm.spOk` (sp at most the entry sp); a stack byte that was
+those that come back from below) and `Perm.spOk` (sp within the stack region's bounds); a stack byte that was
 below sp between a store and a load of it reads back as an arbitrary value (trust.md).
 -/
 namespace NoCompiler.RV32
@@ -100,6 +100,20 @@ theorem top_of_stk {P : Perm} {s : State} {n : Nat} (hP : P.stk = stackRegion s 
   rw [hP]
   simp only [stackRegion]
   bv_omega
+
+/-- An sp between the bottom of the stack region (`stack ≤ sp0` so it does not wrap) and the entry sp
+    is within the bounds `Step` requires. -/
+theorem spOk_of_bounds {P : Perm} {s : State} {n : Nat} (hP : P.stk = stackRegion s n)
+    (hn : n ≤ (s.reg Reg.sp).toNat) {v : Word} (h1 : v.toNat ≤ (s.reg Reg.sp).toNat)
+    (h2 : (s.reg Reg.sp).toNat - n ≤ v.toNat) : P.spOk v := by
+  unfold Perm.spOk
+  rw [top_of_stk hP]
+  refine ⟨?_, h1⟩
+  rw [hP]
+  show (s.reg Reg.sp - BitVec.ofNat 32 n).toNat ≤ v.toNat
+  rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
+  have := (s.reg Reg.sp).isLt
+  omega
 
 /-- How a run of the function ends, seen from its entry state `s`: at the entry return
     address, with the callee-saved registers and the postcondition. -/

@@ -31,8 +31,10 @@ structure Holds (f : Fn) (ι0 : Val) (S : Ty) (s : State) (ι : Val) : Prop wher
   slots : ∀ p ∈ S.slots, ∀ x, f.spVar = some x →
     -(f.sig.stack : Int) ≤ p.1 ∧ p.1 + 4 ≤ 0 ∧
       HasInt ι (read32 s.mem (BitVec.ofInt 32 (ι x + p.1))) p.2
-  /-- (unit U8-6) sp is not above its entry value (`sp₀`, the value of the entry sp's variable). -/
-  spLe : ∀ x, f.spVar = some x → ((s.reg Reg.sp).toNat : Int) ≤ ι x
+  /-- (unit U8-6) sp is not above its entry value (`sp₀`, the value of the entry sp's variable) and not
+      below `sp₀ - stack`, the bottom of the stack region. -/
+  spLe : ∀ x, f.spVar = some x →
+    ((s.reg Reg.sp).toNat : Int) ≤ ι x ∧ ι x - f.sig.stack ≤ ((s.reg Reg.sp).toNat : Int)
   /-- (unit U8-6) Every slot is at or above the current sp, so the bytes of a slot are not among
       those that lowering sp puts at or above it from below (`Perm.gained`). -/
   slotsAbove : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ((s.reg Reg.sp).toNat : Int) ≤ ι x + p.1
@@ -155,7 +157,9 @@ variable {f : Fn} {ι0 : Val} {S : Ty} {s s' : State} {ι : Val}
 /-- Writing `rd` with a word of type `e`. `hsp` is what the new sp must satisfy (`spLe`, and every
     slot of `S` at or above it): `setReg` gets it from `rd ≠ sp`, and the sp rule shows it. -/
 theorem setReg_gen (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (hv : HasInt ι v e)
-    (hsp : ∀ x, f.spVar = some x → (((s.setReg rd v).reg Reg.sp).toNat : Int) ≤ ι x ∧
+    (hsp : ∀ x, f.spVar = some x →
+      ((((s.setReg rd v).reg Reg.sp).toNat : Int) ≤ ι x ∧
+        ι x - f.sig.stack ≤ (((s.setReg rd v).reg Reg.sp).toNat : Int)) ∧
       ∀ p ∈ S.slots, (((s.setReg rd v).reg Reg.sp).toNat : Int) ≤ ι x + p.1) :
     Holds f ι0 (S.setReg rd e) (s.setReg rd v) ι := by
   by_cases h0 : rd = 0

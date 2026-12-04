@@ -20,7 +20,7 @@ and one makes it larger:
   interrupts (docs/isa/trust.md, "Accesses below sp"); a byte below sp cannot be read, so the
   writes it may have made are all covered by letting the byte take any value when it goes below sp
   and when it comes back from below;
-* an instruction whose result has sp above the top of the stack region (the entry sp,
+* an instruction whose result has sp outside `[base, top]` of the stack region (`top` is the entry sp,
   `Perm.spOk`) is not a step: the run is stuck there.
 
 `HwStep`'s result is always one of the results `Step` allows when `Step` allows the instruction at
@@ -86,10 +86,12 @@ def gained (P : Perm) (sp sp' x : Word) : Prop := ¬ P.stackAt sp x ∧ P.stackA
     whatever the size (the wrap-around of `sp - n` cancels). -/
 def top (P : Perm) : Word := P.stk.base + BitVec.ofNat 32 P.stk.size
 
-/-- `sp` is not above the top of the stack region, compared as numbers, as `stackAt` compares. An
-    sp that wraps around below 0 is a large number, so it is above the top, and so is any sp
-    greater than the entry sp; sp equal to the entry sp is allowed, `stack 0` included. -/
-def spOk (P : Perm) (sp : Word) : Prop := sp.toNat ≤ P.top.toNat
+/-- `sp` lies in `[base, top]` of the stack region, compared as numbers, as `stackAt` compares: not
+    above the entry sp and not below the bottom of the region. An sp that wraps around below 0 is a
+    large number, above the top, and an sp that wraps past 2^32 to a small number is below the base
+    (for a region that does not wrap, which `Sig.Pre` gives), so neither is a step; sp equal to the
+    entry sp is allowed, `stack 0` included. -/
+def spOk (P : Perm) (sp : Word) : Prop := P.stk.base.toNat ≤ sp.toNat ∧ sp.toNat ≤ P.top.toNat
 
 /-- The byte at `x` may be read when the stack pointer is `sp`. -/
 def readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem x) ∨ P.stackAt sp x

@@ -405,17 +405,13 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
 
 /-! ### The top of the stack region -/
 
-/-- An sp not above the entry sp is not above the top of the stack region. -/
-theorem spOk_of_le {P : Perm} {s0 : State} {n : Nat} (hP : P.stk = Spec.stackRegion s0 n)
-    {sp : Word} (h : sp.toNat ≤ (s0.reg Reg.sp).toNat) : P.spOk sp := by
-  unfold Perm.spOk
-  rw [Spec.top_of_stk hP]
-  exact h
-
-/-- The current sp of a described state is not above the entry sp. -/
-theorem Holds.sp_le_entry {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val}
+/-- The current sp of a described state is within the stack region's bounds: not above the entry sp and
+    not below `sp₀ - stack`. -/
+theorem Holds.sp_in_bounds {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val}
     (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
-    (hspv : ∃ x, f.spVar = some x) : (s.reg Reg.sp).toNat ≤ (s0.reg Reg.sp).toNat := by
+    (hspv : ∃ x, f.spVar = some x) :
+    (s.reg Reg.sp).toNat ≤ (s0.reg Reg.sp).toNat ∧
+      (s0.reg Reg.sp).toNat - f.sig.stack ≤ (s.reg Reg.sp).toNat := by
   obtain ⟨x, hx⟩ := hspv
   have := h.spLe x hx
   have := hsp x hx

@@ -259,11 +259,14 @@ theorem lands_havoc_of_sp {f : Fn} {ι0 : Val} {ι : Val} {P : Perm} {s s1 : Sta
   exact h
 
 /-- A step that leaves sp where it was leaves it not above the top of the stack region. -/
-theorem spOk_same {f : Fn} {ι0 : Val} {S : Ty} {s s1 s0 : State} {ι : Val} {P : Perm} {n : Nat}
-    (hP : P.stk = Spec.stackRegion s0 n) (h : Holds f ι0 S s ι)
+theorem spOk_same {f : Fn} {ι0 : Val} {S : Ty} {s s1 s0 : State} {ι : Val} {P : Perm}
+    (hP : P.stk = Spec.stackRegion s0 f.sig.stack) (hn : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (h : Holds f ι0 S s ι)
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat) (hspv : ∃ x, f.spVar = some x)
-    (h1 : s1.reg Reg.sp = s.reg Reg.sp) : P.spOk (s1.reg Reg.sp) :=
-  spOk_of_le hP (by rw [h1]; exact h.sp_le_entry hsp hspv)
+    (h1 : s1.reg Reg.sp = s.reg Reg.sp) : P.spOk (s1.reg Reg.sp) := by
+  obtain ⟨b1, b2⟩ := h.sp_in_bounds hsp hspv
+  rw [h1]
+  exact Spec.spOk_of_bounds hP hn b1 b2
 
 /-! ### Each rule -/
 
@@ -305,7 +308,8 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
                 (List.mem_filter.1 hp).1)
             -- the new sp is `sp₀ + c`, not above `sp₀`, and not above any kept slot
             have hnew : ∀ x, f.spVar = some x →
-                (((s.setReg Reg.sp v).reg Reg.sp).toNat : Int) ≤ ι x ∧
+                ((((s.setReg Reg.sp v).reg Reg.sp).toNat : Int) ≤ ι x ∧
+                  ι x - f.sig.stack ≤ (((s.setReg Reg.sp v).reg Reg.sp).toNat : Int)) ∧
                 ∀ q ∈ S.slots.filter (fun p => decide (c ≤ p.1)),
                   (((s.setReg Reg.sp v).reg Reg.sp).toNat : Int) ≤ ι x + q.1 := by
               intro x hx
@@ -319,18 +323,18 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               have hlt := (s0.reg Reg.sp).isLt
               have hvl := v.isLt
               obtain ⟨hc1, hc2⟩ := hc
-              refine ⟨by omega, fun q hq => ?_⟩
+              refine ⟨⟨by omega, by omega⟩, fun q hq => ?_⟩
               have : c ≤ q.1 := by simpa using (List.mem_filter.1 hq).2
               omega
             have h2 := h1.setReg_gen Reg.sp (hty e hf) hnew
             have hspok : P.spOk (((s.setReg Reg.sp v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg
                 Reg.sp) := by
               obtain ⟨x, hx⟩ := hspv
-              refine spOk_of_le hstkP ?_
-              have h1 := (hnew x hx).1
+              have h1 := (hnew x hx).1.1
+              have h1' := (hnew x hx).1.2
               have h2 := hsp x hx
               rw [State.reg_setPc]
-              omega
+              exact Spec.spOk_of_bounds hstkP hstkle (by omega) (by omega)
             refine ⟨hok, _, hex, hspok, fun s' hh => ⟨_, List.mem_singleton_self _, ?_, ι, ?_, fun _ _ => rfl⟩⟩
             · rw [hh.pc]
               simp only [State.setPc, hpc]
@@ -366,7 +370,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
       obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd hty
       have hs1 : ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
         rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
-      refine ⟨hok, _, hex, spOk_same hstkP h hsp hspv hs1, lands_havoc_of_sp hs1
+      refine ⟨hok, _, hex, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hs1
         ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
       simp only [State.setPc, hpc]
       exact Fn.pcOf_len k hlen
@@ -381,12 +385,12 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     by_cases hb : evalBr op (s.reg rs1) (s.reg rs2) = true
     · have hal : aligned (s.pc + off'.signExtend 32) 2 := by
         rw [hpc, htj]; exact Fn.pcOf_aligned hev j
-      refine ⟨s.setPc (s.pc + off'.signExtend 32), ?_, spOk_same hstkP h hsp hspv rfl, lands_havoc_of_sp rfl
+      refine ⟨s.setPc (s.pc + off'.signExtend 32), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp rfl
         ⟨_, List.mem_cons_self .., ?_, _, ((h.addFacts (hfb.1 hb)).setPc _), fun _ _ => rfl⟩⟩
       · simp [exec, hb, jumpTo, hal]
       · simp only [State.setPc, hpc, htj]
     · have hb' : evalBr op (s.reg rs1) (s.reg rs2) = false := by simpa using hb
-      refine ⟨s.setPc (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP h hsp hspv rfl, lands_havoc_of_sp rfl
+      refine ⟨s.setPc (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp rfl
         ⟨_, List.mem_cons_of_mem _ (List.mem_singleton_self _), ?_, _,
         ((h.addFacts (hfb.2 hb')).setPc _), fun _ _ => rfl⟩⟩
       · simp [exec, hb']
@@ -399,7 +403,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     have hal : aligned (s.pc + off'.signExtend 32) 2 := by
       rw [hpc, htj]; exact Fn.pcOf_aligned hev j
     rw [hi]
-    refine ⟨trivial, s.setPc (s.pc + off'.signExtend 32), ?_, spOk_same hstkP h hsp hspv rfl, lands_havoc_of_sp rfl
+    refine ⟨trivial, s.setPc (s.pc + off'.signExtend 32), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp rfl
       ⟨_, List.mem_singleton_self _, ?_, _, h.setPc _, fun _ _ => rfl⟩⟩
     · simp [exec, State.setReg, jumpTo, hal]
     · simp only [State.setPc, hpc, htj]
@@ -424,7 +428,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
             rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
           refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
-            ?_, spOk_same hstkP h hsp hspv hs1, lands_havoc_of_sp hs1
+            ?_, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hs1
               ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
           · simp [exec, hal]
           · simp only [State.setPc, hpc]
@@ -439,7 +443,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
                 (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
               rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
             refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
-              ?_, spOk_same hstkP h hsp hspv hs1, lands_havoc_of_sp hs1
+              ?_, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hs1
                 ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
             · simp [exec, hal']
             · simp only [State.setPc, hpc]
@@ -468,7 +472,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
             (v := (s.reg rs2).toNat) (w := op.width) rfl hout
         rw [hi]
         refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-          (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP h hsp hspv rfl, lands_havoc_of_sp rfl
+          (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp rfl
           ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
         · simp [exec, hal']
         · simp only [State.setPc, hpc]
@@ -481,7 +485,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
             hra hst (fun _ => rfl) rfl
           rw [hi]
           refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-            (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP h hsp hspv rfl, lands_havoc_of_sp rfl
+            (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp rfl
             ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
           · simp [exec, hal']
           · simp only [State.setPc, hpc]

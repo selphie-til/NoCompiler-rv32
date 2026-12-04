@@ -57,9 +57,8 @@ theorem meets (T : TokEnv) : Meets code D entry T sig := by
   · show D.mem s.pc
     rw [hpc]; decide
   · -- the return leaves sp at the entry sp, which is the top of the stack region
-    unfold Perm.spOk
-    rw [Spec.top_of_stk (s := s) (n := sig.stack) rfl]
-    exact Nat.le_refl _
+    exact Spec.spOk_of_bounds (s := s) (n := sig.stack) rfl (Nat.zero_le _) (Nat.le_refl _)
+      (Nat.sub_le _ _)
   · cases hs' with
     | exec hf _ hx' _ hh =>
       rw [hfetch] at hf
@@ -113,9 +112,8 @@ theorem not_meets_ff (T : TokEnv) :
         start (start.setPc (start.reg 1)) :=
       .exec (d := ⟨.jalr 0 1 0, 2⟩) (by decide) trivial (exec_ret start (by decide))
         (by
-          unfold Perm.spOk
-          rw [Spec.top_of_stk (s := start) (n := sig.stack) rfl]
-          exact Nat.le_refl _)
+          exact Spec.spOk_of_bounds (s := start) (n := sig.stack) rfl (Nat.zero_le _) (Nat.le_refl _)
+            (Nat.sub_le _ _))
         (Perm.Havoc.refl _ _ _)
     cases hall _ hst with
     | done hq =>

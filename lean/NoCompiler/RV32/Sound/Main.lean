@@ -71,10 +71,9 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
         rw [this]; exact he.retAligned
       have hx : exec d.instr d.len s = some (s.setPc (s.reg Reg.ra)) := by rw [hi]; exact exec_ret s _ hal
       have hspok : ((Sig.spec f.sig T).perm (ιp, F) s0).spOk ((s.setPc (s.reg Reg.ra)).reg Reg.sp) :=
-        spOk_of_le rfl (by
-          have : s.reg Reg.sp = s0.reg Reg.sp := hkept _ (by decide)
-          rw [State.reg_setPc, this]
-          exact Nat.le_refl _)
+        have hsp0 : s.reg Reg.sp = s0.reg Reg.sp := hkept _ (by decide)
+        Spec.spOk_of_bounds rfl hpre.2.2.2.2.2 (by rw [State.reg_setPc, hsp0]; exact Nat.le_refl _)
+          (by rw [State.reg_setPc, hsp0]; omega)
       refine Core.Reach.one hd ⟨_, .exec hf' (by rw [hi]; trivial) hx hspok (Perm.Havoc.refl _ _ _)⟩ ?_
       intro s' hst'
       obtain ⟨s1, hx1, -, hh⟩ := Step.inv hf' hst'
