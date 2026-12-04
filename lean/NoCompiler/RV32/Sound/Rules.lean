@@ -1,5 +1,6 @@
 import NoCompiler.RV32.Sound.Load
 import NoCompiler.RV32.Sound.Store
+import NoCompiler.RV32.Sound.Stack
 
 /-
 Lemma 2 for RV32, instruction by instruction: from a state the point's type describes, the
@@ -224,14 +225,40 @@ theorem brFacts_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : 
 
 /-- `s` with the pc changed is still described by the same type. -/
 theorem Holds.setPc {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
-    (p : Word) : Holds f ι0 S (s.setPc p) ι := h.of_regs (fun _ => rfl)
+    (p : Word) : Holds f ι0 S (s.setPc p) ι := h.of_regs (fun _ => rfl) rfl
+
+/-- A type with the same registers and facts and some of the slots. -/
+theorem Holds.slots_sub {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
+    (h : Holds f ι0 S s ι) (hr : S'.regs = S.regs) (hf : S'.facts = S.facts)
+    (hs : ∀ p ∈ S'.slots, p ∈ S.slots) : Holds f ι0 S' s ι :=
+  ⟨fun p hp => h.regs p (hr ▸ hp), fun p hp => h.facts p (hf ▸ hp), h.glob, h.prot,
+    fun p hp x hx => h.slots p (hs p hp) x hx⟩
+
+/-- The type after a load from the stack describes the state after it. -/
+theorem loadTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
+    (h : Holds f ι0 S s ι) (op : LdOp) (rd : Reg) {e : IExpr} {a : Word}
+    (hslot : ∀ v, f.slotTy S e = some v → HasInt ι (read32 s.mem a) v) :
+    ∃ ι', Holds f ι0 (f.loadTy S op rd e) (s.setReg rd (loadVal op s.mem a)) ι' ∧
+      ∀ x < f.fresh, ι' x = ι x := by
+  unfold Fn.loadTy
+  cases op <;> first
+    | exact writeTy_holds hpf hgv h rd (form := .any) (fun e he => by simp [Form.ty] at he)
+    | (cases hsl : f.slotTy S e with
+       | none => exact writeTy_holds hpf hgv h rd (form := .any) (fun e he => by simp [Form.ty] at he)
+       | some v => exact ⟨ι, h.setReg rd (hslot v hsl), fun _ _ => rfl⟩)
 
 /-! ### Each rule -/
 
-theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm} {k : Nat}
+theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
       BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr))
+    (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
+    (hwclear : ∀ r ∈ P.wr, ∀ x, r.mem x → ¬ (Spec.stackRegion s0 f.sig.stack).mem x)
+    (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hal : aligned (s0.reg Reg.sp) 16) (hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
@@ -241,12 +268,35 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
   cases he : d.instr.effect with
   | write rd form =>
     rw [he] at hs
-    cases hs
     obtain ⟨hok, v, hex, hty⟩ := write_sound (P := P) h he d.len
-    obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hty
-    refine ⟨hok, _, hex, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
-    simp only [State.setPc, hpc]
-    exact Fn.pcOf_len k hlen
+    by_cases hrd : rd = Reg.sp
+    · subst hrd
+      simp only [↓reduceIte] at hs
+      cases hf : form.ty S with
+      | none => simp [hf] at hs
+      | some e =>
+        simp only [hf] at hs
+        cases hoff : f.offOf e with
+        | none => simp [hoff] at hs
+        | some c =>
+          simp only [hoff] at hs
+          by_cases hc : (-(f.sig.stack : Int) ≤ c ∧ c ≤ 0)
+          · simp only [hc, and_self, decide_true, ↓reduceIte, Option.some.injEq] at hs
+            subst hs
+            have h1 := h.setReg Reg.sp (hty e hf)
+            have h2 := (h1.slots_sub (S' := { S.setReg Reg.sp e with
+              slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl (fun p hp =>
+                (List.mem_filter.1 hp).1))
+            refine ⟨hok, _, hex, _, List.mem_singleton_self _, ?_, ι, h2.setPc _, fun _ _ => rfl⟩
+            simp only [State.setPc, hpc]
+            exact Fn.pcOf_len k hlen
+          · simp [hc] at hs
+    · simp only [hrd, ↓reduceIte, Option.some.injEq] at hs
+      subst hs
+      obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hty
+      refine ⟨hok, _, hex, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
+      simp only [State.setPc, hpc]
+      exact Fn.pcOf_len k hlen
   | branch op rs1 rs2 off =>
     rw [he] at hs
     obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
@@ -288,20 +338,33 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
     | none => rw [hra] at hs; cases hs
     | some a =>
       rw [hra] at hs
-      by_cases hl : f.loadOk S (a.add (.lit off.toInt)) op.width = true
-      · simp only [hl, ↓reduceIte, Option.some.injEq] at hs
-        subst hs
-        obtain ⟨hok, hal⟩ := load_sound hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hl
-        obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd (form := .any)
-          (v := loadVal op s.mem (ea s rs1 off)) (fun e he => by simp [Form.ty] at he)
-        rw [hi]
-        refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
-          ?_, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
-        · simp [exec, hal]
-        · simp only [State.setPc, hpc]
-          exact Fn.pcOf_len k hlen
-      · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hs
-        cases hs
+      by_cases hrd : rd = Reg.sp
+      · simp [hrd] at hs
+      · by_cases hl : f.loadOk S (a.add (.lit off.toInt)) op.width = true
+        · simp only [hrd, hl, ↓reduceIte, Option.some.injEq] at hs
+          subst hs
+          obtain ⟨hok, hal⟩ := load_sound hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hl
+          obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd (form := .any)
+            (v := loadVal op s.mem (ea s rs1 off)) (fun e he => by simp [Form.ty] at he)
+          rw [hi]
+          refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
+            ?_, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
+          · simp [exec, hal]
+          · simp only [State.setPc, hpc]
+            exact Fn.pcOf_len k hlen
+        · by_cases hst : f.stackOk S (a.add (.lit off.toInt)) op.width = true
+          · simp only [hrd, hl, hst, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
+            subst hs
+            obtain ⟨hok, hal', hslot⟩ := load_stack_sound hstkP h hsp hal hstkle hra hst
+            obtain ⟨ι', h', hlow⟩ := loadTy_holds hpf hgv h op rd hslot
+            rw [hi]
+            refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
+              ?_, _, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩
+            · simp [exec, hal']
+            · simp only [State.setPc, hpc]
+              exact Fn.pcOf_len k hlen
+          · simp only [hrd, hl, hst, Bool.false_eq_true, ↓reduceIte] at hs
+            cases hs
   | store op rs1 rs2 off =>
     rw [he] at hs
     dsimp only at hs
@@ -313,16 +376,35 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
       by_cases hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true
       · simp only [hl, ↓reduceIte, Option.some.injEq] at hs
         subst hs
-        obtain ⟨hok, hal⟩ := store_sound hsig h hι (fun b hb x hk hm => (hP b hb x hk).2 hm) hra hl
+        obtain ⟨hwr, hal'⟩ := store_sound (rs2 := rs2) hsig h hι (fun b hb x hk hm => (hP b hb x hk).2 hm) hra hl
+        have hok : InstrOk P (.store op rs1 rs2 off) s := fun i hi => Or.inl (hwr i hi)
+        have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) := by
+          intro j hj hm
+          obtain ⟨r, hr, hrm⟩ := hwr j hj
+          exact hwclear r hr _ hrm hm
+        have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+            (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
+            (v := (s.reg rs2).toNat) (w := op.width) rfl hout
         rw [hi]
         refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-          (s.pc + BitVec.ofNat 32 d.len), ?_, _, List.mem_singleton_self _, ?_, ι,
-          h.of_regs (fun _ => rfl), fun _ _ => rfl⟩
-        · simp [exec, hal]
+          (s.pc + BitVec.ofNat 32 d.len), ?_, _, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩
+        · simp [exec, hal']
         · simp only [State.setPc, hpc]
           exact Fn.pcOf_len k hlen
-      · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hs
-        cases hs
+      · by_cases hst : f.stackOk S (a.add (.lit off.toInt)) op.width = true
+        · simp only [hl, hst, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
+          subst hs
+          obtain ⟨hok, hal', hH⟩ := store_stack_sound (s' := (s.setMem (writeLE s.mem (ea s rs1 off)
+            (s.reg rs2).toNat op.width)).setPc (s.pc + BitVec.ofNat 32 d.len)) hstkP h hsp hal hstkle
+            hra hst (fun _ => rfl) rfl
+          rw [hi]
+          refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+            (s.pc + BitVec.ofNat 32 d.len), ?_, _, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩
+          · simp [exec, hal']
+          · simp only [State.setPc, hpc]
+            exact Fn.pcOf_len k hlen
+        · simp only [hl, hst, Bool.false_eq_true, ↓reduceIte] at hs
+          cases hs
   | ret => rw [he] at hs; cases hs
   | reject => rw [he] at hs; cases hs
 

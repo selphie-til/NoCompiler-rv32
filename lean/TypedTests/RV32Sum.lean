@@ -71,16 +71,16 @@ example : sumCode.fetch 0x4200626a = some ⟨.rop .add a4 a4 a3, 2⟩ := by deci
 example : sumCode.fetch 0x4200626c = some ⟨.jal 0 (-20), 2⟩ := by decide
 
 /-- The type at the entry. -/
-def T0 : Ty := ⟨[(a0, p), (a1, n)] ++ keptTy, [], .search⟩
+def T0 : Ty := ⟨[(a0, p), (a1, n)] ++ keptTy, [], .search, []⟩
 
 /-- The loop head: `a5 = i`, `a4 = s`, `0 ≤ i ≤ n`. -/
-def hd : Ty := ⟨[(a0, p), (a1, n), (a5, i), (a4, s)] ++ keptTy, [.le (.lit 0) i, .le i n], .search⟩
+def hd : Ty := ⟨[(a0, p), (a1, n), (a5, i), (a4, s)] ++ keptTy, [.le (.lit 0) i, .le i n], .search, []⟩
 
 /-- The record. After the `bne`: at the exit (parcel 4) nothing is recorded beyond the registers; at the
     body (parcel 6) `i < n`. After the `lw`, a3 is the fresh 30. -/
 def sumTypes : List (Nat × Ty) :=
-  let S4 : Ty := ⟨hd.regs, [], .search⟩
-  let S6 : Ty := ⟨hd.regs, hd.facts ++ [.lt i n], .search⟩
+  let S4 : Ty := ⟨hd.regs, [], .search, []⟩
+  let S6 : Ty := ⟨hd.regs, hd.facts ++ [.lt i n], .search, []⟩
   let S8 := S6.setReg a3 ⟨0, [(4, 21)]⟩
   let S9 := S8.setReg a3 ⟨0, [(4, 21), (1, 0)]⟩
   let S10 := S9.setAny a3 30

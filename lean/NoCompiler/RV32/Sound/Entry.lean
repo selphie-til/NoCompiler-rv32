@@ -212,7 +212,7 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
   obtain ⟨hregs, hpr, hcaps, -, -, -⟩ := hpre
   have hpar : ∀ y ∈ f.sig.params, ιp y = f.entryVal ιp s0 y := fun y hy =>
     (entryVal_param hn ιp s0 hy).symm
-  refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl⟩
+  refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl, fun p hp => ?_⟩
   · rcases List.mem_append.1 hp with hp | hp
     · exact (hregs p hp).of_eq (eval_params (hi p hp) hpar)
     · obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hp
@@ -233,5 +233,6 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
       rcases hp with rfl | rfl | rfl <;>
         simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] <;>
         omega
+  · simp [Fn.initTy] at hp
 
 end NoCompiler.RV32

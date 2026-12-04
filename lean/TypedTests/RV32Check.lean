@@ -39,7 +39,7 @@ def sig : Sig :=
     outRegs := [(a0, .var 20)] }
 
 /-- The type at the entry. -/
-def T0 : Ty := ⟨[(a0, .var 0), (a1, .var 1)] ++ keptTy, [.tt], .search⟩
+def T0 : Ty := ⟨[(a0, .var 0), (a1, .var 1)] ++ keptTy, [.tt], .search, []⟩
 
 /-! ## nc_qmul -/
 
@@ -165,10 +165,10 @@ example : pixelCode.fetch 0x408018a0 = some ⟨.jalr 0 1 0, 2⟩ := by decide
 def pixelTypes : List (Nat × Ty) :=
   let S2 := (T0.setReg a5 (.var 30)).addFacts (word 30)
   let S5 := (S2.setReg a5 (.var 31)).addFacts (word 31)
-  let S7 : Ty := ⟨(S5.setReg a5 (.lit 5)).regs, [.tt], .search⟩
+  let S7 : Ty := ⟨(S5.setReg a5 (.lit 5)).regs, [.tt], .search, []⟩
   let S9 := (S7.setReg a1 (.var 30)).addFacts (word 30)
   let S10 := S9.setReg a0 ⟨0, [(1, 0), (1, 30)]⟩
-  let S11 : Ty := ⟨keptTy, [.tt], .search⟩
+  let S11 : Ty := ⟨keptTy, [.tt], .search, []⟩
   let S12 := S11.setReg a0 (.lit (-1))
   [(0, T0), (2, S2), (3, S2), (5, S5), (6, S5), (7, S7), (9, S9), (10, S10), (11, S11), (12, S12)]
 

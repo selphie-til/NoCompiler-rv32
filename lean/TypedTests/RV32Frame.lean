@@ -1,0 +1,258 @@
+import NoCompiler.RV32.Sound.Main
+import NoCompiler.RV32.Frame
+import TypedTests.RV32Check
+
+/-
+The RV32 checker (NoCompiler/RV32/Check.lean) on stack frames (phase5-widening-design.md, unit U8),
+with hand-written parcel sequences and records:
+
+* `frame`: the prologue and the epilogue of a function that keeps a value in s0 and calls nothing.
+  `c.addi sp, -16`, `c.swsp ra, 12(sp)`, `c.swsp s0, 8(sp)`, the body clobbers s0, then
+  `c.lwsp s0, 8(sp)`, `c.lwsp ra, 12(sp)`, `c.addi sp, 16`, `ret`. The stores make two slots (at `sp₀ - 4`
+  and `sp₀ - 8`); the loads give the registers the slots' types, which `retOk` reads.
+* `loop`: a loop whose body only reads the saved slot (`lw a4, 8(sp)`); the slot is part of the type at
+  the head of the loop, and the epilogue after it restores s0.
+
+The signature of `frame` (the annotation language, written out; `loop` adds `where 0 <= q < 2^32`):
+
+    fn frame [p, q]
+      in     a0: int(p), a1: int(q)
+      stack  16
+
+The refused programs, each by one reason (`check = false`, and the `instr` of the point that refuses it,
+`true` for the ones before):
+
+* a store below the current sp, with the stack region large enough (`below`);
+* a load of the saved slot after sp was raised past it (`afterRestore`);
+* the same load after sp was lowered again: the access is in the stack region and not below sp, and only
+  the slot filter of the sp rule refuses it, since s0 is then an unknown word and `retOk` fails (`relower`);
+* the saved slot overwritten by one byte (`byteOver`);
+* s0 not restored (`noRestore`);
+* the frame larger than `stack` (`frame` with `stack 8`);
+* a misaligned word store (`misaligned`).
+
+Not part of the trusted base: nothing depends on this file.
+-/
+namespace TypedTests.RV32Frame
+open NoCompiler.RV32 TypedTests.RV32Check
+open NoCompiler.Typed (Sig IExpr Constr Var Loop)
+
+def a4 : Reg := 14
+
+/-- Parameters `p = 0`, `q = 1`; the kept registers' variables 2 to 17 (`keptVars`): ra is 2, sp 3, s0 6;
+    the loop's `i` is 21; the checker's fresh variables start at 30. -/
+def p : IExpr := .var 0
+def q : IExpr := .var 1
+def i : IExpr := .var 21
+def raV : IExpr := .var 2
+def spV : IExpr := .var 3
+def s0V : IExpr := .var 6
+
+/-- `sp₀ - 16`, as the checker writes `sp + (-16)`: the variable of the entry sp, with `const = -16`. -/
+def m16 : IExpr := ⟨-16, [(1, 3)]⟩
+
+def sigOf (stack : Nat) : Sig :=
+  { params := [0, 1], inRegs := [(a0, p), (a1, q)], stack := stack }
+
+/-- The type at the entry. -/
+def T0 : Ty := ⟨[(a0, p), (a1, q)] ++ keptTy, [], .search, []⟩
+
+def entry : Word := 0x42000000
+
+/-- The type after `addi sp, sp, -16`. -/
+def F1 : Ty := T0.setReg Reg.sp m16
+
+/-! ## frame -/
+
+def frameCode : Code :=
+  { base := 0x42000000, halves := #[
+    0x1141, 0xc606, 0xc422, 0x842a, 0x0405, 0x8522, 0x4422, 0x40b2, 0x0141, 0x8082] }
+
+example : frameCode.fetch 0x42000000 = some ⟨.iop .addi Reg.sp Reg.sp (-16), 2⟩ := by decide
+example : frameCode.fetch 0x42000002 = some ⟨.store .sw Reg.sp Reg.ra 12, 2⟩ := by decide
+example : frameCode.fetch 0x42000004 = some ⟨.store .sw Reg.sp 8 8, 2⟩ := by decide
+example : frameCode.fetch 0x4200000c = some ⟨.load .lw 8 Reg.sp 8, 2⟩ := by decide
+example : frameCode.fetch 0x4200000e = some ⟨.load .lw Reg.ra Reg.sp 12, 2⟩ := by decide
+example : frameCode.fetch 0x42000010 = some ⟨.iop .addi Reg.sp Reg.sp 16, 2⟩ := by decide
+
+/-- The record: after `c.swsp ra, 12(sp)` the word at `sp₀ - 4` is ra's entry value; after
+    `c.swsp s0, 8(sp)` the one at `sp₀ - 8` is s0's. The loads give ra and s0 their entry types again. -/
+def frameTypes : List (Nat × Ty) :=
+  let F2 := { F1 with slots := [(-4, raV)] }
+  let F3 := { F2 with slots := [(-8, s0V), (-4, raV)] }
+  let F4 := F3.setReg 8 p
+  let F5 := F4.setReg 8 ⟨1, [(1, 0)]⟩
+  let F6 := F5.setReg a0 ⟨1, [(1, 0)]⟩
+  let F7 := F6.setReg 8 s0V
+  let F8 := F7.setReg Reg.ra raV
+  let F9 := { F8.setReg Reg.sp spV with slots := [] }
+  [(0, T0), (1, F1), (2, F2), (3, F3), (4, F4), (5, F5), (6, F6), (7, F7), (8, F8), (9, F9)]
+
+def frame : Fn :=
+  { sig := sigOf 16, entry := entry, size := 10, regVar := keptVars, types := frameTypes, fresh := 30 }
+
+theorem frame_check : frame.check frameCode = true := by decide +kernel
+
+/-- `frame` meets its signature: with a 16-byte stack it stays inside its 20 bytes and the 16 bytes
+    below the entry sp, never below the sp of the moment, never gets stuck, terminates, and returns to
+    `ra` with sp, gp, tp and s0 to s11 as on entry. -/
+theorem frame_meets (T : TokEnv) : Meets frameCode [(0x42000000, 20)] 0x42000000 T (sigOf 16) :=
+  frame.check_sound frameCode T frame_check
+
+/-- info: 'TypedTests.RV32Frame.frame_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms frame_meets
+
+example : (List.range 10).all (frame.instr frameCode) = true := by decide +kernel
+
+/-- The memory frame (`VerifiedImg.frame`): the function writes only inside its stack region, and
+    every other byte is as it was. -/
+theorem frame_frame (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State)
+    (he : Entry [(0x42000000, 20)] 0x42000000 s) (hpre : (Sig.spec (sigOf 16) T).pre a s) :
+    Exec frameCode ((Sig.spec (sigOf 16) T).perm a s) [(0x42000000, 20)]
+      (fun s' => (Sig.spec (sigOf 16) T).Done a s s' ∧
+        ∀ x, ¬ ((Sig.spec (sigOf 16) T).perm a s).writable x → s'.mem x = s.mem x) s :=
+  VerifiedImg.frame (frame_meets T) a s he hpre
+
+/-- info: 'TypedTests.RV32Frame.frame_frame' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms frame_frame
+
+/-- `pre_sat`: an entry state exists (sp 16-aligned and above the stack size, ra outside the code). -/
+def frameWit : Wit := { vals := [(0, 0), (1, 0)], sp := 0x40820000, ra := 0x4200c000 }
+example : frame.satOk frameCode frameWit = true := by decide +kernel
+
+/-! ## A loop that reads the saved slot -/
+
+def loopCode : Code :=
+  { base := 0x42000000, halves := #[
+    0x1141, 0xc422, 0x4781, 0x9563, 0x00b7, 0x4422, 0x0141, 0x8082, 0x4722, 0x0785, 0xbfcd] }
+
+example : loopCode.fetch 0x42000006 = some ⟨.branch .bne 15 a1 10, 4⟩ := by decide
+example : loopCode.fetch 0x42000010 = some ⟨.load .lw a4 Reg.sp 8, 2⟩ := by decide
+example : loopCode.fetch 0x42000014 = some ⟨.jal 0 (-14), 2⟩ := by decide
+
+/-- The loop head: `a5 = i`, `0 ≤ i ≤ q`, sp lowered, the slot at `sp₀ - 8` is s0's entry value. -/
+def hd : Ty :=
+  { (F1.setReg 15 i) with facts := [.le (.lit 0) i, .le i q], slots := [(-8, s0V)] }
+
+def loopTypes : List (Nat × Ty) :=
+  let L2 := { F1 with slots := [(-8, s0V)] }
+  let L5 : Ty := { hd with facts := [] }
+  let L6 := L5.setReg 8 s0V
+  let L7 := { L6.setReg Reg.sp spV with slots := [] }
+  let L8 : Ty := { hd with facts := hd.facts ++ [.lt i q] }
+  let L9 := L8.setReg a4 s0V
+  let L10 := L9.setReg 15 ⟨1, [(1, 21)]⟩
+  [(0, T0), (1, F1), (2, L2), (3, hd), (5, L5), (6, L6), (7, L7), (8, L8), (9, L9), (10, L10)]
+
+/-- `q` is a word: the loop counts `i` up to it (`bne a5, a1`). -/
+def loopSig : Sig := { sigOf 16 with pre := .and (.le (.lit 0) q) (.lt q (.lit (2 ^ 32))) }
+
+def loopFn : Fn :=
+  { sig := loopSig, entry := entry, size := 11, regVar := keptVars, types := loopTypes, fresh := 30,
+    loops := [{ head := 3, last := 10, vars := [21], meas := q.sub i }] }
+
+theorem loop_check : loopFn.check loopCode = true := by decide +kernel
+
+theorem loop_meets (T : TokEnv) : Meets loopCode [(0x42000000, 22)] 0x42000000 T loopSig :=
+  loopFn.check_sound loopCode T loop_check
+
+/-- info: 'TypedTests.RV32Frame.loop_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms loop_meets
+
+/-- Without the slot in the types of the loop, the load in the body (`lw a4, 8(sp)`) is a load in the
+    stack and gives an unknown word, and so does the load that restores s0: the records, which say that
+    a4 and s0 are the saved value, are refused there. -/
+def loopNoSlotFn : Fn :=
+  { loopFn with types := loopTypes.map fun (k, S) => (k, { S with slots := [] }) }
+theorem loop_no_slot : loopNoSlotFn.check loopCode = false := by decide +kernel
+example : loopNoSlotFn.instr loopCode 5 = false := by decide +kernel
+example : loopNoSlotFn.instr loopCode 8 = false := by decide +kernel
+example : (List.range 5).all (loopNoSlotFn.instr loopCode) = true := by decide +kernel
+
+/-! ## Negative variants -/
+
+/-- A store below the current sp (`sw s0, -4(sp)` after `addi sp, sp, -16`), with a stack of 32 bytes so
+    that the access is inside the stack region and only the sp refuses it. -/
+def belowCode : Code :=
+  { base := 0x42000000, halves := #[0x1141, 0x2e23, 0xfe81, 0x0141, 0x8082] }
+def belowFn : Fn :=
+  { sig := sigOf 32, entry := entry, size := 5, regVar := keptVars, fresh := 30,
+    types := [(0, T0), (1, F1), (3, F1), (4, T0)] }
+theorem below_refused : belowFn.check belowCode = false := by decide +kernel
+example : belowFn.instr belowCode 0 = true := by decide +kernel
+example : belowFn.instr belowCode 1 = false := by decide +kernel
+/-- A load of a saved slot after sp was raised: `lw s0, -8(sp)` at `sp = sp₀`. -/
+def afterRestoreCode : Code :=
+  { base := 0x42000000, halves := #[0x1141, 0xc422, 0x0141, 0x2403, 0xff81, 0x8082] }
+def afterRestoreFn : Fn :=
+  { sig := sigOf 16, entry := entry, size := 6, regVar := keptVars, fresh := 30,
+    types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (3, T0), (5, T0)] }
+theorem after_restore_refused : afterRestoreFn.check afterRestoreCode = false := by decide +kernel
+example : (List.range 3).all (afterRestoreFn.instr afterRestoreCode) = true := by decide +kernel
+example : afterRestoreFn.instr afterRestoreCode 3 = false := by decide +kernel
+
+/-- sp raised, then lowered again, then the slot read: the access is in the stack region and at or above
+    the sp, the stack check passes, and the slot is gone (raising sp dropped it), so s0 is an unknown
+    word and `retOk` refuses the return. -/
+def relowerCode : Code :=
+  { base := 0x42000000, halves := #[0x1141, 0xc422, 0x0141, 0x1141, 0x4422, 0x0141, 0x8082] }
+def relowerFn : Fn :=
+  { sig := sigOf 16, entry := entry, size := 7, regVar := keptVars, fresh := 30,
+    types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (3, T0), (4, F1),
+      (5, F1.setAny 8 30), (6, T0.setAny 8 30)] }
+theorem relower_refused : relowerFn.check relowerCode = false := by decide +kernel
+example : (List.range 6).all (relowerFn.instr relowerCode) = true := by decide +kernel
+example : relowerFn.instr relowerCode 6 = false := by decide +kernel
+/-- The record that says s0 is back, at the point after the load: the load is refused. -/
+def relowerLieFn : Fn :=
+  { relowerFn with types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (3, T0), (4, F1),
+      (5, F1), (6, T0)] }
+theorem relower_lie_refused : relowerLieFn.check relowerCode = false := by decide +kernel
+example : relowerLieFn.instr relowerCode 4 = false := by decide +kernel
+
+/-- A byte store into the saved word: the slot is dropped, the load of it is an unknown word, and s0
+    is not restored. -/
+def byteOverCode : Code :=
+  { base := 0x42000000, halves := #[0x1141, 0xc422, 0x04a3, 0x0001, 0x4422, 0x0141, 0x8082] }
+def byteOverFn : Fn :=
+  { sig := sigOf 16, entry := entry, size := 7, regVar := keptVars, fresh := 30,
+    types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (4, F1),
+      (5, F1.setAny 8 30), (6, T0.setAny 8 30)] }
+theorem byte_over_refused : byteOverFn.check byteOverCode = false := by decide +kernel
+example : (List.range 6).all (fun k => k == 3 || byteOverFn.instr byteOverCode k) = true := by decide +kernel
+example : byteOverFn.instr byteOverCode 6 = false := by decide +kernel
+
+/-- s0 not restored: the `c.lwsp s0, 8(sp)` of `frame` is a `c.nop`. -/
+def noRestoreCode : Code := { frameCode with halves := frameCode.halves.set! 6 0x0001 }
+def noRestoreFn : Fn :=
+  let F2 := { F1 with slots := [(-4, raV)] }
+  let F3 := { F2 with slots := [(-8, s0V), (-4, raV)] }
+  let F4 := F3.setReg 8 p
+  let F5 := F4.setReg 8 ⟨1, [(1, 0)]⟩
+  let F6 := F5.setReg a0 ⟨1, [(1, 0)]⟩
+  let F8 := F6.setReg Reg.ra raV
+  let F9 := { F8.setReg Reg.sp spV with slots := [] }
+  { frame with
+    types := [(0, T0), (1, F1), (2, F2), (3, F3), (4, F4), (5, F5), (6, F6), (7, F6), (8, F8), (9, F9)] }
+theorem no_restore_refused : noRestoreFn.check noRestoreCode = false := by decide +kernel
+example : (List.range 9).all (noRestoreFn.instr noRestoreCode) = true := by decide +kernel
+example : noRestoreFn.instr noRestoreCode 9 = false := by decide +kernel
+
+/-- The frame larger than `stack`: `frame` with `stack 8`. -/
+def tooBigFn : Fn := { frame with sig := sigOf 8 }
+theorem too_big_refused : tooBigFn.check frameCode = false := by decide +kernel
+example : tooBigFn.instr frameCode 0 = false := by decide +kernel
+
+/-- A word store that may be misaligned: `sw ra, 10(sp)` after `addi sp, sp, -16` is at `sp₀ - 6`. -/
+def misalignedCode : Code :=
+  { base := 0x42000000, halves := #[0x1141, 0x2523, 0x0011, 0x0141, 0x8082] }
+def misalignedFn : Fn :=
+  { sig := sigOf 16, entry := entry, size := 5, regVar := keptVars, fresh := 30,
+    types := [(0, T0), (1, F1), (3, F1), (4, T0)] }
+theorem misaligned_refused : misalignedFn.check misalignedCode = false := by decide +kernel
+example : misalignedFn.instr misalignedCode 1 = false := by decide +kernel
+
+end TypedTests.RV32Frame

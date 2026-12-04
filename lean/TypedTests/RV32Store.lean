@@ -50,7 +50,7 @@ def listSig : Sig :=
   { params := [0], inRegs := [(a0, p)], borrow := [borrowOf p (.lit 20) .rw], pre := .dvd 4 p }
 
 /-- The type at the entry. -/
-def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search⟩
+def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, []⟩
 
 /-! ## vListInitialiseItem -/
 
@@ -158,7 +158,7 @@ example : list.satOk listCode belowWit = true := by decide +kernel
 def twoSig : Sig :=
   { params := [0, 1], inRegs := [(a0, p), (a1, .var 1)],
     borrow := [borrowOf p (.lit 20) .rw, borrowOf (.var 1) (.lit 8) .rw], pre := .dvd 4 p }
-def twoTy : Ty := ⟨[(a0, p), (a1, .var 1)] ++ keptTy, [], .search⟩
+def twoTy : Ty := ⟨[(a0, p), (a1, .var 1)] ++ keptTy, [], .search, []⟩
 def two : Fn :=
   { sig := twoSig, entry := 0x4200b28c, size := 3, regVar := keptVars,
     types := [(0, twoTy), (2, twoTy)], fresh := 30 }

@@ -3,8 +3,8 @@ import NoCompiler.Typed.CheckBase
 
 /-
 The Lean checker for typed RV32 (ILP32): registers, branches, loops, loads from borrowed byte
-ranges and stores to read-write ones (phase4-design.md, units U3 and U4; phase5-widening-design.md,
-unit U7).
+ranges and stores to read-write ones, and a stack frame (phase4-design.md, units U3 and U4;
+phase5-widening-design.md, units U7 and U8).
 
 The record and the edge discipline are those of the RISC-V checker (NoCompiler/Typed/Check.lean) and
 the AArch64 one (NoCompiler/A64/Check.lean): a type before every instruction, each instruction's rule
@@ -16,7 +16,8 @@ proves that an accepted function meets its signature.
 The data shape:
 
 * `Ty`: the type of a point, the registers' value types (a register not listed is any word; x0 is
-  always `0`) and facts. No flags (RISC-V compares inside the branch) and no capabilities: the
+  always `0`), facts, and the stack slots (the 4-byte word at `sp₀ + c`, where `sp₀` is the entry
+  sp, has a type; U8). No flags (RISC-V compares inside the branch) and no capabilities: the
   borrowed ranges are the signature's and never change (they have no fields, so a store cannot
   change what a capability says), so what they say of the address space is a global fact
   (`Fn.globFacts`, with the entry constraint) that every entailment reads.
@@ -33,8 +34,15 @@ is an unknown word and whose address must lie inside a borrowed byte range and b
 (`loadOk`); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
 be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (the first two give facts); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
-its source and lowers the loop's measure. No calls, no frame, and a signature that borrows byte
-ranges (read-only or read-write, without fields) and takes and gives nothing.
+its source and lowers the loop's measure. No calls, and a signature that borrows byte ranges
+(read-only or read-write, without fields) and takes and gives nothing.
+
+The frame (U8): sp is only ever written with a value `sp₀ + d`, `-stack ≤ d ≤ 0` (`succs`). A load or
+store whose address is in `[sp, sp₀)` (`stackOk`: sp is the register's type, not below `sp₀ - stack`)
+is allowed (the machine allows nothing below the current sp, `Perm.stackAt`); a 4-byte store at a
+known `sp₀ + c` records a slot, a 4-byte load at a slot gives the register the slot's type, raising sp
+drops the slots below it, any other store overlapping a slot drops it. This is how a callee-saved
+register is saved and restored. `retOk` is unchanged.
 
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
@@ -50,6 +58,8 @@ structure Ty where
   regs : List (Reg × IExpr)
   facts : List Constr
   certs : CertMode := .search
+  /-- The stack slots: the 4-byte word at `sp₀ + c` (the entry sp plus `c`) is `int(e)`. -/
+  slots : List (Int × IExpr) := []
   deriving DecidableEq, Repr
 
 namespace Ty
@@ -66,7 +76,8 @@ def setAny (S : Ty) (rd : Reg) (x : Var) : Ty :=
   (S.setReg rd (.var x)).addFacts [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32))]
 
 def maxVar (S : Ty) : Nat :=
-  max (S.regs.foldr (fun p m => max p.2.maxVar m) 0) (S.facts.foldr (fun p m => max p.maxVar m) 0)
+  max (max (S.regs.foldr (fun p m => max p.2.maxVar m) 0) (S.facts.foldr (fun p m => max p.maxVar m) 0))
+    (S.slots.foldr (fun p m => max p.2.maxVar m) 0)
 end Ty
 
 /-- `a ≡ b (mod 2^32)`. -/
@@ -205,6 +216,9 @@ def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
   S'.facts.all (fun p => f.ent S (p.subst θ)) &&
   S'.regs.all (fun (r, e') => match S.reg r with
     | some e => f.entEq S e (e'.subst θ)
+    | none => false) &&
+  S'.slots.all (fun (c, e') => match S.slots.lookup c with
+    | some e => f.entEq S e (e'.subst θ)
     | none => false)
 
 /-- The type at the entry, from the signature. -/
@@ -299,17 +313,78 @@ def storeOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
+/-- The variable of the entry sp. -/
+def spVar : Option Var := f.regVar.lookup Reg.sp
+
+/-- What is known of the entry sp `sp₀`: in the address space, 16-aligned (`Entry`), at least `stack`
+    (`Sig.Pre`). They are read by the queries of a stack access only (`stackOk`), and `stack_facts`
+    (RV32/Sound/Stack.lean) shows them. -/
+def spFacts : List Constr :=
+  match f.spVar with
+  | some x => [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32)), .dvd 16 (.var x),
+               .le (.lit f.sig.stack) (.var x)]
+  | none => []
+
+/-- `e` is `sp₀ + c`, syntactically: every term is on sp₀'s variable, the coefficients sum to 1. -/
+def offOf (e : IExpr) : Option Int :=
+  f.spVar.bind fun x =>
+    if e.terms.all (fun t => t.2 == x) && (e.terms.map (·.1)).sum == 1 then some e.const else none
+
+/-- A load or store of `w` bytes at `e` is in the stack region, `[sp₀ − stack, sp₀)`, not below the
+    current sp (whose type is `es`, never below `sp₀ − stack`) and aligned to its width. -/
+def stackOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  match f.spVar, S.reg Reg.sp with
+  | some x, some es =>
+    let S1 := S.addFacts f.spFacts
+    f.ent S1 (.le ((IExpr.var x).add (.lit (-(f.sig.stack : Int)))) es) &&
+    f.ent S1 (.le es e) && f.ent S1 (.le (e.add (.lit w)) (.var x)) &&
+    (w == 1 || f.ent S1 (.dvd w e))
+  | _, _ => false
+
+/-- The slots after a store of `w` bytes of `v` at `e` in the stack: the overlapped ones go; a 4-byte
+    store at a known offset becomes a slot. An unknown offset forgets them all. -/
+def slotsAfter (S : Ty) (e : IExpr) (w : Nat) (v : Option IExpr) : List (Int × IExpr) :=
+  match f.offOf e with
+  | some c =>
+    let kept := S.slots.filter fun p => decide (p.1 + 4 ≤ c) || decide (c + w ≤ p.1)
+    match v with
+    | some v => if w = 4 then (c, v) :: kept else kept
+    | none => kept
+  | none => []
+
+/-- The type of the slot a 4-byte load at `e` reads, if it is one. -/
+def slotTy (S : Ty) (e : IExpr) : Option IExpr := (f.offOf e).bind fun c => S.slots.lookup c
+
 /-- The type after writing `rd` by `form`. -/
 def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
   match form.ty S with
   | some e => S.setReg rd e
   | none => S.setAny rd (f.freshAt S)
 
+/-- The type after a load from the stack into `rd`: the slot's type for a 4-byte load of a slot,
+    otherwise an unknown word. -/
+def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty :=
+  match op, f.slotTy S e with
+  | .lw, some v => S.setReg rd v
+  | _, _ => f.writeTy S rd .any
+
 /-- The successors of the instruction `d` at point `k` (type `S`) with the types after it; `none`
     rejects it. The next instruction is `d.len / 2` parcels on. -/
 def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
   match d.instr.effect with
-  | .write rd form => some [(k + d.len / 2, f.writeTy S rd form)]
+  | .write rd form =>
+    if rd = Reg.sp then
+      -- sp is only written with `sp₀ + d`, `-stack ≤ d ≤ 0`; the slots below the new sp go
+      match form.ty S with
+      | some e =>
+        match f.offOf e with
+        | some c =>
+          if decide (-(f.sig.stack : Int) ≤ c ∧ c ≤ 0) then
+            some [(k + d.len / 2, { S.setReg rd e with slots := S.slots.filter fun p => decide (c ≤ p.1) })]
+          else none
+        | none => none
+      | none => none
+    else some [(k + d.len / 2, f.writeTy S rd form)]
   | .branch op rs1 rs2 off =>
     (f.target k off).map fun j =>
       let p := brFacts S op rs1 rs2
@@ -318,14 +393,21 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
   | .load op rd rs1 off =>
     match S.reg rs1 with
     | some a =>
-      if f.loadOk S (a.add (.lit off.toInt)) op.width then
+      let e := a.add (.lit off.toInt)
+      if rd = Reg.sp then none
+      else if f.loadOk S e op.width then
         some [(k + d.len / 2, f.writeTy S rd .any)]
+      else if f.stackOk S e op.width then some [(k + d.len / 2, f.loadTy S op rd e)]
       else none
     | none => none
-  | .store op rs1 _ off =>
+  | .store op rs1 rs2 off =>
     match S.reg rs1 with
     | some a =>
-      if f.storeOk S (a.add (.lit off.toInt)) op.width then some [(k + d.len / 2, S)] else none
+      let e := a.add (.lit off.toInt)
+      if f.storeOk S e op.width then some [(k + d.len / 2, S)]
+      else if f.stackOk S e op.width then
+        some [(k + d.len / 2, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })]
+      else none
     | none => none
   | .ret => none
   | .reject => none

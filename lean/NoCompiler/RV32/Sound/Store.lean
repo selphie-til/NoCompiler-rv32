@@ -16,14 +16,16 @@ namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 
 /-- The store rule: the instruction is allowed by the permission (every byte it writes is in the
-    region of a read-write borrowed capability) and does not fault on alignment. -/
+    region of a read-write borrowed capability, which `P.wr` holds) and does not fault on
+    alignment. -/
 theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm}
     (hs : f.sigOk = true) (h : Holds f ι0 S s ι) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → x.mode = .rw →
       BytesCap.region ιp x ∈ P.wr)
     {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr}
     (ha : S.reg rs1 = some a) (hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true) :
-    InstrOk P (.store op rs1 rs2 off) s ∧ aligned (ea s rs1 off) op.width := by
+    (∀ i, i < op.width → ∃ r ∈ P.wr, r.mem (ea s rs1 off + BitVec.ofNat 32 i)) ∧
+      aligned (ea s rs1 off) op.width := by
   unfold Fn.storeOk at hl
   simp only [Bool.and_eq_true, List.any_eq_true, Bool.or_eq_true, beq_iff_eq] at hl
   obtain ⟨⟨b, hb, hcov⟩, halign⟩ := hl
@@ -50,7 +52,7 @@ theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
     omega
   simp only [IExpr.eval_add, IExpr.eval_lit] at hw c1 c2
   refine ⟨fun i hi => ?_, ?_⟩
-  · refine Or.inl ⟨_, hP b hb x hk hm, ?_⟩
+  · refine ⟨_, hP b hb x hk hm, ?_⟩
     exact mem_region (L := x.len.eval ιp) (by omega) (by omega) (by omega) (by omega) hw
   · rcases halign with h1 | h1
     · unfold aligned; rw [h1]; exact Nat.mod_one _

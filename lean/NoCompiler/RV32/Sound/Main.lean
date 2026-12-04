@@ -86,8 +86,13 @@ theorem point_sound {f : Fn} {c : Code} (hst : f.structOk = true)
         simp only [List.all_eq_true] at hi0
         have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
           rw [h.prot y (param_protected hy)]; exact entryVal_param hn ιp s0 hy
+        have hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat := fun x hx => by
+          rw [h.prot x (spVar_protected hx)]
+          have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
+          simpa using this
         obtain ⟨hok, s1, hex, p, hp, hpc', ι', h', hlow⟩ :=
-          succs_sound hs hι (perm_caps hs T ιp F s0) hpf hgv hev h hpc hlen hsu
+          succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) hsp he.sp hpre.2.2.2.2.2
+            hpf hgv hev h hpc hlen hsu
         refine Core.Reach.one hd ⟨s1, .exec hf' hok hex⟩ ?_
         intro s' hst'
         have := step_det hf' hst'
