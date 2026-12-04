@@ -465,7 +465,7 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
       P.Havoc s s₁ s' → Step c P s s'
 ```
 
-範囲の選び方。`lost` は「命令の前の sp では `stackAt`、後の sp では `stackAt` でないバイト」、つまりスタック領域のバイト `x` で `旧 sp ≤ x < 新 sp`。比較は `stackAt` と同じ数値の順序なので、sp が巻き戻る（ラップする）場合や下げる場合は何も失わない。スタック領域に限る理由は、`Perm.writable` が `P.stk` を全体として含むため、havoc するバイトがすべて書き込み可能に入り、メモリのフレーム `Step.frame`、`VerifiedImg.frame` の主張が変わらないこと。領域の外のバイトは sp に結びつかない（`rd`、`wr`）。入口の sp 以上に sp を上げる命令は havoc されないが、検査器は `sp₀ + c`、`c ≤ 0` の形しか許さず、定理だけでは除いていない（`trust.md` に書いた）。
+範囲の選び方。`lost` は「命令の前の sp では `stackAt`、後の sp では `stackAt` でないバイト」、つまりスタック領域のバイト `x` で `旧 sp ≤ x < 新 sp`。比較は `stackAt` と同じ数値の順序なので、sp が巻き戻る（ラップする）場合や下げる場合は何も失わない。スタック領域に限る理由は、`Perm.writable` が `P.stk` を全体として含むため、havoc するバイトがすべて書き込み可能に入り、メモリのフレーム `Step.frame`、`VerifiedImg.frame` の主張が変わらないこと。領域の外のバイトは sp に結びつかない（`rd`、`wr`）。入口の sp 以上に sp を上げる命令は havoc されないが、検査器は `sp₀ + c`、`c ≤ 0` の形しか許さず、定理だけでは除いていない（`trust.md` に書いた。**U8-6 で閉じた。以下は U8-5 の時点の記述**）。
 
 ### 妥当性とフレーム
 
@@ -490,5 +490,79 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
 ### 残ること
 
 - 前提：割り込みの退避領域が `stack n` の外にあること、ESP-IDF の GCC が red zone を使わないこと、割り込みが sp より下にだけ書くこと（`trust.md`）。
-- 入口の sp より下にあったスタック領域のバイトは、最初に sp がそこまで下がるときには havoc されない（上げたときだけ）。検査器が受理する関数では、スタックのロードは「未知の語」か、sp 以上で書いたスロットの語しか返さないので、この値は読まれない。署名の `pre`/`post` が入口の sp より下のスタックのバイトを制約する手書きの `Spec` では、そうならない。対称に「上げ下げのどちらでも havoc」とすれば閉じるが、`Holds.slots` に「スロットは現在の sp 以上」を足す必要があり、今回の決定の範囲を超えるので入れていない。
+- **（U8-6 で閉じた。下の「U8-6 の完了」。以下は U8-5 の時点の記述）** 入口の sp より下にあったスタック領域のバイトは、最初に sp がそこまで下がるときには havoc されない（上げたときだけ）。検査器が受理する関数では、スタックのロードは「未知の語」か、sp 以上で書いたスロットの語しか返さないので、この値は読まれない。署名の `pre`/`post` が入口の sp より下のスタックのバイトを制約する手書きの `Spec` では、そうならない。対称に「上げ下げのどちらでも havoc」とすれば閉じるが、`Holds.slots` に「スロットは現在の sp 以上」を足す必要があり、今回の決定の範囲を超えるので入れていない。
 - U9 の注意：`Core.Reach.lift` の `hdet`（callee の `Step` は caller の `Step` のうち 1 つ）は、callee の `lost` が caller の `lost` の部分集合であることを要る。
+
+## U8-6 の完了
+
+2026-12-04。AGENTS.md の判断「割り込みの残る穴」（U8-5 の後に残った 2 つの穴を U9 の前に定理で閉じる）を実装した。U8-5 の記録 `64b0b71c` 以降のコミットは `lean(rv32/U8-6)` 3 件と `docs(rv32/U8-6)` 1 件。Rust は変えていない（記録の形、検査器の規則とも不変）。CI は走らせていない（push していない）。
+
+### 信頼の根拠の変更
+
+`RV32/Step.lean`。`Perm.gained`、`Perm.top`、`Perm.spOk` を足し、`Step.exec` に `P.spOk (s₁.reg Reg.sp)` を足し、`Perm.Havoc.mem` を「失った」バイトに加えて「得た」バイトも解放する形にした。
+
+```lean
+-- 前（U8-5）
+def Perm.lost (P : Perm) (sp sp' x : Word) : Prop := P.stackAt sp x ∧ ¬ P.stackAt sp' x
+structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
+  regs : s'.regs = s₁.regs
+  pc : s'.pc = s₁.pc
+  mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → s'.mem x = s₁.mem x
+inductive Step (c : Code) (P : Perm) : State → State → Prop
+  | exec {s s₁ s' : State} {d : Decoded} :
+      c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s₁ →
+      P.Havoc s s₁ s' → Step c P s s'
+-- 後（U8-6）
+def Perm.lost (P : Perm) (sp sp' x : Word) : Prop := P.stackAt sp x ∧ ¬ P.stackAt sp' x
+def Perm.gained (P : Perm) (sp sp' x : Word) : Prop := ¬ P.stackAt sp x ∧ P.stackAt sp' x
+def Perm.top (P : Perm) : Word := P.stk.base + BitVec.ofNat 32 P.stk.size
+def Perm.spOk (P : Perm) (sp : Word) : Prop := sp.toNat ≤ P.top.toNat
+structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
+  regs : s'.regs = s₁.regs
+  pc : s'.pc = s₁.pc
+  mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) x →
+    s'.mem x = s₁.mem x
+inductive Step (c : Code) (P : Perm) : State → State → Prop
+  | exec {s s₁ s' : State} {d : Decoded} :
+      c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s₁ →
+      P.spOk (s₁.reg Reg.sp) → P.Havoc s s₁ s' → Step c P s s'
+```
+
+範囲と比較。
+
+- (1) 上限。`top` は `stk.base + size` を `Word` の足し算で取った値で、`Spec.perm` の領域では `sp₀ - n + n` なので、`n` が何でも入口の sp に等しい（ラップが打ち消し合う。`Spec.top_of_stk`）。比較は `stackAt`、`lost`、`gained` と同じ数としての順序（`toNat`）で、`≤`。入口の sp に等しい sp は許す（`stack 0` で sp を動かさない関数、sp を戻して返る関数）。0 未満へ引き算でラップした sp は 2^32 に近い数で、上限より上なので止まる。2^32 を超えて足し算でラップし、小さい数になった sp は上限を通る。このときは領域のバイトがすべて「sp 以上」になり、すでにそうだったバイトは havoc されない。モデルはこれを、割り込みが sp より「数として」下に書くことと、小さい sp の下（0 の手前でラップした先）が領域の外で関数も呼び出し元も使わないことを仮定して受け入れる（`trust.md`）。`Sig.Pre` の `stack ≤ sp₀` があるので領域自体はラップしない。
+- (2) 下げるとき。`gained` は「古い sp では `stackAt` でなく、新しい sp では `stackAt`」、つまりスタック領域のバイト `x` で `新 sp ≤ x < 旧 sp`。`lost` と合わせて `Havoc.mem` は、sp をまたいだバイトを両方向で解放する。sp が変わらなければ何も動かない（`Perm.Havoc.eq_of_sp` は両方の場合を扱う）。入口では領域の全バイトが sp より下なので、最初の `addi sp, -16` が届いたバイトを任意の値にする。
+
+### 妥当性とフレーム
+
+- 主張が変わらないもの：`Exec.hw_safe`、`hw_final`、`hw_terminates`、`VerifiedImg.hw`、`Step.loaded`、`Step.frame`、`Reach.frame`、`VerifiedImg.frame`、`HwStep.toStep`、`Step.toHw`（いずれも宣言の主張を `git diff` で確かめた）。`HwStep.toStep` の仮定は同じ状態からの `Step` で、そこに `spOk` が入っているので、機械の結果にも `spOk` が移る。`Step.frame` は解放されるバイトがすべて `P.stk` にあること（`lost.1.1`、`gained.2.1`）を使う。
+- 変わったもの：`Step.inv` は結論に `P.spOk (s₁.reg Reg.sp)` を足した（`∃ s₁, exec = some s₁ ∧ P.spOk (s₁.reg Reg.sp) ∧ P.Havoc s s₁ s'`）。`Step.exec` の引数が 1 つ増えたので、手書きの `.exec` を作るテスト（`TypedTests/RV32Spec.lean`、`RV32Frame.lean`）に `spOk` の証明を足した。
+
+### 健全性
+
+`Holds`（`Sound/Basic.lean`）に 2 つのフィールドを足した。
+
+- `spLe : ∀ x, f.spVar = some x → (s.reg Reg.sp).toNat ≤ ι x`：sp は入口の sp（`ι x`）を超えない。`Step` の `spOk`（`top` は入口の sp）はここから出る。
+- `slotsAbove : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → (s.reg Reg.sp).toNat ≤ ι x + p.1`：どのスロットも現在の sp 以上にある。sp を下げても、残るスロットのバイトは「得た」バイトに入らない（旧 sp 以上なので `¬ gained` の前半が偽）。
+
+保つ仕組み。`Holds.setReg` は `rd ≠ sp` を要求し、sp を書く規則は `Holds.setReg_gen` を使う（新しい sp が `ι x + c`、`c ≤ 0`、残すスロットが `c ≤ q.1` から、2 つの不等式を出す）。ストアが作る新しいスロットは `stack_access` の `sp ≤ アドレス` から。`sub_sound`（辺の部分型）は `spVar` が保護変数なので `ι` を替えても同じ値。`Holds.havoc` は、スロットのバイトが `lost` にも `gained` にも入らないことを仮定する形にした。`succs_sound` の結論は `P.spOk (s1.reg Reg.sp)` を足し、sp を書かない規則は `Holds.sp_le_entry`（`spLe` と `spVar_some`）で、sp の規則は `ι x + c ≤ ι x` で示す。`return` は `kept_eq` の `sp = 入口の sp`。`spVar_some` は `structOk` の `regVar.map (·.1) = keptRegs` から出る。検査器の規則と記録の形は変えていない。
+
+### 実証
+
+`TypedTests/RV32Frame.lean`（`lake env lean` で約 6 s）。
+
+- `Raise.raise_not_meets`：`c.addi sp, 16; ret` は `frame` の署名を満たさない。入口の sp に 16 を足した結果は上限より上で、`Step` がなく、最初の命令で止まる。公理は `propext`、`Quot.sound`。
+- `Lower.lower_not_meets`：`c.addi sp, -16; c.lwsp s0, 8(sp); c.addi sp, 16; ret` は `frame` の署名を満たさない。まだ誰も書いていない `sp₀ - 8` の語は、下げた命令が「得た」バイトなので任意の値を取れる。1 にした実行は s0 = 1 で返り、入口の s0（0）に反する。公理は標準の 3 つ。
+- 既存：`frame_meets`、`loop_meets`、`frame_frame` は新しい `Step` で通る。`Relower.relower_not_meets` は `spOk` の引数を足して通る。`TypedTests/RV32Spec.lean` の `meets`（`stack 0` の `c.jr ra`）は入口の sp で返るので、今も `Meets`。
+
+### テストと時間（手元、macOS arm64）
+
+- `lake build`（全体、`Sound/` の `Holds` を変えた後）：約 1 分 45 秒、643 ジョブ。`TypedTests.RV32Frame` は `lake env lean` で約 6 s（15 s の上限の内）。`sorry`、`admit`、`axiom`、`native_decide` の grep は 4 件のまま。
+- `safe prove`：`nc_sum`（11.1 s）、`nc_qmul`（1.8 s）、`nc_pixel_index`（2.0 s）、`vListInitialiseItem`（1.8 s）、`vListInitialise`（1.9 s）が `proved`（公理は標準の 3 つ）。`nc_sum_contradiction.ann` は `REJECTED [sig]`。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32`：14 件成功（約 15 s）。`cargo test -p nocompiler-typed`：全スイート成功（`rv32_lean` 約 48 s）。`cargo test --workspace --lib --bins`、`cargo fmt --check`、`cargo clippy -D warnings`：問題なし。
+
+### 設計案との違い、残ること
+
+- 検査器（Rust も Lean も）は変えていない。U8-5 のあと、検査器のスロットの規則（`relower` の拒否）は健全性の証明に必要な部分で、定理の穴を塞ぐ部分ではない。U8-6 でも同じで、入口の sp より上へ上げる sp の書き込み（`c ≤ 0`）の拒否は、定理だけでも成り立つ。
+- 前提（`trust.md`）：割り込みの退避領域が `stack n` の外（`[sp₀ - n, sp₀)` より下）にあること、red zone を使わないこと、割り込みが sp より数として下にだけ書くこと。足し算で 2^32 を超えてラップした sp を通す穴は、上の「(1) 上限」の仮定に頼る。
+- U9 の注意：`Core.Reach.lift` の `hdet` は、callee の `lost` と `gained` が caller の `lost` と `gained` の部分集合であること（callee の `top` はその呼び出しでの sp なので、caller の `spOk` から出す必要がある）を要る。
