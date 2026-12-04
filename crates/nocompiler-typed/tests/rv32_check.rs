@@ -6,8 +6,11 @@
 //! No tool is needed: the ELF and the `.ann` files are in the repository.
 
 use nocompiler_typed::rv32::check::{First, Rule};
-use nocompiler_typed::rv32::{Checked, Failure, check_function};
+use nocompiler_typed::rv32::{Checked, Failure, check_code, check_function};
 use std::path::{Path, PathBuf};
+
+#[path = "frames/mod.rs"]
+mod frames;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -569,4 +572,78 @@ fn a_witness_for_the_precondition() {
         let e = witness::find(&c.record, &c.code).unwrap_err();
         assert!(e.starts_with(witness::NONE_FOUND), "{what}: {e}");
     }
+}
+
+// ---- stack frames (unit U8): the hand-written parcel sequences of lean/TypedTests/RV32Frame.lean ----
+
+fn hand(name: &str, stack: u32) -> Checked {
+    let code = frames::code(name).unwrap();
+    check_code(code, name, &frames::ann(name, stack)).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn a_frame_that_saves_and_restores_s0_and_ra_is_checked() {
+    let c = hand("frame", 16);
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    // the record has the slots: after the two stores, one at sp0-4 (ra) and one at sp0-8 (s0)
+    let slots = |k: usize| {
+        c.record
+            .types
+            .iter()
+            .find(|(j, _)| *j == k)
+            .map(|(_, t)| t.slots.iter().map(|(c, _)| *c).collect::<Vec<_>>())
+            .unwrap()
+    };
+    assert_eq!(slots(1), Vec::<i128>::new());
+    assert_eq!(slots(2), vec![-4]);
+    assert_eq!(slots(3), vec![-8, -4]);
+    // sp is raised at parcel 8: the slots go
+    assert_eq!(slots(9), Vec::<i128>::new());
+}
+
+#[test]
+fn a_loop_that_reads_the_saved_slot_keeps_it_at_the_head() {
+    let c = hand("frame_loop", 16);
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    assert_eq!(c.record.loops.len(), 1);
+    let head = &c.record.types.iter().find(|(k, _)| *k == 3).unwrap().1;
+    assert_eq!(
+        head.slots.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        vec![-8]
+    );
+}
+
+#[test]
+fn the_frame_refusals() {
+    for (name, stack, k, rule, part) in frames::REFUSED {
+        let c = hand(name, *stack);
+        assert_eq!(
+            c.outcome.first,
+            Some(First::Instr(*k)),
+            "{name}: {:?}",
+            c.outcome.rejects
+        );
+        let r = &c.outcome.rejects[0];
+        assert_eq!(r.rule.as_str(), *rule, "{name}: {}", r.msg);
+        assert_eq!(r.offset, Some(2 * *k as u32), "{name}");
+        assert!(r.msg.contains(part), "{name}: {}", r.msg);
+        // only the instruction the refusal names: no other fails but the ones after it (which
+        // see the type the record gives)
+        assert!(
+            c.outcome
+                .rejects
+                .iter()
+                .all(|r| r.offset >= Some(2 * *k as u32)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_slot_filter_alone_refuses_the_read_after_sp_is_lowered_again() {
+    // `relower`: the load at parcel 4 is accepted (in the stack region, not below the current sp)
+    // and only the return refuses
+    let c = hand("relower", 16);
+    assert!(c.outcome.rejects.iter().all(|r| r.rule == Rule::Ret));
+    assert_eq!(c.outcome.rejects.len(), 1);
 }

@@ -37,6 +37,9 @@ pub const TWO32: i128 = 1 << 32;
 /// s1, s2 to s11 (`keptRegs`).
 pub const KEPT: [u8; 16] = [1, 2, 3, 4, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
 
+/// The register sp.
+pub const SP: u8 = 2;
+
 pub type Subst = BTreeMap<Var, Lin>;
 
 /// The rule a rejection is under. `as_str` is what a diagnostic prints.
@@ -58,9 +61,12 @@ pub enum Rule {
     Edge,
     /// A backward edge that does not lower its loop's measure (`edgeOk`).
     Rank,
-    /// A load outside the borrowed ranges, or not aligned (`loadOk`).
+    /// sp written with anything but the entry sp plus an offset in `[-stack, 0]` (`succs`).
+    Sp,
+    /// A load outside the borrowed ranges and the stack frame, or not aligned (`loadOk`, `stackOk`).
     Load,
-    /// A store outside the borrowed read-write ranges, or not aligned (`storeOk`).
+    /// A store outside the borrowed read-write ranges and the stack frame, or not aligned
+    /// (`storeOk`, `stackOk`).
     Store,
     /// The return: kept registers, `out` registers and the exit constraint (`retOk`).
     Ret,
@@ -77,6 +83,7 @@ impl Rule {
             Rule::Target => "target",
             Rule::Edge => "edge",
             Rule::Rank => "rank",
+            Rule::Sp => "sp",
             Rule::Load => "load",
             Rule::Store => "store",
             Rule::Ret => "ret",
@@ -141,6 +148,8 @@ impl Outcome {
 pub struct Ty {
     pub regs: Vec<(u8, Lin)>,
     pub facts: Vec<Formula>,
+    /// The stack slots: the 4-byte word at `sp0 + c` (the entry sp plus `c`) is `int(e)`.
+    pub slots: Vec<(i128, Lin)>,
 }
 
 fn word_facts(x: Var) -> Vec<Formula> {
@@ -172,6 +181,7 @@ impl Ty {
         Ty {
             regs,
             facts: self.facts.clone(),
+            slots: self.slots.clone(),
         }
     }
 
@@ -180,6 +190,7 @@ impl Ty {
         Ty {
             regs: self.regs.clone(),
             facts: ps,
+            slots: self.slots.clone(),
         }
     }
 
@@ -188,12 +199,25 @@ impl Ty {
         self.set_reg(rd, Lin::var(x)).add_facts(word_facts(x))
     }
 
-    /// The largest variable of the type's expressions and facts (0 when it has none).
+    /// The largest variable of the type's expressions, facts and slots (0 when it has none).
     pub fn max_var(&self) -> u32 {
-        self.vars().into_iter().map(|v| v.0).max().unwrap_or(0)
+        let slots = self
+            .slots
+            .iter()
+            .flat_map(|(_, e)| e.vars())
+            .map(|v| v.0)
+            .max()
+            .unwrap_or(0);
+        self.vars()
+            .into_iter()
+            .map(|v| v.0)
+            .max()
+            .unwrap_or(0)
+            .max(slots)
     }
 
-    /// The variables of the type, in increasing order.
+    /// The variables of the registers' types and the facts, in increasing order (the slots are
+    /// not read by the instantiation: `Fn.heur` has none).
     pub fn vars(&self) -> Vec<Var> {
         let mut set = std::collections::BTreeSet::new();
         for (_, e) in &self.regs {
@@ -485,6 +509,32 @@ impl Fn {
                                 "{} is {} here, the target needs {} (mod 2^32)",
                                 reg_name(*r),
                                 self.show_lin(&e),
+                                self.show_lin(&want)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for (c, e2) in &sp.slots {
+            let want = Self::subst_lin(e2, theta)?;
+            match s.slots.iter().find(|(d, _)| d == c) {
+                None => {
+                    return Err(Reject::plain(
+                        Rule::Edge,
+                        format!(
+                            "the stack slot at sp0{c:+} is not known here, the target needs {}",
+                            self.show_lin(&want)
+                        ),
+                    ));
+                }
+                Some((_, e)) => {
+                    if !self.ent_eq(s, e, &want) {
+                        return Err(Reject::plain(
+                            Rule::Edge,
+                            format!(
+                                "the stack slot at sp0{c:+} is {} here, the target needs {} (mod 2^32)",
+                                self.show_lin(e),
                                 self.show_lin(&want)
                             ),
                         ));
@@ -887,6 +937,123 @@ impl Fn {
         Ok(())
     }
 
+    // ---- the stack frame (U8) ----
+
+    /// The variable of the entry sp (`spVar`).
+    fn sp_var(&self) -> Option<Var> {
+        self.reg_var.iter().find(|(r, _)| *r == SP).map(|(_, x)| *x)
+    }
+
+    /// What is known of the entry sp `sp0`, read by the queries of a stack access only
+    /// (`spFacts`): in the address space, 16-aligned, at least `stack`.
+    fn sp_facts(&self) -> Vec<Formula> {
+        match self.sp_var() {
+            Some(x) => {
+                let mut v = word_facts(x);
+                v.push(Formula::Dvd(16, Lin::var(x)));
+                if let Some(f) = Formula::le(&Lin::konst(self.sig.stack), &Lin::var(x)) {
+                    v.push(f);
+                }
+                v
+            }
+            None => vec![],
+        }
+    }
+
+    /// `e` is `sp0 + c`, syntactically (`offOf`): the only variable is sp0's, with coefficient 1.
+    fn off_of(&self, e: &Lin) -> Option<i128> {
+        let x = self.sp_var()?;
+        (e.terms.len() == 1 && e.coef(x) == 1).then_some(e.konst)
+    }
+
+    /// A load or store of `w` bytes at `e` is in the stack region `[sp0 - stack, sp0)`, not below
+    /// the current sp, and aligned to its width (`stackOk`). Err names what failed.
+    fn stack_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
+        let (Some(x), Some(es)) = (self.sp_var(), s.reg(SP)) else {
+            return Err("sp has no type".into());
+        };
+        let s1 = s.add_facts(self.sp_facts());
+        let vx = Lin::var(x);
+        let low = vx.add_const(-self.sig.stack);
+        let top = e.add_const(i128::from(w));
+        if !low
+            .and_then(|l| Formula::le(&l, &es))
+            .is_some_and(|f| self.ent(&s1, &f))
+        {
+            return Err("sp is not known to be within `stack` of the entry sp".into());
+        }
+        if !Formula::le(&es, e).is_some_and(|f| self.ent(&s1, &f)) {
+            return Err(format!(
+                "the address {} is not known to be at or above the current sp {}",
+                self.show_lin(e),
+                self.show_lin(&es)
+            ));
+        }
+        if !top
+            .and_then(|t| Formula::le(&t, &vx))
+            .is_some_and(|f| self.ent(&s1, &f))
+        {
+            return Err(format!(
+                "the {w}-byte access at {} is not known to end below the entry sp",
+                self.show_lin(e)
+            ));
+        }
+        if w != 1 && !self.ent(&s1, &Formula::Dvd(i128::from(w), e.clone())) {
+            return Err(format!(
+                "the address {} is not known to be a multiple of {w} (a misaligned access gets the machine stuck)",
+                self.show_lin(e)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The slots after a store of `w` bytes of `v` at `e` in the stack (`slotsAfter`): the
+    /// overlapped ones go; a 4-byte store at a known offset becomes a slot; an unknown offset
+    /// forgets them all.
+    fn slots_after(&self, s: &Ty, e: &Lin, w: u32, v: Option<Lin>) -> Vec<(i128, Lin)> {
+        let Some(c) = self.off_of(e) else {
+            return vec![];
+        };
+        let w = i128::from(w);
+        let kept = s
+            .slots
+            .iter()
+            .filter(|(d, _)| d + 4 <= c || c + w <= *d)
+            .cloned();
+        match v {
+            Some(v) if w == 4 => std::iter::once((c, v)).chain(kept).collect(),
+            _ => kept.collect(),
+        }
+    }
+
+    /// The type of the slot a load at `e` reads, if it is one (`slotTy`).
+    fn slot_ty(&self, s: &Ty, e: &Lin) -> Option<Lin> {
+        let c = self.off_of(e)?;
+        s.slots
+            .iter()
+            .find(|(d, _)| *d == c)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// The type after a load from the stack into `rd` (`loadTy`).
+    fn load_ty(&self, s: &Ty, op: LdOp, rd: u8, e: &Lin) -> Ty {
+        match (op, self.slot_ty(s, e)) {
+            (LdOp::Lw, Some(v)) => s.set_reg(rd, v),
+            _ => self.write_ty(s, rd, Form::Any),
+        }
+    }
+
+    /// What a rejected access says: why it is not in a borrowed range, and, when the signature has a
+    /// stack, why it is not in the stack frame either.
+    fn access_msg(&self, heap: Result<(), String>, stack: String) -> String {
+        let heap = heap.err().unwrap_or_default();
+        if self.sig.stack > 0 {
+            format!("{heap}; and it is not in the stack frame: {stack}")
+        } else {
+            heap
+        }
+    }
+
     /// The type after writing `rd` by `form` (`writeTy`).
     fn write_ty(&self, s: &Ty, rd: u8, form: Form) -> Ty {
         match form_ty(s, form) {
@@ -901,6 +1068,42 @@ impl Fn {
     pub fn succs(&self, k: usize, s: &Ty, d: &Decoded, side: bool) -> R<Vec<(usize, Ty)>> {
         let next = k + usize::from(d.len) / 2;
         match effect(&d.instr) {
+            Effect::Write(rd, form) if rd == SP => {
+                // sp is only written with `sp0 + d`, `-stack <= d <= 0`; the slots below it go
+                let bad = |m: String| Reject::at(Rule::Sp, k, m);
+                // without the side conditions the record is still made (and then refused)
+                let lax = || Ok(vec![(next, self.write_ty(s, rd, form))]);
+                let Some(e) = form_ty(s, form) else {
+                    if !side {
+                        return lax();
+                    }
+                    return Err(bad(
+                        "sp is written with a value that is not a linear form of the types here"
+                            .into(),
+                    ));
+                };
+                let Some(c) = self.off_of(&e) else {
+                    if !side {
+                        return lax();
+                    }
+                    return Err(bad(format!(
+                        "sp would be {}, which is not the entry sp plus an offset",
+                        self.show_lin(&e)
+                    )));
+                };
+                if !(-self.sig.stack <= c && c <= 0) {
+                    if !side {
+                        return lax();
+                    }
+                    return Err(bad(format!(
+                        "sp would be {} below the entry sp; the signature allows `stack {}`, and sp never rises above its entry value",
+                        -c, self.sig.stack
+                    )));
+                }
+                let mut t = s.set_reg(rd, e);
+                t.slots.retain(|(d, _)| c <= *d);
+                Ok(vec![(next, t)])
+            }
             Effect::Write(rd, form) => Ok(vec![(next, self.write_ty(s, rd, form))]),
             Effect::Branch(op, rs1, rs2, off) => {
                 let Some(j) = target_of(self.entry, self.size, k, off) else {
@@ -938,12 +1141,32 @@ impl Fn {
                 let e = a
                     .add_const(i128::from(off))
                     .ok_or_else(|| Reject::at(Rule::Load, k, "overflow"))?;
-                if side && let Err(m) = self.load_ok(s, &e, op.width()) {
-                    return Err(Reject::at(Rule::Load, k, m));
+                if rd == SP {
+                    if !side {
+                        return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                    }
+                    return Err(Reject::at(
+                        Rule::Sp,
+                        k,
+                        "sp is loaded, so it is not the entry sp plus an offset",
+                    ));
                 }
-                Ok(vec![(next, self.write_ty(s, rd, Form::Any))])
+                let heap = self.load_ok(s, &e, op.width());
+                if heap.is_ok() {
+                    return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                }
+                match self.stack_ok(s, &e, op.width()) {
+                    Ok(()) => Ok(vec![(next, self.load_ty(s, op, rd, &e))]),
+                    Err(why) => {
+                        if side {
+                            Err(Reject::at(Rule::Load, k, self.access_msg(heap, why)))
+                        } else {
+                            Ok(vec![(next, self.write_ty(s, rd, Form::Any))])
+                        }
+                    }
+                }
             }
-            Effect::Store(op, rs1, _, off) => {
+            Effect::Store(op, rs1, rs2, off) => {
                 let Some(a) = s.reg(rs1) else {
                     return Err(Reject::at(
                         Rule::Store,
@@ -954,10 +1177,24 @@ impl Fn {
                 let e = a
                     .add_const(i128::from(off))
                     .ok_or_else(|| Reject::at(Rule::Store, k, "overflow"))?;
-                if side && let Err(m) = self.store_ok(s, &e, op.width()) {
-                    return Err(Reject::at(Rule::Store, k, m));
+                let heap = self.store_ok(s, &e, op.width());
+                if heap.is_ok() {
+                    return Ok(vec![(next, s.clone())]);
                 }
-                Ok(vec![(next, s.clone())])
+                match self.stack_ok(s, &e, op.width()) {
+                    Ok(()) => {
+                        let mut t = s.clone();
+                        t.slots = self.slots_after(s, &e, op.width(), s.reg(rs2));
+                        Ok(vec![(next, t)])
+                    }
+                    Err(why) => {
+                        if side {
+                            Err(Reject::at(Rule::Store, k, self.access_msg(heap, why)))
+                        } else {
+                            Ok(vec![(next, s.clone())])
+                        }
+                    }
+                }
             }
             Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
             Effect::Reject => Err(Reject::at(
@@ -1003,6 +1240,7 @@ impl Fn {
                 .map(|(r, e)| (r.0, e.clone()))
                 .collect(),
             facts: vec![post.clone()],
+            slots: vec![],
         };
         let theta = Self::instantiate(s, &out, &self.sig.out_vars);
         for (r, e) in &self.sig.outs {
@@ -1277,6 +1515,7 @@ impl Fn {
         Ty {
             regs,
             facts: vec![],
+            slots: vec![],
         }
     }
 

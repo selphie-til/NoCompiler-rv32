@@ -47,6 +47,13 @@ pub enum Failure {
 /// Check the function `name` of the ELF32 image `elf` against the `.ann` text.
 pub fn check_function(elf: &[u8], name: &str, ann_text: &str) -> Result<Checked, Failure> {
     let code = nocompiler_rv::rv32_elf::function(elf, name).map_err(Failure::Elf)?;
+    check_code(code, name, ann_text)
+}
+
+/// Check the function `name` given as parcels (`Code`) against the `.ann` text: what
+/// [`check_function`] does after it has read the function out of an ELF. The tests use it for
+/// hand-written parcel sequences (`lean/TypedTests/RV32Frame.lean`).
+pub fn check_code(code: Code, name: &str, ann_text: &str) -> Result<Checked, Failure> {
     let ann = ann::parse(ann_text, name).map_err(Failure::Ann)?;
     let record = infer::build(&code, name, &ann).map_err(|rejects| Failure::Record {
         entry: code.base,

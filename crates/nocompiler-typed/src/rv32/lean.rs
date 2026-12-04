@@ -191,10 +191,16 @@ fn regs(rs: &[(u8, Lin)]) -> String {
 
 fn ty(t: &Ty) -> String {
     let facts: Vec<String> = t.facts.iter().map(|f| format!("({})", constr(f))).collect();
+    let slots: Vec<String> = t
+        .slots
+        .iter()
+        .map(|(c, e)| format!("({c}, {})", iexpr(e)))
+        .collect();
     format!(
-        "{{ regs := {}, facts := [{}] }}",
+        "{{ regs := {}, facts := [{}], slots := [{}] }}",
         regs(&t.regs),
-        facts.join(", ")
+        facts.join(", "),
+        slots.join(", ")
     )
 }
 

@@ -333,58 +333,90 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
     };
 
     // ---- the types, forward ----
-    let mut incoming: BTreeMap<usize, Vec<Ty>> = BTreeMap::new();
-    incoming.entry(0).or_default().push(f0.init_ty());
-    let mut types: Vec<(usize, Ty)> = Vec::new();
-    for (k, d) in &insns {
-        let inc = incoming.remove(k).unwrap_or_default();
-        let ty = match resolved.get(k) {
-            Some(r) => {
-                let written = match f0.loop_at(*k) {
-                    Some(l) => writes(l.head, l.last),
-                    None => BTreeSet::new(),
-                };
-                annotated_ty(&f0, r, &inc, &written)
+    //
+    // The stack slots follow the edges like the registers. At an annotated point (a loop head or
+    // a join) a slot is kept when every forward edge agrees on it; a slot that a backward edge
+    // does not bring back unchanged (the loop stores over it, or raises sp past it) is dropped
+    // from the head, and the pass runs again.
+    let pass = |dropped: &BTreeMap<usize, BTreeSet<i128>>| {
+        let mut errs: Rejects = Vec::new();
+        let mut incoming: BTreeMap<usize, Vec<Ty>> = BTreeMap::new();
+        incoming.entry(0).or_default().push(f0.init_ty());
+        let mut backs: Vec<(usize, Ty)> = Vec::new();
+        let mut types: Vec<(usize, Ty)> = Vec::new();
+        for (k, d) in &insns {
+            let inc = incoming.remove(k).unwrap_or_default();
+            let ty = match resolved.get(k) {
+                Some(r) => {
+                    let written = match f0.loop_at(*k) {
+                        Some(l) => writes(l.head, l.last),
+                        None => BTreeSet::new(),
+                    };
+                    annotated_ty(&f0, r, &inc, &written, dropped.get(k))
+                }
+                None => match inc.as_slice() {
+                    [one] => one.clone(),
+                    [] => {
+                        errs.push(Reject::at(
+                            Rule::Annotation,
+                            *k,
+                            "no edge from the entry reaches this instruction before it (dead code, or only a backward edge): add a `join` annotation here",
+                        ));
+                        break;
+                    }
+                    many => {
+                        errs.push(Reject::at(
+                            Rule::Annotation,
+                            *k,
+                            format!(
+                                "{} edges arrive here: add a `join` (or, for a loop head, `inv [..] .. decreases ..`) annotation at [at .L{name}_{:x}]",
+                                many.len(),
+                                2 * k
+                            ),
+                        ));
+                        break;
+                    }
+                },
+            };
+            // the successors, for the points after this one (the side conditions are checked later)
+            if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject)
+                && let Ok(outs) = f0.succs(*k, &ty, d, false)
+            {
+                for (kp, sp) in outs {
+                    if kp > *k {
+                        incoming.entry(kp).or_default().push(sp);
+                    } else {
+                        backs.push((kp, sp));
+                    }
+                }
             }
-            None => match inc.as_slice() {
-                [one] => one.clone(),
-                [] => {
-                    errs.push(Reject::at(
-                        Rule::Annotation,
-                        *k,
-                        "no edge from the entry reaches this instruction before it (dead code, or only a backward edge): add a `join` annotation here",
-                    ));
-                    break;
-                }
-                many => {
-                    errs.push(Reject::at(
-                        Rule::Annotation,
-                        *k,
-                        format!(
-                            "{} edges arrive here: add a `join` (or, for a loop head, `inv [..] .. decreases ..`) annotation at [at .L{name}_{:x}]",
-                            many.len(),
-                            2 * k
-                        ),
-                    ));
-                    break;
-                }
-            },
-        };
-        // the successors, for the points after this one (the side conditions are checked later)
-        if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject)
-            && let Ok(outs) = f0.succs(*k, &ty, d, false)
-        {
-            for (kp, sp) in outs {
-                if kp > *k {
-                    incoming.entry(kp).or_default().push(sp);
+            types.push((*k, ty));
+        }
+        (types, backs, errs)
+    };
+    let mut dropped: BTreeMap<usize, BTreeSet<i128>> = BTreeMap::new();
+    let mut round = 0;
+    let types = loop {
+        let (types, backs, errs) = pass(&dropped);
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        let mut changed = false;
+        for (h, after) in &backs {
+            let Some((_, head)) = types.iter().find(|(k, _)| k == h) else {
+                continue;
+            };
+            for (c, e) in &head.slots {
+                if after.slots.iter().find(|(d, _)| d == c).map(|(_, x)| x) != Some(e) {
+                    changed |= dropped.entry(*h).or_default().insert(*c);
                 }
             }
         }
-        types.push((*k, ty));
-    }
-    if !errs.is_empty() {
-        return Err(errs);
-    }
+        round += 1;
+        if !changed || round >= 8 {
+            break types;
+        }
+    };
     Ok(Fn { types, ..f0 })
 }
 
@@ -477,7 +509,13 @@ fn reg_type(
 
 /// The type at an annotated point: the listed registers, then the registers every forward edge
 /// agrees on (not those a loop writes), and the annotation's facts.
-fn annotated_ty(f: &Fn, r: &Resolved, inc: &[Ty], written: &BTreeSet<u8>) -> Ty {
+fn annotated_ty(
+    f: &Fn,
+    r: &Resolved,
+    inc: &[Ty],
+    written: &BTreeSet<u8>,
+    dropped: Option<&BTreeSet<i128>>,
+) -> Ty {
     let mut regs: Vec<(u8, Lin)> = r.regs.clone();
     for reg in 1u8..32 {
         if regs.iter().any(|(q, _)| *q == reg) || written.contains(&reg) {
@@ -498,8 +536,20 @@ fn annotated_ty(f: &Fn, r: &Resolved, inc: &[Ty], written: &BTreeSet<u8>) -> Ty 
         }
     }
     regs.sort_by_key(|(q, _)| *q);
+    // the slots every forward edge agrees on, that no backward edge has taken away
+    let slots: Vec<(i128, Lin)> = match inc.split_first() {
+        Some((first, rest)) => first
+            .slots
+            .iter()
+            .filter(|p| rest.iter().all(|t| t.slots.contains(p)))
+            .filter(|(c, _)| !dropped.is_some_and(|d| d.contains(c)))
+            .cloned()
+            .collect(),
+        None => vec![],
+    };
     Ty {
         regs,
         facts: r.facts.clone(),
+        slots,
     }
 }

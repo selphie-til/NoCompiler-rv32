@@ -25,8 +25,10 @@
 
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
 mod common;
+#[path = "frames/mod.rs"]
+mod frames;
 
-use nocompiler_typed::rv32::{check_function, lean, witness};
+use nocompiler_typed::rv32::{check_code, check_function, lean, witness};
 use std::path::Path;
 use std::process::Command;
 
@@ -249,7 +251,68 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             mutate(&pixel, "out  a0: int", "out  a0: int(r) where r = x"),
             false,
         ),
+        // stack frames (unit U8): hand-written parcel sequences (tests/frames/mod.rs), the ones of
+        // lean/TypedTests/RV32Frame.lean
+        ("frame", "accepted", frames::ann("frame", 16), true),
+        (
+            "frame_loop",
+            "accepted",
+            frames::ann("frame_loop", 16),
+            true,
+        ),
+        ("below", "store below sp", frames::ann("below", 32), false),
+        (
+            "after_restore",
+            "load below sp",
+            frames::ann("after_restore", 16),
+            false,
+        ),
+        (
+            "relower",
+            "slot gone after sp is raised",
+            frames::ann("relower", 16),
+            false,
+        ),
+        (
+            "byte_over",
+            "byte store over the slot",
+            frames::ann("byte_over", 16),
+            false,
+        ),
+        (
+            "no_restore",
+            "s0 not restored",
+            frames::ann("no_restore", 16),
+            false,
+        ),
+        (
+            "frame_stack8",
+            "frame larger than stack",
+            frames::ann("frame_stack8", 8),
+            false,
+        ),
+        (
+            "misaligned",
+            "misaligned word store",
+            frames::ann("misaligned", 16),
+            false,
+        ),
+        (
+            "frame",
+            "frame without a stack",
+            frames::ann("frame", 0),
+            false,
+        ),
     ]
+}
+
+/// The record of the function: from the hand-written parcels (`frames`) or from the ELF.
+fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::Checked, String> {
+    match frames::code(name) {
+        Some(code) => check_code(code, name, ann),
+        None => check_function(elf, name, ann),
+    }
+    .map_err(|e| format!("{e:?}"))
 }
 
 /// One message of Lean's output: the line it is about and its text (up to the next message).
@@ -339,8 +402,8 @@ fn lean_decides_what_rust_decides() {
     }
     let mut cs: Vec<Case> = Vec::new();
     for (i, (name, label, ann, want)) in cases().into_iter().enumerate() {
-        let checked = check_function(&elf, name, &ann)
-            .unwrap_or_else(|e| panic!("{name} ({label}): no record: {e:?}"));
+        let checked =
+            record(&elf, name, &ann).unwrap_or_else(|e| panic!("{name} ({label}): no record: {e}"));
         let rust = checked.outcome.accepted();
         assert_eq!(
             rust, want,
@@ -509,6 +572,6 @@ fn lean_decides_what_rust_decides() {
         failures.join("\n\n")
     );
     // not vacuous: the functions and the variants were all run
-    assert_eq!(accepted, 11);
-    assert!(rejected >= 15, "{rejected}");
+    assert_eq!(accepted, 13);
+    assert!(rejected >= 22, "{rejected}");
 }
