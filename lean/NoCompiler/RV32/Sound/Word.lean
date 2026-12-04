@@ -66,14 +66,19 @@ theorem decodeAt_len {lo : Half} {hi : Option Half} {d : Decoded} (h : decodeAt 
       obtain ⟨i, -, rfl⟩ := Option.map_eq_some_iff.1 hb
       exact .inr rfl
 
-theorem fetch_len {c : Code} {pc : Word} {d : Decoded} (h : c.fetch pc = some d) :
+theorem Seg.fetch_len {g : Seg} {pc : Word} {d : Decoded} (h : g.fetch pc = some d) :
     d.len = 2 ∨ d.len = 4 := by
-  unfold Code.fetch at h
+  unfold Seg.fetch at h
   dsimp only at h
   split at h
   · obtain ⟨lo, -, hd⟩ := Option.bind_eq_some_iff.1 h
     exact decodeAt_len hd
   · cases h
+
+theorem fetch_len {c : Code} {pc : Word} {d : Decoded} (h : c.fetch pc = some d) :
+    d.len = 2 ∨ d.len = 4 := by
+  obtain ⟨g, -, hf⟩ := List.exists_of_findSome?_eq_some h
+  exact Seg.fetch_len hf
 
 namespace Fn
 variable {f : Fn}

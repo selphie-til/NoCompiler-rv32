@@ -70,8 +70,8 @@ def F1 : Ty := T0.setReg Reg.sp m16
 /-! ## frame -/
 
 def frameCode : Code :=
-  { base := 0x42000000, halves := #[
-    0x1141, 0xc606, 0xc422, 0x842a, 0x0405, 0x8522, 0x4422, 0x40b2, 0x0141, 0x8082] }
+  Code.single 0x42000000 #[
+    0x1141, 0xc606, 0xc422, 0x842a, 0x0405, 0x8522, 0x4422, 0x40b2, 0x0141, 0x8082]
 
 example : frameCode.fetch 0x42000000 = some ⟨.iop .addi Reg.sp Reg.sp (-16), 2⟩ := by decide
 example : frameCode.fetch 0x42000002 = some ⟨.store .sw Reg.sp Reg.ra 12, 2⟩ := by decide
@@ -130,8 +130,8 @@ example : frame.satOk frameCode frameWit = true := by decide +kernel
 /-! ## A loop that reads the saved slot -/
 
 def loopCode : Code :=
-  { base := 0x42000000, halves := #[
-    0x1141, 0xc422, 0x4781, 0x9563, 0x00b7, 0x4422, 0x0141, 0x8082, 0x4722, 0x0785, 0xbfcd] }
+  Code.single 0x42000000 #[
+    0x1141, 0xc422, 0x4781, 0x9563, 0x00b7, 0x4422, 0x0141, 0x8082, 0x4722, 0x0785, 0xbfcd]
 
 example : loopCode.fetch 0x42000006 = some ⟨.branch .bne 15 a1 10, 4⟩ := by decide
 example : loopCode.fetch 0x42000010 = some ⟨.load .lw a4 Reg.sp 8, 2⟩ := by decide
@@ -182,7 +182,7 @@ example : (List.range 5).all (loopNoSlotFn.instr loopCode) = true := by decide +
 /-- A store below the current sp (`sw s0, -4(sp)` after `addi sp, sp, -16`), with a stack of 32 bytes so
     that the access is inside the stack region and only the sp refuses it. -/
 def belowCode : Code :=
-  { base := 0x42000000, halves := #[0x1141, 0x2e23, 0xfe81, 0x0141, 0x8082] }
+  Code.single 0x42000000 #[0x1141, 0x2e23, 0xfe81, 0x0141, 0x8082]
 def belowFn : Fn :=
   { sig := sigOf 32, entry := entry, size := 5, regVar := keptVars, fresh := 30,
     types := [(0, T0), (1, F1), (3, F1), (4, T0)] }
@@ -191,7 +191,7 @@ example : belowFn.instr belowCode 0 = true := by decide +kernel
 example : belowFn.instr belowCode 1 = false := by decide +kernel
 /-- A load of a saved slot after sp was raised: `lw s0, -8(sp)` at `sp = sp₀`. -/
 def afterRestoreCode : Code :=
-  { base := 0x42000000, halves := #[0x1141, 0xc422, 0x0141, 0x2403, 0xff81, 0x8082] }
+  Code.single 0x42000000 #[0x1141, 0xc422, 0x0141, 0x2403, 0xff81, 0x8082]
 def afterRestoreFn : Fn :=
   { sig := sigOf 16, entry := entry, size := 6, regVar := keptVars, fresh := 30,
     types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (3, T0), (5, T0)] }
@@ -203,7 +203,7 @@ example : afterRestoreFn.instr afterRestoreCode 3 = false := by decide +kernel
     the sp, the stack check passes, and the slot is gone (raising sp dropped it), so s0 is an unknown
     word and `retOk` refuses the return. -/
 def relowerCode : Code :=
-  { base := 0x42000000, halves := #[0x1141, 0xc422, 0x0141, 0x1141, 0x4422, 0x0141, 0x8082] }
+  Code.single 0x42000000 #[0x1141, 0xc422, 0x0141, 0x1141, 0x4422, 0x0141, 0x8082]
 def relowerFn : Fn :=
   { sig := sigOf 16, entry := entry, size := 7, regVar := keptVars, fresh := 30,
     types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (3, T0), (4, F1),
@@ -379,7 +379,7 @@ namespace Raise
 open Relower
 
 /-- `c.addi sp, 16`, `ret`. -/
-def raiseCode : Code := { base := 0x42000000, halves := #[0x0141, 0x8082] }
+def raiseCode : Code := Code.single 0x42000000 #[0x0141, 0x8082]
 
 theorem raise_not_meets (T : TokEnv) : ¬ Meets raiseCode D entry T (sigOf 16) := by
   intro h
@@ -413,7 +413,7 @@ namespace Lower
 open Relower
 
 /-- `c.addi sp, -16`, `c.lwsp s0, 8(sp)`, `c.addi sp, 16`, `ret`. -/
-def lowerCode : Code := { base := 0x42000000, halves := #[0x1141, 0x4422, 0x0141, 0x8082] }
+def lowerCode : Code := Code.single 0x42000000 #[0x1141, 0x4422, 0x0141, 0x8082]
 
 def t1 : State := addiSp start (-16)
 /-- What `Step` allows after the lowering: the byte at `sp₀ - 8`, which the lowering brings from below
@@ -545,7 +545,7 @@ theorem raise_wrap_not_meets (T : TokEnv) : ¬ Meets Raise.raiseCode D entry T (
       decide)
 
 /-- `c.addi sp, -32`, `ret`. -/
-def lowerBelowCode : Code := { base := 0x42000000, halves := #[0x1101, 0x8082] }
+def lowerBelowCode : Code := Code.single 0x42000000 #[0x1101, 0x8082]
 
 /-- Lowering sp by 32 with a 16-byte stack region puts it below the base, so there is no `Step`. -/
 theorem lower_below_base_not_meets (T : TokEnv) : ¬ Meets lowerBelowCode D entry T (sigOf 16) :=
@@ -568,7 +568,7 @@ end Stuck
 /-- A byte store into the saved word: the slot is dropped, the load of it is an unknown word, and s0
     is not restored. -/
 def byteOverCode : Code :=
-  { base := 0x42000000, halves := #[0x1141, 0xc422, 0x04a3, 0x0001, 0x4422, 0x0141, 0x8082] }
+  Code.single 0x42000000 #[0x1141, 0xc422, 0x04a3, 0x0001, 0x4422, 0x0141, 0x8082]
 def byteOverFn : Fn :=
   { sig := sigOf 16, entry := entry, size := 7, regVar := keptVars, fresh := 30,
     types := [(0, T0), (1, F1), (2, { F1 with slots := [(-8, s0V)] }), (4, F1),
@@ -578,7 +578,7 @@ example : (List.range 6).all (fun k => k == 3 || byteOverFn.instr byteOverCode k
 example : byteOverFn.instr byteOverCode 6 = false := by decide +kernel
 
 /-- s0 not restored: the `c.lwsp s0, 8(sp)` of `frame` is a `c.nop`. -/
-def noRestoreCode : Code := { frameCode with halves := frameCode.halves.set! 6 0x0001 }
+def noRestoreCode : Code := frameCode.setHalf 6 0x0001
 def noRestoreFn : Fn :=
   let F2 := { F1 with slots := [(-4, raV)] }
   let F3 := { F2 with slots := [(-8, s0V), (-4, raV)] }
@@ -600,7 +600,7 @@ example : tooBigFn.instr frameCode 0 = false := by decide +kernel
 
 /-- A word store that may be misaligned: `sw ra, 10(sp)` after `addi sp, sp, -16` is at `sp₀ - 6`. -/
 def misalignedCode : Code :=
-  { base := 0x42000000, halves := #[0x1141, 0x2523, 0x0011, 0x0141, 0x8082] }
+  Code.single 0x42000000 #[0x1141, 0x2523, 0x0011, 0x0141, 0x8082]
 def misalignedFn : Fn :=
   { sig := sigOf 16, entry := entry, size := 5, regVar := keptVars, fresh := 30,
     types := [(0, T0), (1, F1), (3, F1), (4, T0)] }

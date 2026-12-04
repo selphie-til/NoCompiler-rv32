@@ -92,8 +92,8 @@ def dummyCap : Typed.Cap := { kind := .token "" }
 /-- The tests the witness has to pass (see the file comment): the `in` registers, the entry
     constraint, every capability's range in the address space and clear of the stack region, the
     stack below sp, sp 16-aligned, ra 2-aligned and outside the code; every read-write range
-    disjoint from every other capability's; the image `img` not wrapping around the address space,
-    and every read-write range and the stack region clear of it. -/
+    disjoint from every other capability's; every segment of the image `img` not wrapping around
+    the address space, and every read-write range and the stack region clear of each segment. -/
 def satOk (img : Code) (w : Wit) : Bool :=
   let σ := f.sig
   let ι := w.val
@@ -115,13 +115,14 @@ def satOk (img : Code) (w : Wit) : Bool :=
   (List.range σ.entryCaps.length).all (fun i => (List.range σ.entryCaps.length).all (fun j =>
     i == j || !(σ.entryCaps.getD i dummyCap).exclusive ||
       capsDisj ι (σ.entryCaps.getD i dummyCap) (σ.entryCaps.getD j dummyCap))) &&
-  decide (img.base.toNat + 2 * img.halves.size ≤ 2 ^ 32) &&
+  img.segs.all (fun g => decide (g.base.toNat + 2 * g.halves.size ≤ 2 ^ 32)) &&
   σ.entryCaps.all (fun c => !c.exclusive || match c.kind with
-    | .bytes x => decide (x.len.eval ι = 0 ∨ x.base.eval ι + x.len.eval ι ≤ (img.base.toNat : Int) ∨
-        (img.base.toNat : Int) + 2 * img.halves.size ≤ x.base.eval ι)
+    | .bytes x => img.segs.all fun g =>
+      decide (x.len.eval ι = 0 ∨ x.base.eval ι + x.len.eval ι ≤ (g.base.toNat : Int) ∨
+        (g.base.toNat : Int) + 2 * g.halves.size ≤ x.base.eval ι)
     | .token _ => false) &&
-  decide (σ.stack = 0 ∨ w.sp.toNat ≤ img.base.toNat ∨
-    img.base.toNat + 2 * img.halves.size + σ.stack ≤ w.sp.toNat)
+  img.segs.all (fun g => decide (σ.stack = 0 ∨ w.sp.toNat ≤ g.base.toNat ∨
+    g.base.toNat + 2 * g.halves.size + σ.stack ≤ w.sp.toNat))
 
 end Fn
 
@@ -236,8 +237,9 @@ theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w
       rw [Wit.state_sp]; exact hstk
   · -- Protected: no byte the permission lets the run write is a byte of the image
     rintro x hx hcm
-    have hcm' : (x - c.base).toNat < 2 * c.halves.size := hcm
-    have ac := mem_nat (x := x) (y := c.base) (n := 2 * c.halves.size) hwrap hcm'
+    obtain ⟨g, hgs, hcm'⟩ := hcm
+    have hcm' : (x - g.base).toNat < 2 * g.halves.size := hcm'
+    have ac := mem_nat (x := x) (y := g.base) (n := 2 * g.halves.size) (hwrap g hgs) hcm'
     rcases hx with ⟨r, hr, hrm⟩ | hrm
     · change r ∈ Sig.writeRegions f.sig w.val (fun _ => []) at hr
       obtain ⟨c', hc', hrc⟩ := List.mem_flatMap.1 hr
@@ -252,7 +254,8 @@ theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w
       obtain ⟨h0, h1, h2⟩ := hrange c' hcent b hk
       have a2 := mem_int h0 h1 h2 hrm'
       have hp := hprot c' hcent
-      simp only [hexc, Bool.not_true, Bool.false_or, hk, decide_eq_true_eq] at hp
+      simp only [hexc, Bool.not_true, Bool.false_or, hk, List.all_eq_true, decide_eq_true_eq] at hp
+      have hp := hp g hgs
       omega
     · have hmem' : (x - (w.sp - BitVec.ofNat 32 f.sig.stack)).toNat < f.sig.stack := by
         have := hrm
@@ -265,6 +268,7 @@ theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w
       have a1 := mem_nat (x := x) (y := w.sp - BitVec.ofNat 32 f.sig.stack) (n := f.sig.stack)
         (by have := w.sp.isLt; omega) hmem'
       rw [hy1] at a1
+      have := hprotk g hgs
       omega
 
 end NoCompiler.RV32

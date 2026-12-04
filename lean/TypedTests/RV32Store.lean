@@ -54,7 +54,7 @@ def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, []⟩
 
 /-! ## vListInitialiseItem -/
 
-def itemCode : Code := { base := 0x4200b28c, halves := #[0x2823, 0x0005, 0x8082] }
+def itemCode : Code := Code.single 0x4200b28c #[0x2823, 0x0005, 0x8082]
 
 example : itemCode.fetch 0x4200b28c = some ⟨.store .sw a0 0 16, 4⟩ := by decide
 example : itemCode.fetch 0x4200b290 = some ⟨.jalr 0 1 0, 2⟩ := by decide
@@ -94,8 +94,8 @@ theorem item_frame (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State)
 /-! ## vListInitialise -/
 
 def listCode : Code :=
-  { base := 0x4200b278, halves := #[
-    0x0793, 0x0085, 0xc15c, 0x577d, 0xc518, 0xc55c, 0xc91c, 0x2023, 0x0005, 0x8082] }
+  Code.single 0x4200b278 #[
+    0x0793, 0x0085, 0xc15c, 0x577d, 0xc518, 0xc55c, 0xc91c, 0x2023, 0x0005, 0x8082]
 
 example : listCode.fetch 0x4200b278 = some ⟨.iop .addi a5 a0 8, 4⟩ := by decide
 example : listCode.fetch 0x4200b27c = some ⟨.store .sw a0 a5 4, 2⟩ := by decide
@@ -199,7 +199,7 @@ theorem item_half : halfFn.check itemCode = false := by decide +kernel
 
 /-- A store through a register nothing is known of: `c.sw a5, 4(a4)` at the second instruction, where
     a4 has no type yet. -/
-def wildCode : Code := { listCode with halves := listCode.halves.set! 2 0xc35c }
+def wildCode : Code := listCode.setHalf 2 0xc35c
 example : wildCode.fetch 0x4200b27c = some ⟨.store .sw a4 a5 4, 2⟩ := by decide
 theorem list_wild : list.check wildCode = false := by decide +kernel
 example : list.instr wildCode 2 = false := by decide +kernel
@@ -207,10 +207,10 @@ example : list.instr wildCode 2 = false := by decide +kernel
 /-- A store through a register whose type is known but that is not the borrowed pointer itself:
     `c.sw a5, 4(a5)` stores at `p + 12`, inside the range, so it is accepted; `c.sw a5, 12(a5)` stores at
     `p + 20`, past it, and is not. -/
-def insideCode : Code := { listCode with halves := listCode.halves.set! 2 0xc3dc }
+def insideCode : Code := listCode.setHalf 2 0xc3dc
 example : insideCode.fetch 0x4200b27c = some ⟨.store .sw a5 a5 4, 2⟩ := by decide
 theorem list_inside : list.check insideCode = true := by decide +kernel
-def pastCode : Code := { listCode with halves := listCode.halves.set! 2 0xc7dc }
+def pastCode : Code := listCode.setHalf 2 0xc7dc
 example : pastCode.fetch 0x4200b27c = some ⟨.store .sw a5 a5 12, 2⟩ := by decide
 theorem list_past : list.check pastCode = false := by decide +kernel
 example : list.instr pastCode 2 = false := by decide +kernel

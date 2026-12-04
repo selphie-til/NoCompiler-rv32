@@ -37,13 +37,16 @@ theorem start_pre (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) :
   · exact Nat.zero_le _
 
 theorem loaded : code.Loaded start.mem := by
+  intro g hg
+  have hg' : g = ⟨entry, #[0x8082]⟩ := by simpa [code, Code.single] using hg
+  subst hg'
   intro i hi
-  have : i = 0 := by simpa [code] using hi
+  have : i = 0 := by simpa using hi
   subst this
   show read16 start.mem (entry + BitVec.ofNat 32 0) = 0x8082
   decide
 
-theorem aligned_base : aligned code.base 2 := by decide
+theorem aligned_base : code.Aligned := by decide
 
 /-- No capability and no stack: nothing is writable, so nothing overlaps the code. -/
 theorem prot (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State) :

@@ -5,10 +5,10 @@ What an `Exec` proof says about the RV32 machine (`HwStep`), which fetches its i
 from memory and checks no permission (the counterpart of NoCompiler/Adequacy.lean and
 NoCompiler/A64/Adequacy.lean).
 
-Given that memory holds the code image at entry (`Code.Loaded`) and that nothing `P` lets the
-program write overlaps the code (`Protected`, so the image stays loaded), and that the image is
-2-byte aligned, every machine execution from the starting state that has not yet left the
-region `D`:
+Given that memory holds the code image at entry (`Code.Loaded`: every segment of it) and that
+nothing `P` lets the program write overlaps the code (`Protected`: no segment, so the image stays
+loaded), and that every segment of the image starts at a 2-byte aligned address (`Code.Aligned`),
+every machine execution from the starting state that has not yet left the region `D`:
 
 * `Exec.hw_safe`: can take a step (the pc is 2-aligned, the instruction fetched from memory
   decodes, it does not fault), and every step it can take is a step `P` allows: the
@@ -42,29 +42,37 @@ a hardware access fault (an address nothing is mapped at, or one the hart may no
 a step the theorems rule out: that every address of a capability of the function is ordinary RAM
 the hart may access is an assumption on the caller (trust.md, environment).
 
-* Code in flash, run in place (XIP): `Code.Loaded` says that the bytes the hart fetches at
-  `c.base` onwards are the bytes of the ELF image the proof was made about (the right image is
-  flashed, the flash is mapped at `c.base`, and nothing rewrites the flash or the mapping while
-  the function runs). The model writes a store to such an address into memory like any other;
+* Code in flash, run in place (XIP): `Code.Loaded` says that the bytes the hart fetches from the
+  base of each segment onwards are the bytes of the ELF image the proof was made about (the right
+  image is flashed, the flash is mapped at the segment's base, and nothing rewrites the flash or
+  the mapping while the function runs). The model writes a store to such an address into memory like any other;
   what the hardware does with it is not modelled. `Protected` is only a statement about the
   permission: it is a hypothesis that the function's writable regions (its signature's
   capabilities and its stack region) do not cover a code address.
-* Code in IRAM: `Code.Loaded` says that the whole image was in IRAM, equal to the image, when
+* Code in IRAM: `Code.Loaded` says that the whole segment was in IRAM, equal to the segment, when
   the function was entered (a copy made by the bootloader or a loader). IRAM is writable, so
   here `Protected` is a real restriction: the function's own writable regions and stack do not
-  overlap its code. Code written by other agents (another task, DMA, an interrupt handler that
+  overlap any segment of its code. Code written by other agents (another task, DMA, an interrupt handler that
   writes IRAM) is outside the theorem, as is any instruction cache that does not see a write
   (the model has no cache).
 
 In both cases the model reads the instruction from memory at every step. A function whose bytes
-differ from the image at entry, or an image placed at an address that is not 2-aligned, is not
-covered.
+differ from the image at entry, or a segment placed at an address that is not 2-aligned, is not
+covered. The image is a list of segments with gaps between them; what lies in a gap is not
+claimed to be anything, and `Protected` says nothing about it.
 -/
 namespace NoCompiler.RV32
 
-/-- Writable memory and code do not overlap. `P.writable` is the bytes `P` could let a run write
-    for some value of sp, the stack region included, so this does not depend on a state. -/
+/-- Writable memory and code do not overlap: no byte of any segment is writable. `P.writable` is the
+    bytes `P` could let a run write for some value of sp, the stack region included, so this does
+    not depend on a state. -/
 def Protected (c : Code) (P : Perm) : Prop := ∀ x, P.writable x → ¬ c.mem x
+
+/-- Every segment of the image starts at a 2-aligned address, so the pc of an instruction fetched
+    from it is 2-aligned. -/
+def Code.Aligned (c : Code) : Prop := ∀ g ∈ c.segs, aligned g.base 2
+
+instance (c : Code) : Decidable c.Aligned := inferInstanceAs (Decidable (∀ g ∈ c.segs, _))
 
 /-- A machine execution from `s` to `t` whose every state before `t` is in `D`. -/
 inductive HwRun (D : Dom) : State → State → Prop
@@ -147,23 +155,28 @@ theorem Step.frame {c : Code} {P : Perm} {s s' : State} (h : Step c P s s') :
 
 /-! ## The image stays loaded -/
 
-/-- Loading depends only on the bytes of the image. -/
-theorem Code.loaded_preserved {c : Code} {m m' : Word → Byte} (hl : c.Loaded m)
-    (h : ∀ x, c.mem x → m' x = m x) : c.Loaded m' := by
+/-- Loading a segment depends only on its bytes. -/
+theorem Seg.loaded_preserved {g : Seg} {m m' : Word → Byte} (hl : g.Loaded m)
+    (h : ∀ x, g.mem x → m' x = m x) : g.Loaded m' := by
   intro i hi
   rw [← hl i hi]
-  have hb : ∀ k : Nat, k < 2 → c.mem (c.base + BitVec.ofNat 32 (2 * i) + BitVec.ofNat 32 k) := by
+  have hb : ∀ k : Nat, k < 2 → g.mem (g.base + BitVec.ofNat 32 (2 * i) + BitVec.ofNat 32 k) := by
     intro k hk
-    unfold Code.mem
-    have e : c.base + BitVec.ofNat 32 (2 * i) + BitVec.ofNat 32 k - c.base =
+    unfold Seg.mem
+    have e : g.base + BitVec.ofNat 32 (2 * i) + BitVec.ofNat 32 k - g.base =
         BitVec.ofNat 32 (2 * i) + BitVec.ofNat 32 k := by bv_omega
     rw [e, BitVec.toNat_add]
     simp only [BitVec.toNat_ofNat]
     omega
   have h0 := h _ (by simpa using hb 0 (by omega))
-  have h1 := h (c.base + BitVec.ofNat 32 (2 * i) + 1) (hb 1 (by omega))
+  have h1 := h (g.base + BitVec.ofNat 32 (2 * i) + 1) (hb 1 (by omega))
   unfold read16
   simp only [readLE, h0, h1]
+
+/-- Loading depends only on the bytes of the image. -/
+theorem Code.loaded_preserved {c : Code} {m m' : Word → Byte} (hl : c.Loaded m)
+    (h : ∀ x, c.mem x → m' x = m x) : c.Loaded m' :=
+  fun g hg => Seg.loaded_preserved (hl g hg) fun x hx => h x ⟨g, hg, hx⟩
 
 theorem Step.loaded {c : Code} {P : Perm} {s s' : State} (h : Step c P s s')
     (hp : Protected c P) (hl : c.Loaded s.mem) : c.Loaded s'.mem :=
@@ -189,16 +202,18 @@ theorem HwStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s
     is then too): the machine can step to `s₁`, and the `P`-step's result is `s₁` but for the bytes
     its `Perm.Havoc` frees. -/
 theorem Step.toHw {c : Code} {P : Perm} {s s' : State} (hl : c.Loaded s.mem)
-    (hb : aligned c.base 2) (h : Step c P s s') : ∃ s₁, HwStep s s₁ ∧ P.Havoc s s₁ s' := by
+    (hb : c.Aligned) (h : Step c P s s') : ∃ s₁, HwStep s s₁ ∧ P.Havoc s s₁ s' := by
   cases h with
   | exec hf _ hxs _ hh =>
     refine ⟨_, .exec ?_ (Code.fetchMem_eq hl hf) hxs, hh⟩
-    unfold Code.fetch at hf
+    obtain ⟨g, hg, hf⟩ := List.exists_of_findSome?_eq_some hf
+    have hbg := hb g hg
+    unfold Seg.fetch at hf
     dsimp only at hf
     split at hf
     · rename_i hal
       unfold aligned at *
-      have e : s.pc = (s.pc - c.base) + c.base := by bv_omega
+      have e : s.pc = (s.pc - g.base) + g.base := by bv_omega
       rw [e, BitVec.toNat_add]
       omega
     · cases hf
@@ -225,7 +240,7 @@ theorem Exec.hw_run {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
 /-- No fault and memory safety: inside `D`, the machine can always step, and every step it
     can take is one `P` allows. -/
 theorem Exec.hw_safe {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
-    (hp : Protected c P) (hb : aligned c.base 2) (hr : HwRun D s t) (hd : D.mem t.pc) :
+    (hp : Protected c P) (hb : c.Aligned) (hr : HwRun D s t) (hd : D.mem t.pc) :
     (∃ t', HwStep t t') ∧ ∀ t', HwStep t t' → Step c P t t' := by
   obtain ⟨ht, hlt⟩ := Exec.hw_run h hl hp hr
   unfold Exec NoCompiler.Core.Exec at ht
@@ -271,14 +286,14 @@ theorem Exec.hw_terminates {s : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem
 end
 
 /-- A verified function on the machine: entered as `Entry` says, with the precondition, the
-    code loaded in memory and not writable under the function's permission, and an image that
-    is 2-byte aligned, every machine execution of it can step while in `D` and steps as the
+    code loaded in memory and not writable under the function's permission, and an image whose
+    segments are 2-byte aligned, every machine execution of it can step while in `D` and steps as the
     permission allows, ends in `Done` when it leaves `D`, and leaves `D` in finitely many
     steps. -/
 theorem VerifiedImg.hw {α : Type} {c : Code} {D : Dom} {entry : Word} {sp : Spec α}
     (hv : VerifiedImg c D entry sp) {a : α} {s : State}
     (he : Entry D entry s) (hpre : sp.pre a s)
-    (hp : Protected c (sp.perm a s)) (hl : c.Loaded s.mem) (hb : aligned c.base 2) :
+    (hp : Protected c (sp.perm a s)) (hl : c.Loaded s.mem) (hb : c.Aligned) :
     (∀ t, HwRun D s t → D.mem t.pc →
       (∃ t', HwStep t t') ∧ ∀ t', HwStep t t' → Step c (sp.perm a s) t t') ∧
     (∀ t, HwRun D s t → ¬ D.mem t.pc → sp.Done a s t) ∧

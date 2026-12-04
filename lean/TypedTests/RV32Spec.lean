@@ -1,4 +1,5 @@
 import NoCompiler.RV32.Sem
+import NoCompiler.RV32.Image
 
 /-
 A hand-written, kernel-checked proof on the RV32 specification (NoCompiler/RV32/Spec.lean and
@@ -16,7 +17,7 @@ open NoCompiler.RV32
 def entry : Word := 0x42000000
 
 /-- `c.jr ra`: the whole function. -/
-def code : Code := { base := entry, halves := #[0x8082] }
+def code : Code := Code.single entry #[0x8082]
 
 def D : Dom := [(entry, 2)]
 

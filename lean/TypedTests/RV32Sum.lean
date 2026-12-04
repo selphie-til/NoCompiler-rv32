@@ -54,9 +54,9 @@ def sumSig : Sig :=
     pre := .dvd 4 p, outVars := [20], outRegs := [(a0, .var 20)] }
 
 def sumCode : Code :=
-  { base := 0x42006254, halves := #[
+  Code.single 0x42006254 #[
     0x4781, 0x4701, 0x9463, 0x00b7, 0x853a, 0x8082, 0x9693, 0x0027,
-    0x96aa, 0x4294, 0x0785, 0x9736, 0xb7f5] }
+    0x96aa, 0x4294, 0x0785, 0x9736, 0xb7f5]
 
 example : sumCode.fetch 0x42006254 = some ⟨.iop .addi a5 0 0, 2⟩ := by decide
 example : sumCode.fetch 0x42006256 = some ⟨.iop .addi a4 0 0, 2⟩ := by decide
@@ -155,7 +155,7 @@ example : noLoopFn.instr sumCode 12 = false := by decide +kernel
 
 /-- A loop that makes no progress: the step `c.addi a5, 1` is `c.addi a4, 1`, so `i` stays, and the
     measure `n − i` with it. The record follows the rules. -/
-def spinCode : Code := { sumCode with halves := sumCode.halves.set! 10 0x0705 }
+def spinCode : Code := sumCode.setHalf 10 0x0705
 example : spinCode.fetch 0x42006268 = some ⟨.iop .addi a4 a4 1, 2⟩ := by decide
 def spinTypes : List (Nat × Ty) :=
   let S10 := (sumTypes.lookup 10).getD T0
@@ -168,14 +168,14 @@ example : (List.range 12).all (spinFn.instr spinCode) = true := by decide +kerne
 example : spinFn.instr spinCode 12 = false := by decide +kernel
 
 /-- A store: the `lw` is a `c.sw a3, 0(a3)`. The borrow is read-only, so no range can be written. -/
-def storeCode : Code := { sumCode with halves := sumCode.halves.set! 9 0xc294 }
+def storeCode : Code := sumCode.setHalf 9 0xc294
 example : storeCode.fetch 0x42006266 = some ⟨.store .sw a3 a3 0, 2⟩ := by decide
 theorem sum_store : sum.check storeCode = false := by decide +kernel
 example : sum.instr storeCode 9 = false := by decide +kernel
 example : (List.range 9).all (sum.instr storeCode) = true := by decide +kernel
 
 /-- A load through a register the capability says nothing of: `c.lw a3, 0(a4)`, with a4 the sum. -/
-def wildCode : Code := { sumCode with halves := sumCode.halves.set! 9 0x4314 }
+def wildCode : Code := sumCode.setHalf 9 0x4314
 example : wildCode.fetch 0x42006266 = some ⟨.load .lw a3 a4 0, 2⟩ := by decide
 theorem sum_wild : sum.check wildCode = false := by decide +kernel
 example : sum.instr wildCode 9 = false := by decide +kernel

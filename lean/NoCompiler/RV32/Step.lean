@@ -123,27 +123,46 @@ def InstrOk (P : Perm) : Instr → State → Prop
 
 /-! ## The code image -/
 
-/-- Code as consecutive 16-bit parcels from `base`. -/
-structure Code where
+/-- A run of consecutive 16-bit parcels from `base`: one piece of the code image. -/
+structure Seg where
   base : Word
   halves : Array Half
 
-namespace Code
-/-- The instruction that starts at `pc`: `none` outside the image, at an odd offset,
-    where the parcels do not decode, or where a 32-bit instruction would run past the end. -/
-def fetch (c : Code) (pc : Word) : Option Decoded :=
-  let off := (pc - c.base).toNat
+namespace Seg
+/-- The instruction that starts at `pc` in this segment: `none` outside it, at an odd offset,
+    where the parcels do not decode, or where a 32-bit instruction would run past its end (the
+    second parcel is the next one of this segment, never one of another). -/
+def fetch (g : Seg) (pc : Word) : Option Decoded :=
+  let off := (pc - g.base).toNat
   if off % 2 = 0 then
-    c.halves[off / 2]?.bind fun lo => decodeAt lo c.halves[off / 2 + 1]?
+    g.halves[off / 2]?.bind fun lo => decodeAt lo g.halves[off / 2 + 1]?
   else none
 
-/-- `x` is one of the code bytes. -/
-def mem (c : Code) (x : Word) : Prop := (x - c.base).toNat < 2 * c.halves.size
+/-- `x` is one of the segment's bytes. -/
+def mem (g : Seg) (x : Word) : Prop := (x - g.base).toNat < 2 * g.halves.size
 
-/-- Memory holds the image: what the loader establishes before the first
-    instruction runs. -/
-def Loaded (c : Code) (m : Word → Byte) : Prop :=
-  ∀ i (h : i < c.halves.size), read16 m (c.base + BitVec.ofNat 32 (2 * i)) = c.halves[i]
+/-- Memory holds the segment: what the loader establishes before the first instruction runs. -/
+def Loaded (g : Seg) (m : Word → Byte) : Prop :=
+  ∀ i (h : i < g.halves.size), read16 m (g.base + BitVec.ofNat 32 (2 * i)) = g.halves[i]
+end Seg
+
+/-- The code image: a list of segments. The segments need not be disjoint or sorted: `fetch` takes
+    the first segment that has an instruction at `pc`, and every segment has to be loaded, so
+    two segments that overlap and disagree make `Loaded` false (a premise nothing satisfies), never
+    a wrong fetch. A function in flash and a callee in IRAM are two segments; the image does not
+    cover the memory between them. -/
+structure Code where
+  segs : List Seg
+
+namespace Code
+/-- The instruction that starts at `pc`: that of the first segment that has one. -/
+def fetch (c : Code) (pc : Word) : Option Decoded := c.segs.findSome? fun g => g.fetch pc
+
+/-- `x` is a byte of one of the segments. -/
+def mem (c : Code) (x : Word) : Prop := ∃ g ∈ c.segs, g.mem x
+
+/-- Memory holds every segment. -/
+def Loaded (c : Code) (m : Word → Byte) : Prop := ∀ g ∈ c.segs, g.Loaded m
 end Code
 
 /-! ## Step relations -/
@@ -220,20 +239,20 @@ theorem decodeAt_some {lo : Half} {hi : Option Half} {d : Decoded} (x : Half)
       | none => cases h
       | some y => rw [hx y rfl] at h; exact h
 
-/-- With the image loaded, the machine fetches what the image says. -/
-theorem Code.fetchMem_eq {c : Code} {m : Word → Byte} (hl : c.Loaded m) {pc : Word} {d : Decoded}
-    (h : c.fetch pc = some d) : fetchMem m pc = some d := by
-  unfold Code.fetch at h
+/-- With the segment loaded, the machine fetches what the segment says. -/
+theorem Seg.fetchMem_eq {g : Seg} {m : Word → Byte} (hl : g.Loaded m) {pc : Word} {d : Decoded}
+    (h : g.fetch pc = some d) : fetchMem m pc = some d := by
+  unfold Seg.fetch at h
   dsimp only at h
   split at h
   · rename_i heven
-    cases hlo : c.halves[(pc - c.base).toNat / 2]? with
+    cases hlo : g.halves[(pc - g.base).toNat / 2]? with
     | none => rw [hlo] at h; cases h
     | some lo =>
       rw [hlo] at h
       obtain ⟨hlt, hget⟩ := Array.getElem?_eq_some_iff.1 hlo
-      have hpc : c.base + BitVec.ofNat 32 (2 * ((pc - c.base).toNat / 2)) = pc := by
-        have e : 2 * ((pc - c.base).toNat / 2) = (pc - c.base).toNat := by omega
+      have hpc : g.base + BitVec.ofNat 32 (2 * ((pc - g.base).toNat / 2)) = pc := by
+        have e : 2 * ((pc - g.base).toNat / 2) = (pc - g.base).toNat := by omega
         rw [e, BitVec.ofNat_toNat, BitVec.setWidth_eq]
         bv_omega
       have h0 : read16 m pc = lo := by rw [← hget, ← hl _ hlt, hpc]
@@ -241,10 +260,16 @@ theorem Code.fetchMem_eq {c : Code} {m : Word → Byte} (hl : c.Loaded m) {pc : 
       rw [h0]
       refine decodeAt_some _ h (fun y hy => ?_)
       obtain ⟨hlt1, hget1⟩ := Array.getElem?_eq_some_iff.1 hy
-      have hpc1 : c.base + BitVec.ofNat 32 (2 * ((pc - c.base).toNat / 2 + 1)) = pc + 2 := by
+      have hpc1 : g.base + BitVec.ofNat 32 (2 * ((pc - g.base).toNat / 2 + 1)) = pc + 2 := by
         rw [Nat.mul_add, BitVec.ofNat_add, ← BitVec.add_assoc, hpc]
         rfl
       rw [← hget1, ← hl _ hlt1, hpc1]
   · cases h
+
+/-- With the image loaded, the machine fetches what the image says. -/
+theorem Code.fetchMem_eq {c : Code} {m : Word → Byte} (hl : c.Loaded m) {pc : Word} {d : Decoded}
+    (h : c.fetch pc = some d) : fetchMem m pc = some d := by
+  obtain ⟨g, hg, hf⟩ := List.exists_of_findSome?_eq_some h
+  exact Seg.fetchMem_eq (hl g hg) hf
 
 end NoCompiler.RV32

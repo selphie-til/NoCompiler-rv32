@@ -1,4 +1,5 @@
 import NoCompiler.RV32.Sound.Main
+import NoCompiler.RV32.Image
 
 /-
 The RV32 checker (NoCompiler/RV32/Check.lean) on two leaf functions cut from the ESP32-C61
@@ -44,8 +45,8 @@ def T0 : Ty := ⟨[(a0, .var 0), (a1, .var 1)] ++ keptTy, [.tt], .search, []⟩
 /-! ## nc_qmul -/
 
 def qmulCode : Code :=
-  { base := 0x4200626e, halves := #[
-    0x07b3, 0x02b5, 0x1533, 0x02b5, 0x83c1, 0x0542, 0x953e, 0x8082] }
+  Code.single 0x4200626e #[
+    0x07b3, 0x02b5, 0x1533, 0x02b5, 0x83c1, 0x0542, 0x953e, 0x8082]
 
 /-- mul a5, a0, a1 / mulh a0, a0, a1 / srli a5, a5, 16 / slli a0, a0, 16 / add a0, a0, a5 / ret -/
 example : qmulCode.fetch 0x4200626e = some ⟨.rop .mul a5 a0 a1, 4⟩ := by decide
@@ -82,7 +83,7 @@ theorem qmul_meets (T : TokEnv) : Meets qmulCode [(0x4200626e, 16)] 0x4200626e T
 /-! ### Negative variants of nc_qmul -/
 
 /-- The same record on the image with parcel `i` replaced. -/
-def qmulWith (i : Nat) (p : Half) : Code := { qmulCode with halves := qmulCode.halves.set! i p }
+def qmulWith (i : Nat) (p : Half) : Code := qmulCode.setHalf i p
 
 /-- A function that does not return through `ra`: the last parcel is `c.jr a0`. -/
 def qmulJrA0 : Code := qmulWith 7 0x8502
@@ -144,9 +145,9 @@ example : qmulMissing.pointsOk qmulCode = false := by decide +kernel
 /-! ## nc_pixel_index -/
 
 def pixelCode : Code :=
-  { base := 0x40801888, halves := #[
+  Code.single 0x40801888 #[
     0x3793, 0x0055, 0xcb89, 0xb793, 0x0055, 0xc791, 0x4795, 0x85b3,
-    0x02f5, 0x952e, 0x8082, 0x557d, 0x8082] }
+    0x02f5, 0x952e, 0x8082, 0x557d, 0x8082]
 
 /-- sltiu a5, a0, 5 / beqz a5, L / sltiu a5, a1, 5 / beqz a5, L / li a5, 5 / mul a1, a1, a5 /
     add a0, a0, a1 / ret / L: li a0, -1 / ret -/
@@ -189,7 +190,7 @@ theorem pixel_meets (T : TokEnv) : Meets pixelCode [(0x40801888, 26)] 0x40801888
 
 /-- A branch into the middle of a 32-bit instruction: the first `beqz` goes 4 bytes on, to the
     second parcel of the next `sltiu` (parcel 4), which has no type. -/
-def pixelMid : Code := { pixelCode with halves := pixelCode.halves.set! 2 0xc391 }
+def pixelMid : Code := pixelCode.setHalf 2 0xc391
 example : pixelMid.fetch 0x4080188c = some ⟨.branch .beq a5 0 4, 2⟩ := by decide
 theorem pixel_mid : pixel.check pixelMid = false := by decide +kernel
 example : pixel.instr pixelMid 2 = false := by decide +kernel

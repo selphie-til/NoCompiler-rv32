@@ -1,4 +1,5 @@
 import NoCompiler.RV32.Run
+import NoCompiler.RV32.Image
 
 /-
 Tests of the RV32 machine model (NoCompiler/RV32).
@@ -101,7 +102,7 @@ def returned (s : State) : Bool :=
 
 /-! ## The image and the executor agree -/
 
-def code : Code := { base := base, halves := text }
+def code : Code := Code.single base text
 
 example : code.fetch base = some ⟨.branch .beq 11 0 22, 2⟩ := by decide
 example : code.fetch (base + 0x10) = some ⟨.branch .bne 12 11 (-6), 4⟩ := by decide
