@@ -1,0 +1,10 @@
+# systimer_us_to_ticks from esp32c61.elf (0x40803fb4, 12 bytes, IRAM): a 64-bit shift left by 4 of
+# the register pair (a1:a0), returned in (a1:a0).
+#
+#   systimer_us_to_ticks(lo, hi):  a5 := lo >> 28; a1 := hi << 4; a0 := lo << 4; a1 := a1 + a5; ret
+#
+# Safety only. Unlocked by the U10 rules (`srli`); proved by hand, not run by CI.
+#: fn systimer_us_to_ticks [lo, hi]
+#:   in   a0: int(lo), a1: int(hi)
+#:   out  a0: int, a1: int
+#:   stack 0

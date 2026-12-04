@@ -979,10 +979,12 @@ fn safe_prove_proves_a_closed_set_of_firmware_functions() {
     assert_eq!(rows.lines().count(), 3);
 }
 
-/// The six functions `scripts/rv32/coverage.py` found provable, proved by hand and now run here:
-/// four leaves given as one closed set (a set need not be connected, and one Lean run costs far
-/// less than four), and `__esp_sys_init_fn_init_libc_stdio` with its callee. Every line `proved`,
-/// status 0, no assumed callee. Needs Lean (see the tests above).
+/// The functions `scripts/rv32/coverage.py` found provable, proved by hand and run here: four
+/// leaves given as one closed set (a set need not be connected, and one Lean run costs far less than
+/// four), `__esp_sys_init_fn_init_libc_stdio` with its callee, and three leaves that need the U10
+/// arithmetic rules (`lui` and `sltu` with the exit fact `0 <= r <= 1`, `mul` by a constant and `srli`
+/// with `0 <= r < 2^14`, `sub`). Every line `proved`, status 0, no assumed callee. Needs Lean (see the
+/// tests above).
 #[test]
 fn safe_prove_proves_the_surveyed_firmware_functions() {
     const TEST: &str = "safe_prove_proves_the_surveyed_firmware_functions";
@@ -1006,7 +1008,7 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
         return;
     }
     let elf = fixture_elf();
-    let sets: [&[&str]; 2] = [
+    let sets: [&[&str]; 3] = [
         &[
             "regdma_link_get_next_continuous_wrapper",
             "regdma_link_update_branch_continuous_next_wrapper",
@@ -1016,6 +1018,11 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
         &[
             "__esp_sys_init_fn_init_libc_stdio",
             "esp_libc_init_global_stdio",
+        ],
+        &[
+            "esp_ptr_byte_accessible",
+            "__log10Pow2",
+            "s_compare_reserved_regions",
         ],
     ];
     for names in sets {
