@@ -21,7 +21,7 @@ The refused tail calls (`tailOk = false` at point 5): a target that is not in th
 table among them, so a function with a tail call never has `callees = []`), sp not back at the entry
 sp, ra or s0 not restored, a callee whose `stack` is larger than this function's, a callee whose
 exit does not give this function's (`r ≤ 2` against `r ≤ 1`), a target in the ROM, and a `jalr x0`
-through a register whose value is not a known constant.
+through a register whose value is not a known constant; and a set whose tables make a cycle.
 
 Not part of the trusted base: nothing depends on this file.
 -/
@@ -132,6 +132,12 @@ example : fs.tailOk 5 T5 (.jal 0 0x100000) = false := by decide +kernel
 example : fs.tailOk 5 T5 (.jalr 0 a5 0) = false := by decide +kernel
 example : fs.tailOk 5 (T5.setReg a5 (.var 29)) (.jalr 0 a5 0) = false := by decide +kernel
 example : fs.tailOk 5 (T5.setReg a5 (.lit 0x4080312a)) (.jalr 0 a5 0) = true := by decide +kernel
+
+/-- A cycle cannot be written: `Prog.ok` finds each callee of a table after its caller, so a tail
+    target listed before the function, or a callee whose table names the function back, is refused. -/
+example : Prog.ok code [tun, chip, fs] = false := by decide +kernel
+example : Prog.ok code [fs, { tun with callees := [(fs.entry, fs.sig, fs.fullDom)] }, chip] = false := by
+  decide +kernel
 
 /-- A jump with link is a call, not a tail call. -/
 example : fs.tailOk 5 T5 (.jal Reg.ra 0x2bcc) = false := by decide +kernel
