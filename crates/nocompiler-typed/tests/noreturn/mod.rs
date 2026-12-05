@@ -61,10 +61,11 @@ pub const REFUSED: &[(&str, &str, &str)] = &[
     // p = 2^32 is a model of `p ≠ 0 ∧ 2^32 ∣ p`
     ("dead_load", NONZERO, "where  p ≠ 0"),
     ("dead_load", NONZERO, "where  0 ≤ p ∧ p < 2^32"),
-    // the join needs an annotation once both edges are live, and then a1 is any word
+    // p = 0 allowed: both edges into the join are live, so it needs an annotation, and there a1
+    // is any word (1 on one edge, q on the other)
     (
         "dead_join",
-        "#:   stack  0\n",
-        "#:   stack  0\n\n[at .Ldead_join_4]\n#: join a1: int\n",
+        "where  0 < p ∧ p < 2^32\n#:   out    a0: int(1)\n#:   stack  0\n",
+        "where  0 ≤ p ∧ p < 2^32\n#:   out    a0: int(1)\n#:   stack  0\n\n[at .Ldead_join_4]\n#: join a1: int\n",
     ),
 ];
