@@ -151,6 +151,23 @@ U10 が新しく通す関数のうち、実際に `.ann` を書いて `safe prov
 
 U11 の後に 1 つ足すと増える数（受理されうる 109 から）：周辺レジスタの模型 +45、読み出したポインタ +31、大域の能力 +25、ROM の callee の契約 +16、生きた経路の終わらない callee（n2 か n3）+15、末尾呼び出し +6、Zicsr/`fence`/`ecall` +5、出所不明のポインタ +5。模型の群の名前「noreturn callees (n1)」は、U11 の後に残る `CALL:noreturn` を指すので「noreturn callees on a live path (n2 or n3)」に改めた。比較の分岐に事実を足す（`--n1-branches all`）と、さらに +8 になる。
 
+## U12 の後
+
+2026-12-05。U12（末尾呼び出し、[`u12-tail.md`](u12-tail.md)）に合わせて、ELF の関数への末尾呼び出し（`TAIL:direct`）を阻害要因から外し、飛び先を callee に加えた。末尾呼び出しの点で sp が入口の sp でなければ `FRAME:inconsistent` とする（`ret` と同じ）。`TAIL` に残るのは ROM（`TAIL:rom`）と、関数の先頭でない番地（`TAIL:unknown`）への末尾呼び出しである。
+
+| 項目 | U11 の後 | U12 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 109 | **115** |
+| `TAIL` を持つ関数（最初の阻害要因 / いずれか） | 170 / 201 | 12 / 20 |
+| 自分の阻害要因が `CALLEE` だけの関数 | 58 | 158 |
+| 自己検査 | 通る（`proved` の 11 関数が候補） | 通る（`proved` の 20 関数が候補） |
+
+増えた 6 関数のうち 5 つ（`esp_efuse_check_errors`、`xPortCheckValidTCBMem`、`xPortcheckValidStackMem`、`xPortCheckValidListMem`、`flash_init_state`）は、飛び先とあわせて `.ann` を書き、`safe prove` で `proved` にした（[`u12-tail.md`](u12-tail.md) の「実際の関数」）。U11 の後の「1 つ足すと増える数」の末尾呼び出し +6 のとおりである。残る `vTaskGetSnapshot` は、後ろ向きの `j` で共有のエピローグへ戻る形が今の注釈で書けず、証明できていない（模型の誤りの側）。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 119、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 202、`FRAME` 45、`GLOBAL` 83、`MEM` 54、`CALLEE` 158（合計 736。ほかに阻害要因なしが 115）。`TAIL` が最初だった関数の多くは、`CALL`、`GLOBAL`、`CALLEE` が最初の阻害要因になった。
+
+U12 の後に 1 つ足すと増える数（受理されうる 115 から）：周辺レジスタの模型 +50、読み出したポインタ +31、大域の能力 +29（SRAM、`gp` などの読み書きだけなら +27）、ROM の callee の契約 +19、生きた経路の終わらない callee（n2 か n3）+17、出所不明のポインタ +5、Zicsr/`fence`/`ecall` +5、呼び出しが返したポインタ +3。U11 の後より、周辺レジスタ（+45 → +50）、大域（+25 → +29）、ROM（+16 → +19）、終わらない callee（+15 → +17）が増えた。末尾呼び出しで飛び先が callee になり、その callee が受理されれば呼び出し元も受理されるようになったためである。模型の群から「tail calls (to a function of the ELF)」を外した。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
