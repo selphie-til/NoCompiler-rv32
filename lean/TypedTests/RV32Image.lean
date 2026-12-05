@@ -77,8 +77,9 @@ theorem gap_protected : Protected twoCode gapPerm := by
   rintro x hx ⟨g, hg, hm⟩
   simp only [twoCode, qmulCode, pixelCode, Code.single, List.mem_append,
     List.mem_singleton] at hg
-  unfold Perm.writable at hx
-  simp only [gapPerm, List.mem_singleton, exists_eq_left, Region.mem] at hx
+  unfold Perm.writable Perm.shMem at hx
+  simp only [gapPerm, List.mem_singleton, exists_eq_left, Region.mem, List.not_mem_nil, false_and,
+    exists_false, or_false] at hx
   rcases hg with rfl | rfl <;> rcases hx with hx | hx | hx
   · change (x - 0x4200626e).toNat < 2 * 8 at hm; bv_omega
   · change (x - 0x4200626e).toNat < 2 * 8 at hm; change (x - 0x40a00100).toNat < 0 at hx; omega

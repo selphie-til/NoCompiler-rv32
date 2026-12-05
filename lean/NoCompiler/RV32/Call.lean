@@ -20,6 +20,15 @@ things are not the same in the two relations, and both come down to the stack:
   `P` may free more bytes than `Pg`'s unless the sp stays between `Pg`'s bounds, which holds for
   every state of `Pg`'s run (`Step` requires `spOk`) and for its entry (`stack ≤ sp`); between these
   bounds `lost` and `gained` are the same sets for the two permissions.
+* (unit U15a) The caller's shared regions (`Perm.sh`, its global variables) take any value after
+  every step of the caller's relation, also while the callee runs, but not after a step of the
+  callee's, whose permission does not have them. A callee's run is then not a caller's run as it
+  stands. `Reach.widen` (the lemma `havoc_widen` of docs/rv32/u15-globals-design.md) closes the gap:
+  a run under `Pg` gives a run under `Pg` with the caller's shared regions added (`Perm.widen`),
+  ending in a state that agrees with an end state of the first run but for the added bytes
+  (`Perm.Agree`), when the callee may not read those bytes (they miss its ranges, its stack region
+  and the window). The instruction comes from the image and the havoc frees the added bytes, so the
+  two runs step together; a load reads only bytes on which they agree.
 
 The `spOk` of the callee is also the caller's (`Nest.spOk`), so a callee's step is a caller's step
 under the bound the caller has.
@@ -70,6 +79,8 @@ structure Perm.Nest (Pg P : Perm) : Prop where
   pStk : P.stk.base.toNat + P.stk.size < 2 ^ 32
   lo : P.stk.base.toNat ≤ Pg.stk.base.toNat
   hi : Pg.stk.base.toNat + Pg.stk.size ≤ P.stk.base.toNat + P.stk.size
+  /-- (unit U15a) The callee's shared bytes are the caller's. -/
+  sh : ∀ x, Pg.shMem x → P.shMem x
 
 namespace Perm
 
@@ -171,11 +182,14 @@ theorem Step.nest_up {c : Code} {Pg P : Perm} {s s' : State} (hN : Pg.Nest P)
   cases h with
   | exec hf hok hx hsp hh =>
     exact .exec hf (hN.instrOk hok) hx (hN.spOk hsp)
-      ⟨hh.regs, hh.pc, fun x h1 h2 => hh.mem x (fun hl => h1 (hN.lost hl)) (fun hg => h2 (hN.gained hg))⟩
+      ⟨hh.regs, hh.pc, fun x h1 h2 h3 h4 =>
+        hh.mem x (fun hl => h1 (hN.lost hl)) (fun hg => h2 (hN.gained hg)) h3 (fun hs => h4 (hN.sh x hs))⟩
 
 /-- A step under the caller's permission from a state where the callee has a step, with the sp
-    inside the callee's bounds, is the callee's step. -/
+    inside the callee's bounds and the caller's shared bytes among the callee's, is the callee's
+    step. -/
 theorem Step.nest_down {c : Code} {Pg P : Perm} {s s₁ s' : State} (hN : Pg.Nest P)
+    (hsh : ∀ x, P.shMem x → Pg.shMem x)
     (hs : Pg.spOk (s.reg Reg.sp)) (h₁ : Step c Pg s s₁) (h' : Step c P s s') : Step c Pg s s' := by
   cases h₁ with
   | exec hf hok hx hsp hh =>
@@ -185,42 +199,266 @@ theorem Step.nest_down {c : Code} {Pg P : Perm} {s s₁ s' : State} (hN : Pg.Nes
       cases hf'
       rw [hx] at hx'
       cases hx'
-      exact .exec hf hok hx hsp ⟨hh'.regs, hh'.pc, fun x h1 h2 =>
-        hh'.mem x (fun hl => h1 (hN.lost_rev hs hsp hl)) (fun hg => h2 (hN.gained_rev hs hsp hg))⟩
+      exact .exec hf hok hx hsp ⟨hh'.regs, hh'.pc, fun x h1 h2 h3 h4 =>
+        hh'.mem x (fun hl => h1 (hN.lost_rev hs hsp hl)) (fun hg => h2 (hN.gained_rev hs hsp hg)) h3
+          (fun hp => h4 (hsh x hp))⟩
 
 /-! ## Composition -/
 
 /-- **Sequential composition across a call.** A run under the callee's permission `Pg` inside the
     callee's region `Dg`, started with sp inside the callee's bounds (`Perm.spOk`), continues
-    under the caller's permission `P` inside the caller's region `D` (which holds `Dg`): from every
-    way the callee's run ends, `k` finishes it. -/
+    under the caller's permission `P` inside the caller's region `D` (which holds `Dg`), when the
+    two have the same shared bytes: from every way the callee's run ends, `k` finishes it. -/
 theorem Reach.bind {c : Code} {Pg P : Perm} {Dg D : Dom} {Q₁ Q₂ : State → Prop} {s : State}
-    (h : Reach c Pg Dg Q₁ s) (hN : Pg.Nest P) (hD : Dg.sub D) (hsp : Pg.spOk (s.reg Reg.sp))
+    (h : Reach c Pg Dg Q₁ s) (hN : Pg.Nest P) (hsh : ∀ x, P.shMem x → Pg.shMem x) (hD : Dg.sub D)
+    (hsp : Pg.spOk (s.reg Reg.sp))
     (k : ∀ s', Q₁ s' → Reach c P D Q₂ s') : Reach c P D Q₂ s := by
   induction h with
   | done hq => exact k _ hq
   | step hd hex _ ih =>
     obtain ⟨s₁, h₁⟩ := hex
     refine .step (hD _ hd) ⟨s₁, h₁.nest_up hN⟩ (fun s' h' => ?_)
-    have h'' := Step.nest_down hN hsp h₁ h'
+    have h'' := Step.nest_down hN hsh hsp h₁ h'
     obtain ⟨d, hf⟩ : ∃ d, c.fetch _ = some d := by
       cases h₁ with
       | exec hf => exact ⟨_, hf⟩
     obtain ⟨s₂, -, hspok, hh⟩ := Step.inv hf h''
     exact ih s' h'' (by simp only [State.reg, hh.regs]; exact hspok)
 
+/-! ## Widening the havoc of a run (unit U15a) -/
+
+namespace Perm
+
+/-- `P` with the regions `hs` added to its shared regions. -/
+def widen (P : Perm) (hs : List Region) : Perm := { P with sh := P.sh ++ hs }
+
+/-- A byte that widening `P` by `hs` frees and `P` did not: in a region of `hs`, not shared in `P`. -/
+def New (P : Perm) (hs : List Region) (x : Word) : Prop := (∃ r ∈ hs, r.mem x) ∧ ¬ P.shMem x
+
+/-- Two states alike but for the bytes that widening `P` by `hs` newly frees. -/
+structure Agree (P : Perm) (hs : List Region) (u u' : State) : Prop where
+  regs : u.regs = u'.regs
+  pc : u.pc = u'.pc
+  mem : ∀ x, ¬ P.New hs x → u.mem x = u'.mem x
+
+variable {P : Perm} {hs : List Region}
+
+theorem Agree.refl (u : State) : P.Agree hs u u := ⟨rfl, rfl, fun _ _ => rfl⟩
+
+theorem Agree.symm {u u' : State} (h : P.Agree hs u u') : P.Agree hs u' u :=
+  ⟨h.regs.symm, h.pc.symm, fun x hx => (h.mem x hx).symm⟩
+
+theorem Agree.reg {u u' : State} (h : P.Agree hs u u') (r : Reg) : u.reg r = u'.reg r := by
+  simp only [State.reg, h.regs]
+
+theorem Agree.setReg {u u' : State} (h : P.Agree hs u u') {r : Reg} {v : Word} :
+    P.Agree hs (u.setReg r v) (u'.setReg r v) := by
+  unfold State.setReg
+  split
+  · exact h
+  · exact ⟨by simp only [h.regs], h.pc, h.mem⟩
+
+theorem Agree.setPc {u u' : State} (h : P.Agree hs u u') {p : Word} :
+    P.Agree hs (u.setPc p) (u'.setPc p) := ⟨h.regs, rfl, h.mem⟩
+
+theorem Agree.jumpTo {u u' v : State} (h : P.Agree hs u u') {t : Word}
+    (hj : NoCompiler.RV32.jumpTo u t = some v) :
+    ∃ v', NoCompiler.RV32.jumpTo u' t = some v' ∧ P.Agree hs v v' := by
+  unfold NoCompiler.RV32.jumpTo at hj ⊢
+  split at hj
+  · cases hj
+    exact ⟨_, if_pos ‹_›, h.setPc⟩
+  · cases hj
+
+theorem widen_shMem {x : Word} : (P.widen hs).shMem x ↔ P.shMem x ∨ ∃ r ∈ hs, r.mem x := by
+  unfold shMem widen
+  simp only [List.mem_append]
+  constructor
+  · rintro ⟨r, hr | hr, hm⟩
+    · exact .inl ⟨r, hr, hm⟩
+    · exact .inr ⟨r, hr, hm⟩
+  · rintro (⟨r, hr, hm⟩ | ⟨r, hr, hm⟩)
+    · exact ⟨r, .inl hr, hm⟩
+    · exact ⟨r, .inr hr, hm⟩
+
+end Perm
+
+/-- What an instruction may do depends on the registers only. -/
+theorem instrOk_of_regs {P : Perm} {i : Instr} {s s' : State} (h : s.regs = s'.regs)
+    (hok : InstrOk P i s) : InstrOk P i s' := by
+  obtain ⟨regs, pc, m⟩ := s
+  obtain ⟨regs', pc', m'⟩ := s'
+  dsimp only at h
+  subst h
+  cases i <;> exact hok
+
+theorem loadVal_congr {op : LdOp} {m m' : Word → Byte} {a : Word}
+    (h : ∀ i, i < op.width → m (a + BitVec.ofNat 32 i) = m' (a + BitVec.ofNat 32 i)) :
+    loadVal op m a = loadVal op m' a := by
+  cases op <;> simp only [loadVal, LdOp.width] at h ⊢ <;> rw [readLE_congr m m' _ a h]
+
+/-- A store writes the same byte at `x` into two memories that agree at `x`. -/
+theorem writeLE_congr {m m' : Word → Byte} {x : Word} (h : m x = m' x) :
+    ∀ (n : Nat) (a : Word) (v : Nat), writeLE m a v n x = writeLE m' a v n x
+  | 0, _, _ => h
+  | n + 1, a, v => by
+    simp only [writeLE]
+    by_cases hx : x = a
+    · simp only [hx, ite_true]
+    · simp only [hx, ite_false]
+      exact writeLE_congr h n (a + 1) (v / 256)
+
+/-- One instruction from two states alike but for the newly freed bytes, which the permission does
+    not let it read: the second state steps too, and the results are alike in the same way. -/
+theorem exec_agree {P : Perm} {hs : List Region}
+    (hX : ∀ x, P.New hs x → (¬ ∃ r ∈ P.rd ++ P.wr, r.mem x) ∧ ¬ P.stk.mem x ∧ ¬ ioMem x)
+    {i : Instr} {len : Nat} {u u' v : State} (hag : P.Agree hs u u') (hok : InstrOk P i u)
+    (h : exec i len u = some v) : ∃ v', exec i len u' = some v' ∧ P.Agree hs v v' := by
+  obtain ⟨regs, pc, m⟩ := u
+  obtain ⟨regs', pc', m'⟩ := u'
+  obtain ⟨hr, hp, hm⟩ := hag
+  dsimp only at hr hp hm
+  subst hr hp
+  have hag : P.Agree hs ⟨regs, pc, m⟩ ⟨regs, pc, m'⟩ := ⟨rfl, rfl, hm⟩
+  cases i with
+  | lui rd imm => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
+  | auipc rd imm => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
+  | jal rd off => exact hag.setReg.jumpTo h
+  | jalr rd rs1 off => exact hag.setReg.jumpTo h
+  | branch op rs1 rs2 off =>
+    have e : ∀ mm : Word → Byte, exec (.branch op rs1 rs2 off) len ⟨regs, pc, mm⟩ =
+        if evalBr op (State.reg ⟨regs, pc, m⟩ rs1) (State.reg ⟨regs, pc, m⟩ rs2) then
+          jumpTo ⟨regs, pc, mm⟩ (pc + off.signExtend 32)
+        else some (State.setPc ⟨regs, pc, mm⟩ (pc + BitVec.ofNat 32 len)) := fun _ => rfl
+    rw [e] at h
+    rw [e]
+    by_cases hc : evalBr op (State.reg ⟨regs, pc, m⟩ rs1) (State.reg ⟨regs, pc, m⟩ rs2) = true
+    · rw [if_pos hc] at h ⊢
+      exact hag.jumpTo h
+    · rw [if_neg hc] at h ⊢
+      cases h
+      exact ⟨_, rfl, hag.setPc⟩
+  | load op rd rs1 off =>
+    have hl : loadVal op m (ea ⟨regs, pc, m⟩ rs1 off) = loadVal op m' (ea ⟨regs, pc, m⟩ rs1 off) := by
+      refine loadVal_congr fun j hj => hm _ fun hn => ?_
+      rcases hok with hok | ⟨hw, hio⟩
+      · rcases hok j hj with hrd | hst
+        · exact (hX _ hn).1 hrd
+        · exact (hX _ hn).2.1 hst.1
+      · exact (hX _ hn).2.2 (hio j (hw ▸ hj))
+    simp only [exec] at h ⊢
+    split at h
+    · rename_i hal
+      cases h
+      refine ⟨_, if_pos hal, ?_⟩
+      rw [hl]
+      exact hag.setReg.setPc
+    · cases h
+  | store op rs1 rs2 off =>
+    simp only [exec] at h ⊢
+    split at h
+    · rename_i hal
+      cases h
+      exact ⟨_, if_pos hal, rfl, rfl, fun x hx => writeLE_congr (hm x hx) _ _ _⟩
+    · cases h
+  | iop op rd rs1 imm => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
+  | shift op rd rs1 sh => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
+  | rop op rd rs1 rs2 => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
+
+/-- **Widening the havoc (the lemma `havoc_widen`, unit U15a).** A run under `P` gives a run under `P`
+    with the regions `hs` added to its shared bytes, when `P` does not let the run read the bytes this
+    newly frees (they miss its ranges, its stack region and the peripheral window): every way the
+    widened run ends agrees, but for those bytes, with a way the first run ends. Fetching reads the
+    image, not memory; a load reads only bytes on which the two runs agree; the havoc of the first run
+    copies the second's on the bytes both may havoc. -/
+theorem Reach.widen {c : Code} {P : Perm} {hs : List Region} {D : Dom} {Q : State → Prop}
+    (hX : ∀ x, P.New hs x → (¬ ∃ r ∈ P.rd ++ P.wr, r.mem x) ∧ ¬ P.stk.mem x ∧ ¬ ioMem x)
+    {s : State} (h : Reach c P D Q s) :
+    ∀ s', P.Agree hs s s' → Reach c (P.widen hs) D (fun t => ∃ u, P.Agree hs u t ∧ Q u) s' := by
+  classical
+  induction h with
+  | done hq => exact fun s' ha => .done ⟨_, ha, hq⟩
+  | @step s hd hex _ ih =>
+    intro s' ha
+    have hd' : InD D s' := by unfold InD at *; rw [← ha.pc]; exact hd
+    refine .step hd' ?_ (fun t' ht' => ?_)
+    · obtain ⟨s₁, h₁⟩ := hex
+      cases h₁ with
+      | exec hf hok hx hsp _ =>
+        obtain ⟨v', hx', hag'⟩ := exec_agree hX ha hok hx
+        exact ⟨v', .exec (by rw [← ha.pc]; exact hf) (instrOk_of_regs ha.regs hok) hx'
+          (by rw [← hag'.reg]; exact hsp) (Perm.Havoc.refl _ _ _)⟩
+    · cases ht' with
+      | exec hf' hok' hx' hsp' hh' =>
+        rename_i v₁' d
+        have hok0 : InstrOk P d.instr s' := hok'
+        obtain ⟨v₁, hx1, hag1⟩ := exec_agree hX ha.symm hok0 hx'
+        -- the first run's havoc: the second's result on the bytes both may havoc, `v₁` elsewhere
+        let free : Word → Prop := fun x => P.lost (s.reg Reg.sp) (v₁.reg Reg.sp) x ∨
+          P.gained (s.reg Reg.sp) (v₁.reg Reg.sp) x ∨ ioMem x ∨ P.shMem x
+        let t : State := ⟨v₁.regs, v₁.pc, fun x => if free x then t'.mem x else v₁.mem x⟩
+        have hht : P.Havoc s v₁ t := ⟨rfl, rfl, fun x h1 h2 h3 h4 => by
+          show (if free x then t'.mem x else v₁.mem x) = v₁.mem x
+          rw [if_neg (by rintro (h | h | h | h) <;> contradiction)]⟩
+        have hsps : s'.reg Reg.sp = s.reg Reg.sp := (ha.reg _).symm
+        have hspv : v₁'.reg Reg.sp = v₁.reg Reg.sp := hag1.reg _
+        have hst : Step c P s t :=
+          .exec (by rw [ha.pc]; exact hf') (instrOk_of_regs ha.symm.regs hok0) hx1
+            (by rw [← hspv]; exact hsp') hht
+        refine ih t hst t' ⟨hag1.regs.symm.trans hh'.regs.symm, hag1.pc.symm.trans hh'.pc.symm,
+          fun x hx => ?_⟩
+        show (if free x then t'.mem x else v₁.mem x) = t'.mem x
+        by_cases hfr : free x
+        · rw [if_pos hfr]
+        · rw [if_neg hfr]
+          have hsh : ¬ P.shMem x := fun h => hfr (.inr (.inr (.inr h)))
+          rw [(hag1.mem x hx).symm]
+          refine (hh'.mem x ?_ ?_ (fun h => hfr (.inr (.inr (.inl h)))) ?_).symm
+          · rw [hsps, hspv]; exact fun h => hfr (.inl h)
+          · rw [hsps, hspv]; exact fun h => hfr (.inr (.inl h))
+          · intro hw
+            rcases Perm.widen_shMem.1 hw with h | h
+            · exact hsh h
+            · exact hx ⟨h, hsh⟩
+
 /-- **The call rule.** A verified callee, entered in state `s` under its precondition, inside a
     caller with region `D` (which holds the callee's) and permission `P` (which holds the
-    callee's, `Perm.Nest`): the caller continues from every way the callee can end, knowing what
-    `Done` says and that every byte the callee's permission does not let it write is as it was. -/
+    callee's, `Perm.Nest`, and whose shared bytes are the callee's): the caller continues from every
+    way the callee can end, knowing what `Done` says and that every byte the callee's permission does
+    not let it write is as it was. -/
 theorem VerifiedImg.call {α : Type} {c : Code} {Dg D : Dom} {entry : Word} {sp : Spec α} {P : Perm}
     {Q : State → Prop} {s : State} (hg : VerifiedImg c Dg entry sp) (a : α)
     (he : Entry Dg entry s) (hpre : sp.pre a s) (hn : sp.stack ≤ (s.reg Reg.sp).toNat)
-    (hD : Dg.sub D) (hN : (sp.perm a s).Nest P)
+    (hD : Dg.sub D) (hN : (sp.perm a s).Nest P) (hsh : ∀ x, P.shMem x → (sp.perm a s).shMem x)
     (k : ∀ s', sp.Done a s s' → (∀ x, ¬ (sp.perm a s).writable x → s'.mem x = s.mem x) →
       Reach c P D Q s') : Reach c P D Q s :=
-  Reach.bind (hg.frame a s he hpre) hN hD
+  Reach.bind (hg.frame a s he hpre) hN hsh hD
     (Spec.spOk_of_bounds rfl hn (Nat.le_refl _) (Nat.sub_le _ _))
     (fun s' ⟨_, hd, hm⟩ => k s' hd hm)
+
+/-- **The call rule with the caller's shared bytes (unit U15a).** As `VerifiedImg.call`, for a caller
+    whose shared regions (its global variables) the callee's permission need not have: they may change
+    while the callee runs. The callee's permission must not let it read the bytes this adds (they miss
+    its ranges, its stack region and the peripheral window). The caller continues from every state the
+    callee can end in, which agrees, but for those bytes, with a state `u` that `Done` describes and
+    in which every byte the callee's permission does not let it write is as it was. -/
+theorem VerifiedImg.call_widen {α : Type} {c : Code} {Dg D : Dom} {entry : Word} {sp : Spec α}
+    {P : Perm} {Q : State → Prop} {s : State} (hg : VerifiedImg c Dg entry sp) (a : α)
+    (he : Entry Dg entry s) (hpre : sp.pre a s) (hn : sp.stack ≤ (s.reg Reg.sp).toNat)
+    (hD : Dg.sub D) (hN : (sp.perm a s).Nest P)
+    (hX : ∀ x, (sp.perm a s).New P.sh x → (¬ ∃ r ∈ (sp.perm a s).rd ++ (sp.perm a s).wr, r.mem x) ∧
+      ¬ (sp.perm a s).stk.mem x ∧ ¬ ioMem x)
+    (k : ∀ s', (∃ u, (sp.perm a s).Agree P.sh u s' ∧ sp.Done a s u ∧
+      ∀ x, ¬ (sp.perm a s).writable x → u.mem x = s.mem x) → Reach c P D Q s') :
+    Reach c P D Q s := by
+  have hw := Reach.widen hX (hg.frame a s he hpre) s (Perm.Agree.refl s)
+  refine Reach.bind hw ⟨hN.rd, hN.wr, hN.gStk, hN.pStk, hN.lo, hN.hi, fun x hx => ?_⟩
+    (fun x hx => Perm.widen_shMem.2 (.inr hx)) hD
+    (Spec.spOk_of_bounds rfl hn (Nat.le_refl _) (Nat.sub_le _ _))
+    (fun s' ⟨u, hag, hf, hd, hm⟩ => ?_)
+  · rcases Perm.widen_shMem.1 hx with h | h
+    · exact hN.sh x h
+    · exact h
+  · refine Core.Reach.mono (fun _ h => h) (k s' ⟨u, hag, hd, hm⟩)
 
 end NoCompiler.RV32

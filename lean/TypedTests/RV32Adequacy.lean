@@ -54,7 +54,7 @@ theorem aligned_base : code.Aligned := by decide
     misses. -/
 theorem prot (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State) :
     Protected code ((Sig.spec sig T).perm a s) := by
-  rintro x (⟨r, hr, hm⟩ | hm | hm)
+  rintro x (⟨r, hr, hm⟩ | hm | hm | ⟨r, hr, hm⟩)
   · simp [Spec.perm, Sig.spec, Sig.writeRegions, NoCompiler.Typed.Sig.entryCaps, sig] at hr
   · exact absurd hm (by simp [Spec.perm, Sig.spec, sig, Spec.stackRegion, Region.mem])
   · rintro ⟨g, hg, hgm⟩
@@ -63,6 +63,7 @@ theorem prot (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State) :
     change (x - 0x42000000).toNat < 2 * 1 at hgm
     change (x - 0x60000000).toNat < 0xD0000 at hm
     bv_omega
+  · simp [Spec.perm, Sig.spec, Sig.sharedRegions, NoCompiler.Typed.Sig.entryCaps, sig] at hr
 
 /-- The run the machine takes: one step, from the fetch of 0x8082 in memory to ra. -/
 theorem run : HwRun D start (start.setPc (start.reg 1)) := by

@@ -151,9 +151,18 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     have := callee_io hN rfl hpre.2.2.2.2.2.2.2
     rw [spec_perm_eq hok] at this
     exact this
-  refine VerifiedImg.call hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
-    (fun s2 hdone _ => .done ?_)
+  -- this function's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
+  -- callee reads no byte of them, since it has no range and its stack region is in this function's
+  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
+    (fun x hx => ⟨?_, fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 hx.1, sh_clear_io hpre x hx.1⟩)
+    (fun s2 ⟨u, hagu, hdone, _⟩ => .done ?_)
+  · rw [spec_perm_eq hok]
+    simp
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hdone
+  have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
+  replace hpres : ∀ r ∈ preservedRegs, s2.reg r = s'.reg r := fun r hr => (hr2 r).trans (hpres r hr)
+  replace hregs : Sig.RegsHave ιg' s2 g.outRegs := fun p hp => by rw [hr2]; exact hregs p hp
+  replace hpc2 : s2.pc = s'.reg Reg.ra := hagu.pc.symm.trans hpc2
   have hpc2' : s2.pc = s0.reg Reg.ra := by rw [hpc2, hr', hra]
   -- the type after the callee returns, without the slots, describes `s2`
   have h0 : Holds f (f.entryVal ιp s0) { S with slots := [] } s ι :=

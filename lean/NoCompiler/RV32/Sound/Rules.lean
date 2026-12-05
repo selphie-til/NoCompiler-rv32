@@ -413,7 +413,7 @@ theorem loadTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
 theorem lands_havoc_of_sp {f : Fn} {ι0 : Val} {ι : Val} {P : Perm} {s s1 s0 : State}
     {outs : List (Nat × Ty)} (hsp0 : ∀ x, f.spVar = some x → ι0 x = (s0.reg Reg.sp).toNat)
     (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
-    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x)
+    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x ∧ ¬ P.shMem x)
     (hsp : s1.reg Reg.sp = s.reg Reg.sp) (h : Lands f ι0 ι s1 outs) :
     ∀ s', P.Havoc s s1 s' → Lands f ι0 ι s' outs := by
   intro s' hh
@@ -438,7 +438,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
       BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr))
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
     (hwclear : ∀ r ∈ P.wr, ∀ x, r.mem x → ¬ (Spec.stackRegion s0 f.sig.stack).mem x)
-    (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x)
+    (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x ∧ ¬ P.shMem x)
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
     (hal : aligned (s0.reg Reg.sp) 16) (hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
@@ -511,7 +511,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               have hq2' : c ≤ q.1 := by simpa using hq2
               obtain ⟨r1, r2, -⟩ := h.slots q hq1 x hx
               obtain ⟨hmem, hbyte⟩ := slot_mem (hsp x hx) hstkle r1 r2 hi
-              refine ⟨fun hl => ?lost, fun hg => ?gained, hstkio _ hmem⟩
+              refine ⟨fun hl => ?lost, fun hg => ?gained, (hstkio _ hmem).1, (hstkio _ hmem).2⟩
               case gained =>
                 -- lowering: a kept slot was at or above the old sp, so it is not gained
                 exact hg.1 ⟨by rw [hstkP]; exact hmem, by have := h.slotsAbove q hq1 x hx; omega⟩
@@ -678,7 +678,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
             subst hs
             obtain ⟨hok, hal', hwin⟩ := iostore_sound (P := P) (rs2 := rs2) h hra hio
             have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) :=
-              fun j hj hm => hstkio _ hm (hwin j hj)
+              fun j hj hm => (hstkio _ hm).1 (hwin j hj)
             have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
                 (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
                 (v := (s.reg rs2).toNat) (w := op.width) rfl hout

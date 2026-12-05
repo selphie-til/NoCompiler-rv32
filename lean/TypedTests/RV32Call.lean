@@ -107,17 +107,19 @@ theorem leaf5_meets (T : TokEnv) : Meets imgJal leaf5.fullDom 0x42000040 T leaf5
 #print axioms caller_meets
 
 /-- The composition lemma applied to the leaf, with no checker: the leaf run under its own
-    permission, inside a caller whose permission contains it and whose region holds the leaf's,
+    permission, inside a caller whose permission contains it, whose region holds the leaf's and
+    which has no shared regions (`VerifiedImg.call`; `VerifiedImg.call_widen` is the case with them),
     is a run of the caller, and when it returns `a0 = 5` and the memory outside the leaf's stack
     region is as it was. -/
 theorem leaf5_call (T : TokEnv) {P : Perm} {D : Dom} (s : State) (hD : Dom.sub [(0x42000040, 4)] D)
     (he : Entry [(0x42000040, 4)] 0x42000040 s)
     (hpre : (Sig.spec leaf5Sig T).pre (fun _ => 0, fun _ => []) s)
-    (hN : ((Sig.spec leaf5Sig T).perm (fun _ => 0, fun _ => []) s).Nest P) :
+    (hN : ((Sig.spec leaf5Sig T).perm (fun _ => 0, fun _ => []) s).Nest P)
+    (hsh : ∀ x, ¬ P.shMem x) :
     Reach imgJal P D (fun s' => s'.reg a0 = 5 ∧ s'.pc = s.reg Reg.ra ∧
       ∀ x, ¬ ((Sig.spec leaf5Sig T).perm (fun _ => 0, fun _ => []) s).writable x → s'.mem x = s.mem x) s :=
   VerifiedImg.call (leaf5_meets T) _ he hpre
-    (by have := hpre.2.2.2.2.2.1; exact this) hD hN
+    (by have := hpre.2.2.2.2.2.1; exact this) hD hN (fun x h => absurd h (hsh x))
     (fun s' hd hm => by
       obtain ⟨hpc, -, ι', F', -, hregs, -, -⟩ := hd
       refine .done ⟨?_, hpc, hm⟩

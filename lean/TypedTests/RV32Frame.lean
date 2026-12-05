@@ -317,7 +317,7 @@ theorem step_raise {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s2.pc = some ⟨.iop .addi Reg.sp Reg.sp 16, 2⟩) :
     Step relowerCode P s2 s3' :=
   .exec hf trivial rfl (Spec.spOk_of_bounds hP (by decide) (by decide) (by decide))
-    ⟨rfl, rfl, fun x hx _ _ => by
+    ⟨rfl, rfl, fun x hx _ _ _ => by
       show (if x = sp0 - 8 then 1 else s3.mem x) = s3.mem x
       by_cases hxe : x = sp0 - 8
       · exfalso
@@ -429,7 +429,7 @@ theorem step_lower {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : lowerCode.fetch start.pc = some ⟨.iop .addi Reg.sp Reg.sp (-16), 2⟩) :
     Step lowerCode P start t1' :=
   .exec hf trivial rfl (Spec.spOk_of_bounds hP (by decide) (by decide) (by decide))
-    ⟨rfl, rfl, fun x _ hg _ => by
+    ⟨rfl, rfl, fun x _ hg _ _ => by
       show (if x = sp0 - 8 then 1 else t1.mem x) = t1.mem x
       by_cases hxe : x = sp0 - 8
       · exfalso

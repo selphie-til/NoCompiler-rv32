@@ -26,9 +26,15 @@ and one makes it larger:
   outside the blocks of `ioDeny`, with `lw` and `sw` only; after every step every byte of the window may
   hold any value (`Perm.Havoc`). A peripheral register changes between instructions (a counter, a status
   bit, the effect of a write), so a read returns an arbitrary word, two reads of one register may differ,
-  and nothing a store writes there is read back.
+  and nothing a store writes there is read back;
+* (unit U15a) after every step every byte of the shared regions of the permission (`Perm.sh`: the
+  constant ranges a signature names, the global variables) may hold any value (`Perm.Havoc`). Another
+  task or an interrupt handler may write a global variable between any two instructions, so a read of
+  one returns an arbitrary value, two reads may differ, and what a store wrote may be gone.
 
 `HwIoStep` is the machine with its peripherals: a `HwStep`, after which the window may hold anything.
+`HwEnvStep sh` is the machine with its peripherals and the other agents that write the regions `sh`: a
+`HwStep`, after which the window and the bytes of `sh` may hold anything.
 
 `HwStep`'s result is always one of the results `Step` allows when `Step` allows the instruction at
 all (`HwStep.toStep`).
@@ -107,10 +113,17 @@ structure Perm where
   wr : List Region
   /-- The function's stack region: readable and writable at and above the current sp. -/
   stk : Region
+  /-- (unit U15a) The shared regions: bytes that other agents (another task, an interrupt handler)
+      may write at any moment. Each step may leave any value in them (`Perm.Havoc`); they give no
+      access by themselves (`InstrOk` reads `rd`, `wr` and `stk` only). -/
+  sh : List Region := []
 
 namespace Perm
 /-- The byte at `x` is in the stack region and not below `sp`. -/
 def stackAt (P : Perm) (sp x : Word) : Prop := P.stk.mem x ∧ sp.toNat ≤ x.toNat
+
+/-- (unit U15a) The byte at `x` is in a shared region. -/
+def shMem (P : Perm) (x : Word) : Prop := ∃ r ∈ P.sh, r.mem x
 
 /-- The bytes of the stack region that an sp change from `sp` to `sp'` puts below the stack pointer:
     in the region, not below `sp`, below `sp'`. Words are compared as numbers, as in `stackAt`, so
@@ -140,9 +153,11 @@ def readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem
 def writableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stackAt sp x
 
 /-- The byte at `x` may change in a run for some value of the stack pointer: the bytes `P` could ever
-    let a run write, and every byte of the peripheral window, which changes on its own (the blocks of
-    `ioDeny` too). `Protected` and the memory frame read this, so they do not depend on a state. -/
-def writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x ∨ ioMem x
+    let a run write, every byte of the peripheral window, which changes on its own (the blocks of
+    `ioDeny` too), and (unit U15a) every byte of a shared region, which other agents write.
+    `Protected` and the memory frame read this, so they do not depend on a state. -/
+def writable (P : Perm) (x : Word) : Prop :=
+  (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x ∨ ioMem x ∨ P.shMem x
 
 /-- Every byte of the `n` bytes from `a` may be read when the stack pointer is `sp`; the bytes need
     not lie in one region. -/
@@ -220,13 +235,14 @@ def fetchMem (m : Word → Byte) (pc : Word) : Option Decoded :=
 
 /-- `s'` is `s₁`, the state `s` steps to, except that the bytes of the stack region that this step
     moved across the stack pointer, in either direction (`Perm.lost` and `Perm.gained`, for the sp of
-    `s` and the sp of `s₁`), and every byte of the peripheral window (`ioMem`, unit U14a) may hold any
-    value. Only memory differs: the registers and the pc are `s₁`'s. -/
+    `s` and the sp of `s₁`), every byte of the peripheral window (`ioMem`, unit U14a) and every byte of a
+    shared region (`Perm.shMem`, unit U15a) may hold any value. Only memory differs: the registers and
+    the pc are `s₁`'s. -/
 structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
   regs : s'.regs = s₁.regs
   pc : s'.pc = s₁.pc
   mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) x →
-    ¬ ioMem x → s'.mem x = s₁.mem x
+    ¬ ioMem x → ¬ P.shMem x → s'.mem x = s₁.mem x
 
 /-- The machine. -/
 inductive HwStep : State → State → Prop
@@ -241,11 +257,21 @@ inductive HwIoStep : State → State → Prop
       HwStep s s₁ → s'.regs = s₁.regs → s'.pc = s₁.pc → (∀ x, ¬ ioMem x → s'.mem x = s₁.mem x) →
       HwIoStep s s'
 
+/-- The machine with its peripherals and the agents that write the regions `sh` (unit U15a): a machine
+    step to `s₁`, after which every byte of the peripheral window and of a region of `sh` may hold any
+    value. The registers, the pc and the other bytes are `s₁`'s. Another task or an interrupt handler
+    that writes a global variable between two instructions is such a step. -/
+inductive HwEnvStep (sh : List Region) : State → State → Prop
+  | step {s s₁ s' : State} :
+      HwStep s s₁ → s'.regs = s₁.regs → s'.pc = s₁.pc →
+      (∀ x, ¬ ioMem x → (¬ ∃ r ∈ sh, r.mem x) → s'.mem x = s₁.mem x) → HwEnvStep sh s s'
+
 /-- What proofs step through: instructions from the image, accesses within `P` or the peripheral
     window, the sp after the instruction not above the top of the stack region (`Perm.spOk`), and the
-    bytes of the stack region that the instruction moves across the stack pointer and the bytes of the
-    window take any value (`Perm.Havoc`). `s'` is the result of `exec` (`s₁`) outside the window when
-    no byte moves, which is every instruction that does not change sp. -/
+    bytes of the stack region that the instruction moves across the stack pointer, the bytes of the
+    window and the bytes of the shared regions take any value (`Perm.Havoc`). `s'` is the result of
+    `exec` (`s₁`) outside the window and the shared regions when no byte moves, which is every
+    instruction that does not change sp. -/
 inductive Step (c : Code) (P : Perm) : State → State → Prop
   | exec {s s₁ s' : State} {d : Decoded} :
       c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s₁ →
@@ -255,12 +281,12 @@ namespace Perm
 variable {P : Perm} {s s₁ s' : State}
 
 /-- The no-havoc choice: `s₁` itself. -/
-theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ _ _ => rfl⟩
+theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ _ _ _ => rfl⟩
 
 /-- A step that leaves sp as it was moves no byte of the stack region, so the result is `s₁` outside
-    the peripheral window. -/
+    the peripheral window and the shared regions. -/
 theorem Havoc.mem_of_sp (h : P.Havoc s s₁ s') (hsp : s₁.reg Reg.sp = s.reg Reg.sp) :
-    ∀ x, ¬ ioMem x → s'.mem x = s₁.mem x := fun x =>
+    ∀ x, ¬ ioMem x → ¬ P.shMem x → s'.mem x = s₁.mem x := fun x =>
   h.mem x (fun hl => hl.2 (by rw [hsp]; exact hl.1)) (fun hg => hg.1 (by rw [← hsp]; exact hg.2))
 
 end Perm

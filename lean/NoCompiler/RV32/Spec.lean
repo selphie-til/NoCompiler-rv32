@@ -26,6 +26,9 @@ every execution
   and write words of it outside the blocks of `ioDeny`, with `lw` and `sw` only; every byte of the
   window takes any value after every step (`Perm.Havoc`), so a read of a peripheral register is an
   arbitrary word;
+* (unit U15a) every byte of `shared` (the global variables the function names) takes any value after
+  every step (`Perm.Havoc`): other agents may write them at any moment, so a read of one is an arbitrary
+  value and what the function stored there may be gone;
 * returns with sp, gp, tp and s0 to s11 as they were (`Preserved`), and the postcondition.
 
 Unlike RV64's, an RV32 state has no exit status (there is no ECALL), so a run either returns
@@ -88,6 +91,8 @@ structure Spec (α : Type) where
   writes : α → State → List Region := fun _ _ => []
   /-- Bytes of stack below the entry sp the function may use. -/
   stack : Nat := 0
+  /-- (unit U15a) Regions other agents may write at any moment (`Perm.sh`). -/
+  shared : α → State → List Region := fun _ _ => []
 
 namespace Spec
 variable {α : Type}
@@ -95,7 +100,7 @@ variable {α : Type}
 def stackRegion (s : State) (n : Nat) : Region := ⟨s.reg Reg.sp - BitVec.ofNat 32 n, n⟩
 
 def perm (sp : Spec α) (a : α) (s : State) : Perm :=
-  { rd := sp.reads a s, wr := sp.writes a s, stk := stackRegion s sp.stack }
+  { rd := sp.reads a s, wr := sp.writes a s, stk := stackRegion s sp.stack, sh := sp.shared a s }
 
 /-- The top of the stack region of a permission whose region is `stackRegion s n` is the entry sp,
     whatever `n` is. -/

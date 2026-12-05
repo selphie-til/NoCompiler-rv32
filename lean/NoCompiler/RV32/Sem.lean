@@ -27,7 +27,10 @@ meeting the peripheral window.
 
 During the run: the permission is one region per capability (read-only for `ro`, writable for
 `rw` and for the regions of a token) and the stack region. Every access stays in it (byte by
-byte), as `Step` enforces.
+byte), as `Step` enforces. (Unit U15a) The region of a constant-range capability (`Cap.constRange`:
+no guard, a byte range whose base and length mention no variable, the way a global variable is
+named) is also shared (`Spec.shared`, `Perm.sh`): its bytes take any value after every step, since
+another task or an interrupt handler may write a global variable at any moment.
 
 Exit (Q1–Q4), at the return address: sp, gp, tp, s0–s11 as on entry (`Spec.Done`); a valuation
 extending the entry one on the `out` variables under which the `out` registers have their
@@ -71,6 +74,14 @@ def BytesCap.region (ι : Typed.Val) (b : Typed.BytesCap) : Region :=
   ⟨BitVec.ofInt 32 (b.base.eval ι), (b.len.eval ι).toNat⟩
 
 namespace Cap
+
+/-- (unit U15a) A constant-range capability: no guard, and a byte range whose base and length mention
+    no variable. A signature names a global variable this way (`borrow 1082167332 ↦ bytes[4] ro`); its
+    region is shared (`Sig.sharedRegions`). -/
+def constRange (c : Typed.Cap) : Bool :=
+  c.guard == .tt && match c.kind with
+    | .bytes b => b.base.terms.isEmpty && b.len.terms.isEmpty
+    | .token _ => false
 
 /-- The regions of a capability's footprint; none when its guard fails. -/
 def regions (ι : Typed.Val) (F : TokFp) (c : Typed.Cap) : List Region :=
@@ -129,6 +140,11 @@ def readRegions (ι : Typed.Val) (F : TokFp) : List Region :=
 def writeRegions (ι : Typed.Val) (F : TokFp) : List Region :=
   (σ.entryCaps.filter (·.exclusive)).flatMap (Cap.regions ι F)
 
+/-- (unit U15a) The regions of the constant-range capabilities: the global variables the signature
+    names, which other agents may write at any moment. -/
+def sharedRegions (ι : Typed.Val) (F : TokFp) : List Region :=
+  (σ.entryCaps.filter Cap.constRange).flatMap (Cap.regions ι F)
+
 def RegsHave (ι : Typed.Val) (s : State) (rs : List (Reg × Typed.IExpr)) : Prop :=
   ∀ p ∈ rs, HasInt ι (s.reg p.1) p.2
 
@@ -161,6 +177,7 @@ def spec (T : TokEnv) : Spec (Typed.Val × TokFp) where
   reads a _ := readRegions σ a.1 a.2
   writes a _ := writeRegions σ a.1 a.2
   stack := σ.stack
+  shared a _ := sharedRegions σ a.1 a.2
 
 end Sig
 

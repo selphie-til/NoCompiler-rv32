@@ -107,7 +107,7 @@ theorem twice_not_meets (T : TokEnv) : ¬ Meets code D entry T sig := by
   have r2 := next_step r1 (by decide) (s' := s2')
     (.exec (d := ⟨.load .lw 10 15 0, 2⟩) (by decide) (Or.inr ⟨rfl, word_io⟩) rfl
       (spOk hP (by decide))
-      ⟨rfl, rfl, fun x _ _ hio => by
+      ⟨rfl, rfl, fun x _ _ hio _ => by
         show (if x = 0x60000000 then 1 else s2.mem x) = s2.mem x
         by_cases hx : x = 0x60000000
         · exact absurd (hx ▸ word_io 0 (by decide)) hio

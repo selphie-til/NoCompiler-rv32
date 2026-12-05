@@ -142,14 +142,14 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
       intro s' hst'
       obtain ⟨s1, hx1, -, hh⟩ := Step.inv hf' hst'
       rw [hx] at hx1; cases hx1
-      -- the return leaves sp alone, so only the bytes of the peripheral window are havoced, and the
-      -- slots miss them
+      -- the return leaves sp alone, so only the bytes of the peripheral window and of the shared
+      -- regions are havoced, and the slots miss them
       have hsp0 : ∀ x, f.spVar = some x → f.entryVal ιp s0 x = (s0.reg Reg.sp).toNat := fun x hx => by
         have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
         simpa using this
       let u : State := { s with mem := s'.mem }
       have hu : Holds f (f.entryVal ιp s0) S u ι :=
-        (h.setPc (s.reg Reg.ra)).havoc_io hh rfl hsp0 hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2 |>.of_regs
+        (h.setPc (s.reg Reg.ra)).havoc_io hh rfl hsp0 hpre.2.2.2.2.2.1 (stk_clear hpre) |>.of_regs
           (fun r => by simp only [State.reg, hh.regs, State.setPc, u]) rfl
       have e : s' = u.setPc (u.reg Reg.ra) := by
         obtain ⟨regs', pc', mem'⟩ := s'
@@ -174,10 +174,11 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         · obtain ⟨S', hca, rfl⟩ := succs_call hcl hsu
           have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
           exact Core.Reach.mono (fun s2 hl => .inr (land_sound hst hk hgv hi0 hl))
-            (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2 hspv hpf hgv hev hsz hk h hpc hf' hlen hk'
+            (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
+              (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) hspv hpf hgv hev hsz hk h hpc hf' hlen hk'
               hDf hcalls hcl hca)
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
-          succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) hpre.2.2.2.2.2.2.2 hsp he.sp
+          succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp
             hpre.2.2.2.2.2.1
             hspv hpf hgv hev h hpc hlen hcl hsu
         refine Core.Reach.one hd ⟨s1, .exec hf' hok hex hspok (Perm.Havoc.refl _ _ _)⟩ ?_

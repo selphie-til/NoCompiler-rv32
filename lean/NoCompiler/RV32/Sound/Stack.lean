@@ -20,19 +20,6 @@ theorem toNat_add_ofNat (a : Word) (i : Nat) (h : a.toNat + i < 2 ^ 32) :
   rw [BitVec.toNat_add, BitVec.toNat_ofNat]
   omega
 
-/-- The bytes read depend only on the bytes at the addresses. -/
-theorem readLE_congr (m m' : Word → Byte) :
-    ∀ (n : Nat) (a : Word), (∀ i, i < n → m (a + BitVec.ofNat 32 i) = m' (a + BitVec.ofNat 32 i)) →
-      readLE m a n = readLE m' a n
-  | 0, _, _ => rfl
-  | n + 1, a, h => by
-    have h0 : m a = m' a := by simpa using h 0 (by omega)
-    have ih := readLE_congr m m' n (a + 1) (fun i hi => by
-      have := h (i + 1) (by omega)
-      rwa [show a + BitVec.ofNat 32 (i + 1) = a + 1 + BitVec.ofNat 32 i by
-        rw [BitVec.ofNat_add]; bv_omega] at this)
-    simp only [readLE, h0, ih]
-
 /-- A store that misses the 4 bytes of a word leaves the word as it was. -/
 theorem read32_writeLE_of_apart {m : Word → Byte} {b a : Word} {v w : Nat}
     (h : ∀ i, i < 4 → ∀ j, j < w → b + BitVec.ofNat 32 i ≠ a + BitVec.ofNat 32 j) :
@@ -180,6 +167,31 @@ theorem wr_clear {f : Fn} {T : TokEnv} {ιp : Val} {F : TokFp} {s0 : State}
   obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr
   exact hdis c (List.mem_filter.1 hc).1 x ⟨r, hrc, hm⟩
 
+/-- The stack region misses the peripheral window and the shared regions of the signature's
+    permission (unit U15a): the precondition separates the stack region from the window and from every
+    capability, and a shared region is the region of a capability. -/
+theorem stk_clear {f : Fn} {T : TokEnv} {ιp : Val} {F : TokFp} {s0 : State}
+    (hpre : Sig.Pre f.sig T ιp F s0) :
+    ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x →
+      ¬ ioMem x ∧ ¬ ((Sig.spec f.sig T).perm (ιp, F) s0).shMem x := by
+  intro x hx
+  obtain ⟨-, -, -, -, hdis, -, -, hio⟩ := hpre
+  refine ⟨hio x hx, fun ⟨r, hr, hm⟩ => ?_⟩
+  change r ∈ Sig.sharedRegions f.sig ιp F at hr
+  obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr
+  exact hdis c (List.mem_filter.1 hc).1 x ⟨r, hrc, hm⟩ hx
+
+/-- The shared regions of the signature's permission miss the peripheral window: the precondition
+    keeps every capability off it. -/
+theorem sh_clear_io {f : Fn} {T : TokEnv} {ιp : Val} {F : TokFp} {s0 : State}
+    (hpre : Sig.Pre f.sig T ιp F s0) :
+    ∀ x, ((Sig.spec f.sig T).perm (ιp, F) s0).shMem x → ¬ ioMem x := by
+  intro x ⟨r, hr, hm⟩
+  obtain ⟨-, -, -, -, -, -, hcio, -⟩ := hpre
+  change r ∈ Sig.sharedRegions f.sig ιp F at hr
+  obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr
+  exact hcio c (List.mem_filter.1 hc).1 x ⟨r, hrc, hm⟩
+
 theorem ofInt_toNat {z : Int} (h0 : 0 ≤ z) (h1 : z < 2 ^ 32) : (BitVec.ofInt 32 z).toNat = z.toNat := by
   rw [BitVec.toNat_ofInt]
   omega
@@ -205,7 +217,8 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
     (hs : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ∀ i, i < 4 →
       ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
       ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
-      ¬ ioMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
+      ¬ ioMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
+      ¬ P.shMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
     Holds f ι0 S s' ι := by
   have hr : ∀ r, s'.reg r = s₁.reg r := fun r => by simp only [State.reg, hh.regs]
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
@@ -217,22 +230,25 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
     unfold read32
     congr 1
     exact readLE_congr _ _ 4 _ (fun i hi =>
-      hh.mem _ (hs p hp x hx i hi).1 (hs p hp x hx i hi).2.1 (hs p hp x hx i hi).2.2)
+      hh.mem _ (hs p hp x hx i hi).1 (hs p hp x hx i hi).2.1 (hs p hp x hx i hi).2.2.1
+        (hs p hp x hx i hi).2.2.2)
   rw [this]
   exact r3
 
 /-- A step that leaves sp where it was keeps the invariant whatever the havoc does to the peripheral
-    window (unit U14a), when the stack region misses the window (`Sig.Pre`): the slots are in the stack
-    region. `sp₀` is the entry sp, the value of the entry sp's variable under the entry valuation. -/
+    window (unit U14a) and the shared regions (unit U15a), when the stack region misses both (`Sig.Pre`):
+    the slots are in the stack region. `sp₀` is the entry sp, the value of the entry sp's variable
+    under the entry valuation. -/
 theorem Holds.havoc_io {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' s0 : State} {ι : Val} {P : Perm}
     (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s') (hsp1 : s₁.reg Reg.sp = s.reg Reg.sp)
     (hsp : ∀ x, f.spVar = some x → ι0 x = (s0.reg Reg.sp).toNat)
     (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
-    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x) : Holds f ι0 S s' ι :=
+    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x ∧ ¬ P.shMem x) :
+    Holds f ι0 S s' ι :=
   h.havoc hh fun p hp x hx i hi =>
     have ⟨r1, r2, _⟩ := h.slots p hp x hx
-    ⟨fun hl => hl.2 (by rw [hsp1]; exact hl.1), fun hg => hg.1 (by rw [← hsp1]; exact hg.2),
-      hio _ (slot_mem ((h.prot x (spVar_protected hx)).trans (hsp x hx)) hstk r1 r2 hi).1⟩
+    have hm := hio _ (slot_mem ((h.prot x (spVar_protected hx)).trans (hsp x hx)) hstk r1 r2 hi).1
+    ⟨fun hl => hl.2 (by rw [hsp1]; exact hl.1), fun hg => hg.1 (by rw [← hsp1]; exact hg.2), hm.1, hm.2⟩
 
 /-- A store outside the stack region keeps the invariant (the slots are in the stack region). -/
 theorem Holds.store_out {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Val}

@@ -334,7 +334,8 @@ theorem callStack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} 
 
 theorem spec_perm_eq {g : Typed.Sig} (hok : CalleeSpec g) (T : TokEnv) (a : Val × TokFp) (s : State) :
     (Sig.spec g T).perm a s = { rd := [], wr := [], stk := Spec.stackRegion s g.stack } := by
-  simp [Spec.perm, Sig.spec, Sig.readRegions, Sig.writeRegions, Typed.Sig.entryCaps, hok.borrow, hok.take]
+  simp [Spec.perm, Sig.spec, Sig.readRegions, Sig.writeRegions, Sig.sharedRegions, Typed.Sig.entryCaps,
+    hok.borrow, hok.take]
 
 theorem callee_pre {g : Typed.Sig} (hok : CalleeSpec g) {T : TokEnv} {ιc : Val} {F : TokFp} {s1 : State}
     (hin : Sig.RegsHave ιc s1 g.inRegs) (hpre : g.pre.holds ιc)
@@ -366,7 +367,8 @@ theorem nest_call {P : Perm} {s0 s1 : State} {sf gs : Nat} (hP : P.stk = Spec.st
   have l0 := (s0.reg Reg.sp).isLt
   have bg := stackRegion_base (s := s1) (n := gs) (by omega)
   have bp := stackRegion_base (s := s0) (n := sf) hsf
-  refine ⟨fun r hr => absurd hr (List.not_mem_nil), fun r hr => absurd hr (List.not_mem_nil), ?_, ?_, ?_, ?_⟩
+  refine ⟨fun r hr => absurd hr (List.not_mem_nil), fun r hr => absurd hr (List.not_mem_nil), ?_, ?_, ?_, ?_,
+    fun x ⟨r, hr, _⟩ => absurd hr List.not_mem_nil⟩
   · show (Spec.stackRegion s1 gs).base.toNat + gs < 2 ^ 32
     omega
   · rw [hP]; show (Spec.stackRegion s0 sf).base.toNat + sf < 2 ^ 32
@@ -389,6 +391,8 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
     (hal : aligned (s0.reg Reg.sp) 16) (hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
     (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x)
+    (hstksh : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ P.shMem x)
+    (hshio : ∀ x, P.shMem x → ¬ ioMem x)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size)
@@ -442,11 +446,12 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨s1'', hx1, -, hh⟩ := Step.inv hf hst'
   rw [hex] at hx1; cases hx1
   -- the callee is entered from `s1'`: the call's result, but for the bytes of the peripheral window
+  -- and of the shared regions
   have hr1' : ∀ r, s1'.reg r = s1.reg r := fun r => by simp only [State.reg, hh.regs]
   replace hr1 : ∀ r, r ≠ Reg.ra → s1'.reg r = s.reg r := fun r hr => (hr1' r).trans (hr1 r hr)
   replace hra1 : s1'.reg Reg.ra = f.pcOf (k + d.len / 2) := (hr1' _).trans hra1
-  have hmem1 : ∀ x, ¬ ioMem x → s1'.mem x = s.mem x := fun x hx => by
-    rw [hh.mem_of_sp hsp1 x hx, hmem1]
+  have hmem1 : ∀ x, ¬ ioMem x → ¬ P.shMem x → s1'.mem x = s.mem x := fun x hx hxs => by
+    rw [hh.mem_of_sp hsp1 x hx hxs, hmem1]
   replace hpc1 : s1'.pc = t := hh.pc.trans hpc1
   replace hsp1 : s1'.reg Reg.sp = s.reg Reg.sp := (hr1' _).trans hsp1
   -- the callee's entry
@@ -479,32 +484,41 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     have := callee_io hN hstkP hstkio
     rw [spec_perm_eq hok] at this
     exact this
-  refine VerifiedImg.call hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
-    (fun s2 hd hm => .done ?_)
+  -- the caller's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
+  -- callee reads no byte of them, since it has no range and its stack region is in the caller's
+  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
+    (fun x hx => ⟨?_, fun hm => hstksh x (hstkP ▸ hN.stk_mem hm) hx.1, hshio x hx.1⟩)
+    (fun s2 ⟨u, hagu, hd, hm⟩ => .done ?_)
+  · rw [spec_perm_eq hok]
+    simp
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hd
-  have hm2 : ∀ x, ¬ (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x → s2.mem x = s.mem x :=
-    fun x hx hxi => by
-      rw [← hmem1 x hxi]
-      refine hm x (fun hw => ?_)
-      rw [spec_perm_eq hok] at hw
-      rcases hw with ⟨r, hr, -⟩ | hw | hw
-      · exact absurd hr List.not_mem_nil
-      · exact hx hw
-      · exact hxi hw
+  have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
+  have hm2 : ∀ x, ¬ (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x → ¬ P.shMem x →
+      s2.mem x = s.mem x := fun x hx hxi hxs => by
+    rw [← hagu.mem x (fun hn => hxs hn.1), ← hmem1 x hxi hxs]
+    refine hm x (fun hw => ?_)
+    rw [spec_perm_eq hok] at hw
+    rcases hw with ⟨r, hr, -⟩ | hw | hw | ⟨r, hr, -⟩
+    · exact absurd hr List.not_mem_nil
+    · exact hx hw
+    · exact hxi hw
+    · exact absurd hr List.not_mem_nil
   refine ⟨(k + d.len / 2, f.afterCall S g θ), List.mem_singleton_self _, ?_,
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
-  · rw [hpc2, hra1]
-  · refine afterCall_holds hpf hgv h hok hI hag hregs hpost (fun r hr => ?_) (fun p hp x hx => ?_)
+  · rw [← hagu.pc, hpc2, hra1]
+  · refine afterCall_holds hpf hgv h hok hI hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
+      (fun r hr => ?_) (fun p hp x hx => ?_)
     · have hne : r ≠ Reg.ra := by
         have : ∀ r ∈ preservedRegs, r ≠ Reg.ra := by decide
         exact this r hr
-      rw [hpres r hr, hr1 r hne]
+      rw [hr2, hpres r hr, hr1 r hne]
     · obtain ⟨r1, r2, -⟩ := h.slots p hp x hx
       have hsa := h.slotsAbove p hp x hx
       unfold read32
       congr 1
       refine readLE_congr _ _ 4 _ (fun i hi => hm2 _ ?_
-        (hstkio _ (slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi).1))
+        (hstkio _ (slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi).1)
+        (hstksh _ (slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi).1))
       obtain ⟨-, hv⟩ := slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi
       have hb := stackRegion_base (s := s1') (n := g.stack) (by omega)
       have hsz' : (Spec.stackRegion s1' g.stack).size = g.stack := rfl

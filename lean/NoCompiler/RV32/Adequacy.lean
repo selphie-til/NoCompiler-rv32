@@ -19,19 +19,23 @@ every machine execution from the starting state that has not yet left the region
 and `VerifiedImg.hw` states the three for a function specification. The same three hold of the
 machine with its peripherals (`HwIoStep`: after every machine step the peripheral window may hold
 anything, unit U14a): `Exec.hwio_safe`, `Exec.hwio_final`, `Exec.hwio_terminates` and
-`VerifiedImg.hwio`. They are proved once, here, for every program. This file is not part of the
-trusted base: the definitions a reader checks are `HwStep`, `HwIoStep` and `fetchMem`
+`VerifiedImg.hwio`; and of the machine with its peripherals and the other agents that write the
+function's global variables (`HwEnvStep sh`: after every machine step the window and the bytes of `sh`
+may hold anything, unit U15a): `Exec.hwenv_safe`, `Exec.hwenv_final`, `Exec.hwenv_terminates` and
+`VerifiedImg.hwenv`, over the shared regions of the permission. They are proved once, here, for every
+program. This file is not part of the trusted base: the definitions a reader checks are `HwStep`,
+`HwIoStep`, `HwEnvStep` and `fetchMem`
 (RV32/Step.lean), `Code.Loaded` and `Protected` below.
 
 `HwStep` is deterministic and has no interrupts and no peripherals. `Step` also lets the bytes of the
-stack region that an instruction moves across the sp and the bytes of the peripheral window take any
-value (`Perm.Havoc`, RV32/Step.lean), and has no result whose sp is above the top of the stack region
+stack region that an instruction moves across the sp, the bytes of the peripheral window and the bytes
+of the shared regions (`Perm.shMem`) take any value (`Perm.Havoc`, RV32/Step.lean), and has no result whose sp is above the top of the stack region
 (`Perm.spOk`). Where `Step` allows an instruction at all, the machine's result is one of the results
 it allows (`HwStep.toStep`: the no-havoc choice), and so is every result of `HwIoStep`
-(`HwIoStep.toStep`: the window's bytes are among those the havoc frees), so the theorems above hold of
-both; and a `Step` is a machine step but for those bytes (`Step.toHw`). The frame (`Step.frame`) does
-not change: the bytes `Step` may havoc are bytes of the stack region and of the window, which
-`P.writable` holds whole.
+(`HwIoStep.toStep`: the window's bytes are among those the havoc frees) and of `HwEnvStep`
+(`HwEnvStep.toStep`), so the theorems above hold of all three; and a `Step` is a machine step but for those bytes (`Step.toHw`). The frame (`Step.frame`) does
+not change: the bytes `Step` may havoc are bytes of the stack region, of the window and of the shared
+regions, which `P.writable` holds whole.
 
 ## What the premises stand for on the ESP32-C61
 
@@ -102,6 +106,19 @@ theorem writeLE_frame (m : Word → Byte) (v : Nat) (n : Nat) :
     simp only [writeLE, h0, ite_false]
     exact ih (v / 256) (a + 1) x h1
 
+/-- The bytes read depend only on the bytes at the addresses. -/
+theorem readLE_congr (m m' : Word → Byte) :
+    ∀ (n : Nat) (a : Word), (∀ i, i < n → m (a + BitVec.ofNat 32 i) = m' (a + BitVec.ofNat 32 i)) →
+      readLE m a n = readLE m' a n
+  | 0, _, _ => rfl
+  | n + 1, a, h => by
+    have h0 : m a = m' a := by simpa using h 0 (by omega)
+    have ih := readLE_congr m m' n (a + 1) (fun i hi => by
+      have := h (i + 1) (by omega)
+      rwa [show a + BitVec.ofNat 32 (i + 1) = a + 1 + BitVec.ofNat 32 i by
+        rw [BitVec.ofNat_add]; bv_omega] at this)
+    simp only [readLE, h0, ih]
+
 theorem State.setReg_mem (s : State) (r : Reg) (v : Word) : (s.setReg r v).mem = s.mem := by
   unfold State.setReg
   split <;> rfl
@@ -144,22 +161,22 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
       rw [he]
       rcases hok with hok | ⟨hw, hok⟩
       · exact Perm.writable_of_at (hok i hi)
-      · exact Or.inr (Or.inr (hok i (hw ▸ hi)).1)
+      · exact Or.inr (Or.inr (Or.inl (hok i (hw ▸ hi)).1))
     · cases h
   | iop op rd rs1 imm => cases h; exact mem_eq (State.setReg_mem ..)
   | shift op rd rs1 sh => cases h; exact mem_eq (State.setReg_mem ..)
   | rop op rd rs1 rs2 => cases h; exact mem_eq (State.setReg_mem ..)
 
 /-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`, `Perm.gained`,
-    `ioMem`) are bytes of the stack region and of the peripheral window, which `P.writable` holds
-    whole, so the frame does not depend on the havoc. -/
+    `ioMem`, `Perm.shMem`) are bytes of the stack region, of the peripheral window and of the shared
+    regions, which `P.writable` holds whole, so the frame does not depend on the havoc. -/
 theorem Step.frame {c : Code} {P : Perm} {s s' : State} (h : Step c P s s') :
     ∀ x, ¬ P.writable x → s'.mem x = s.mem x := by
   cases h with
   | exec _ hok hx _ hh =>
     intro x hw
     rw [hh.mem x (fun hl => hw (Or.inr (Or.inl hl.1.1))) (fun hg => hw (Or.inr (Or.inl hg.2.1)))
-      (fun hi => hw (Or.inr (Or.inr hi)))]
+      (fun hi => hw (Or.inr (Or.inr (Or.inl hi)))) (fun hs => hw (Or.inr (Or.inr (Or.inr hs))))]
     exact exec_frame hok hx x hw
 
 /-! ## The image stays loaded -/
@@ -221,7 +238,7 @@ theorem HwIoStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded
         cases hd
         rw [hxs] at hx1
         cases hx1
-        exact .exec hf hok hxs hsp1 ⟨hr, hpc, fun x _ _ hi => hm x hi⟩
+        exact .exec hf hok hxs hsp1 ⟨hr, hpc, fun x _ _ hi _ => hm x hi⟩
 
 /-- A `P`-step is a machine step with some bytes havoced, when the image is 2-byte aligned (the pc
     is then too): the machine can step to `s₁`, and the `P`-step's result is `s₁` but for the bytes
@@ -416,5 +433,118 @@ theorem VerifiedImg.hwio {α : Type} {c : Code} {D : Dom} {entry : Word} {sp : S
   have h := hv a s he hpre
   ⟨fun _ hr hd => Exec.hwio_safe h hl hp hb hr hd, fun _ hr hf => Exec.hwio_final h hl hp hr hf,
     Exec.hwio_terminates h hl hp⟩
+
+/-! ## The machine with its peripherals and the agents that write the shared regions (unit U15a) -/
+
+/-- A machine step with peripherals and other agents from a state where `P` allows a step is a
+    `P`-step, when the regions the agents write are among `P`'s shared regions: the bytes it changes
+    besides the instruction's are bytes `Perm.Havoc` frees. -/
+theorem HwEnvStep.toStep {c : Code} {P : Perm} {sh : List Region} {s s₁ s' : State}
+    (hsh : ∀ x, (∃ r ∈ sh, r.mem x) → P.shMem x) (hl : c.Loaded s.mem)
+    (hP : Step c P s s₁) (h : HwEnvStep sh s s') : Step c P s s' := by
+  cases h with
+  | step hs hr hpc hm =>
+    cases hP with
+    | exec hf hok hx1 hsp1 _ =>
+      cases hs with
+      | exec _ hd hxs =>
+        rw [Code.fetchMem_eq hl hf] at hd
+        cases hd
+        rw [hxs] at hx1
+        cases hx1
+        exact .exec hf hok hxs hsp1 ⟨hr, hpc, fun x _ _ hi hs => hm x hi (fun h => hs (hsh x h))⟩
+
+/-- A machine step is a machine step with peripherals and other agents that leaves every byte as it is. -/
+theorem HwStep.toEnv {sh : List Region} {s s' : State} (h : HwStep s s') : HwEnvStep sh s s' :=
+  .step h rfl rfl fun _ _ _ => rfl
+
+/-- A machine execution with peripherals and other agents from `s` to `t` whose every state before `t`
+    is in `D`. -/
+inductive HwEnvRun (sh : List Region) (D : Dom) : State → State → Prop
+  | refl {s : State} : HwEnvRun sh D s s
+  | step {s s₁ t : State} : D.mem s.pc → HwEnvStep sh s s₁ → HwEnvRun sh D s₁ t → HwEnvRun sh D s t
+
+section
+variable {c : Code} {P : Perm} {D : Dom} {Q : State → Prop}
+
+/-- Every state such an execution reaches inside `D` still satisfies `Exec`. -/
+theorem Exec.hwenv_run {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) (hr : HwEnvRun P.sh D s t) : Exec c P D Q t ∧ c.Loaded t.mem := by
+  induction hr with
+  | refl => exact ⟨h, hl⟩
+  | step hd hs _ ih =>
+    unfold Exec NoCompiler.Core.Exec at h
+    cases h with
+    | done hq => exact absurd hd hq.1
+    | step _ hex hall =>
+      obtain ⟨s₁, h₁⟩ := hex
+      have hstep := hs.toStep (fun _ h => h) hl h₁
+      exact ih (hall _ hstep) (hstep.loaded hp hl)
+
+/-- No fault and memory safety with peripherals and other agents: inside `D`, the machine can always
+    step, and every step it can take, whatever the peripherals and the agents then write to the window
+    and the shared regions, is one `P` allows. -/
+theorem Exec.hwenv_safe {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) (hb : c.Aligned) (hr : HwEnvRun P.sh D s t) (hd : D.mem t.pc) :
+    (∃ t', HwEnvStep P.sh t t') ∧ ∀ t', HwEnvStep P.sh t t' → Step c P t t' := by
+  obtain ⟨ht, hlt⟩ := Exec.hwenv_run h hl hp hr
+  unfold Exec NoCompiler.Core.Exec at ht
+  cases ht with
+  | done hq => exact absurd hd hq.1
+  | step _ hex _ =>
+    obtain ⟨t₁, h₁⟩ := hex
+    obtain ⟨t₂, h₂, -⟩ := h₁.toHw hlt hb
+    exact ⟨⟨t₂, h₂.toEnv⟩, fun t' h' => h'.toStep (fun _ h => h) hlt h₁⟩
+
+/-- Leaving `D` (returning) with peripherals and other agents, the postcondition holds. -/
+theorem Exec.hwenv_final {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) (hr : HwEnvRun P.sh D s t) (hf : ¬ D.mem t.pc) : Q t := by
+  obtain ⟨ht, _⟩ := Exec.hwenv_run h hl hp hr
+  unfold Exec NoCompiler.Core.Exec at ht
+  cases ht with
+  | done hq => exact hq.2
+  | step hd _ _ => exact absurd hd hf
+
+/-- Termination with peripherals and other agents: no such execution stays in `D` forever. -/
+theorem Exec.hwenv_terminates {s : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) :
+    ¬ ∃ f : Nat → State, f 0 = s ∧ ∀ n, D.mem (f n).pc ∧ HwEnvStep P.sh (f n) (f (n + 1)) := by
+  rintro ⟨f, hf0, hf⟩
+  suffices ∀ u, Exec c P D Q u → ∀ k, f k = u → c.Loaded u.mem → False from
+    this s h 0 hf0 hl
+  intro u hu
+  unfold Exec NoCompiler.Core.Exec at hu
+  induction hu with
+  | done hq =>
+    intro k hk _
+    obtain ⟨hd, _⟩ := hf k
+    rw [hk] at hd
+    exact hq.1 hd
+  | step _ hex _ ih =>
+    intro k hk hl'
+    obtain ⟨_, h₁⟩ := hex
+    obtain ⟨_, hs⟩ := hf k
+    rw [hk] at hs
+    have hstep := hs.toStep (fun _ h => h) hl' h₁
+    exact ih _ hstep (k + 1) rfl (hstep.loaded hp hl')
+
+end
+
+/-- A verified function on the machine with its peripherals and the agents that write its shared
+    regions (unit U15a): as `VerifiedImg.hwio`, for the executions in which the peripheral window and
+    the shared regions of the function's permission (the global variables its signature names) may
+    change after every step (`HwEnvStep`). -/
+theorem VerifiedImg.hwenv {α : Type} {c : Code} {D : Dom} {entry : Word} {sp : Spec α}
+    (hv : VerifiedImg c D entry sp) {a : α} {s : State}
+    (he : Entry D entry s) (hpre : sp.pre a s)
+    (hp : Protected c (sp.perm a s)) (hl : c.Loaded s.mem) (hb : c.Aligned) :
+    (∀ t, HwEnvRun (sp.shared a s) D s t → D.mem t.pc →
+      (∃ t', HwEnvStep (sp.shared a s) t t') ∧
+        ∀ t', HwEnvStep (sp.shared a s) t t' → Step c (sp.perm a s) t t') ∧
+    (∀ t, HwEnvRun (sp.shared a s) D s t → ¬ D.mem t.pc → sp.Done a s t) ∧
+    ¬ ∃ f : Nat → State, f 0 = s ∧ ∀ n, D.mem (f n).pc ∧ HwEnvStep (sp.shared a s) (f n) (f (n + 1)) :=
+  have h := hv a s he hpre
+  ⟨fun _ hr hd => Exec.hwenv_safe h hl hp hb hr hd, fun _ hr hf => Exec.hwenv_final h hl hp hr hf,
+    Exec.hwenv_terminates h hl hp⟩
 
 end NoCompiler.RV32

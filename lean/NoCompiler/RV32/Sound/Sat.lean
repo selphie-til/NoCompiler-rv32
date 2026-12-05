@@ -21,7 +21,8 @@ precondition. What it avoids deciding is the quantifier over addresses: two regi
 space meet only if their integer intervals meet (`mem_int`, `mem_nat`; the ranges lie in the
 address space and the image does not wrap), so `satOk` tests intervals: the ranges are clear of the
 stack region, a read-write range is clear of every other range (`Separated`), every writable
-range and the stack region are clear of the image (`Protected`), and (unit U14a) every range and the
+range, every constant range (unit U15a: a shared region, whose bytes may change) and the stack region
+are clear of the image (`Protected`), and (unit U14a) every range and the
 stack region are clear of the peripheral window (`Sig.Pre`), and so is every segment of the image
 (`Protected`: the window's bytes may change, `Perm.writable`).
 
@@ -95,7 +96,8 @@ def dummyCap : Typed.Cap := { kind := .token "" }
     constraint, every capability's range in the address space and clear of the stack region, the
     stack below sp, sp 16-aligned, ra 2-aligned and outside the code; every read-write range
     disjoint from every other capability's; every segment of the image `img` not wrapping around
-    the address space, and every read-write range and the stack region clear of each segment;
+    the address space, and every read-write or constant range (unit U15a: its bytes may change,
+    `Perm.writable`) and the stack region clear of each segment;
     every capability's range, the stack region and every segment clear of the peripheral window
     (`ioWindow`, `0x60000000` to `0x600CFFFF`). -/
 def satOkIn (img : Code) (D : Dom) (w : Wit) : Bool :=
@@ -120,7 +122,7 @@ def satOkIn (img : Code) (D : Dom) (w : Wit) : Bool :=
     i == j || !(σ.entryCaps.getD i dummyCap).exclusive ||
       capsDisj ι (σ.entryCaps.getD i dummyCap) (σ.entryCaps.getD j dummyCap))) &&
   img.segs.all (fun g => decide (g.base.toNat + 2 * g.halves.size ≤ 2 ^ 32)) &&
-  σ.entryCaps.all (fun c => !c.exclusive || match c.kind with
+  σ.entryCaps.all (fun c => !(c.exclusive || Cap.constRange c) || match c.kind with
     | .bytes x => img.segs.all fun g =>
       decide (x.len.eval ι = 0 ∨ x.base.eval ι + x.len.eval ι ≤ (g.base.toNat : Int) ∨
         (g.base.toNat : Int) + 2 * g.halves.size ≤ x.base.eval ι)
@@ -277,10 +279,10 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
     obtain ⟨g, hgs, hcm'⟩ := hcm
     have hcm' : (x - g.base).toNat < 2 * g.halves.size := hcm'
     have ac := mem_nat (x := x) (y := g.base) (n := 2 * g.halves.size) (hwrap g hgs) hcm'
-    rcases hx with ⟨r, hr, hrm⟩ | hrm | hio
-    · change r ∈ Sig.writeRegions f.sig w.val (fun _ => []) at hr
-      obtain ⟨c', hc', hrc⟩ := List.mem_flatMap.1 hr
-      obtain ⟨hcent, hexc⟩ := List.mem_filter.1 hc'
+    -- a read-write or constant range: clear of every segment
+    have hcap : ∀ c' ∈ f.sig.entryCaps, (c'.exclusive || Cap.constRange c') = true →
+        ∀ r ∈ Cap.regions w.val (fun _ => []) c', ¬ r.mem x := by
+      intro c' hcent hexc r hrc hrm
       obtain ⟨hg, b, hk, hh, hf⟩ := entryCap_shape hs hcent
       have hreg : Cap.regions w.val (fun _ => []) c' = [BytesCap.region w.val b] := by
         simp [Cap.regions, hg, hk, Typed.Constr.eval]
@@ -294,6 +296,11 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
       simp only [hexc, Bool.not_true, Bool.false_or, hk, List.all_eq_true, decide_eq_true_eq] at hp
       have hp := hp g hgs
       omega
+    rcases hx with ⟨r, hr, hrm⟩ | hrm | hio | ⟨r, hr, hrm⟩
+    · change r ∈ Sig.writeRegions f.sig w.val (fun _ => []) at hr
+      obtain ⟨c', hc', hrc⟩ := List.mem_flatMap.1 hr
+      obtain ⟨hcent, hexc⟩ := List.mem_filter.1 hc'
+      exact hcap c' hcent (by simp [hexc]) r hrc hrm
     · have hmem' : (x - (w.sp - BitVec.ofNat 32 f.sig.stack)).toNat < f.sig.stack := by
         have := hrm
         simp only [Spec.perm, Spec.stackRegion, Wit.state_sp, Region.mem] at this
@@ -310,6 +317,10 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
     · have a3 := ioMem_nat hio
       have := hgio g hgs
       omega
+    · change r ∈ Sig.sharedRegions f.sig w.val (fun _ => []) at hr
+      obtain ⟨c', hc', hrc⟩ := List.mem_flatMap.1 hr
+      obtain ⟨hcent, hcon⟩ := List.mem_filter.1 hc'
+      exact hcap c' hcent (by simp [hcon]) r hrc hrm
 
 /-- The same for the function's own region. -/
 theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w : Wit)
