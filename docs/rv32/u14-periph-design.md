@@ -475,3 +475,77 @@ CLI のテスト `safe_prove_riscv32_refuses_a_borrow_in_the_peripheral_window`�
 - 検査器の規則（U14b の `ioLoadOk`、U14c の `ioStoreOk`）。今の検査器は窓へのアクセスを `[load]`、`[store]` で拒否する。
 - 発見法と計測の窓（U14d）。`rv32::assume::screen` と `coverage.py` は `0x60000000..0x7fffffff` のまま。
 - 読んだ値で決まる終わらない経路とポーリングのループ（質問 7）は扱わない。
+
+## U14b の完了
+
+2026-12-05。U14b（周辺レジスタの窓からのロード）を検査器に入れた。信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `lean/NoCompiler/Typed/`、RV64、AArch64 は変えていない。定理の文面と、`lean::audit` が固定する文面も変えていない。ストア（U14c）、発見法（`rv32::assume::screen`、U14d）は扱っていない。CI は走らせていない（push していない）。
+
+### 規則
+
+`lean/NoCompiler/RV32/Check.lean`：
+
+```lean
+def ioLoadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  w == 4 && f.ent S (.le (.lit 0x60000000) e) && f.ent S (.le (e.add (.lit 4)) (.lit 0x600D0000)) &&
+  f.ent S (.dvd 4 e)
+```
+
+`succs` のロードは、`loadOk`（借用）、`stackOk`（フレーム）、`ioLoadOk`（窓）の順に試し、`ioLoadOk` で通ったときは `writeTy S rd .any` を返す。新しい変数は `freshAt` から取るので、同じレジスタを 2 回読めば別々の変数になり、2 つの値の関係は何も記録されない。値はポインタにならない（型は変数 1 つの式で、借用の範囲にもスタックにも窓にも入ることを示せない）。スロットは変えない（窓はスタック領域と交わらない、`Sig.Pre`）。
+
+- 番地の型 `e` は語を 2^32 で割った余りとしてしか決めないが、`0x60000000 ≤ e` と `e + 4 ≤ 0x600D0000` が成り立てば `e` は `[0, 2^32)` にあり、語の `toNat` は `e` そのものになる。4 バイトがすべて `ioWindow` に入る（`ioMem` は `(x - 0x60000000).toNat < 0xD0000`）。
+- `ioDeny` は見ない。`InstrOk` のロードの場合は窓全体を許す（BUS_MONITOR を読む `esp_hw_stack_guard_get_pc` が通るのはこのため）。
+- 4 バイト境界は `InstrOk` には要らないが、`exec` が境界のずれたロードに結果を返さないので、点の証明（`exec … = some s₁`）に要る。
+- 3 番目に置いたので、U14b の前に受理された関数は、すべて同じ経路で受理される。
+
+### 健全性
+
+| 補題 | 場所 | 内容 |
+| --- | --- | --- |
+| `ioload_sound` | `RV32/Sound/Load.lean` | `ioLoadOk` が通れば、`InstrOk` の窓の場合（幅 4、4 バイトとも `ioMem`）と境界が成り立つ。権限 `P` は何も使わない |
+| `point_sound` のロードの場合 | `RV32/Sound/Rules.lean` | `loadOk` の場合と同じ形。結果は `.any`（`writeTy_holds`）、後続の状態はハボックの後のもの（`lands_havoc_of_sp`。U14a で窓のハボックを扱うようにしてある） |
+
+公理は標準の 3 つ（`TypedTests/RV32IoLoad.lean` の `#print axioms`）。`sorry`、`admit`、新しい `axiom`、`native_decide` はない（grep は 4 件のまま）。
+
+### Rust
+
+`crates/nocompiler-typed/src/rv32/check.rs` の `io_load_ok` が同じ 4 つの条件を同じ含意の手続きで調べ、`succs` も同じ順で試す。条件を調べる順（幅を下限の後に見る）だけが Lean と違い、判定は同じで、拒否の文面だけが変わる。番地が `0x60000000` 以上と分かるときに限り、`[load]` の文面の末尾に `; and it is not a word of the peripheral window: ...` を足し、成り立たない条件（幅、窓の終わり、4 の倍数）を書く。それ以外の `[load]` の文面は変わらない（CLI のテストが固定する `nc_sum` の文面を含む）。`infer.rs` と `lean.rs` は変えていない（記録の型は `.any` で、形が同じ）。
+
+### テスト
+
+- `lean/TypedTests/RV32IoLoad.lean`（新規）：`efuse_hal_get_minor_chip_version` の実際の parcel と手書きの記録で `check = true` と `Meets`（`0 ≤ r < 16`）、`esp_hw_stack_guard_get_pc` で同じく安全のみ。拒否（`check = false`、どの点で落ちるかも示す）：マスク 15 の後に `r < 8`、マスクのない値に `r < 16`、同じレジスタを 2 回読んだ差が 0 という主張（`ret` で落ちる）、読んだ値を番地にしたロード、`0x600CFFFE` のロード（窓の最後の語 `0x600CFFFC` は受理）。定数の番地での `ioLoadOk`：`0x600CFFFC` は通り、`0x600D0000`（上限だけが落ちる）、`0x5FFFFFFC`（下限だけ）、`0x600B484E`（境界だけ）、幅 2 は通らない。
+- `crates/nocompiler-typed/tests/io/mod.rs`（`rv32_check.rs` と `rv32_lean.rs` が共有）：受理する 4 つ（`esp_hw_stack_guard_get_pc` のバイト列、2 回の読み出し、窓の最後の語、入口の制約 `1610612736 ≤ p ∧ p + 4 ≤ 1611464704 ∧ 4 ∣ p` の下の引数の番地）、拒否する変種 5 つ（マスクのない上限、2 回の読み出しが等しい、番地が窓の終わりでありうる・下でありうる・境界がずれうる）、拒否するプログラム 6 つ（読んだ値を番地に使う、`0x600CFFFE`、`0x600D0000`、`0x5FFFFFFC`、`0x600B484E`、`lhu`）。`rv32_check` は拒否の規則とオフセットと文面を確かめる。`rv32_lean` は、これらと 2 つのファームウェアの葉関数と 1 つの変種で、Rust と Lean の判定が一致すること（受理する側の公理が標準の 3 つであること）を確かめる。
+- `crates/nocompiler-cli/tests/rv32.rs` の `safe_prove_proves_the_surveyed_firmware_functions`：U12 の 5 関数の集合に、下の 4 関数を足した。
+
+### 実際の関数
+
+対象の 3 件は、`tests/rv32/fixtures/` の `.ann` で `safe prove` が `proved` を出した（手元、macOS arm64、公理は標準の 3 つ）。
+
+| 関数 | 主張 | 時間 |
+| --- | --- | --- |
+| `esp_hw_stack_guard_get_pc` | 安全のみ | 1.7 s（冷えた状態では 12.1 s） |
+| `efuse_hal_get_minor_chip_version` | `0 ≤ r < 16` | 1.8 s |
+| `get_act_lp_dbias` + `efuse_hal_blk_version`（閉じた集合） | `20 ≤ r ≤ 31`（3 つの辺が合流する点に `join [v] a4: int(v) where 20 ≤ v ∧ v ≤ 31`）、callee は `0 ≤ r ≤ 307` | 4.6〜5.9 s |
+
+`efuse_hal_blk_version` は `0x600B484C` を 2 回読み、片方からビット 11〜12、もう片方からビット 8〜10 を取る。2 つの読み出しは別々の新しい変数になり、主張 `0 ≤ r ≤ 307` は 2 つの値の関係に頼らない。`get_act_lp_dbias` の `bgeu` の事実（U13）は、`a5 + 19` の `a5` がマスクで `[0, 16)` にあるので窓の条件が成り立ち、`a4 ≤ 31` を与える。
+
+ほかに、`scripts/rv32/coverage.py` が U14b の後に候補とした関数から 15 関数を、`.ann` を書いて `proved` にした（[`coverage.md`](coverage.md) の「U14b の後」）。同じレジスタを 3 回読む `mmu_ll_check_valid_paddr_region.isra.0` と、同じレジスタを 2 回読む `spimem_flash_ll_get_source_freq_mhz` を含む。CI には入れていない。
+
+CI のテストの集合（U12 の 5 関数に 4 関数を足した 9 関数）の `safe prove` は、5 関数で 2.0〜2.7 s、9 関数で 6.0〜9.8 s だった（手元、ばらつきが大きい）。増加の大半は `get_act_lp_dbias` の集合で、単独で 4.6〜5.9 s かかる。CLI のテスト全体は 33 s だった。
+
+### 計測（`coverage.py`）
+
+窓を `0x60000000..0x600cffff` に狭め（質問 6）、定数の番地の窓の語の `lw` を阻害要因から外した。ストアは `PERIPH:store` として残る。受理されうる関数は 123 から 150 になった。設計案の「ロードだけ」の上限 24 に、設計案が基準に入れた「模型の誤り」3 関数を足した数と一致する。詳細と、模型の直し（`TYF`：窓から読んだ値で `__assert_func` への経路が決まる関数を、死にうる経路とみなさない）は [`coverage.md`](coverage.md) の「U14b の後」。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：669 ジョブで成功。grep は 4 件のまま。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：134 件成功、失敗 0、ignored 1。`rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。AArch64 と RV64 の 12 件は、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行で、合格に数えない。U14b はそれらに触れない）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：23 件成功。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 残ること
+
+- ストアの規則（U14c）と、発見法と `--assume` の例（U14d）。`rv32::assume::screen` は今も `0x60000000..0x7fffffff` の定数を作る callee を拒否するので、窓を読む callee は `--assume` では仮定できない（閉じた集合なら通る）。
+- 引数で周辺レジスタの構造体を受け取る HAL の関数は、規則の上では入口の制約で書けるが（テストの `io_param`）、ESP-IDF の多くはそのポインタを構造体のフィールドから読む（`MEM:loaded-ptr`）。
+- 読んだ値で決まる終わらない経路とポーリングのループ（質問 7）は扱わない。`efuse_hal_flash_encryption_enabled` のように `srli` で回るループは、`srli` の関係がないので測度を示せない（推定）。

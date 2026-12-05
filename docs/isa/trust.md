@@ -432,9 +432,11 @@ Assumptions (not part of a theorem; the names are those of the design):
 - The theorem does not say which blocks a function touches; IO-1 to IO-3 are judged from the code
   or the Rust output (outside the trust).
 
-Not in U14a: the checker has no rule for the window yet (a load or store whose address is not in a
-borrowed range or the stack is still `[load]` or `[store]`; units U14b and U14c), and the `--assume`
-screen and `coverage.py` still use `0x60000000..0x7fffffff` (U14d). A value read from the window that
+Not in U14a: the checker had no rule for the window. Since U14b it accepts a `lw` whose address it
+shows to be a 4-aligned word of the window (`Fn.ioLoadOk`), and gives the register a fresh unknown
+word; a store whose address is not in a borrowed read-write range or the stack is still `[store]`
+(U14c). The `--assume` screen still uses `0x60000000..0x7fffffff` (U14d); `coverage.py` uses the
+window since U14b. A value read from the window that
 decides a path to a function that never returns, and a loop that polls a status bit, are not covered
 (the design's question 7: recorded, not modelled).
 

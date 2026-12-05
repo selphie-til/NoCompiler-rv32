@@ -28,7 +28,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `PROFILE` | RV32IMC にデコードできない parcel。Zicsr、`ecall`/`mret` など、`unimp`（`0x0000`）、A、Zcb/Zcmp、Zb、浮動小数点を分けて数える |
 | `SELECT` | `--function` で選べない（大きさ 0、同名のシンボルが複数） |
 | `RULE` | デコードできるが規則表 `Instr.effect` に規則がない命令（`lui`、`andi`、`or`、`sub` など。チェッカーの文面は `[profile]`） |
-| `PERIPH` | `0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作る、またはその番地を基にロード・ストアする |
+| `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。ストア（`PERIPH:store`、U14c まで）と、4 バイト境界の窓の中の語でないか添字のあるロード（`PERIPH:load`）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
 | `GLOBAL` | 基底が定数番地か `gp` のロード・ストア（チェッカーに大域の能力がない）。フラッシュ、SRAM、ROM、`gp` に分ける |
 | `MEM` | 基底がメモリから読んだポインタ（`loaded-ptr`、フィールドが要る）、呼び出しが返したポインタ（`returned-ptr`）、出所不明（`unknown-base`） |
 | `CALL` | ROM（`0x40000000..0x407fffff`）、レジスタ越し、行き先不明、自分自身、終わらない関数への呼び出し |
@@ -186,6 +186,57 @@ U12 の後に 1 つ足すと増える数（受理されうる 115 から）：�
 阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 119、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 182、`FRAME` 46、`GLOBAL` 83、`MEM` 62、`CALLEE` 161（合計 728。ほかに阻害要因なしが 123）。
 
 U13 の後に 1 つ足すと増える数（受理されうる 123 から）：周辺レジスタの模型 +51、読み出したポインタ +32、大域の能力 +29（SRAM、`gp` などの読み書きだけなら +27）、ROM の callee の契約 +20、生きた経路の終わらない callee（n2 か n3）+9、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +5、呼び出しが返したポインタ +3。生きた経路の終わらない callee は +17 から +9 に減った。比較の分岐の後ろにあった呼び出しが、U13 で死にうる経路に入ったためである。
+
+## U14b の後
+
+2026-12-05。U14b（周辺レジスタの窓からのロード、[`u14-periph-design.md`](u14-periph-design.md) の「U14b の完了」）に合わせて、模型を 3 点変えた。
+
+- 窓を TRM の `0x60000000..0x600cffff` に狭めた（人間の決定、質問 6）。`--assume` の発見法の模型（`screen_ok`）は、`rv32::assume::screen` が変わる U14d まで、もとの `0x60000000..0x7fffffff` のままである。
+- 定数の番地で窓の中の 4 バイト境界の語を読む `lw` を、阻害要因に数えない（`ioLoadOk`）。`lui`/`auipc` が窓の定数を作ることも、阻害要因に数えない。検査器はそれを定数として型付けし、拒否するのはアクセスだけだからである（設計案が「模型の誤り」とした `spi_flash_hal_supports_direct_*` の 2 関数はこれで候補になる。`strcmp` のマスク `0x7f7f8000` は窓の外になった）。ストアは `PERIPH:store`、それ以外の窓のロードは `PERIPH:load` として残す。
+- 型の付く新しい変数のうち、事実が入口の変数に触れないもの（`slt*`、下位ビット以外のマスク、検査器が型を知らない語の下位マスクと `remu`）を `TYF` として分け、それを比べる分岐を `dead_points` の事実の出所に数えない。窓から読んだ値で `__assert_func` への経路が決まる関数（設計案の 6 関数。`rtc_clk_xtal_freq_get` など）を、模型が死にうる経路とみなしていたのを直すためである。U14b より前の模型にこれだけを入れると、候補は 123 のまま変わらず、死にうる経路を持つ関数が 71 から 63 に減る（減った 8 関数はほかの阻害要因を持っていた）。代わりに、マスクした新しい語をマスクの範囲の外の定数と比べる分岐（検査器では事実がマスクの上限と矛盾して死ぬ）を、模型は生きているとみなす。この形では模型が少なく数えうるので、模型は厳密には上限でなくなった（そうした関数がいくつあるかは数えていない）。
+
+| 項目 | U13 の後 | U14b の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 123 | **150** |
+| 死にうる経路を持つ関数（命令） | 71（336） | 63（291） |
+| `PERIPH` を持つ関数（最初の阻害要因 / いずれか） | 119 / 124 | 71 / 72（`PERIPH:store` 70 / 72、`PERIPH:load` 0 / 1） |
+| `CALL:noreturn` を持つ関数（最初の阻害要因 / いずれか） | 81 / 108 | 86 / 116 |
+| 自己検査 | 通る（`proved` の 28 関数が候補） | 通る（`proved` の 47 関数が候補。`rtc_clk_xtal_freq_get` は `CALL:noreturn`、`rtc_time_get` は `PERIPH:store` を持つ） |
+
+増えた 27 関数は、設計案の「ロードだけ」の上限 24 に、設計案が基準に入れた「模型の誤り」3 関数を足した数と一致する（`strcmp` は窓の幅の変更で、残る 2 関数は `lui` を数えなくなったことで候補になった）。27 関数のうち 19 関数を、`.ann` を書いて `safe prove` で `proved` にした（手元、macOS arm64）。
+
+| 関数 | 形 | 主張 | 時間 |
+| --- | --- | --- | --- |
+| `esp_hw_stack_guard_get_pc` | `lui`、`lw`（BUS_MONITOR） | 安全のみ | 1.7 s |
+| `efuse_hal_get_minor_chip_version` | `lui`、`addi`、`lw`、`andi 15` | `0 ≤ r < 16` | 1.8 s |
+| `get_act_lp_dbias` + `efuse_hal_blk_version` | 閉じた集合。callee は同じレジスタを 2 回読む | `20 ≤ r ≤ 31`、`0 ≤ r ≤ 307` | 4.6〜5.9 s |
+| `rv_utils_dbgr_is_attached` | `lw`、`srli`、`andi 1` | `0 ≤ r ≤ 1` | 12.3 s（冷えた状態） |
+| `efuse_hal_get_major_chip_version` | `lw`、`srli`、`andi 3` | `0 ≤ r < 4` | 1.7 s |
+| `efuse_hal_get_disable_wafer_version_major` | `lw`、`srli`、`andi 1` | `0 ≤ r ≤ 1` | 1.8 s |
+| `esp_hw_stack_guard_get_fired_cpu` | `lw`、`andi`、`sltiu`、`sub` | 安全のみ | 1.8 s |
+| `esp_cache_err_has_active_err` | `lw`（CACHE）、`andi 31`、`sltu` | `0 ≤ r ≤ 1` | 1.8 s |
+| `esp_reset_reason_get_hint` | `lw`、`and`、`bne`、`blt`、2 つの合流 | `0 ≤ r < 32768` | 2.1 s |
+| `rtc_clk_slow_src_get` | `lw`、`andi 3`、`beq` 2 つ、合流 | `0 ≤ r ≤ 4` | 2.1 s |
+| `spimem_flash_ll_get_source_freq_mhz` | `lw` 3 つ（同じレジスタを 2 回）、`div`、`andi 255` | `0 ≤ r ≤ 255` | 2.9 s |
+| `mmu_ll_check_valid_paddr_region.isra.0` | 同じ MSPI0 のレジスタを 3 回読み、そのたびに頁の大きさを選び直す | `0 ≤ r ≤ 1` | 5.1 s |
+| `esp_hw_stack_guard_get_bounds` | 2 つの出力ポインタへ `lw` の値をストア | 安全のみ（2 つの 4 バイトの `rw` 借用） | 10.8 s（冷えた状態） |
+| `esp_cache_err_get_panic_info` | 出力ポインタへストア | 安全のみ（4 バイトの `rw` 借用） | 8.8 s（冷えた状態） |
+| `efuse_hal_chip_revision` + major + minor | 閉じた集合（`jal ra` 2 つ） | `0 ≤ r ≤ 315` | 3.0 s |
+| `rtc_clk_slow_freq_get_hz` + `rtc_clk_slow_src_get` | 閉じた集合 | 安全のみ | 2.9 s |
+| `get_act_hp_dbias` + `efuse_hal_blk_version` | 閉じた集合。`or` が値を未知の語にする | 安全のみ | 4.3 s |
+| `panic_soc_check_pseudo_cause` + `esp_cache_err_has_active_err` | 閉じた集合。引数の構造体を読み書きする | 安全のみ（140 バイトの `rw` 借用） | 3.1 s |
+
+時間は `safe prove` が出す Lean の時間である。しばらく間を置いた後の最初の実行は 9〜12 s かかった（「冷えた状態」。OS のファイルキャッシュに Lean の `.olean` がないためと推定）。それ以外は温まった状態の値である。CI の `safe_prove_proves_the_surveyed_firmware_functions` には、設計案の対象の 4 関数だけを U12 の集合に足した。その集合の `safe prove` は、5 関数で 2.0〜2.7 s、9 関数で 6.0〜9.8 s だった（手元、ばらつきが大きい。1 回だけ 5 関数で 38.7 s の外れ値があった）。
+
+証明していない 8 関数：
+
+- `efuse_hal_flash_encryption_enabled`：`srli` でビットを数えるループ。`srli` の結果はオペランドと無関係な新しい語なので（U10 の「足さなかったもの」）、ループの測度が減ることを示せない（推定。`.ann` は書いていない）。これを末尾呼び出しで呼ぶ `esp_efuse_is_flash_encryption_enabled`、呼び出す `esp_mspi_get_alignment` と `is_partition_encrypted` も同じ理由で通らない見込み。
+- `panic_soc_fill_info`、`strcmp`：ループを持つ。試していない。
+- `spi_flash_hal_supports_direct_read`、`spi_flash_hal_supports_direct_write`：周辺レジスタに触れない。後者は U14a の前に `proved` を確かめた（設計案の「実際の関数」）。U14b とは関係がないので、`.ann` は置いていない。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 71、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 203、`FRAME` 46、`GLOBAL` 87、`MEM` 62、`CALLEE` 157（合計 701。ほかに阻害要因なしが 150）。
+
+U14b の後に 1 つ足すと増える数（受理されうる 150 から）：読み出したポインタ +32、大域の能力 +31（SRAM、`gp` などの読み書きだけなら +29）、ROM の callee の契約 +20、周辺レジスタのストア（U14c）+18、生きた経路の終わらない callee（n2 か n3）+13、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +6、呼び出しが返したポインタ +3。周辺レジスタのストアの +18 は、設計案の「ストアも認める」42 から「ロードだけ」24 を引いた差と同じ大きさで、書き込みを拒むブロックの表（`ioDeny`）を模型が見ていないので上限である（設計案の見積もりでは表で 42 が 32 になる）。
 
 ## 規則を 1 つ足すと何が増えるか
 
