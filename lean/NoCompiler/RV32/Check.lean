@@ -37,7 +37,8 @@ word for the rest (`or`, `xor`, `ori`, `srai`, `sra`, `div*`, `rem`, `mulh*`, an
 operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
 is an unknown word and whose address must lie inside a borrowed byte range and be aligned
 (`loadOk`); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
-be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (the first two give facts); `jal x0`;
+be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
+`a < b` of the words read unsigned or signed, U13); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
 its source and lowers the loop's measure. A signature that borrows byte ranges
 (read-only or read-write, without fields) and takes and gives nothing.
@@ -298,12 +299,50 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
     | .bool => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit 1)])
     | _ => (.var x, wordFacts x)
 
+/-- `lo ≤ e < lo + 2^32`: a register of type `e` reads as `e` itself in the window from `lo`
+    (unsigned `lo = 0`, signed `lo = -2^31`), since its word is `e` modulo 2^32. -/
+def inWindow (lo : Int) (e : IExpr) : Constr := .and (.le (.lit lo) e) (.lt e (.lit (lo + 2 ^ 32)))
+
+/-- How a comparison with the window from `lo` reads a register of type `e` (unit U13): a constant
+    as its representative in the window, with no condition; any other `e` as itself, on condition
+    that it lies in the window. -/
+def cmpRead (lo : Int) (e : IExpr) : IExpr × Option Constr :=
+  match litOf (some e) with
+  | some c => (.lit (lo + (c - lo) % 2 ^ 32), none)
+  | none => (e, some (inWindow lo e))
+
+/-- `p`, or `¬g ∨ p` on condition `g`. -/
+def onlyIf : Option Constr → Constr → Constr
+  | none, p => p
+  | some g, p => .or (.not g) p
+
+/-- Both conditions. -/
+def andCond : Option Constr → Option Constr → Option Constr
+  | none, h => h
+  | some g, none => some g
+  | some g, some h => some (.and g h)
+
+/-- What `a < b` in the window from `lo` tells the two arms: `a < b` on the one where it holds and
+    `b ≤ a` on the other, each on condition that the operands that are not constants lie in the
+    window (the facts are unconditional, so the Rust and Lean checkers add the same ones). -/
+def ltFacts (lo : Int) (a b : IExpr) : Constr × Constr :=
+  let (a', ga) := cmpRead lo a
+  let (b', gb) := cmpRead lo b
+  let g := andCond ga gb
+  (onlyIf g (.lt a' b'), onlyIf g (.le b' a'))
+
 /-- What a branch tells the two successors: `beq` and `bne` between registers whose types are
-    known say that the two are, or are not, equal modulo 2^32. The others tell nothing. -/
+    known say that the two are, or are not, equal modulo 2^32; `bltu`/`bgeu` (unsigned, the window
+    `[0, 2^32)`) and `blt`/`bge` (signed, `[-2^31, 2^31)`) say `a < b` or `b ≤ a` of what the words
+    read as (`ltFacts`). -/
 def brFacts (S : Ty) (op : BrOp) (rs1 rs2 : Reg) : List Constr × List Constr :=
   match op, S.reg rs1, S.reg rs2 with
   | .beq, some a, some b => ([eqMod32 a b], [.not (eqMod32 a b)])
   | .bne, some a, some b => ([.not (eqMod32 a b)], [eqMod32 a b])
+  | .bltu, some a, some b => let p := ltFacts 0 a b; ([p.1], [p.2])
+  | .bgeu, some a, some b => let p := ltFacts 0 a b; ([p.2], [p.1])
+  | .blt, some a, some b => let p := ltFacts (-2 ^ 31) a b; ([p.1], [p.2])
+  | .bge, some a, some b => let p := ltFacts (-2 ^ 31) a b; ([p.2], [p.1])
   | _, _, _ => ([], [])
 
 /-! ## The function record -/

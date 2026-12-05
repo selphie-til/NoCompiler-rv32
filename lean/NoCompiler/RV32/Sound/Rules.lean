@@ -225,6 +225,109 @@ theorem eqMod32_holds {ι : Val} {x y : Word} {a b : IExpr} (hx : HasInt ι x a)
     subst hxy
     omega
 
+/-! ### Comparisons (unit U13) -/
+
+/-- Under its condition, `cmpRead lo e` reads as a value in the window from `lo` that is `e`
+    modulo 2^32. -/
+theorem cmpRead_spec {ι : Val} (lo : Int) (e : IExpr)
+    (hg : ∀ g, (cmpRead lo e).2 = some g → g.holds ι) :
+    lo ≤ (cmpRead lo e).1.eval ι ∧ (cmpRead lo e).1.eval ι < lo + 2 ^ 32 ∧
+      ((cmpRead lo e).1.eval ι - e.eval ι) % 2 ^ 32 = 0 := by
+  unfold cmpRead at hg ⊢
+  rcases hl : litOf (some e) with _ | c
+  · simp only [hl] at hg ⊢
+    have := hg _ rfl
+    simp only [inWindow, Constr.holds, Constr.lt, Constr.eval, Bool.and_eq_true, decide_eq_true_eq,
+      IExpr.eval_lit, IExpr.eval_add] at this
+    refine ⟨this.1, by omega, by simp⟩
+  · simp only
+    unfold litOf at hl
+    obtain ⟨e', he', h2⟩ := Option.bind_eq_some_iff.1 hl
+    cases he'
+    split at h2
+    · rename_i hne
+      cases h2
+      have hev : e.eval ι = e.const := by
+        simp only [List.isEmpty_iff] at hne
+        simp [IExpr.eval, hne]
+      simp only [IExpr.eval_lit, hev]
+      omega
+    · cases h2
+
+/-- The unsigned reading of a register of type `e` (`toNat`) is what `cmpRead 0 e` reads it as. -/
+theorem cmpRead_toNat {ι : Val} {w : Word} {e : IExpr} (h : HasInt ι w e)
+    (hg : ∀ g, (cmpRead 0 e).2 = some g → g.holds ι) : (w.toNat : Int) = (cmpRead 0 e).1.eval ι := by
+  have := cmpRead_spec 0 e hg
+  have := w.isLt
+  unfold HasInt at h
+  omega
+
+/-- The signed reading of a register of type `e` (`toInt`) is what `cmpRead (-2^31) e` reads it as. -/
+theorem cmpRead_toInt {ι : Val} {w : Word} {e : IExpr} (h : HasInt ι w e)
+    (hg : ∀ g, (cmpRead (-2 ^ 31) e).2 = some g → g.holds ι) :
+    w.toInt = (cmpRead (-2 ^ 31) e).1.eval ι := by
+  have := cmpRead_spec (-2 ^ 31) e hg
+  have := w.isLt
+  unfold HasInt at h
+  rw [BitVec.toInt_eq_toNat_cond]
+  split <;> omega
+
+theorem onlyIf_holds {ι : Val} {c : Option Constr} {p : Constr}
+    (h : (∀ g, c = some g → g.holds ι) → p.holds ι) : (onlyIf c p).holds ι := by
+  cases c with
+  | none => exact h ((fun _ h => nomatch h))
+  | some g =>
+    simp only [onlyIf, Constr.holds, Constr.eval, Bool.or_eq_true, Bool.not_eq_true']
+    cases hg : g.eval ι
+    · exact Or.inl rfl
+    · exact Or.inr (h fun g' h' => by cases h'; exact hg)
+
+theorem andCond_holds {ι : Val} : ∀ {ga gb : Option Constr}, (∀ g, andCond ga gb = some g → g.holds ι) →
+    (∀ g, ga = some g → g.holds ι) ∧ (∀ g, gb = some g → g.holds ι)
+  | none, none, _ => ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩
+  | none, some _, h => ⟨(fun _ h => nomatch h), fun _ hg => by cases hg; exact h _ rfl⟩
+  | some _, none, h => ⟨fun _ hg => by cases hg; exact h _ rfl, (fun _ h => nomatch h)⟩
+  | some _, some _, h => by
+    have := h _ rfl
+    simp only [Constr.holds, Constr.eval, Bool.and_eq_true] at this
+    exact ⟨fun _ hg => by cases hg; exact this.1, fun _ hg => by cases hg; exact this.2⟩
+
+/-- What `ltFacts` says, from what the comparison saw: `rd` is the reading (`toNat` or `toInt`), and
+    under its condition `cmpRead lo` reads a register as `rd` of its word. -/
+theorem ltFacts_sound {ι : Val} {lo : Int} {rd : Word → Int}
+    (hrd : ∀ (w : Word) (e : IExpr), HasInt ι w e → (∀ g, (cmpRead lo e).2 = some g → g.holds ι) →
+      rd w = (cmpRead lo e).1.eval ι)
+    {x y : Word} {a b : IExpr} (ha : HasInt ι x a) (hb : HasInt ι y b) :
+    (rd x < rd y → (ltFacts lo a b).1.holds ι) ∧ (¬ rd x < rd y → (ltFacts lo a b).2.holds ι) := by
+  unfold ltFacts
+  refine ⟨fun hlt => onlyIf_holds fun hg => ?_, fun hlt => onlyIf_holds fun hg => ?_⟩ <;>
+  · obtain ⟨hga, hgb⟩ := andCond_holds hg
+    have h1 := hrd x a ha hga
+    have h2 := hrd y b hb hgb
+    simp only [Constr.holds, Constr.lt, Constr.eval, decide_eq_true_eq, IExpr.eval_add, IExpr.eval_lit]
+    omega
+
+theorem ult_iff (x y : Word) : x.ult y = true ↔ (x.toNat : Int) < y.toNat := by
+  simp [BitVec.ult]
+
+theorem slt_iff (x y : Word) : x.slt y = true ↔ x.toInt < y.toInt := by
+  simp [BitVec.slt]
+
+/-- The facts of an unsigned comparison of registers of types `a` and `b`. -/
+theorem ltFacts_u {ι : Val} {x y : Word} {a b : IExpr} (ha : HasInt ι x a) (hb : HasInt ι y b) :
+    (x.ult y = true → (ltFacts 0 a b).1.holds ι) ∧ (x.ult y = false → (ltFacts 0 a b).2.holds ι) := by
+  have := ltFacts_sound (rd := fun w => (w.toNat : Int)) (fun w e h hg => cmpRead_toNat h hg) ha hb
+  refine ⟨fun hc => this.1 ((ult_iff x y).1 hc), fun hc => this.2 fun h => ?_⟩
+  rw [(ult_iff x y).2 h] at hc; cases hc
+
+/-- The facts of a signed comparison. -/
+theorem ltFacts_s {ι : Val} {x y : Word} {a b : IExpr} (ha : HasInt ι x a) (hb : HasInt ι y b) :
+    (x.slt y = true → (ltFacts (-2 ^ 31) a b).1.holds ι) ∧
+      (x.slt y = false → (ltFacts (-2 ^ 31) a b).2.holds ι) := by
+  have := ltFacts_sound (rd := fun w => w.toInt) (fun w e h hg => cmpRead_toInt h hg) ha hb
+  refine ⟨fun hc => this.1 ((slt_iff x y).1 hc), fun hc => this.2 fun h => ?_⟩
+  rw [(slt_iff x y).2 h] at hc; cases hc
+
 theorem brFacts_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
     (op : BrOp) (rs1 rs2 : Reg) :
     (evalBr op (s.reg rs1) (s.reg rs2) = true → ∀ p ∈ (brFacts S op rs1 rs2).1, p.holds ι) ∧
@@ -251,6 +354,30 @@ theorem brFacts_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : 
     · simp only [evalBr, bne_eq_false_iff_eq] at hc
       simp only [List.mem_singleton] at hp; subst hp
       exact hi.2 hc
+  · rename_i a b ha hb
+    have hu := ltFacts_u (h.reg ha) (h.reg hb)
+    refine ⟨fun hc p hp => ?_, fun hc p hp => ?_⟩ <;>
+      simp only [List.mem_singleton] at hp <;> subst hp <;> simp only [evalBr] at hc
+    · exact hu.1 hc
+    · exact hu.2 hc
+  · rename_i a b ha hb
+    have hu := ltFacts_u (h.reg ha) (h.reg hb)
+    refine ⟨fun hc p hp => ?_, fun hc p hp => ?_⟩ <;>
+      simp only [List.mem_singleton] at hp <;> subst hp <;> simp only [evalBr, Bool.not_eq_true', Bool.not_eq_false'] at hc
+    · exact hu.2 hc
+    · exact hu.1 hc
+  · rename_i a b ha hb
+    have hu := ltFacts_s (h.reg ha) (h.reg hb)
+    refine ⟨fun hc p hp => ?_, fun hc p hp => ?_⟩ <;>
+      simp only [List.mem_singleton] at hp <;> subst hp <;> simp only [evalBr] at hc
+    · exact hu.1 hc
+    · exact hu.2 hc
+  · rename_i a b ha hb
+    have hu := ltFacts_s (h.reg ha) (h.reg hb)
+    refine ⟨fun hc p hp => ?_, fun hc p hp => ?_⟩ <;>
+      simp only [List.mem_singleton] at hp <;> subst hp <;> simp only [evalBr, Bool.not_eq_true', Bool.not_eq_false'] at hc
+    · exact hu.2 hc
+    · exact hu.1 hc
   · simp
 
 /-- `s` with the pc changed is still described by the same type. -/
