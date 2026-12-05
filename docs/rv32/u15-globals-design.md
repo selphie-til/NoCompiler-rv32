@@ -1,0 +1,430 @@
+# U15 の設計案：グローバル変数（SRAM の大域、`gp` 相対の大域、フラッシュの読み出し専用の表）
+
+2026-12-05 時点。対象はブランチ `feat/rv32-esp32c61` の `87096376`。これは設計案で、コードは変更していない。選択肢によっては RV32 の信頼の根拠（`RV32/Step.lean`、`RV32/Spec.lean`、`RV32/Sem.lean`、`docs/isa/trust.md`）を変えるので、実装は人間の決定の後に始める（`AGENTS.md` の「解釈、範囲の拡大、破壊的変更は、選択肢と推奨案を示して人間の決定を待つ」）。共有の `Typed`（`lean/NoCompiler/Typed/`）は、どの推奨の答えでも変えない。
+
+関数の数は `scripts/rv32/coverage.py`（`87096376`、`--no-build`、既定の `--rules strict` と `--n1-branches all`）の模型と、それをモジュールとして読み込む作業用のスクリプトで数えた。スクリプトはコミットしていない（方法は「計測の方法」）。模型の数は上限である。`safe prove` を実際に走らせた数は、それと分けて「測定」と書く。
+
+## 目的
+
+人間は、U14 の次に広げる規則としてグローバル変数を選んだ（`AGENTS.md` の 2026-12-05「U14 の後に広げる規則」）。`coverage.py` は「大域の能力」で受理されうる関数が 34 増えると見積もる（[`coverage.md`](coverage.md) の「U14 の後」）。この文書は、大域をモデルと検査器にどう入れるかの選択肢を比べ、推奨案、作業単位、人間が決めることを示す。
+
+## 要点
+
+調べて分かったことのうち、設計の前提を変えるものを先に書く。
+
+1. **定数の番地の大域は、今のツールで証明できる（測定）。** `.ann` で借用の基底を数の定数にする（`borrow 1082167332 ↦ bytes[4] ro`）と、パラメータも規則の変更も要らない。34 のうち、呼び出し先に能力が要らず `gp` を使わない 24 関数から、17 関数を `safe prove` で `proved` にした（「今のツールで証明できるもの」）。U13 の記録の「フラッシュの表も同じ書き方で書ける見込み、試していない」は、フラッシュの表（`soc_get_available_memory_region_max_count`）と SRAM の大域の両方で確かめられた。
+2. **今のツールで通らないものは 2 つの形に限られる（測定）。** 大域の能力を持つ関数を呼ぶ関数（`calleeSigOk` が拒否、5 関数）と、`gp` 相対で大域に触れる関数（`initTy` と `keptOk` の食い違いで拒否、6 関数。1 つは両方）。
+3. **1 の `proved` が言うことは、実機の一部の大域について成り立たない仮定に頼る（測定と推定）。** 借用は今のモデルでは普通のメモリで、`trust.md` は「ほかのタスク、割り込みハンドラ、DMA は、関数の実行中にそのバッファに書かない」と仮定する。ところが `xTickCount` は tick の割り込みハンドラ（`xPortSysTickHandler` が呼ぶ `xTaskIncrementTick`）が書き、`port_uxInterruptNesting` は割り込みの入口（`rtos_int_enter`）が書く。U14 で周辺レジスタを借用として書いたときと同じ形の、ただしより弱い問題である。検査器はロードした値を使わない（借用にフィールドがなく、読んだ値は常に新しい未知の語）ので、安全性そのものは値の変化に依らない。それを定理の主張にするかが、この設計の中心の問い（質問 2）である。
+4. **`gp` は ESP-IDF の中で定数として扱われる（測定とソース）。** `AGENTS.md` の「ESP-IDF が gp/tp を書き換えるかは未確認」に答えが出た（「`gp` と `tp`」）。
+
+## 現状
+
+### モデルは大域へのアクセスをどう扱うか
+
+| 層 | 今の扱い | 場所 |
+| --- | --- | --- |
+| `Step` | ロードとストアは `InstrOk` が `P.canRead` / `P.canWrite` を要求する。大域の番地を特別に扱わない。借用の範囲（`rd`、`wr`）かスタック領域か周辺レジスタの窓になければ詰まる | `RV32/Step.lean` の `InstrOk` |
+| `Perm.Havoc` | 各ステップの後に任意の値になってよいのは、sp をまたいだスタックのバイト（U8-5、U8-6）と窓のバイト（U14a）だけ。借用のバイトは、関数が書かない限り変わらない | `RV32/Step.lean` の `Perm.Havoc` |
+| `Sig.Pre` | 借用の基底と長さは `IExpr` で、変数を含まなくてもよい。範囲がアドレス空間に入る、`rw` の範囲がほかの能力と交わらない（`Separated`）、スタック領域と交わらない、窓と交わらない | `RV32/Sem.lean` の `Sig.Pre` |
+| 検査器 | `loadOk` / `storeOk` は、番地が借用の範囲に入ることを含意で示す。`lui` / `addi` が作る定数の番地も同じ規則で通る。読んだ値は新しい未知の語 | `RV32/Check.lean` の `loadOk`、`storeOk`、`loadTy` |
+| 署名の形 | `borrowOk` は基底と長さの変数がパラメータであることだけを求めるので、数の定数を基底にした借用を受け付ける | `RV32/Check.lean` の `borrowOk` |
+| 呼び出し | `calleeSigOk` は、callee の署名に借用があれば拒否する（末尾呼び出しの `tailOk` も同じ） | `RV32/Check.lean` の `calleeSigOk`、`callAfter`、`tailOk` |
+| `Perm.Nest` | callee の `rd` と `wr` が呼び出し元のものに含まれることを、すでに欄として持つ（`rd`、`wr`）。今は `calleeSigOk` が callee の借用を空にするので、使われていない | `RV32/Call.lean` の `Perm.Nest` |
+| `gp` | 保存するレジスタの 1 つ（`preservedRegs`）。入口の値を変数 `gp0` として持ち、戻るときに同じ値であることを `keptOk` が確かめる。値についての事実はない | `RV32/Spec.lean` の `Preserved`、`RV32/Check.lean` の `initTy`、`keptOk` |
+| 計測 | `GLOBAL:*`：基底が定数番地か `gp` のロード・ストア。フラッシュ、SRAM、ROM、`gp` に分ける | `scripts/rv32/coverage.py` |
+
+### 今のツールで証明できるもの：定数の番地を借用として書く
+
+`xTaskGetTickCount`（`0x40804D86`、10 バイト：`lui a5, 0x40809` / `lw a0, 36(a5)` / `ret`）は、`xTickCount`（`0x40809024`、4 バイト、`.dram0.bss`）を読むだけである。次の `.ann` で `proved` になる。
+
+```text
+#: fn xTaskGetTickCount []
+#:   borrow 1082167332 ↦ bytes[4] ro       -- 0x40809024、xTickCount
+#:   out    a0: int
+#:   stack  0
+```
+
+```sh
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf \
+  --function xTaskGetTickCount --ann xTaskGetTickCount.ann
+# xTaskGetTickCount: proved (theorem RV32Prove.fn_xTaskGetTickCount.proved;
+#   axioms propext, Classical.choice, Quot.sound; 12.2 s)
+```
+
+U13 の `esp_mspi_get_io` は、パラメータ `t` を番地に固定した（`where t = 1107369612`）。数の定数を基底に書けば、パラメータは要らない。この違いは呼び出しで効く。callee のパラメータは `in` のレジスタから値を決める（`callInst`）ので、固定したパラメータを持つ署名は、`calleeSigOk` を緩めても callee になれない。
+
+2026-12-05 に手元（macOS arm64）で、34 のうち次の 17 関数を `proved` にした。`.ann` は作業用の一時ファイルで、コミットしていない。各関数の `.ann` は、触れるオブジェクトのシンボルの番地と大きさをそのまま借用にしたもので、書き込みがあれば `rw`、なければ `ro` にした。
+
+| 関数 | 大域（区画） | 読み書き |
+| --- | --- | --- |
+| `xTaskGetTickCount`、`xTaskGetTickCountFromISR` | `xTickCount`（bss） | 読む |
+| `rtos_current_tcb`、`xTaskGetCurrentTaskHandle` | `pxCurrentTCBs`（bss） | 読む |
+| `xPortInIsrContext` | `port_uxInterruptNesting`（bss） | 読む |
+| `uxTaskGetNumberOfTasks` | `uxCurrentNumberOfTasks`（bss） | 読む |
+| `esp_reset_reason` | `s_reset_reason`（bss） | 読む |
+| `soc_get_available_memory_region_max_count` | `soc_memory_region_count`（`.flash.rodata`） | 読む |
+| `s_get_cache_state` | `ctx`（bss、8 バイト）。`where c = 1 ∧ 0 ≤ t ∧ t ≤ 2` で `abort` への経路が死ぬ（U11、U13） | 読む |
+| `charge_pump_init` と callee の `efuse_hal_blk_version`（閉じた集合） | `pvt_pump_enable_flag`（bss、1 バイト）と PVT の周辺レジスタ | 読む |
+| `vTaskSuspendAll` | `uxSchedulerSuspended`（bss） | 読んで書く |
+| `vTaskMissedYield` | `xYieldPending`（bss） | 書く |
+| `vPortYieldFromISR` | `port_xSchedulerRunning`、`xPortSwitchFlag`（bss） | 書く |
+| `esp_log_util_set_cache_enabled_cb` | `esp_log_cache_enabled`（bss） | 書く |
+| `spi_flash_set_erasing_flag` | `flash_erasing`（bss、1 バイト、`sb`） | 書く |
+| `s_cache_hal_init_ctx` | `ctx`（bss）と CACHE の周辺レジスタの読み出し | 書く |
+| `rtc_clk_bbpll_disable` | `s_cur_pll_freq`（bss）と PMU の周辺レジスタ | 書く |
+
+公理はどれも `propext`、`Classical.choice`、`Quot.sound` だった。`pre_sat` の証拠（sp と ra）は Rust が自動で見つけた。
+
+24 関数のうち残る 7 つ（`mmu_hal_ctx_init`、`vTaskInternalSetTimeOutState`、`s_update_cache_state`、`spi_flash_brownout_need_reset`、`xTaskGetCurrentTaskHandleForCore`、`xTaskGetSchedulerState`、`charge_pump_enable`）は、`safe check` が `join` の注釈、`abort` か `__assert_func` への経路を殺す入口の制約を求めたか、試していない。規則の不足を示す拒否はなかった。
+
+### 今のツールで通らないもの
+
+callee が大域の能力を持つと、呼び出しも末尾呼び出しも拒否される。`spi_flash_op_lock`（`0x420007C4`、4 バイト）は `jal zero, vTaskSuspendAll` だけの関数である。
+
+```text
+spi_flash_op_lock: REJECTED spi_flash_op_lock+0x0 (0x420007c4): [call] a tail call (a jump without link
+  out of the function): the callee `vTaskSuspendAll` has a signature a call cannot use: it has a
+  capability (borrow, take or give), which a call does not support
+```
+
+`--assume vTaskSuspendAll=...` でも同じ拒否になる（測定）。
+
+`gp` 相対の大域は書けない。`modem_clock_device_context`（`0x40801510`、16 バイト：`addi a0, gp, -580` / `lhu a5, 14(a0)` / `andi a5, a5, -2` / `sh a5, 14(a0)` / `ret`）に `in gp: int(g)`、`where g = 1082161924 ∧ t = 1082161344`（`__global_pointer$` と `dev.1`）を書くと、入口で拒否される。
+
+```text
+modem_clock_device_context: REJECTED [edge] at the entry: edge to offset 0x0: gp is g here, the target needs gp0 (mod 2^32)
+```
+
+`initTy` は `in` のレジスタを `regVar` より前に置くので、`gp` の型は `g` になる。一方、各点の型と `keptOk` は `gp0` を求め、`g = gp0` という事実はない。`in gp: int(1082161924)` と数で書いても同じ拒否になる。
+
+値に依る関数もある。`fix_cache_generation_overflow` は、`s_log_cache_entry_count` から読んだ数をループの上限にして、`gp` 相対の配列 `s_log_cache` を添字で書く。読んだ値は未知の語なので、添字が配列に収まることは示せない。この関数は、どの選択肢でも、大域の値についての不変条件なしには証明できない見込み（推定）。34 は上限である。
+
+### この書き方の定理が言うこと
+
+借用は、関数が呼ばれている間に関数だけが変えうるメモリとしてモデル化される。定理（`Meets`）は「読み出しの値は直前に書いた値か入口の値」というモデルの上の実行について述べ、`trust.md` の環境の仮定（「No other FreeRTOS task, no interrupt handler and no DMA transfer writes or, for buffers the function writes, reads the function's buffers or live stack while it runs.」）がモデルと実機をつなぐ。U7 の `rw` の借用は、呼び出し元がバッファを排他的に渡すという意味でこの仮定を受け入れた。大域には、排他性を約束する呼び出し元がいない。
+
+ELF の中で、上の大域に書く関数を数えた（定数の番地のストアだけを数えたので下限）。
+
+| 大域 | 書く関数（測定） | 割り込みの中で書かれるか |
+| --- | --- | --- |
+| `xTickCount` | `xTaskIncrementTick`、`vTaskStartScheduler` | 書かれる。`xPortSysTickHandler`（tick の割り込みハンドラ）が `0x4080487C` で `xTaskIncrementTick` を呼ぶ（測定） |
+| `port_uxInterruptNesting` | `rtos_int_enter`、`xPortStartScheduler` | 書かれる。`rtos_int_enter` が `0x4080491A` から `auipc` / `addi` で `0x40809054` を作り、`lw`、`addi 1`、`sw` する（測定。上の数え方は `auipc` の番地を追えず漏らした） |
+| `xPortSwitchFlag`、`port_xSchedulerRunning` | `vPortYieldFromISR`、`xPortStartScheduler` | 書かれる。`xPortSysTickHandler` が `0x40804886` で `vPortYieldFromISR` を呼ぶ（測定） |
+| `pxCurrentTCBs` | `vTaskSwitchContext`、`prvAddNewTaskToReadyList` | `vTaskSwitchContext` が割り込みの出口から呼ばれるかは確かめていない（推定では呼ばれる） |
+| `xYieldPending` | `vTaskSwitchContext`、`xTaskRemoveFromEventList`、`xTaskResumeAll`、`vTaskMissedYield` | 同上 |
+| `uxSchedulerSuspended` | `vTaskSuspendAll`、`xTaskResumeAll` | 割り込みからの書き込みは見つからなかった |
+| `flash_erasing`、`ctx`、`s_reset_reason` | それぞれの設定関数だけ | 見つからなかった |
+
+`xTaskGetTickCount` の `proved` は、tick の割り込みが関数の実行中に来ない実行についての主張になる。3 命令の関数なので実害はないが、定理の前提の 1 つが実機で偽になる組み合わせを、ツールは何も言わずに `proved` と出す。
+
+## `gp` と `tp`
+
+| 事実 | 出典 | 確かめた範囲 |
+| --- | --- | --- |
+| `__global_pointer$` は `.dram0.data` の先頭から 0x800 バイト先に置かれ、その後に `.sdata` が続く | ESP-IDF v6.1.1 `components/esp_system/ld/ld.dram.sections` 53 行目（`__global_pointer$ = . + 0x800;`） | 2026-12-05 に `raw.githubusercontent.com` から取得して読んだ |
+| フィクスチャの ELF では `__global_pointer$` = `0x40807B04`。`gp` ± 2 KiB は `0x40807304..0x40808303` で、`.dram0.data`（`0x40807300..0x4080809C`）のほぼ全体と `.dram0.bss` の先頭 `0x264` バイトを覆う | `llvm-nm`、`llvm-readelf -S` | 実行した |
+| ELF の中で `gp` に書く命令は 4 つだけ。`call_start_cpu0` の `auipc gp, 0x7` / `addi gp, gp, 0x57a`（`0x4080058A`、結果は `0x40807B04`）、パニックからの復帰 `_return_from_exception` の `c.lwsp gp, 0xc(sp)`（`0x40800196`）、スリープの復帰 `rv_core_critical_regs_restore` の `lw gp, 0xc(t0)`（`0x408011EA`） | `llvm-objdump -d -M no-aliases` の全命令を検索 | 実行した。後の 2 つは、前に保存した `gp` を戻す |
+| 起動時に `la gp, __global_pointer$` を最初に行う。「これより前のコードは、リンカの緩和で `__global_pointer$` 相対になりうる」とコメントがある | `components/esp_system/port/cpu_start.c` 409–413 行（`call_start_cpu0`）、228–235 行（`call_start_cpu1`） | 取得して読んだ |
+| FreeRTOS のタスクの初期フレームは `gp` を `&__global_pointer$` にする | `components/freertos/FreeRTOS-Kernel/portable/riscv/port.c` 362、371 行 | 取得して読んだ |
+| 割り込みの入口と出口は `gp` を戻さない（保存は GDB のためだけ）。`save_general_regs` と `restore_general_regs` は `gp` を除く | `components/riscv/vectors.S` 40、112、436–441 行 | 取得して読んだ |
+| `tp` はタスクごとの値。起動時に `call_start_cpu0` が設定し（`0x408005EA` の `c.mv tp, a5`）、タスクの初期フレームが `threadptr_reg_init` を入れ、割り込みの入口と出口が保存して戻す | `port.c` 372 行、`vectors.S` 46、117 行、逆アセンブル | 取得して読み、逆アセンブルを検索した。`tp` を基底にする命令は `__errno` の `addi a0, tp, 0` だけ |
+
+結論：ESP-IDF v6.1.1 のアプリケーションでは、`gp` は起動直後からずっと `__global_pointer$` で、タスクの切り替えと割り込みの前後で変わらない。`tp` はタスクごとに違うが、1 つのタスクの中では変わらず、割り込みが戻す。今の `Spec` が `gp` と `tp` を保存するレジスタとして扱い、入口と同じ値で戻ることを求めるのは、この使い方と合う。`gp` の値そのものは、どの定理にも出てこない。`tp` 相対の大域（スレッド局所の変数、`.flash.tdata` の 16 バイトが雛形）は、この設計では扱わない。
+
+## ELF の大域
+
+### 区画
+
+| 区画 | 番地 | 大きさ | 書ける | 中身 |
+| --- | --- | --- | --- | --- |
+| `.dram0.data` | `0x40807300` | `0xD9C` | はい | 初期値のある変数と `.sdata` |
+| `.dram0.bss` | `0x408080A0` | `0x1010` | はい | 0 で始まる変数 |
+| `.flash.rodata` | `0x42010120` | `0x2D38` | いいえ | 読み出し専用の表、文字列 |
+| `.flash.appdesc`、`.flash.init_array` | `0x42010020`、`0x42012E58` | `0x100`、`0xB4` | いいえ（`init_array` は W だがフラッシュ） | アプリケーションの記述子、初期化関数の表 |
+| `.flash.tdata` | `0x42012F0C` | `0x10` | — | スレッド局所の変数の雛形（`tp` 相対） |
+| `.iram0.data`、`.iram0.bss` | `0x40807300` | 0 | — | 空 |
+
+`.dram0.data` と `.dram0.bss` のオブジェクトのシンボル（ダンプの `O` 行）は 193 個、合わせて 7,450 バイトで、大きさ 0 のものが 3 つある。読み出し専用の区画には 90 個ある。`DRAM_ATTR` を付けた `const` の変数は `.dram0.data` に入り、ELF の区画からは書ける変数と区別できない。
+
+区画の外に、ROM が使う SRAM の語がある。`rom_spiflash_legacy_data`（`0x4084FFEC`）、`heap_tlsf_table_ptr`（`0x4084FFD8`）、`syscall_table_ptr`（`0x4084FFD4`）などは ROM のリンカスクリプトが定める絶対シンボル（`llvm-nm` の型 `A`）で、大きさがない。`ets_rom_layout_p`（`0x4003FFFC`）は ROM の中にある。`system_early_init.isra.0` は `0x42010000`（`.flash.appdesc` の手前）を 1 バイト読むが、そこに何があるかは分からない。
+
+### 到達のしかたと読み書きの数
+
+`GLOBAL:*` を持つ関数は 209 で、大域を読むだけの関数が 113、書く関数が 96 ある。模型が追えたアクセス（窓へのアクセスは除く）の数：
+
+| 基底 | ロード | ストア |
+| --- | --- | --- |
+| 定数の番地（`lui` / `addi`、`auipc`） | 279 | 162 |
+| 定数の番地と添字 | 20 | 1 |
+| `gp` と定数（`addi rX, gp, off` の後のアクセスを含む） | 203 | 45 |
+| `gp` と添字 | 9 | 6 |
+
+`gp` を基底にする命令は、`addi rX, gp, off`（大域の番地を作る）が 175、`lw rd, off(gp)` が 140、`sw` が 2、`sb` が 1 である。`gp` 相対で番地を作られるオブジェクトは 55 個で、多い順に `esp_log_default_level`（60 箇所）、各ファイルの `TAG`（52）、`s_retention`（24）、`mbedtls_threading_psa_globaldata_mutex`（14）、`s_mmap_lock`（13）である。
+
+番地が分かるアクセス（定数の番地と、`gp` を直接の基底にするもの）の区画別の数：
+
+| 区画 | ロード | ストア |
+| --- | --- | --- |
+| `.dram0.bss` | 262 | 160 |
+| `.dram0.data` | 142 | 4 |
+| `.flash.rodata` | 20 | 0 |
+| `.flash.init_array` | 5 | 0 |
+| 区画の外（ROM が使う SRAM の語、ROM、`0x42010000`） | 10 | 2 |
+
+### 34 の内訳
+
+| 形 | 数 | 関数 |
+| --- | --- | --- |
+| 定数の番地だけ。callee がないか、能力の要らない callee だけ | 24 | 「今のツールで証明できるもの」の 17 と、残る 7 |
+| `gp` 相対。能力の要る callee はない | 5 | `modem_clock_device_context`、`instance`、`esp_register_shutdown_handler`、`esp_flash_app_enable_os_functions`、`fix_cache_generation_overflow`（値に依る、上記） |
+| 大域の能力を持つ callee を呼ぶ | 5 | `spi_flash_op_lock`（→ `vTaskSuspendAll`）、`main_flash_op_status`（→ `spi_flash_set_erasing_flag`）、`cache_hal_is_cache_enabled`（→ `s_get_cache_state`）、`spi_flash_cache_enabled`（→ `cache_hal_is_cache_enabled`）、`MODEM_CLOCK_instance`（`gp` 相対でもある。→ `modem_clock_device_context`） |
+
+自分も callee も大域に書かない関数は 17 ある（`instance`、`cache_hal_is_cache_enabled`、`spi_flash_cache_enabled` を含む）。読み出しだけの区画（フラッシュ）の大域だけで増えるのは 1（`soc_get_available_memory_region_max_count`）である。
+
+### 計測の方法
+
+`coverage.py` をモジュールとして読み込み、`build` の後、`closure` を `GLOBAL:*` を外して計算し直した（34）。34 の各関数について `analyse` をやり直し、ロードとストアの基底の種類（定数、定数と添字、`gp`、`gp` と添字）、番地、番地を含むオブジェクトのシンボル（ダンプの `O` 行）、区画を取り出した。模型は `gp` からの距離を追わないので、`gp` 相対のオブジェクトは `addi rX, gp, off` と `lw rd, off(gp)` の即値から求めた。書く関数の表は、ELF の全関数の定数の番地のストアを、オブジェクトのシンボルで引いた。`.ann` は、オブジェクトの番地と大きさから作業用のスクリプトで作り、`safe check` の後に `safe prove` した。スクリプトも `.ann` も作業用のディレクトリにあり、コミットしていない。
+
+## 並行する書き手を定理にどう入れるか
+
+選択肢の比較の前に、この問いを置く。どの選択肢でも、大域のバイトは関数の外の誰かが同時に書きうる。
+
+### (x) 排他性を仮定する（今の扱い）
+
+借用は今のとおり普通のメモリで、`trust.md` の環境の仮定に「関数が名指す大域に、関数の実行中、ほかのタスク、割り込みハンドラ、DMA は書かない」を足す（仮定 G-1）。信頼の根拠は変わらない。定理は、仮定が破れる実行（tick の割り込みが `xTickCount` を書く実行）について何も言わない。上の表の割り込みが書く大域では、G-1 は実機で偽である。
+
+### (h1) 定数の範囲の能力のバイトを、各ステップの後に任意にする（推奨）
+
+U14 の窓と U8-5 のスタックと同じ形で、`Perm.Havoc` が、定数の範囲（基底と長さが変数を含まない）の借用のバイトを各ステップの後に任意の値にしてよいとする。
+
+```lean
+-- RV32/Step.lean
+structure Perm where
+  rd : List Region
+  wr : List Region
+  stk : Region
+  sh : List Region := []     -- ほかの実行主体がいつでも書きうるバイト（U15）
+
+def Perm.shMem (P : Perm) (x : Word) : Prop := ∃ r ∈ P.sh, r.mem x
+
+structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
+  regs : s'.regs = s₁.regs
+  pc : s'.pc = s₁.pc
+  mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) x →
+    ¬ ioMem x → ¬ P.shMem x → s'.mem x = s₁.mem x
+
+def Perm.writable (P : Perm) (x : Word) : Prop :=
+  (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x ∨ ioMem x ∨ P.shMem x
+
+-- RV32/Spec.lean：Spec に欄 `shared : α → State → List Region := fun _ _ => []`、Spec.perm が sh に入れる
+-- RV32/Sem.lean：定数の範囲の能力（guard が tt、bytes で、基底と長さの vars が空）の領域を Sig.spec の shared にする
+```
+
+（形は案で、名前は実装時に決める。）
+
+- アクセスの許可は変わらない。`InstrOk` は今のとおり `rd` と `wr` を見る。`sh` は `rd` と `wr` の部分集合で、値が変わりうることだけを足す。
+- 読み出しは、直前のステップのハボックで任意の値になったバイトを読む。同じ大域を 2 回読めば、別々の任意の値になる。割り込みハンドラやほかのタスクがいつ書いても、その実行は `Step` の実行に含まれる。G-1 は要らない。
+- 書き込みは `exec` が行い、次のハボックで消えうる。書いた値を読み返す主張は、もとからない（検査器はメモリの値を追わない）。
+- フレームの定理（`Step.frame`、`VerifiedImg.frame`）は、定数の範囲の能力のバイトが変わりうると述べることになる。`ro` の大域も含む。実機に忠実である。
+- 健全性：不変条件 `Holds` がメモリに触れるのはスタックのスロットだけで、`Sig.Pre` が能力をスタック領域から離すので、ハボックはスロットに届かない。今の `Holds.havoc` に、窓のときと同じ場合分けを 1 つ足す見込み（推定。証明は書いていない）。読んだ値は今も `.any` なので、検査器の規則は変わらない。
+- `HwStep` と `RV32/Machine.lean` は変わらない。`HwStep.toStep`（ハボックしない選択）と `Step.toHw` の主張も変わらない。
+- `Protected` と `pre_sat`：`Protected` は `Perm.writable` を読むので、`sh` を足すと、`ro` の定数の範囲の能力もコードの区画から離れている必要が出る。今の `Fn.satOk` は `rw` の範囲とスタック領域だけをコードと比べるので、`ro` の定数の範囲も比べるように変え、`RV32/Sound/Sat.lean` を追従させる。U14a で窓について行ったのと同じ変更である。この ELF では `.flash.rodata` と `.flash.text` は離れているので、失う関数はない（推定）。
+
+(h1) の代償が 2 つある。
+
+1. 呼び出しの合成に新しい補題が要る。これは定数の範囲の能力を持つ関数が何かを呼ぶときには必ず要り、callee が能力を持たなくても要る（`charge_pump_init` と `efuse_hal_blk_version` の閉じた集合がそれで、今は `proved` になる）。`Reach.bind` は、呼び出し元の 1 歩が callee の中では callee の 1 歩であることを使う（`Step.nest_down`）。窓とスタックのハボックは呼び出し元と callee で同じ集合なので、これが成り立つ。(h1) では呼び出し元の `sh` が callee の `sh` より大きいことがある。呼び出し元が `xTickCount` を持ち、callee が持たないとき、callee の中の呼び出し元の 1 歩は `xTickCount` を変えうるが、callee の 1 歩は変えない。そこで「`Meets` は、関数の許可が触れないバイト（コードのバイトでもない）を各ステップの後に任意にしても成り立つ」という補題（仮の名前 `VerifiedImg.havoc_widen`）を証明する。証明の筋：命令の取得はイメージ（`Code`）から行い、メモリを読まない。`exec` が読むのは `InstrOk` が許すバイトだけである。`Sig.Post` は、フィールドのない能力ではメモリを読まない。だから、2 つの実行を「レジスタと pc が等しく、増えたハボックの集合の外でメモリが等しい」関係で 1 歩ずつ対応させられる。停止も 1 歩ずつ移る。証明は書いていない。この補題は、`trust.md` の「割り込みハンドラは、関数が許可を持たないメモリにだけ書く」が無害であることを、その範囲で定理にする。
+2. Q8（[`phase4-design.md`](phase4-design.md) の質問 8、語のフィールド）と衝突する。フィールドは借用のバイトの値について述べるので、ハボックするバイトにはフィールドを置けない。大域の構造体からポインタを読んでたどる関数（`MEM:loaded-ptr` の一部）には、ハボックしない排他的な大域か、すべての書き手が保つ不変条件（トークン、`TokDef`）が要る。どちらも今は設計していない。
+
+### (h2) すべての借用のバイトを任意にする
+
+(h1) の区別をやめ、フィールドのない借用をすべてハボックする。パラメータの借用（呼び出し元のバッファ）も、ほかの実行主体が書いてよいことになり、U7 の排他性の仮定のうち「書かない」の部分が要らなくなる。代わりに、呼び出し元の `ro` のバッファを callee が変えないというフレームの主張がなくなる（`writable` がすべての借用を含む）。パラメータを番地に固定した借用（`esp_mspi_get_io` の書き方）も自動でハボックされるので、(h1) で残る区別の問題（質問 5）が起きない。U7 の決定（「共有の Typed は変えない」）には触れないが、U7 で受け入れた排他性の意味を変える。
+
+### (r) 書き手の知られていない大域に限る
+
+信頼の根拠は (x) のままで、Rust が、割り込みの経路から書かれる大域を名指す `.ann` を拒否する（発見法）。定理の外で、漏れがありうる（上の表は `auipc` の番地を漏らした）。
+
+| | (x) 排他性 | (h1) 定数の範囲をハボック | (h2) すべての借用をハボック | (r) 発見法で限る |
+| --- | --- | --- | --- | --- |
+| 信頼の根拠 | 変えない。`trust.md` に G-1 | `Perm`、`Havoc`、`writable`、`Spec`、`Sig.spec` | (h1) と同じ範囲で、すべての借用 | 変えない |
+| 割り込みが書く大域の定理 | 仮定が偽 | 成り立つ | 成り立つ | 対象から外す |
+| 呼び出しの合成 | `Perm.Nest` の `rd`/`wr` で足りる | 大域の能力を持つ関数のどの呼び出しにも補題 `havoc_widen` が要る | 同じ | `Perm.Nest` で足りる |
+| `pre_sat`（`Fn.satOk`） | 変わらない | `ro` の定数の範囲もコードと比べる | `ro` のすべての借用をコードと比べる | 変わらない |
+| フィールド（Q8）との関係 | 衝突しない | 大域にフィールドを置けない | どの借用にも置けない | 衝突しない |
+| 今の 17 関数 | そのまま | 呼び出しのない 16 関数は同じ `.ann` で通る見込み（検査器は変わらない）。`charge_pump_init` の閉じた集合は補題 `havoc_widen` の後 | 同じ | `xTickCount`、`port_uxInterruptNesting`、`xPortSwitchFlag`、`pxCurrentTCBs`、`xYieldPending` を名指す 7 関数が外れうる（どれを割り込みが書くと判定するかによる。推定） |
+
+## 選択肢
+
+以下、「定数の範囲の能力」は、基底と長さが数の定数の `bytes` の借用（ガードなし、フィールドなし）を指す。
+
+### (0) 今のまま：定数の範囲の借用を手で書く
+
+「今のツールで証明できるもの」のとおり、24 関数の形は今のツールで書ける（17 を測定）。信頼の根拠も `Typed` も変えない。callee と `gp` は書けない。意味は (x) で、割り込みが書く大域では仮定が偽になる。何もしなければ、この状態が続く。
+
+### (a) 名前で書く大域の能力（推奨の土台）
+
+| 項目 | 内容 |
+| --- | --- |
+| `.ann` | `#:   global xTickCount ro`、`#:   global uxSchedulerSuspended rw` のような行を足す。Rust がシンボル表から番地と大きさを引き、署名の定数の範囲の借用 `borrow 1082167332 ↦ bytes[4] ro` に置き換える。生成するモジュールの `fn.sig` には数が出る（定理の文面は名前でなく範囲を述べる）。`rw` は、シンボルの区画が書けない（`SHF_WRITE` がない）とき拒否する。大きさのない絶対シンボル（ROM が使う SRAM の語）は、大きさを明示する形（`global 0x4084FFEC 4 ro`）を許すかを質問 6 で決める |
+| 共有の `Typed` | 変えない。定数の範囲の借用は、今の構文と `borrowOk` で書ける |
+| `Perm` / `Step` / `Sig.Pre` | 質問 2 で (x) なら変えない。(h1) なら上のとおり |
+| `gp` | 署名に `in gp: int(1082161924)`（`__global_pointer$`）と書く。`Sig.Pre` の `RegsHave` がすでに「入口の `gp` はこの値」を述べるので、信頼の根拠は変わらない。検査器の `initTy` を、保存するレジスタの `in` については型を `gp0` のまま残し、事実 `gp0 ≡ 1082161924 (mod 2^32)` を足す形にする（`RV32/Check.lean`、`RV32/Sound/Entry.lean` の `init_holds`）。`init_holds` は今も各 `in` の `HasInt` を `RegsHave` から示しているので、同じ材料で事実を示せる見込み（推定）。Rust は、関数のコードが `gp` を読むとき、`in gp` を自動で足す |
+| 検査器の規則 | ロードとストアの規則は変わらない。`gp` 相対の番地は、上の事実から定数として扱える（`addi a0, gp, -580` の型は `gp0 - 580`、事実から `0x408078C0`） |
+| 呼び出し | `calleeSigOk` を、定数の範囲の能力だけを持つ署名に広げる。呼び出しの時点で、callee の各能力について、呼び出し元が同じかそれより強いモード（`ro` には `ro` か `rw`、`rw` には `rw`）の定数の範囲の能力でそれを覆うことを求める（範囲は数なので `decide` で決まる）。`tailOk` も同じ。callee が `in gp` を持てば、呼び出し元の `gp` の型が `entEq` で同じ値であることを、`callAfter` が今の `in` の規則で確かめる。だから `gp` を使う callee を呼ぶ関数も `in gp` を持つ（Rust が足す） |
+| 呼び出しの健全性 | `Perm.Nest` の `rd`、`wr` は覆うことから出る。callee の `Sig.Pre` のうち、範囲がアドレス空間に入ることと窓から離れることは呼び出し元の能力から、スタック領域から離れることは「callee のスタック領域は呼び出し元のスタック領域の中」と「呼び出し元の能力はそれから離れている」から、`Separated` は定数の範囲どうしなので `decide` で出る。呼び出しの後、スロットは今と同じく残る（callee が書けるのは覆われた範囲で、呼び出し元のスタック領域から離れている）。(h1) なら `Perm.Nest` に `sh` の包含を足し、補題 `havoc_widen` を使う |
+| `--assume` | 仮定する callee の署名も定数の範囲の能力を持てる。`hA` はその callee が自分のバイトの上で能力どおりに振る舞うという仮定になる。発見法（`rv32::assume::screen`）に、「番地が定数と分かるロードとストアは、署名の定数の範囲に入る」を足す（定理の外） |
+| `pre_sat` | 質問 2 が (x) なら変わらない。今の `Fn.satOk` が、範囲がアドレス空間に入る、`rw` がほかの能力と交わらない、スタック領域と窓から離れる、`rw` の範囲がコードから離れることを確かめる。今の 17 関数で、Rust は証拠を自動で見つけた（測定）。(h1) なら `ro` の定数の範囲もコードと比べる（上の (h1) の節） |
+| 報告 | `safe check` と `safe prove` が、関数の名指す大域をシンボル名で出力と台帳に出す（`; globals reads xTickCount; writes xYieldPending`）。U14d のブロックの報告と同じく、何も決めない |
+| 増分（上限） | 34。定数の番地の 24（測定 17）、`gp` 相対の +5、能力のある callee の +5。`fix_cache_generation_overflow` は値に依るので、実際は 33 以下 |
+
+### (b) プログラム全体の大域の領域（U14 の窓と同じ形）
+
+`Perm` に、どの関数にも同じ「大域の領域」を与える。たとえば `[_data_start, _bss_end)` 全体を読み書きでき、各ステップの後に任意の値になるとする。
+
+| 項目 | 内容 |
+| --- | --- |
+| `Perm` / `Step` | 窓と同じく欄と `Havoc` の場合を足す。ただし領域はイメージごとに違う（窓は TRM の定数だった）。`Meets` かイメージ（`Code`）に、領域を引数として足す必要がある |
+| 定理が言うこと | 「`.data` と `.bss` のどこを読み書きしてもよい」。関数がどの大域に触れるかを言わない。窓では書き込みを拒むブロックの表で主張を強めたが、大域では、別の部品の状態を壊す書き込みも許してしまう |
+| `.ann` | 変わらない |
+| 呼び出し | 領域が全関数で同じなので、callee は今の規則で合成できる。`havoc_widen` も要らない |
+| 引数のバッファ | ハボックするので、`Sig.Pre` が借用を領域から離す必要がある。`vListInitialise(&xPendingReadyList)` のように大域のバッファを渡す呼び出しは、前提を満たさなくなる |
+| `gp` | (a) と同じ扱いが要る |
+| 費用 | `Meets` の文面と、`lean::audit` が固定する文面がすべて変わる |
+| 増分（上限） | 34 |
+
+### (c) 読み出しだけ
+
+(a) の上で、大域の能力を `ro` に限る。
+
+| 案 | 増分（上限） | 効果 |
+| --- | --- | --- |
+| (c1) フラッシュの読み出し専用の区画だけ | 1 | 書き手がいない（フラッシュへの書き込み中を除く）ので、(x) の仮定が実機でほぼ成り立つ |
+| (c2) SRAM も含め、読み出しだけ | 17 | 書き込みの主張がなくなるが、割り込みが書く大域を読む問題（`xTickCount`）は残る |
+
+(c2) は質問 2 を解かない。読み出しに限っても、並行する書き手の問いは同じである。
+
+### (d) モデル化しない
+
+検査器と信頼の根拠を変えない。ただし (0) の書き方は今も使えるので、何もしないことは「大域を (x) の意味で証明できる」状態を続けることである。止めるなら、Rust が定数の範囲の借用を拒否する必要がある（パラメータを番地に固定した `esp_mspi_get_io` の借用も含めて扱いを決める）。
+
+### 共通の論点
+
+- 能力どうしの重なり：`Sig.Pre` の `Separated` により、`rw` の大域の能力は、引数のバッファの能力と交わってはならない。大域を指すポインタを引数で受け取り、同じ大域を `global` でも名指す関数は、前提が満たせず `REJECTED [sig]` になる。安全側の制限で、この ELF の 34 関数にはこの形がない（推定。34 の中で引数のポインタを使うのは `esp_flash_app_enable_os_functions` だけで、そこに書くのは `gp` 相対の番地の値である）。
+- スタックとの重なり：`Sig.Pre` は能力とスタック領域（入口の sp から `stack` バイト下まで）を離す。タスクのスタックが `.bss` に静的に置かれていても、離すのは関数の `stack` の範囲だけなので、名指す大域と重ならない限り前提は満たせる。
+- コードとの重なり：`Protected` が、書ける範囲とコードの区画を離す。IRAM のコード（`0x40800000..0x4080729C`）と `.dram0.data`（`0x40807300..`）は離れている。
+- 書けない区画への `rw`：定理は、フラッシュや ROM の番地への `rw` の能力を拒否しない（今も、パラメータを固定した `rw` の借用で書ける）。実機でそこへのストアが何をするかはモデルにない。`global` の行は Rust が区画の印で拒否する。定理の側で ROM の範囲（`0x40000000..0x407FFFFF`）の `rw` を `Sig.Pre` で除くこともできるが、外部メモリの写像（`0x42000000..`）は PSRAM も含みうるので、定数では除けない。
+- `tp` 相対のスレッド局所の変数と、ROM が使う SRAM の語は、この設計の対象外にする（質問 6）。
+- U14 の窓との関係：大域の能力は窓と交わらない（`Sig.Pre`）。窓のハボックとは独立である。
+
+## 推奨
+
+(a) の名前で書く大域の能力を、(h1) のハボックで入れる。次を組み合わせる。
+
+1. 大域の能力は、今の構文の定数の範囲の借用で表す。`.ann` の `global SYM ro|rw` は Rust の書き換えで、生成するモジュールには数が出る。共有の `Typed` は変えない。
+2. 定数の範囲の能力のバイトは、各ステップの後に任意の値になる（`Perm.sh`、`Perm.Havoc`、`Perm.writable`、`Spec.shared`、`Sig.spec`）。割り込みとほかのタスクが大域に書くことは、仮定でなく定理の実行に含まれる。
+3. `gp` は署名の `in gp: int(__global_pointer$)` で述べ、検査器が事実にする。信頼の根拠は変えない。
+4. 合成のための補題 `havoc_widen` を、信頼の根拠の変更と同じ単位で証明する（大域の能力を持つ関数のどの呼び出しにも要る）。そのうえで callee の署名に定数の範囲の能力を許し、呼び出し元がそれを覆うことを呼び出しの規則で確かめる。
+5. Rust は、関数の名指す大域を出力と台帳に出す（信頼の外）。
+
+理由：
+
+- (0) の 17 関数の測定から、規則の追加なしに大域の能力が書けることが分かった。大域に新しい種類の許可（(b)）は要らない。足りないのは名前での書き方、`gp`、呼び出しの 3 つである。
+- (a) は定理が関数ごとに大域の範囲を述べる。(b) は「`.data` と `.bss` のどこでも」になり、メモリ安全性の主張として弱い。(b) は `Meets` の文面も変える。
+- (h1) は、割り込みが書く大域（`xTickCount`、`port_uxInterruptNesting`、`xPortSwitchFlag`）について、(x) の仮定が実機で偽であることを測定で確かめたうえでの選択である。検査器はロードした値を使わないので、ハボックで失う関数はない。U8-5、U8-6、U14a で、人間は環境の効果を検査器の規則や仮定でなく定理の主張に入れる案を選んできた。
+- (h2) より (h1) を推す理由：(h2) は、U7 で決めた引数のバッファの意味（排他的に貸す、`ro` のバッファは callee が変えない）を同時に変える。大域だけを変える (h1) のほうが変更が狭い。(h2) は、パラメータを固定した借用の扱い（質問 5）が要らない利点がある。
+- `gp` を署名の `in` で述べれば、`Entry` も `Meets` も変えずに済む。`gp` の値は前提として定理に出るので、ESP-IDF がそれを満たすこと（「`gp` と `tp`」）は、仮定でなく前提の読み方になる。
+
+(h1) の代償は、補題 `havoc_widen` の証明と、大域へのフィールド（Q8）を将来 (x) か不変条件で別に設計する必要があることである。
+
+## 作業単位
+
+各単位の終わりに検査がある。CI は PR で走らせる（`AGENTS.md` の CI の節）。以下は、質問 1〜7 に推奨の答えを選んだときの単位である。質問 2 が (x) なら U15a の信頼の根拠の変更と補題がなく、U15a は Rust の書き換えとフィクスチャだけになる。
+
+### U15a：信頼の根拠、合成の補題、`global` の行（大域の能力を持つ callee と `gp` はまだ）
+
+- `RV32/Step.lean`：`Perm.sh`、`Perm.shMem`、`Perm.Havoc`、`Perm.writable`。`RV32/Spec.lean`：`Spec.shared`、`Spec.perm`。`RV32/Sem.lean`：`Sig.spec` の `shared`。`RV32/Sound/`（`Holds.havoc`）、`RV32/Frame.lean`、`RV32/Adequacy.lean`、`RV32/Call.lean` の追従。
+- `Fn.satOk` が `ro` の定数の範囲もコードの区画と比べ、`RV32/Sound/Sat.lean` を追従させる（`Protected` が `sh` を読むため）。Rust の `witness.rs` の写しも。
+- 補題 `havoc_widen`（`RV32/Image.lean` か新しいファイル）と、それを使う `Reach.bind` の形。これがないと、大域の能力を持つ関数が能力のない callee を呼ぶ閉じた集合（`charge_pump_init` と `efuse_hal_blk_version`、今は `proved`）が証明できなくなる。
+- Rust：`.ann` の `global SYM ro|rw`（`crates/nocompiler-typed/src/rv32/ann.rs`）。書けない区画への `rw`、見つからないシンボル、大きさ 0 のシンボルを拒否する。
+- `docs/isa/trust.md`：大域の節。G-1 を仮定にしないこと、フレームが大域の変化を述べること。
+- 対象の関数（`.ann` を `tests/rv32/fixtures/` に置き、`safe prove` で `proved`）：
+  - `xTaskGetTickCount`（`0x40804D86`、10 バイト）：`lui a5, 0x40809` / `lw a0, 36(a5)` / `ret`。tick の割り込みが書く `xTickCount` を読む。
+  - `vTaskSuspendAll`（`0x4200C09C`、16 バイト）：`lui a4, 0x40809` / `lw a5, 0(a4)` / `addi a5, a5, 1` / `sw a5, 0(a4)` / `ret`。`uxSchedulerSuspended` を読んで書く。
+  - `vPortYieldFromISR`（`0x40804844`、20 バイト）：`li a5, 1`、`sw a5, 88(a4)`（`port_xSchedulerRunning`）、`sw a5, 72(a4)`（`xPortSwitchFlag`）、`ret`。2 つの `rw` の大域。
+  - `charge_pump_init`（`0x40803362`、72 バイト）と `efuse_hal_blk_version` の閉じた集合：フレームを作り、callee の結果が 2 以上で `pvt_pump_enable_flag` が 0 なら PVT の周辺レジスタを読み書きする（`join` が 1 つ要る）。
+- 検査：
+  - `lake build`、既存の `safe prove` の関数がすべて `proved` のまま（`crates/nocompiler-cli/tests/rv32.rs`）。
+  - 「今のツールで証明できるもの」の 17 関数が同じ `.ann` を `global` の行に書き換えて `proved`。
+  - `lean/TypedTests/` に、定数の範囲の大域を 2 回読み、値が違えば範囲外を読む手書きの関数が `Meets` を満たさないことの証明（`RV32Io.lean` の `Twice.twice_not_meets` と同じ作り）。
+
+### U15b：大域の能力を持つ callee
+
+- `RV32/Check.lean` の `calleeSigOk`、`callAfter`、`tailOk`（覆うことの検査）。`RV32/Sound/Call.lean`、`RV32/Sound/Tail.lean`（`Perm.Nest` の `rd`、`wr` と `sh` の包含、callee の `Sig.Pre`）。補題 `havoc_widen` は U15a のものを使う。Rust の写し。
+- 対象の関数：
+  - `spi_flash_op_lock`（`0x420007C4`、4 バイト）：`jal zero, vTaskSuspendAll` だけ。末尾呼び出しの先が `rw` の大域を持つ。
+  - `main_flash_op_status`（`0x408071AE`、6 バイト）：`andi a0, a0, 1` / `jal zero, spi_flash_set_erasing_flag`。callee は `flash_erasing` に `sb a0`。
+  - `spi_flash_cache_enabled`（`0x408003EC`、8 バイト）→ `cache_hal_is_cache_enabled`（2 バイト、`jal zero, s_get_cache_state`）→ `s_get_cache_state`：`li a1, 2`、`li a0, 1` で呼ぶ 3 段の末尾呼び出し。`ctx` の 2 バイトを読む。
+- 検査：上の 3 つの閉じた集合が `proved`。呼び出し元が callee の大域を覆わない `.ann` が `[call]` で拒否される。`--assume vTaskSuspendAll=...` の `proved_assuming`。
+
+### U15c：`gp`
+
+- `RV32/Check.lean` の `initTy`（保存するレジスタの `in` を事実にする）、`RV32/Sound/Entry.lean` の `init_holds`。Rust：`gp` を読む関数に `in gp: int(__global_pointer$)` を足す、`witness.rs` が `gp` を `__global_pointer$` に選ぶこと（今の `in` の扱いで足りるかは確かめていない）。
+- 対象の関数：
+  - `modem_clock_device_context`（`0x40801510`、16 バイト）：`addi a0, gp, -580`（`dev.1`、`0x408078C0`、60 バイト、`.dram0.data`）/ `lhu a5, 14(a0)` / `andi a5, a5, -2` / `sh a5, 14(a0)` / `ret`。2 バイトのアクセス。
+  - `instance`（`0x420038C6`、26 バイト）：`a0` が 31 を超えれば 0 を返す。そうでなければ `addi a5, gp, -520`（`s_retention`、`0x408078FC`、536 バイト）に `(a0 + 100) * 4` を足して `lw a0, 8(a5)`。添字の範囲は U13 の比較の事実から出る（最大で `s_retention + 532` の語）。
+  - `esp_register_shutdown_handler`（`0x42000C72`、48 バイト）：`addi a4, gp, 1484`（`shutdown_handlers`、`0x408080D0`、20 バイト、`.dram0.bss`）、5 要素を `lw` で調べ、空きに `sw a0`。ループの不変条件が要る。
+  - `MODEM_CLOCK_instance`（`0x40801204`、68 バイト）と `modem_clock_device_context`、`modem_clock_domain_icg_config` の閉じた集合（U15b と U15c の両方を使う）。
+- 検査：上の 4 件が `proved`。`in gp` のない呼び出し元から `gp` を使う callee を呼ぶと `[call]` で拒否される。
+
+### U15d：発見法、計測、報告
+
+- 大域の報告（出力と台帳）。`--assume` の発見法に、定数の番地のアクセスが署名の大域に入ることを足す。`coverage.py` に、定数の範囲の能力、`gp` の事実、能力のある callee の模型を入れ、`GLOBAL:*` を「覆える」「区画の外」「値に依る」に分ける。
+- 検査：`coverage.py` の自己検査が通る。[`coverage.md`](coverage.md) に「U15 の後」の数を足す。
+
+規模は見積もらない。補題 `havoc_widen` には前例がない（`Meets.congr_fetch` が近い形）。
+
+## 人間が決めること
+
+1. 方式
+   - (a) 名前で書く大域の能力。中身は今の構文の定数の範囲の借用で、`.ann` に `global` の行を足す（推奨）
+   - (b) プログラム全体の大域の領域。`Meets` に引数が増える
+   - (c1) フラッシュの読み出し専用の区画だけ / (c2) 読み出しだけ（(a) の上で）
+   - (d) モデル化しない（(0) の書き方を残すか塞ぐかも決める）
+2. 並行する書き手（推奨を決める前提になる）
+   - (x) 排他性を仮定する（G-1）。信頼の根拠は変えない。割り込みが書く大域では仮定が偽
+   - (h1) 定数の範囲の能力のバイトを各ステップの後に任意にする。大域の能力を持つ関数のどの呼び出しにも補題 `havoc_widen` が要り、`pre_sat` は `ro` の定数の範囲もコードと比べる。大域にフィールドを置けなくなる（推奨）
+   - (h2) フィールドのない借用をすべて任意にする。U7 の引数のバッファの意味も変わる
+   - (r) 信頼の根拠は (x) のままで、割り込みが書く大域を発見法で拒否する
+3. `gp`
+   - (a) 署名に `in gp: int(__global_pointer$)` と書き、検査器が事実にする。信頼の根拠は変えない。`gp` を使う関数の呼び出し元も `in gp` を持つ（推奨）
+   - (b) `Entry` に「`gp` はイメージの `__global_pointer$`」を足す。すべての関数の前提が変わり、`Meets` にイメージの定数が要る
+   - (c) `gp` 相対の大域は扱わない（増分 −6）
+4. 大域の能力を持つ callee
+   - (a) 定数の範囲の能力だけを持つ署名を callee に許し、呼び出し元が同じかより強いモードの定数の範囲の能力で覆うことを求める。`--assume` の callee も同じ（推奨）
+   - (b) 今のまま拒否する（増分 −5）
+5. パラメータを番地に固定した借用（`esp_mspi_get_io` の書き方。既存のフィクスチャではこの 1 つだけ。`pmu_*_param_default` は番地を計算して返すだけで、借用を持たない）。質問 2 が (h1) のとき
+   - (a) Rust が、`where` で定数に固定したパラメータを借用の基底にする `.ann` を拒否し、`esp_mspi_get_io` を `global` の行か定数の範囲に書き換える（推奨。固定した借用は (x) の意味のまま残り、(h1) を迂回できるため。U14 の質問 4 では Rust だけで塞ぐ案を退けたが、あちらの抜け道は実機で偽の主張を出した。固定した借用の定理は、U7 で受け入れた排他性の仮定の下で真なので、ここでの Rust の拒否は使い方の誤りを防ぐもので、健全性の修正ではない。定理の側で区別をなくすのは質問 2 の (h2) である）
+   - (b) 今のまま残し、`trust.md` に「固定した借用は排他的な借用として読む」と書く
+6. 対象の範囲
+   - (a) ELF の区画の中で大きさのあるオブジェクトのシンボルだけを `global` で名指せる。ROM が使う SRAM の語（`0x4084FFxx`）、ROM の中の語、`tp` 相対の変数は対象外にする（推奨）
+   - (b) 大きさを明示する形（`global 0x4084FFEC 4 ro`）も許す
+7. 機械の上での主張（質問 2 が (h1) のとき）
+   - (a) `HwStep` の後に共有の範囲のバイトを任意に変える遷移を定義し、`Exec.hw_safe` などを証明する（U14 の `HwIoStep` と同じ。推奨）
+   - (b) `trust.md` の文章で、命令の間に大域が変わる実機の実行が `Step` の実行であることを述べる
+
+## 分からないこと
+
+- 補題 `havoc_widen` の証明の量。筋（取得はイメージから、`exec` は許されたバイトだけを読む、`Sig.Post` はフィールドのない能力ではメモリを読まない）は定義を読んだうえでの推定で、証明は書いていない。
+- `initTy` の変更で `init_holds` が今の材料で示せることは推定である。`witness.rs` が `in gp` の数の値を証拠に入れるかは確かめていない。
+- `vTaskSwitchContext` と `xTaskRemoveFromEventList` が割り込みの中で呼ばれるか。FreeRTOS の RISC-V の移植層の割り込みの出口を読んでいない。書く関数の表は定数の番地のストアだけを数えた下限で、`auipc` で番地を作る `rtos_int_enter` を漏らした。
+- 34 は模型の上限である。`.ann` を書いて `proved` にしたのは 24 のうち 17。`gp` 相対と能力のある callee の 10 関数は、規則がないので試せない。値に依る関数は `fix_cache_generation_overflow` のほかにもありうる。
+- `DRAM_ATTR` の `const` の変数がどれか（ELF の区画からは区別できない）。
+- `0x42010000` に何があるか。
+- フラッシュの番地へのストアが実機で何をするか（例外か、無視か）。
+- ESP-IDF のアプリケーションが `.sdata` の外の大域にも `gp` 相対で触れるか（リンカの緩和は ±2 KiB の中なら区画を問わない。測定では `.dram0.bss` の先頭のオブジェクトも `gp` 相対で番地を作られている）。
+
+## 出典
+
+- RV32：`lean/NoCompiler/RV32/{Step,Spec,Sem,Check,Call}.lean`、`lean/NoCompiler/RV32/Sound/{Basic,Entry,Call,Sat}.lean`、`docs/isa/trust.md`、[`phase5-widening-design.md`](phase5-widening-design.md)（U7、P1〜P5）、[`u13-branch-facts.md`](u13-branch-facts.md)（`esp_mspi_get_io`）、[`u14-periph-design.md`](u14-periph-design.md)、[`coverage.md`](coverage.md)
+- ESP-IDF v6.1.1（2026-12-05 に `https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/` から取得）：`components/esp_system/ld/ld.dram.sections`、`components/esp_system/port/cpu_start.c`、`components/freertos/FreeRTOS-Kernel/portable/riscv/port.c`、`components/riscv/vectors.S`
+- ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-nm`、`llvm-readelf`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`nocompiler safe disasm`、`scripts/rv32/coverage.py`
+- 実行（2026-12-05、手元、macOS arm64）：作業用の `.ann` で、`safe prove` を 17 関数に（すべて `proved`）、`safe check` を `spi_flash_op_lock`（`[call]`）と `modem_clock_device_context`（`[edge]`）に
