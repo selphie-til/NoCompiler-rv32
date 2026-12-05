@@ -1027,6 +1027,12 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             "flash_init_state",
             "spi_flash_init_chip_state",
             "mspi_timing_flash_tuning",
+            // U14b: loads from the peripheral window (BUS_MONITOR, EFUSE0); the callee of
+            // get_act_lp_dbias reads one register twice
+            "esp_hw_stack_guard_get_pc",
+            "efuse_hal_get_minor_chip_version",
+            "get_act_lp_dbias",
+            "efuse_hal_blk_version",
         ],
         &[
             "esp_ptr_byte_accessible",

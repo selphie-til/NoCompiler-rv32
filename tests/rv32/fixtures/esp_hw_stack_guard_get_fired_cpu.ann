@@ -1,0 +1,12 @@
+# esp_hw_stack_guard_get_fired_cpu from esp32c61.elf (0x420017d4, 20 bytes, flash): which CPU the
+# hardware stack guard fired on (0, or -1 for none).
+#
+#   esp_hw_stack_guard_get_fired_cpu():  a0 := *(uint32 *)(0x600c2000 + 4) & 0x300;
+#       a0 := (a0 == 0); a0 := 0 - a0; ret
+#
+# Safety only. The `lw` reads a word of the peripheral window (unit U14b, 0x600c2004). The result is
+# 0 or -1, which the type language says only as `0 - x` with `0 ≤ x ≤ 1`. Measured after U14b; not
+# run by CI.
+#: fn esp_hw_stack_guard_get_fired_cpu []
+#:   out    a0: int
+#:   stack  0

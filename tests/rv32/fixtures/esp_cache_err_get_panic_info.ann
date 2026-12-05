@@ -1,0 +1,22 @@
+# esp_cache_err_get_panic_info from esp32c61.elf (0x4200126a, 32 bytes, flash): the message of the
+# active cache error, stored through an out-pointer that may be NULL.
+#
+#   esp_cache_err_get_panic_info(info):  if info == 0 goto R;
+#       a5 := 0; if (*(uint32 *)(0x600c8000 + 372) & 31) != 0 { a5 := 0x4201219c (a string) };
+#       info[0] := a5;  R: ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, CACHE + 0x174). The signature borrows the
+# 4 bytes at `info`, read-write and 4-aligned; it says nothing of a NULL argument, which the function
+# tests and skips. Two edges reach the store (offset 0x1c) and the `ret` (0x1e). Measured after U14b;
+# not run by CI.
+#: fn esp_cache_err_get_panic_info [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[4] rw
+#:   where  4 ∣ p
+#:   stack  0
+
+[at .Lesp_cache_err_get_panic_info_1c]
+#: join a5: int
+
+[at .Lesp_cache_err_get_panic_info_1e]
+#: join
