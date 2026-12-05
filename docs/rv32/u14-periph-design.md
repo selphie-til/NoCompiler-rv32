@@ -549,3 +549,110 @@ CI のテストの集合（U12 の 5 関数に 4 関数を足した 9 関数）�
 - ストアの規則（U14c）と、発見法と `--assume` の例（U14d）。`rv32::assume::screen` は今も `0x60000000..0x7fffffff` の定数を作る callee を拒否するので、窓を読む callee は `--assume` では仮定できない（閉じた集合なら通る）。
 - 引数で周辺レジスタの構造体を受け取る HAL の関数は、規則の上では入口の制約で書けるが（テストの `io_param`）、ESP-IDF の多くはそのポインタを構造体のフィールドから読む（`MEM:loaded-ptr`）。
 - 読んだ値で決まる終わらない経路とポーリングのループ（質問 7）は扱わない。`efuse_hal_flash_encryption_enabled` のように `srli` で回るループは、`srli` の関係がないので測度を示せない（推定）。
+
+## U14c の完了
+
+2026-12-05。U14c（周辺レジスタの窓へのストア）を検査器に入れた。信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `lean/NoCompiler/Typed/`、RV64、AArch64 は変えていない。`ioDeny` の範囲も変えていない。定理の文面と、`lean::audit` が固定する文面も変えていない。発見法（`rv32::assume::screen`、U14d）は扱っていない。CI は走らせていない（push していない）。
+
+### 規則
+
+`lean/NoCompiler/RV32/Check.lean`：
+
+```lean
+def ioStoreOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  f.ioLoadOk S e w && ioDeny.all fun r =>
+    f.ent S (.or (.le (e.add (.lit 4)) (.lit r.base.toNat)) (.le (.lit (r.base.toNat + r.size)) e))
+```
+
+`succs` のストアは、`storeOk`（借用）、`stackOk`（フレーム）、`ioStoreOk`（窓）の順に試し、`ioStoreOk` で通ったときは型を変えない。レジスタ、事実、スロットのどれも変わらない。
+
+- 前半は `ioLoadOk` と同じ 4 つの条件（幅 4、`0x60000000 ≤ e`、`e + 4 ≤ 0x600D0000`、`4 ∣ e`）である。後半は `ioDeny` の各ブロック `[b, b + n)` について `e + 4 ≤ b ∨ b + n ≤ e` を含意で示す。これは 4 バイト `[e, e + 4)` がブロックと交わらないことそのものなので、この条件で失う番地はない。
+- 表は `Step.lean` の `ioDeny` をそのまま回す。検査器が見る表と定理が述べる表は同じ定数である。
+- 拒否の表の問い合わせは最後に置いた。`&&` が短絡するので、窓の語でないストアは 15 の問い合わせをしない。
+- 3 番目に置いたので、U14c の前に受理されたストアは、すべて同じ経路で受理される。
+
+### 健全性
+
+| 補題 | 場所 | 内容 |
+| --- | --- | --- |
+| `ioDeny_fits` | `RV32/Sound/Store.lean` | `ioDeny` のどのブロックも番地空間を一周しない（`r.base.toNat + r.size ≤ 2^32`）。`decide` で示す |
+| `iostore_sound` | `RV32/Sound/Store.lean` | `ioStoreOk` が通れば、`InstrOk` の窓の場合（幅 4、4 バイトとも `ioWritable`）と境界、4 バイトとも `ioMem` が成り立つ。権限 `P` は何も使わない。ブロックごとの選言と `ioDeny_fits` から、`omega` で `¬ r.mem (ea + i)` が出る |
+| `point_sound` のストアの場合 | `RV32/Sound/Rules.lean` | `storeOk` の場合と同じ形。`Holds.store_out` は書いたバイトがスタック領域にないことを求める。それを `Sig.Pre` の連言（スタック領域のどのバイトも `ioMem` でない、U14a の `hstkio`）から出す。後続の状態はハボックの後のもの（`lands_havoc_of_sp`） |
+
+借用の範囲の事実には何も要らない。`Holds` はスタックのスロット以外のメモリを読まず、借用の範囲はフィールドを持たないからである（U7 の経路）。公理は標準の 3 つ（`TypedTests/RV32IoStore.lean` の `#print axioms`）。`sorry`、`admit`、新しい `axiom`、`native_decide` はない（grep は 4 件のまま）。
+
+### Rust
+
+- `crates/nocompiler-typed/src/rv32/check.rs`：拒否の表の写しを `IO_DENY`（名前、基底、大きさ）として 1 つだけ持つ。`io_store_ok` は `io_load_ok` と同じ 4 つの条件（共通の `io_word_ok`。幅の文面だけが「store」になる）を調べ、次に各ブロックの選言を同じ含意の手続きで調べる。`succs` も Lean と同じ順で試す。
+- 文面：番地が `0x60000000` 以上と分かるときに限り、`[store]` の文面の末尾に `; and it is not a word of the peripheral window a store may write: ...` を足す。成り立たない条件（幅、窓の終わり、4 の倍数）か、離れていると示せなかった最初のブロックを書く（`the 4-byte store at 1611432300 is not known to be apart from CACHE [0x600c8000, 0x600d0000), a block no store may write`）。それ以外の `[store]` の文面は変わらない。
+- 表の一致：`crates/nocompiler-typed/tests/rv32_lean.rs` の `lean_io_deny_is_the_rust_table` が、`IO_DENY` から `example : NoCompiler.RV32.ioDeny = [⟨0x60002000, 0x1000⟩, …] := rfl` を書き、Lean に判定させる。違う表（1 ブロックだけの表）では `rfl` が失敗することを、手で確かめた。`scripts/rv32/coverage.py` は `Step.lean` の `def ioDeny` を読むので、3 つ目の写しはない。
+- `infer.rs` と `lean.rs` は変えていない。
+
+### テスト
+
+- `lean/TypedTests/RV32IoStore.lean`（新規）
+  - 受理：`spi_flash_encryption_hal_disable` の実際の parcel と手書きの記録で `check = true` と `Meets`。MSPI0 + MSPI1 の連なり（`0x60002000..0x60003FFF`）の直前の語 `0x60001FFC` と直後の語 `0x60004000`。HP_SYSTEM の範囲 `0x60095000 ≤ p ∧ p + 4 ≤ 0x60096000 ∧ 4 ∣ p` の引数の番地（含意でブロックごとの選言を示す。`Meets` も）。範囲が TEE の先頭で終わる引数の番地。
+  - 拒否（`check = false`、落ちる点も示す）：`esp_cache_err_clear_active_err` の CACHE へのストア。連なりの最初の語と最後の語。`sb` と `sh`。範囲が TEE の最初の語に届く引数の番地。
+  - 定数の番地での `ioStoreOk`：15 ブロックすべての最初と最後の語（拒否）、隣り合うブロックの連なり 8 つの外側の語 15 個（受理。最後の連なり BUS_MONITOR + INTPRI + CACHE は窓の終わりまで続くので、窓の最後の語 `0x600CFFFC` は拒否）、窓の最初の語と 2 つの対象の番地（受理）、`0x600D0000`、`0x600CFFFE`、`0x5FFFFFFC`、境界のずれた語、幅 1 と 2（拒否）。
+- `crates/nocompiler-typed/tests/io/mod.rs`（`rv32_check.rs` と `rv32_lean.rs` が共有）
+  - 受理する 5 つ：`spi_flash_encryption_hal_disable` のバイト列、HP_SYSTEM の引数の番地、フレームを作り `ra` のスロットを保存してから窓に書き、読み戻して戻る関数（窓へのストアがスロットを消さないこと）、連なりの直前と直後の語。
+  - 拒否する変種 3 つ：引数の範囲が TEE に届く、MSPI0 の最初の語に届く、境界がずれうる。
+  - 拒否するプログラム 9 つ：CACHE、連なりの最初の語、最後の語、`sb`、`sh`、境界のずれ、窓の終わりをまたぐ、窓の終わり、窓の下。
+  - `rv32_check` は拒否の規則、オフセット、文面（ブロックの名前を含む）を確かめる。`rv32_lean` は、これらと 2 つのファームウェアの対象で Rust と Lean の判定が一致すること（受理する側の公理が標準の 3 つであること）を確かめる。
+- `crates/nocompiler-typed/tests/rv32_check.rs` の `the_firmware_functions_that_write_the_window_are_checked`：2 つの対象を受理する。`esp_reset_reason_set_hint` では `__assert_func` への経路（parcel 3〜9）が死んでいる。入口の制約を `p < 32769` に広げると `[call]` で拒否される。`esp_cache_err_clear_active_err` は `[store]` で、文面が CACHE を名指す。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_check_and_prove_refuse_a_store_to_a_denied_block`（`esp_cache_err_clear_active_err` が `safe check` と `safe prove` で `[store]`、終了コード 1、Lean は走らない）を足した。`safe_prove_proves_the_surveyed_firmware_functions` の最初の集合に 2 つの対象を足した（7 関数が 9 関数）。
+
+### 実際の関数
+
+`tests/rv32/fixtures/` の `.ann` で、`safe prove` が `proved` を出した（手元、macOS arm64、公理は標準の 3 つ）。時間は `safe prove` が出す Lean の時間で、温まった状態の値である。
+
+| 関数 | 書く番地 | 主張 | 時間 |
+| --- | --- | --- | --- |
+| `spi_flash_encryption_hal_disable` | `0x60095000`（HP_SYSTEM、読んで書き戻す） | 安全のみ | 1.8 s（冷えた状態では 12.2 s） |
+| `esp_reset_reason_set_hint` | `0x600B1018`（LP_AON）。`where 0 ≤ p ∧ p < 32768` で `__assert_func` への経路が死ぬ | 安全のみ | 2.2〜2.4 s |
+| `rtc_clk_32k_enable.part.0` | `0x600B042C`（LP_CLKRST）に 4 回、`0x600B00AC`（PMU）に 1 回 | 安全のみ | 3.9〜4.1 s（冷えた状態では 14.3 s） |
+| `rtc_clk_32k_enable` + `rtc_clk_32k_enable.part.0` | 閉じた集合（`c.j` の末尾呼び出し）。`0x600B00AC` | 安全のみ | 4.7 s |
+| `rtc_clk_32k_disable_external` | `0x60090000`（IO_MUX）、`0x600B102C`（LP_AON）、`0x600B00AC` | 安全のみ | 2.8 s |
+| `rtc_time_get` | `0x600B0C10`（LP_TIMER）。16 バイトのフレームを通して 2 つのカウンタの語を読む | 上位の語 `0 ≤ h < 65536` | 2.9 s |
+| `esp_crypto_dpa_protection_startup` | `0x60095008`（HP_SYSTEM）に 2 回 | 安全のみ | 2.2 s |
+| `__esp_sys_init_fn_esp_security_init` + `esp_crypto_dpa_protection_startup` | 閉じた集合（`jal ra`）。`0x60096118`（PCR） | `a0 = 0` | 3.0 s |
+
+否定の対象 `esp_cache_err_clear_active_err`（`0x600C816C`、CACHE）は、`safe check` と `safe prove` で `REJECTED esp_cache_err_clear_active_err+0xa (0x420012a8): [store] ... is not known to be apart from CACHE [0x600c8000, 0x600d0000), a block no store may write` になる（終了コード 1、Lean は走らない）。
+
+`rtc_clk_32k_enable.part.0` が同じ大きさのロードだけの関数より遅いのは、窓へのストア 5 つがそれぞれ 15 の含意を `decide +kernel` で評価するためと推定する（ブロックごとの時間は測っていない）。定数の番地に限る速い経路は入れていない。
+
+CI のテストの最初の集合（7 関数に 2 つの対象を足した 9 関数）の `safe prove` は 5.8〜6.0 s だった。7 関数では 4.7〜8.4 s（手元、各 3 回、ばらつきが大きい）。CLI のテスト全体は 33.6 s だった（U14b の後は 33 s）。
+
+### 計測（`coverage.py`）
+
+`coverage.py` は `Step.lean` の `ioDeny` を読み、定数の番地で窓の中の 4 バイト境界の語を書く `sw` のうち、どのブロックとも交わらないものを阻害要因から外す。交わるものは `PERIPH:store-deny` とする。CPU_APM のブロック（`0x6009A000..0x600AFFFF`）のうち、MODEM_SYSCON と MODEM_LPCON（`0x600A9C00..0x600AFFFF`）へのストアは `PERIPH:store-deny-modem`、最初の `0x1000` バイト（TEE と HP_APM の大きさ）の後から MODEM_SYSCON の前まで（`0x6009B000..0x600A9BFF`）は `PERIPH:store-deny-gap` として分けて数える。それ以外の窓へのストア（幅が 4 でない、添字がある）は `PERIPH:store` のままである。
+
+受理されうる関数は 150 から 158 になった（+8）。U14b の後の見積もり +18 は `ioDeny` を見ない上限で、設計案の見積もり（拒否の表で 32、ロードだけで 24、差は 8）と一致する。増えた 8 関数は、上の表の 8 関数で、すべて `proved` にした。詳細は [`coverage.md`](coverage.md) の「U14c の後」。
+
+#### MODEM_SYSCON と MODEM_LPCON
+
+CPU_APM のブロックは `reg_base.h` の次の基底（PMU）まで取ったので、ELF が名前を持つが `reg_base.h` にない MODEM_SYSCON と MODEM_LPCON を含む（「U14a の完了」の「設計案からの違い」）。この部分へのストアを数えた。表は変えていない。
+
+| 項目 | 関数の数 |
+| --- | --- |
+| MODEM の部分へのストアを持つ | 8（`calibrate_ocode`、`modem_clock_i2c_master_configure`、`regi2c_enable_block`、`regi2c_ctrl_read_reg_mask`、`regi2c_ctrl_write_reg`、`regi2c_ctrl_write_reg_mask`、`rtc_clk_cpu_freq_set_config`、`esp_system_reset_modules_on_exit`） |
+| うち、自分の阻害要因がそれだけ | 4（`modem_clock_i2c_master_configure`、`regi2c_ctrl_read_reg_mask`、`regi2c_ctrl_write_reg`、`regi2c_ctrl_write_reg_mask`） |
+| その部分への書き込みを許すと増える（callee を含む） | 0 |
+| `0x6009B000..0x600A9BFF`（名前のない部分）へのストアを持つ | 0 |
+
+書く番地は MODEM_LPCON の `0x600AF018`、`0x600AF024`、`0x600AF818`、`0x600AF81C` と、MODEM_SYSCON の `0x600A9C10` である。自分の阻害要因が MODEM の部分だけの 4 関数は、callee（`periph_rcc_acquire_enter`、`periph_rcc_release_exit` などは `gp` の大域、`vPortEnterCritical` は SRAM の大域を読み書きする）が受理されないので、表を狭めても今は増えない。CPU_APM の実際の大きさは TRM で確かめていない。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：670 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：139 件成功、失敗 0、ignored 1。`rv32_check`（57 件）と `rv32_lean`（Lean を走らせる。表の一致を含む 4 件）は実行された。AArch64 と RV64 の 12 件は、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行で、合格に数えない。U14c はそれらに触れない）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：24 件成功（追加 1 件）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+- `python3 -I scripts/rv32/coverage.py`：自己検査が通る（`proved` の 55 関数が候補、`esp_cache_err_clear_active_err` が `PERIPH:store-deny` を持つ）。
+
+### 残ること
+
+- 発見法と `--assume` の例（U14d）。`rv32::assume::screen` は今も `0x60000000..0x7fffffff` の定数を作る callee を拒否するので、窓を読み書きする callee は `--assume` では仮定できない（閉じた集合なら通る）。
+- CPU_APM のブロックが MODEM_SYSCON と MODEM_LPCON を含むままでよいか（人間が決めること）。今の ELF では、狭めても受理されうる関数は増えない（上の表）。
+- 引数で周辺レジスタの構造体を受け取る HAL の関数、読んだ値で決まる終わらない経路、ポーリングのループ（質問 7）は、U14b の後と同じく扱わない。

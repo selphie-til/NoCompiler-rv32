@@ -28,7 +28,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `PROFILE` | RV32IMC にデコードできない parcel。Zicsr、`ecall`/`mret` など、`unimp`（`0x0000`）、A、Zcb/Zcmp、Zb、浮動小数点を分けて数える |
 | `SELECT` | `--function` で選べない（大きさ 0、同名のシンボルが複数） |
 | `RULE` | デコードできるが規則表 `Instr.effect` に規則がない命令（`lui`、`andi`、`or`、`sub` など。チェッカーの文面は `[profile]`） |
-| `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。ストア（`PERIPH:store`、U14c まで）と、4 バイト境界の窓の中の語でないか添字のあるロード（`PERIPH:load`）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
+| `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。`ioDeny` のブロックに書く `sw`（`PERIPH:store-deny`。CPU_APM のブロックのうち MODEM_SYSCON と MODEM_LPCON の部分は `PERIPH:store-deny-modem`、名前のない部分は `PERIPH:store-deny-gap`）、4 バイト境界の窓の中の語でないか添字のあるストア（`PERIPH:store`）とロード（`PERIPH:load`）。U14c より前は窓へのストアをすべて `PERIPH:store` とした（「U14c の後」）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
 | `GLOBAL` | 基底が定数番地か `gp` のロード・ストア（チェッカーに大域の能力がない）。フラッシュ、SRAM、ROM、`gp` に分ける |
 | `MEM` | 基底がメモリから読んだポインタ（`loaded-ptr`、フィールドが要る）、呼び出しが返したポインタ（`returned-ptr`）、出所不明（`unknown-base`） |
 | `CALL` | ROM（`0x40000000..0x407fffff`）、レジスタ越し、行き先不明、自分自身、終わらない関数への呼び出し |
@@ -237,6 +237,42 @@ U13 の後に 1 つ足すと増える数（受理されうる 123 から）：�
 阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 71、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 203、`FRAME` 46、`GLOBAL` 87、`MEM` 62、`CALLEE` 157（合計 701。ほかに阻害要因なしが 150）。
 
 U14b の後に 1 つ足すと増える数（受理されうる 150 から）：読み出したポインタ +32、大域の能力 +31（SRAM、`gp` などの読み書きだけなら +29）、ROM の callee の契約 +20、周辺レジスタのストア（U14c）+18、生きた経路の終わらない callee（n2 か n3）+13、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +6、呼び出しが返したポインタ +3。周辺レジスタのストアの +18 は、設計案の「ストアも認める」42 から「ロードだけ」24 を引いた差と同じ大きさで、書き込みを拒むブロックの表（`ioDeny`）を模型が見ていないので上限である（設計案の見積もりでは表で 42 が 32 になる）。
+
+## U14c の後
+
+2026-12-05。U14c（周辺レジスタの窓へのストア、[`u14-periph-design.md`](u14-periph-design.md) の「U14c の完了」）に合わせて、模型を変えた。
+
+- 拒否の表は `lean/NoCompiler/RV32/Step.lean` の `def ioDeny` を読んで使う（定理が述べる表と同じ）。
+- 定数の番地で窓の中の 4 バイト境界の語を書く `sw` のうち、どのブロックとも交わらないものを阻害要因に数えない（`ioStoreOk`）。交わるものは `PERIPH:store-deny` とする。CPU_APM のブロック（`0x6009A000..0x600AFFFF`）のうち、MODEM_SYSCON と MODEM_LPCON（`0x600A9C00..0x600AFFFF`）は `PERIPH:store-deny-modem`、`0x6009B000..0x600A9BFF` は `PERIPH:store-deny-gap` として分ける。どちらも測るための分け方で、表そのものは変えていない。
+- 自己検査の拒否の例を `rtc_time_get`（`PERIPH:store`、今は候補）から `esp_cache_err_clear_active_err`（`PERIPH:store-deny`）に替え、U14c の後に `proved` にした 8 関数を候補の例に足した。
+
+| 項目 | U14b の後 | U14c の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 150 | **158** |
+| 死にうる経路を持つ関数（命令） | 63（291） | 63（291） |
+| `PERIPH` を持つ関数（最初の阻害要因 / いずれか） | 71 / 72 | 33 / 34（`PERIPH:store-deny` 24 / 25、`PERIPH:store-deny-modem` 8 / 8、`PERIPH:store-deny-gap` 0 / 0、`PERIPH:store` 0 / 1、`PERIPH:load` 1 / 1） |
+| 自己検査 | 通る（`proved` の 47 関数が候補） | 通る（`proved` の 55 関数が候補。`esp_cache_err_clear_active_err` は `PERIPH:store-deny` を持つ） |
+
+増えた 8 関数は、U14b の後の見積もり +18（`ioDeny` を見ない上限）より少なく、設計案の見積もり（拒否の表で 32、ロードだけで 24、差は 8）と一致する。8 関数すべてを、`.ann` を書いて `safe prove` で `proved` にした（手元、macOS arm64）。
+
+| 関数 | 書く番地 | 主張 | 時間 |
+| --- | --- | --- | --- |
+| `spi_flash_encryption_hal_disable` | HP_SYSTEM | 安全のみ | 1.8 s |
+| `esp_reset_reason_set_hint` | LP_AON（`assert` は `where 0 ≤ p ∧ p < 32768` で死ぬ） | 安全のみ | 2.2〜2.4 s |
+| `rtc_clk_32k_enable.part.0` | LP_CLKRST、PMU（ストア 5 つ） | 安全のみ | 3.9〜4.1 s |
+| `rtc_clk_32k_enable` + `rtc_clk_32k_enable.part.0` | 閉じた集合（末尾呼び出し）、PMU | 安全のみ | 4.7 s |
+| `rtc_clk_32k_disable_external` | IO_MUX、LP_AON、PMU | 安全のみ | 2.8 s |
+| `rtc_time_get` | LP_TIMER、16 バイトのフレーム | `0 ≤ h < 65536` | 2.9 s |
+| `esp_crypto_dpa_protection_startup` | HP_SYSTEM | 安全のみ | 2.2 s |
+| `__esp_sys_init_fn_esp_security_init` + `esp_crypto_dpa_protection_startup` | 閉じた集合（`jal ra`）、PCR | `a0 = 0` | 3.0 s |
+
+CI のテストには、設計案の対象の 2 関数だけを足した。
+
+`ioDeny` のブロックへのストアだけが自分の阻害要因の関数は 14 ある（`apm_hal_enable_ctrl_filter_all`、`bootloader_flash_reset_chip`、`esp_cache_err_clear_active_err`、`spi_flash_encryption_hal_*` の 4 つ、`spi_flash_hal_*_suspend*` の 3 つ、MODEM の部分の 4 つ）。拒否の表をすべて外すと +10 になる。MODEM_SYSCON と MODEM_LPCON の部分へのストアを持つ関数は 8、そのうち自分の阻害要因がそれだけの関数は 4 で、その部分への書き込みを許しても今は 1 つも増えない（callee が `gp` や SRAM の大域を読み書きするため）。名前のない部分へのストアを持つ関数はない。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 33、`CTRL` 1、`JUMP` 27、`TAIL` 20、`CALL` 216、`FRAME` 47、`GLOBAL` 91、`MEM` 62、`CALLEE` 161（合計 693。ほかに阻害要因なしが 158）。`PERIPH:store` が最初だった関数の多くは、`CALL`、`TAIL`、`GLOBAL`、`CALLEE` が最初の阻害要因になった。
+
+U14c の後に 1 つ足すと増える数（受理されうる 158 から）：大域の能力 +34（SRAM、`gp` などの読み書きだけなら +32）、読み出したポインタ +32、ROM の callee の契約 +27、生きた経路の終わらない callee（n2 か n3）+13、`ioDeny` へのストア（表を外す）+10、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +6、呼び出しが返したポインタ +3。
 
 ## 規則を 1 つ足すと何が増えるか
 
