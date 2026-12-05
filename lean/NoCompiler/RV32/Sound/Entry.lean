@@ -58,14 +58,48 @@ theorem structOk_spec {f : Fn} (h : f.structOk = true) :
 theorem param_protected {f : Fn} {x : Var} (h : x ∈ f.sig.params) : x ∈ f.protectedVars :=
   List.mem_append_left _ h
 
-/-- The global facts mention parameters only. -/
+/-- (unit U15c) A fact of `keptInFacts`: for an `in` clause `q` of a kept register whose entry value's
+    variable is `x`, `x ≡ q.2 (mod 2^32)` or a bound of the word `x`. -/
+theorem keptInFacts_spec {f : Fn} {p : Constr} (hp : p ∈ f.keptInFacts) :
+    ∃ q ∈ f.sig.inRegs, ∃ x, f.regVar.lookup q.1 = some x ∧
+      p ∈ eqMod32 (.var x) q.2 :: wordFacts x := by
+  unfold Fn.keptInFacts at hp
+  obtain ⟨q, hq, hp⟩ := List.mem_flatMap.1 hp
+  cases hx : f.regVar.lookup q.1 with
+  | none => simp [hx] at hp
+  | some x => simp only [hx] at hp; exact ⟨q, hq, x, hx, hp⟩
+
+/-- The global facts mention parameters and the entry values of the kept registers only. -/
 theorem globFacts_vars {f : Fn} (hs : f.sigOk = true) :
     ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars := by
-  obtain ⟨hb, -, -, -, hpv, -⟩ := sigOk_spec hs
+  obtain ⟨hb, -, -, hi, hpv, -⟩ := sigOk_spec hs
   intro p hp y hy
-  simp only [Fn.globFacts, List.mem_cons, List.mem_flatMap] at hp
-  rcases hp with rfl | ⟨b, hbm, hp⟩
+  simp only [Fn.globFacts, List.mem_cons, List.mem_append, List.mem_flatMap] at hp
+  rcases hp with rfl | ⟨b, hbm, hp⟩ | hp
   · exact param_protected (hpv y hy)
+  rotate_left
+  · obtain ⟨q, hq, x, hx, hp⟩ := keptInFacts_spec hp
+    have hxp : x ∈ f.protectedVars :=
+      List.mem_append_right _ (List.mem_map.2 ⟨_, Typed.lookup_mem hx, rfl⟩)
+    simp only [wordFacts, eqMod32, List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · simp only [Typed.Constr.vars, IExpr.vars, IExpr.sub, IExpr.add, IExpr.smul, IExpr.var,
+        List.map_append, List.map_cons, List.map_nil, List.map_map, List.mem_append,
+        List.mem_cons, List.not_mem_nil, or_false] at hy
+      rcases hy with rfl | hy
+      · exact hxp
+      · apply param_protected
+        apply hi q hq y
+        simpa [IExpr.vars, Function.comp_def] using hy
+    · simp only [Typed.Constr.vars, IExpr.vars, IExpr.var, IExpr.lit, List.map_cons, List.map_nil,
+        List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hy
+      obtain rfl : y = x := by simpa using hy
+      exact hxp
+    · simp only [Typed.Constr.lt, Typed.Constr.vars, IExpr.vars, IExpr.add, IExpr.var, IExpr.lit,
+        List.map_cons, List.map_nil, List.append_nil, List.mem_cons,
+        List.not_mem_nil, or_false] at hy
+      obtain rfl : y = x := by simpa using hy
+      exact hxp
   · obtain ⟨-, -, x, hk, -, -, hbv, hlv⟩ := borrowOk_spec (hb b hbm)
     apply param_protected
     unfold Fn.capFactsOf at hp
@@ -215,13 +249,26 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl, fun p hp => ?_,
     fun x hx => ?_, fun p hp => ?_⟩
   · rcases List.mem_append.1 hp with hp | hp
-    · exact (hregs p hp).of_eq (eval_params (hi p hp) hpar)
+    · have hp := (List.mem_filter.1 hp).1
+      exact (hregs p hp).of_eq (eval_params (hi p hp) hpar)
     · obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hp
       simp [HasInt, entryVal_reg hn ιp s0 hq]
   · simp [Fn.initTy] at hp
-  · simp only [Fn.globFacts, List.mem_cons, List.mem_flatMap] at hp
-    rcases hp with rfl | ⟨b, hbm, hp⟩
+  · simp only [Fn.globFacts, List.mem_cons, List.mem_append, List.mem_flatMap] at hp
+    rcases hp with rfl | ⟨b, hbm, hp⟩ | hp
     · exact (Typed.Constr.eval_congr _ (fun y hy => hpar y (hpv y hy))).symm.trans hpr
+    rotate_left
+    · -- (unit U15c) the `in` clause of a kept register, of its entry value
+      obtain ⟨q, hq, x, hx, hp⟩ := keptInFacts_spec hp
+      have hv : f.entryVal ιp s0 x = ((s0.reg q.1).toNat : Int) :=
+        entryVal_reg hn ιp s0 (p := (q.1, x)) (Typed.lookup_mem hx)
+      have he := (hregs q hq).trans (congrArg (· % 2 ^ 32) (eval_params (hi q hq) hpar))
+      have hlt := (s0.reg q.1).isLt
+      simp only [wordFacts, eqMod32, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl | rfl <;>
+        simp only [Constr.holds, Constr.eval, Typed.Constr.lt, decide_eq_true_eq, IExpr.eval_lit,
+          IExpr.eval_add, IExpr.eval_sub, IExpr.eval_var, hv] <;>
+        omega
     · obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hbm
       have hv := (cap_valid_iff (T := T) (ι := ιp) (F := F) (m := s0.mem) hg hk hf hh).1
         (hcaps b.cap (by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hbm, rfl⟩))

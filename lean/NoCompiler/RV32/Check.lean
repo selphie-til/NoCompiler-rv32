@@ -67,6 +67,13 @@ borrow global variables (constant-range capabilities, `globCap`) when this funct
 them in a constant-range capability of the same or a stronger mode (`coverOk`): the callee then
 touches only bytes this function already treats as shared.
 
+The `in` clause of a kept register (unit U15c, `in gp: int(c)`, where `c` is `__global_pointer$`) is a
+fact about the variable of the register's entry value (`keptInFacts`, part of `globFacts`), not the
+register's type: the register keeps its entry value's variable, so `keptOk` still asks the function to
+give it back unchanged, and a global variable addressed from gp is a known constant. A callee with such
+a clause is called like any other: its `in` registers must have the types it asks for, so the caller
+needs the same fact (its own `in gp`).
+
 Tail calls (U12, docs/rv32/u12-tail.md): `jal x0` (`c.j`) or `jalr x0` through a known constant to a
 callee of the same table (`tailOk`). The function hands its return to the callee, so at the jump ra,
 sp, gp, tp and s0 to s11 hold their entry values (the frame is torn down) and this function's exit
@@ -400,9 +407,19 @@ def capFactsOf (b : Borrow) : List Constr :=
   | .bytes x => [.le (.lit 0) x.base, .le (.lit 0) x.len, .le (x.base.add x.len) (.lit (2 ^ 32))]
   | .token _ => []
 
-/-- The facts that hold at every point: the entry constraint and the borrowed capabilities' ranges.
-    They mention parameters only (which are never rebound). -/
-def globFacts : List Constr := f.sig.pre :: f.sig.borrow.flatMap capFactsOf
+/-- (unit U15c) What the `in` clause of a kept register says (`in gp: int(c)`), as facts about the
+    variable of the register's entry value: a word, equal to the clause's expression modulo 2^32. The
+    entry type gives the register that variable, not the clause's expression (`initTy`), so `keptOk`
+    still asks for the entry value at the return and at a tail call. -/
+def keptInFacts : List Constr :=
+  f.sig.inRegs.flatMap fun p => match f.regVar.lookup p.1 with
+    | some x => eqMod32 (.var x) p.2 :: wordFacts x
+    | none => []
+
+/-- The facts that hold at every point: the entry constraint, the borrowed capabilities' ranges, and
+    (unit U15c) the `in` clauses of the kept registers. They mention parameters and the entry values
+    of the kept registers only (which are never rebound). -/
+def globFacts : List Constr := f.sig.pre :: (f.sig.borrow.flatMap capFactsOf ++ f.keptInFacts)
 
 /-- The type as the entailment procedure reads it: the facts of the point and the global ones; no
     capabilities (their facts are `globFacts`), so the hypotheses of every query are exactly
@@ -425,9 +442,12 @@ def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
     | some e => f.entEq S e (e'.subst θ)
     | none => false)
 
-/-- The type at the entry, from the signature. -/
+/-- The type at the entry, from the signature: the `in` registers other than the kept ones, and each
+    kept register its entry value's variable (the `in` clause of a kept register is a fact,
+    `keptInFacts`). -/
 def initTy : Ty where
-  regs := f.sig.inRegs ++ f.regVar.map (fun p => (p.1, .var p.2))
+  regs := f.sig.inRegs.filter (fun p => (f.regVar.lookup p.1).isNone) ++
+    f.regVar.map (fun p => (p.1, .var p.2))
   facts := []
   certs := f.entryCerts
 
