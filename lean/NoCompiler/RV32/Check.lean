@@ -38,7 +38,9 @@ operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and 
 is an unknown word and whose address must lie inside a borrowed byte range and be aligned
 (`loadOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window (`ioLoadOk`, U14b:
 `lw` only, a fresh unknown word every time); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
-be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
+be aligned (`storeOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window
+outside every block of `ioDeny` (`ioStoreOk`, U14c: `sw` only, nothing recorded), and which change
+no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
 `a < b` of the words read unsigned or signed, U13); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
 its source and lowers the loop's measure. A signature that borrows byte ranges
@@ -532,6 +534,17 @@ def ioLoadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
   w == 4 && f.ent S (.le (.lit 0x60000000) e) && f.ent S (.le (e.add (.lit 4)) (.lit 0x600D0000)) &&
   f.ent S (.dvd 4 e)
 
+/-- A store of `w` bytes at `e` is a word of the peripheral window that a store may write (unit U14c,
+    docs/rv32/u14-periph-design.md): a word of the window as `ioLoadOk` asks, and the four bytes lie
+    in no block of `ioDeny` (`RV32/Step.lean`, the table the theorem states): for each block
+    `[b, b + n)`, `e + 4 ≤ b` or `b + n ≤ e`. The value written is not recorded (`Perm.Havoc` makes
+    the window arbitrary after every step), and no slot or fact changes: the window is apart from
+    the stack region and from every borrowed range (`Sig.Pre`). The deny queries come last, so a
+    store that is not a word of the window does not ask them. -/
+def ioStoreOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  f.ioLoadOk S e w && ioDeny.all fun r =>
+    f.ent S (.or (.le (e.add (.lit 4)) (.lit r.base.toNat)) (.le (.lit (r.base.toNat + r.size)) e))
+
 /-- The variable of the entry sp. -/
 def spVar : Option Var := f.regVar.lookup Reg.sp
 
@@ -728,6 +741,7 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
       if f.storeOk S e op.width then some [(k + d.len / 2, S)]
       else if f.stackOk S e op.width then
         some [(k + d.len / 2, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })]
+      else if f.ioStoreOk S e op.width then some [(k + d.len / 2, S)]
       else none
     | none => none
   | .call => (f.callAfter k S d.instr).map fun S' => [(k + d.len / 2, S')]

@@ -673,8 +673,24 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           · simp [exec, hal']
           · simp only [State.setPc, hpc]
             exact Fn.pcOf_len k hlen
-        · simp only [hl, hst, Bool.false_eq_true, ↓reduceIte] at hs
-          cases hs
+        · by_cases hio : f.ioStoreOk S (a.add (.lit off.toInt)) op.width = true
+          · simp only [hl, hst, hio, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
+            subst hs
+            obtain ⟨hok, hal', hwin⟩ := iostore_sound (P := P) (rs2 := rs2) h hra hio
+            have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) :=
+              fun j hj hm => hstkio _ hm (hwin j hj)
+            have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+                (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
+                (v := (s.reg rs2).toNat) (w := op.width) rfl hout
+            rw [hi]
+            refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+              (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio rfl
+              ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
+            · simp [exec, hal']
+            · simp only [State.setPc, hpc]
+              exact Fn.pcOf_len k hlen
+          · simp only [hl, hst, hio, Bool.false_eq_true, ↓reduceIte] at hs
+            cases hs
   | call => exact absurd he hnc
   | auipc rd imm =>
     rw [he] at hs
