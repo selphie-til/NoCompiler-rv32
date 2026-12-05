@@ -1294,7 +1294,7 @@ fn safe_check_and_prove_refuse_a_call_outside_the_set() {
 /// A callee whose contract is assumed (unit U9c): `realtime_getres` is proved with
 /// `esp_system_get_time_resolution` named by `--assume`, so its bytes are in the image but nothing
 /// proves them. The result is `proved_assuming`, the output and the ledger list the assumption, and
-/// the module states the hypothesis. Needs Lean.
+/// the module states the hypothesis. A tail call (U12) may go to an assumed callee too. Needs Lean.
 #[test]
 fn safe_prove_assuming_a_callee_says_proved_assuming() {
     const TEST: &str = "safe_prove_assuming_a_callee_says_proved_assuming";
@@ -1411,6 +1411,29 @@ fn safe_prove_assuming_a_callee_says_proved_assuming() {
     let row: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
     assert_eq!(row["result"], "proved_assuming");
     assert_eq!(row["assumes"][0]["name"], "esp_system_get_time_resolution");
+    // a tail call (U12) to an assumed callee: `esp_efuse_check_errors` is `c.j` to its callee
+    let (ef, eu) = (
+        fixture_ann("esp_efuse_check_errors"),
+        fixture_ann("esp_efuse_utility_check_errors"),
+    );
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "esp_efuse_check_errors",
+        "--ann",
+        &ef,
+        "--assume",
+        &format!("esp_efuse_utility_check_errors={eu}"),
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("esp_efuse_check_errors: proved_assuming (assumes esp_efuse_utility_check_errors@0x420002bc: ")
+            && text.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
 }
 
 /// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a
