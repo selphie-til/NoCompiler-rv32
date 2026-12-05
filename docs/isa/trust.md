@@ -434,8 +434,9 @@ Assumptions (not part of a theorem; the names are those of the design):
 
 Not in U14a: the checker had no rule for the window. Since U14b it accepts a `lw` whose address it
 shows to be a 4-aligned word of the window (`Fn.ioLoadOk`), and gives the register a fresh unknown
-word; a store whose address is not in a borrowed read-write range or the stack is still `[store]`
-(U14c). The `--assume` screen still uses `0x60000000..0x7fffffff` (U14d); `coverage.py` uses the
+word. Since U14c it accepts a `sw` whose address it shows to be a 4-aligned word of the window
+apart from every block of `ioDeny` (`Fn.ioStoreOk`, the table this theorem states), and records
+nothing; a store into a block of `ioDeny` is `[store]`. The `--assume` screen still uses `0x60000000..0x7fffffff` (U14d); `coverage.py` uses the
 window since U14b. A value read from the window that
 decides a path to a function that never returns, and a loop that polls a status bit, are not covered
 (the design's question 7: recorded, not modelled).

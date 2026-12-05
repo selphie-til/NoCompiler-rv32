@@ -646,7 +646,7 @@ CPU_APM のブロックは `reg_base.h` の次の基底（PMU）まで取った�
 
 - `cargo build --locked --release -p nocompiler-cli`：成功。
 - `(cd lean && lake build)`：670 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
-- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：139 件成功、失敗 0、ignored 1。`rv32_check`（57 件）と `rv32_lean`（Lean を走らせる。表の一致を含む 4 件）は実行された。AArch64 と RV64 の 12 件は、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行で、合格に数えない。U14c はそれらに触れない）。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：139 件成功、失敗 0、ignored 1。`rv32_check`（57 件）と `rv32_lean`（Lean を走らせる。表の一致を含む 4 件）は実行された。`SKIPPED` の行は 12 で、すべて AArch64 のテスト（`a64_decode` 2、`a64_dotprod` 3、`a64_exec` 4、`a64_lean` 3）である。`ld.lld` と `qemu-aarch64-static` が手元にないので何も測らずに通った（未実行で、合格に数えない。U14c はそれらに触れない）。RV64 の `exec` は 64 関数を実行した（`skipped 0`）。`link` と `corpus` は外部の道具を使わない。
 - `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：24 件成功（追加 1 件）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
 - `python3 -I scripts/rv32/coverage.py`：自己検査が通る（`proved` の 55 関数が候補、`esp_cache_err_clear_active_err` が `PERIPH:store-deny` を持つ）。
