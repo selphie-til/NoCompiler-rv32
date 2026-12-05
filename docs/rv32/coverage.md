@@ -368,6 +368,39 @@ U15 の前の `GLOBAL` は 64 / 209（最初 / いずれか）だった。後は
 
 `CTRL:back-tail` は、阻害要因を持つ関数が 180 と多く、そのうち 166 で最初の阻害要因である。チェッカーの規則（`Fn.edgeOk` の後ろ向きの辺）だけの問題で、信頼の根拠には触れない見込み（設計していない）。コンパイラ（`-Os`）が戻りの命令列を共有して前に置くたびに現れる。単独の増分 14 は「読み出したポインタ」と「ROM の callee の契約」に次ぐ。
 
+## U16 の後
+
+2026-12-06。U16（前に置かれた共有の末尾への後ろ向きの辺、[`u16-back-tail.md`](u16-back-tail.md)）で、行き先から元に戻れない後ろ向きの辺はループの測度を求めなくなった。`coverage.py` では `CTRL:back-tail` を阻害要因から外し、辺の数（`back_tails`）として数えるだけにした。判定は `infer.rs` が末尾を作る条件と同じである。
+
+| 項目 | U16 の前 | U16 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 181 | 195 |
+| `--assume` の callee も許したとき | 181 | 195 |
+| 自己検査 | 通る | 通る |
+
+増えたのは予測どおりの 14 関数で、減った関数はない。共有の末尾への後ろ向きの辺は 180 関数に 1078 本ある。U16 の前に `CTRL:back-tail` が最初の阻害要因だった 166 関数の、今の最初の阻害要因は `CALL` 74（`CALL:noreturn` 34、`CALL:rom` 21、`CALL:reg` 19）、`CALLEE` 28、`MEM` 25（`MEM:loaded-ptr` 15）、`FRAME` 13、`JUMP` 10、`TAIL` 2、なし 14 である。
+
+### 実測：増えた 14 関数
+
+10 関数を `proved`、1 関数を `proved_assuming` にした（手元、macOS arm64。公理はすべて `propext`、`Classical.choice`、`Quot.sound`）。表は [`u16-back-tail.md`](u16-back-tail.md) の「実関数」。
+
+- `proved`：`charge_pump_enable`、`s_update_cache_state`、`spi_flash_chip_gd_detect_size`、`spi_flash_chip_generic_detect_size`、`esp_ptr_executable`、`memspi_host_read_data_slicer`、`memspi_host_write_data_slicer`、`__bufio_setvbuf`、`vTaskGetSnapshot`、`panic_soc_fill_info`（2.0〜42.9 秒）。callee の `.ann` とあわせてフィクスチャに置いた（自己検査の `FIXTURE_PROVED` にも加えた）。
+- `proved_assuming`：`esp_mspi_get_alignment`。callee の callee `efuse_hal_flash_encryption_enabled` のループは `srli` で回り、`srli` の規則が結果に上限しか与えないので、測度が下がることを示せない。模型は測度を調べないので、候補と予測した。
+- 試していない：`memcpy`、`strcmp`、`skip_to_arg`。ループの不変条件が要る。`strcmp` と `skip_to_arg` はメモリの中身（NUL のバイト）で止まるループで、今の測度では書けないと推論した。
+
+### 次に 1 つ足すと増える数（U16 の後、195 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| ROM の callee の契約 | 42 | 49 | 163 |
+| 読み出したポインタ（フィールド、Q8） | 37 | 39 | 146 |
+| 生きた経路の終わらない callee（n2 か n3） | 15 | 24 | 116 |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 13 | 86 |
+| Zicsr、`fence`、`ecall` | 12 | 10 | 28 |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 10、10 | 16、16 | 41、33 |
+
+U15 の後と比べて、ROM の callee の契約が 25 から 42 に、読み出したポインタが 33 から 37 に増えた。どちらも、共有の末尾に止められていた関数が、次にこれらで止まるためである。貪欲な順序は、ROM の callee の契約（+42、累計 237）、読み出したポインタ（+38、275）、レジスタ越しの呼び出し（+35、310）、生きた経路の終わらない callee（+34、344）、Zicsr など（+56、400）。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。

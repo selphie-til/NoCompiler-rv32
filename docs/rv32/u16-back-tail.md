@@ -100,3 +100,59 @@ rk (k, ι) = [T₁ ∋ k ? 0 : 1, …, Tₘ ∋ k ? 0 : 1] ++ Core.rank spans si
 - 後ろ向きの辺 `k → j`（分岐かジャンプ）のうち、`j` が `inv` の頭でないものについて、`j` から命令の後続（`succ_all`。Lean の `succs` の辺を必ず含む）でたどれる点の集合 `C(j)` を求める。`k ∉ C(j)` なら `C(j)` を末尾にする。`C(j)` は後続について閉じているので、`tailsClosed` は記録のどの辺でも成り立つ。
 - `k ∈ C(j)` なら循環で、末尾にしない。その辺はループの規則で確かめられ、`inv` がなければ `[rank]` で拒否される。
 - 型を前へ流す順序を階数の順にする。末尾の成分が大きい点から、同じ成分の中では番地の順に処理する。末尾に入る辺は「前向き」になり、行き先の型は、そこへ来るすべての辺（後ろから来る辺を含む）から作る。行き先に複数の辺が来るなら `join` を書く。
+- この順序では、ループの頭へ戻る辺のほかはすべて後ろの点へ向かう。したがって、ある点の型を作るときには、そこへ来る辺（ループの辺を除く）の型がすべて出そろっている。
+
+## 実装
+
+信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `Typed/`、`Core/`、RV64、AArch64 には差分がない。定理の文面も、`lean::audit` が固定する文面も変えていない。生成するモジュールの `Fn` に `tails := [...]` が加わるだけで、`tails` の既定値は `[]` なので、末尾のない関数の記録と判定は前と同じである。
+
+| ファイル | 変更 |
+| --- | --- |
+| `lean/NoCompiler/RV32/Check.lean` | `Fn.tails`、`entersTail`、`tailsClosed`、`edgeOk0` の 2 つの連言 |
+| `lean/NoCompiler/RV32/Sound/Basic.lean` | `edgeOk_sound` の結論（`tailsClosed`、後ろ向きの辺は「末尾に入る、またはループ」） |
+| `lean/NoCompiler/RV32/Sound/Main.lean` | `Fn.tailRk`、`Fn.rk` の先頭、`tailRk_lex`、`tailRk_eq`、`land_sound` |
+| `lean/TypedTests/RV32BackTail.lean` | 手書きの 10 バイトの関数の `Meets`。末尾なし、元を含む末尾、本物のループを末尾と呼ぶ 4 通りの記録が `check = false` |
+| `crates/nocompiler-typed/src/rv32/check.rs` | `enters_tail`、`tail_left`、`edge_ok`（Lean と同じ真偽。拒否は `[rank]`） |
+| `crates/nocompiler-typed/src/rv32/infer.rs` | 末尾の計算と、階数の順の型の流し方 |
+| `crates/nocompiler-typed/src/rv32/lean.rs` | 2 つの記録の形に `tails := [...]` |
+
+`sorry`、`admit`、新しい `axiom`、`native_decide` はない（grep は 4 件のまま）。
+
+## テスト
+
+- `lean/TypedTests/RV32BackTail.lean`：`bt_meets` の公理は `propext`、`Classical.choice`、`Quot.sound`。本物のループ（`c.addi a0, 1; c.j -2`）は、末尾なし、頭だけの末尾（ループの辺が末尾から出る）、ループ全体の末尾（後ろ向きの辺が末尾に入らない）、点ごとの末尾のどれでも `check = false`。
+- `crates/nocompiler-typed/tests/backtail/mod.rs`：`back_tail`（末尾 1 つ）、`tail_chain`（末尾から別の末尾へ飛び込む 2 段。末尾は `[[2], [2, 4, 5]]`）、`loop_no_inv`（循環で `inv` がない。`[rank]`）。`rv32_check.rs` は推論した末尾、末尾を消した記録の `[rank]`、ループを末尾と偽る 4 通りの記録の拒否を確かめる。`rv32_lean.rs` は 3 つと `s_update_cache_state` を Lean にも判定させ、Rust と一致することを確かめる。
+- `crates/nocompiler-cli/tests/rv32.rs` の `safe_prove_proves_backward_edges_into_a_tail`：`s_update_cache_state` と `charge_pump_enable` の集合を `checked`、記録に `tails := [[17, 19]]`、`s_update_cache_state` を `proved`。
+
+## 実関数
+
+`coverage.py` が U16 で候補になると予測した 14 関数（下の「数」）に `.ann` を書いた。手元（macOS arm64）の `safe prove` の結果で、公理はすべて `propext`、`Classical.choice`、`Quot.sound`。
+
+| 関数 | 結果 | 秒 | `.ann` に要ったもの |
+| --- | --- | --- | --- |
+| `charge_pump_enable`（+ `efuse_hal_blk_version`） | `proved` | 42.9 | 末尾の頭に `join` |
+| `s_update_cache_state` | `proved` | 3.5 | 末尾の頭に `join`。`abort` への後ろ向きの辺は入口の制約で死んだ辺（U11） |
+| `spi_flash_chip_gd_detect_size` | `proved` | 12.6 | `join a0: int` と `join` |
+| `spi_flash_chip_generic_detect_size` | `proved` | 2.4 | `join a0: int` と `join` 2 つ |
+| `esp_ptr_executable` | `proved` | 2.0 | `join` |
+| `memspi_host_read_data_slicer` | `proved` | 2.8 | `join a1: int, a2: int`、`join a0: int` |
+| `memspi_host_write_data_slicer` | `proved` | 3.2 | 同上と `join a2: int` |
+| `__bufio_setvbuf` | `proved` | 2.8 | `join a1: int, a3: int`、`join`、`join a0: int` |
+| `vTaskGetSnapshot`（+ `xPortCheckValidTCBMem`、`xPortCheckValidListMem`、`esp_ptr_byte_accessible`） | `proved` | 4.7 | `join a0: int`、`join` |
+| `panic_soc_fill_info`（+ `esp_cache_err_get_cpuid`、`esp_hw_stack_guard_get_fired_cpu`） | `proved` | 5.3 | `join` 2 つ、`join a0: int`。末尾が 2 段（`[[41, 42, 43, 44], [27, 28, 41, 42, 43, 44]]`） |
+| `esp_mspi_get_alignment`（+ `esp_ptr_external_ram`、`esp_efuse_is_flash_encryption_enabled`） | `proved_assuming` | 2.6 | `efuse_hal_flash_encryption_enabled` を仮定した。そのループは `srli a5, a5, 1` で回り、`srli` の規則は結果に上限しか与えないので、測度が下がることを示せない（`inv` を書いて `[edge]` で拒否されることを確かめた） |
+| `memcpy`、`strcmp`、`skip_to_arg` | 試していない | | 末尾とは別に、ループの不変条件が要る。`strcmp` と `skip_to_arg` はメモリの中身（NUL のバイト）で止まるループで、今の測度では書けないと推論した。`memcpy` は 4 つのループの不変条件が要り、この単位では書いていない |
+
+10 関数が `proved`（集合の callee を除く）、1 つが `proved_assuming`。`esp_mspi_get_alignment` の集合と仮定の `.ann` を除いて、フィクスチャに置いた。
+
+## 数
+
+`coverage.py` では `CTRL:back-tail` を阻害要因から外し、後ろ向きの辺の数として数えるだけにした（`back_tails`）。末尾の判定は `infer.rs` と同じで、行き先から命令の後続でたどれる点に元が入らない辺である。
+
+| 項目 | U16 の前 | U16 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 181 | 195 |
+| `--assume` の callee も許したとき | 181 | 195 |
+| 自己検査 | 通る | 通る |
+
+増えた 14 関数は予測どおり（U15 の後の表の「増分 14」）。共有の末尾への後ろ向きの辺は 180 関数に 1078 本ある。U16 の前に `CTRL:back-tail` が最初の阻害要因だった 166 関数の、今の最初の阻害要因は `CALL` 74（`CALL:noreturn` 34、`CALL:rom` 21、`CALL:reg` 19）、`CALLEE` 28、`MEM` 25（`MEM:loaded-ptr` 15）、`FRAME` 13、`JUMP` 10、`TAIL` 2、なし 14。
