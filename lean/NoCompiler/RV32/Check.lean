@@ -36,7 +36,8 @@ constant (below `2^(32 - n)`), `remu` by a constant, and the comparisons (0 or 1
 word for the rest (`or`, `xor`, `ori`, `srai`, `sra`, `div*`, `rem`, `mulh*`, and the operations whose
 operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
 is an unknown word and whose address must lie inside a borrowed byte range and be aligned
-(`loadOk`); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
+(`loadOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window (`ioLoadOk`, U14b:
+`lw` only, a fresh unknown word every time); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
 be aligned (`storeOk`) and which change no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
 `a < b` of the words read unsigned or signed, U13); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
@@ -522,6 +523,15 @@ def storeOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
+/-- A load of `w` bytes at `e` is a word of the peripheral window (unit U14b,
+    docs/rv32/u14-periph-design.md): `w` is 4 (`lw`), the four bytes from `e` lie in
+    `[0x60000000, 0x600D0000)` (`ioWindow`), and `e` is 4-aligned (the machine gets stuck on a
+    misaligned one). Every block of the window may be read, `ioDeny` too. The word read is any word
+    (`Perm.Havoc` makes the window arbitrary after every step), so the rule gives a fresh unknown. -/
+def ioLoadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  w == 4 && f.ent S (.le (.lit 0x60000000) e) && f.ent S (.le (e.add (.lit 4)) (.lit 0x600D0000)) &&
+  f.ent S (.dvd 4 e)
+
 /-- The variable of the entry sp. -/
 def spVar : Option Var := f.regVar.lookup Reg.sp
 
@@ -708,6 +718,7 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
       else if f.loadOk S e op.width then
         some [(k + d.len / 2, f.writeTy S rd .any)]
       else if f.stackOk S e op.width then some [(k + d.len / 2, f.loadTy S op rd e)]
+      else if f.ioLoadOk S e op.width then some [(k + d.len / 2, f.writeTy S rd .any)]
       else none
     | none => none
   | .store op rs1 rs2 off =>

@@ -3,7 +3,8 @@ import NoCompiler.RV32.Sound.Entry
 /-
 Loads from a borrowed read-only byte range: an instruction the checker accepts through `loadOk`
 reads only bytes the permission allows, at an aligned address, so that the machine does not get
-stuck on it.
+stuck on it. Loads from the peripheral window (unit U14b): an instruction accepted through
+`ioLoadOk` is a `lw` of a word of the window, which `InstrOk` allows whatever the permission.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -63,5 +64,34 @@ theorem load_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P :
       have : (((a.eval ι + off.toInt).toNat % op.width : Nat) : Int) = 0 := by
         rw [Int.natCast_emod, e]; exact c3
       exact_mod_cast this
+
+/-- The peripheral load rule (unit U14b): a `lw` whose address is known to be a 4-aligned word of
+    `[0x60000000, 0x600D0000)` is allowed (`InstrOk`'s window case, all four bytes in `ioWindow`)
+    and does not fault on alignment. Nothing of the permission is needed. -/
+theorem ioload_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm}
+    (h : Holds f ι0 S s ι) {op : LdOp} {rd rs1 : Reg} {off : BitVec 12} {a : IExpr}
+    (ha : S.reg rs1 = some a) (hl : f.ioLoadOk S (a.add (.lit off.toInt)) op.width = true) :
+    InstrOk P (.load op rd rs1 off) s ∧ aligned (ea s rs1 off) op.width := by
+  unfold Fn.ioLoadOk at hl
+  simp only [Bool.and_eq_true, beq_iff_eq] at hl
+  obtain ⟨⟨⟨hw4, h1⟩, h2⟩, h3⟩ := hl
+  have c1 := h.ent h1
+  have c2 := h.ent h2
+  have c3 := h.ent h3
+  simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] at c1 c2 c3
+  have hea : HasInt ι (ea s rs1 off) (a.add (.lit off.toInt)) :=
+    hasInt_add (h.reg ha) (hasInt_signExtend ι off)
+  unfold HasInt at hea
+  simp only [IExpr.eval_add, IExpr.eval_lit] at hea
+  have hlen := (ea s rs1 off).isLt
+  have hw : ((ea s rs1 off).toNat : Int) = a.eval ι + off.toInt := by omega
+  refine ⟨Or.inr ⟨hw4, fun i hi => ?_⟩, ?_⟩
+  · unfold ioMem ioWindow Region.mem
+    have hb : (0x60000000 : Word).toNat = 0x60000000 := rfl
+    simp only [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat, hb]
+    omega
+  · unfold aligned
+    rw [hw4]
+    omega
 
 end NoCompiler.RV32

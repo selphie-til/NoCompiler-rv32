@@ -614,8 +614,25 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
             · simp [exec, hal']
             · simp only [State.setPc, hpc]
               exact Fn.pcOf_len k hlen
-          · simp only [hrd, hl, hst, Bool.false_eq_true, ↓reduceIte] at hs
-            cases hs
+          · by_cases hio : f.ioLoadOk S (a.add (.lit off.toInt)) op.width = true
+            · simp only [hrd, hl, hst, hio, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
+              subst hs
+              obtain ⟨hok, hal'⟩ := ioload_sound (P := P) (rd := rd) h hra hio
+              obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd (form := .any)
+                (v := loadVal op s.mem (ea s rs1 off)) trivial
+              rw [hi]
+              have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
+                  (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
+                rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
+              refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
+                (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv hs1,
+                lands_havoc_of_sp hsp0 hstkle hstkio hs1
+                  ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
+              · simp [exec, hal']
+              · simp only [State.setPc, hpc]
+                exact Fn.pcOf_len k hlen
+            · simp only [hrd, hl, hst, hio, Bool.false_eq_true, ↓reduceIte] at hs
+              cases hs
   | store op rs1 rs2 off =>
     rw [he] at hs
     dsimp only at hs
