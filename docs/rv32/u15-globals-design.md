@@ -516,3 +516,75 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 
 - U15b（定数の範囲の能力を持つ callee）、U15c（`gp`）、U15d（発見法、計測、報告）。callee に能力があれば、今も `[call]` で拒否する（`spi_flash_op_lock` → `vTaskSuspendAll`）。
 - `Reach.widen` は、callee の許可に範囲がある場合（U15b）にも、増えたバイトが callee の範囲に入らないことを示せば使える。U15b の呼び出しの規則はそれを確かめる必要がある。
+
+## U15b の完了
+
+2026-12-05。U15b（大域の能力を持つ callee）を実装した。コミットは `lean(rv32/U15b)` が 1 つ、`rust(rv32/U15b)` が 3 つ、`docs(rv32/U15b)`（この記録を含む）。信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `lean/NoCompiler/Typed/`、RV64、AArch64 は変えていない。生成するモジュールの文面と `lean::audit` が固定する文面も変わらない。CI は走らせていない（push していない）。
+
+### 規則（`RV32/Check.lean`）
+
+- `globCap b`：callee が持てる借用の形。`Cap.constRange`（ガードなし、基底と長さが数）で、フィールドが入口にも出口にもなく、ヒープでなく、長さが 1 以上で、範囲がアドレス空間に入る（`0 ≤ base`、`base + len ≤ 2^32`）。範囲の `BytesCap` を返す。
+- `globApart`、`globSep`：callee の大域の 2 つずつが、両方 `ro` か、数の上で離れている。callee の `Sig.Pre` の `Separated` を数で決める。呼び出し元からは導けない（呼び出し元の 1 つの `rw` の範囲の中に callee の 2 つの範囲が重なって入りうる）。
+- `calleeSigOk`：`g.borrow.isEmpty` を「すべての借用が `globCap`、かつ `globSep`」に置き換えた。`take` と `give` は今も空。
+- `coversCap b' b`：呼び出し元の `b'` と callee の `b` がどちらも `globCap` で、`b` が `rw` なら `b'` も `rw`、`b` の範囲が `b'` の範囲に入る（数の不等式）。
+- `Fn.coverOk g`：callee の各借用を、呼び出し元の借用の 1 つが覆う。`callAfter` と `tailOk` の両方が求める。1 つの範囲が 2 つの大域にまたがる場合も、部分的に覆う場合も拒否する。呼び出し元の引数のバッファ（基底がパラメータ）とスタックは `globCap` にならないので、覆うことはない。
+
+閉路は今までどおり `Prog.ok` の順序で拒否される。`--assume` の callee も同じ `callAfter` と `tailOk` を通るので、同じ規則で確かめられる。
+
+### 健全性（`RV32/Sound/Call.lean`、`Sound/Tail.lean`、`Sound/Main.lean`）
+
+- `CalleeSpec` の `borrow` を「各借用が `globCap`」、`sep` を `globSep` の `Pairwise` にした。`spec_perm_eq`（callee の許可は空）を削り、次で置き換えた。
+- `globCap_spec`、`region_const`、`globCap_mem`、`globCap_regions`：大域の領域は評価に依らない数の区間。
+- `coversCap_spec`：覆われる領域は覆う領域に入る（`Region.within`）。
+- `callee_fp_sh`、`callee_range_sh`：callee の能力のバイトと範囲は、すべて callee の共有の領域にある。これが証明を短くした要の補題で、`VerifiedImg.call_widen` の `hX`（増えたバイトは callee の範囲にない）は `Perm.New` の「callee の共有の領域にない」からすぐ出る。
+- `callee_sep`：`globSep` から callee の `Separated`。
+- `perm_globs`：呼び出し元の許可は、自分の大域の領域を範囲（`rw` なら書ける範囲）と共有の領域に持つ。
+- `callee_cover`、`nest_glob`：`Perm.Nest` の `rd`、`wr`、`sh` を覆うことから作る。スタックの欄は今までの `nest_call`。
+- `callee_pre`：callee の `Sig.Pre`。能力の妥当性は数から、`Separated` は `callee_sep` から、能力がスタック領域と窓から離れることは「callee の共有のバイトは呼び出し元の共有のバイト（`Nest.sh`）で、それは呼び出し元のスタック領域（callee のものを含む）と窓から離れている」から出る。
+- 呼び出しの後のスロット：callee が書けるバイトのうちスタック以外は callee の共有の領域にあり、`Nest.sh` で呼び出し元の共有の領域にあるので、スロットに届かない。今までの議論がそのまま通る。
+- `call_sound` は仮定 `hglob`（`perm_globs` の形）を 1 つ取り、`point_sound` が渡す。`tail_sound` は `perm_globs` を直接使う。
+
+### Rust
+
+- `check.rs`：`glob_cap`、`glob_apart`、`Glob`（`globCap`、`globApart`、`coversCap` の写し）、`callee_sig_ok` の変更、`cover_ok`（`coverOk`）。拒否の文は 3 通りに分けた：保持していない（`this function borrows no global variable that holds it`）、`ro` しか持たない（`borrows it read-only only`）、一部だけ覆う（`covers it only in part`）。callee の大域が重なるときは `overlap and one of them is read-write`。
+- `assume.rs` は変えていない（設計の測定どおり、`vTaskSuspendAll` は今の発見法を通る）。発見法に大域を足すのは U15d。
+- `scripts/rv32/coverage.py` の模型は、引数のポインタを使う callee だけを `CALLEE:cap` にする。大域の callee についての自己検査はないので、U15b で食い違いは起きない。模型の更新は U15d。
+
+### 実際の関数（手元、macOS arm64、`safe prove`）
+
+フィクスチャに `.ann` を 6 つ足した（`spi_flash_op_lock`、`main_flash_op_status`、`spi_flash_set_erasing_flag`、`spi_flash_cache_enabled`、`cache_hal_is_cache_enabled`、`s_get_cache_state`）。
+
+| 閉じた集合 | `global` の行 | 時間 |
+| --- | --- | --- |
+| `spi_flash_op_lock` → `vTaskSuspendAll`（末尾呼び出し） | どちらも `uxSchedulerSuspended rw` | 12.7 秒（この日の最初の `safe prove` の実行。Lean の読み込みの時間を含むと推定。CLI のテストでの再実行は短い） |
+| `main_flash_op_status` → `spi_flash_set_erasing_flag`（末尾呼び出し） | どちらも `flash_erasing rw` | 1.6 秒 |
+| `spi_flash_cache_enabled` → `cache_hal_is_cache_enabled` → `s_get_cache_state`（3 段の末尾呼び出し） | すべて `ctx ro`。下の 2 つは `where c = 1 ∧ 0 ≤ t ∧ t ≤ 2` | 3.4 秒 |
+| `spi_flash_op_lock`、`--assume vTaskSuspendAll=vTaskSuspendAll.ann` | | `proved_assuming`、1.6 秒 |
+
+公理はすべて `propext`、`Classical.choice`、`Quot.sound`。設計の 5 関数のうち `MODEM_CLOCK_instance` は `gp` 相対の大域にも触れるので U15c に残した。`cache_hal_is_cache_enabled` は設計の数では 5 の 1 つで、ここでは `spi_flash_cache_enabled` の閉じた集合の中で証明した。
+
+### テスト
+
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_callers_of_callees_that_name_globals`（上の 3 つの閉じた集合と `proved_assuming`）、`safe_check_refuses_uncovered_callee_globals`（呼び出し元が callee の大域を持たない、`ro` しか持たない、一部だけ持つ、同じものを `--assume` で、`--assume` の callee の大域が重なる。すべて末尾呼び出しの `[call]`、終了コード 1）。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals`。Rust が受理する 3 つの集合を Lean が証明し、Rust が拒否する 4 つ（持たない、`ro`、一部、`--assume` で持たない）を Lean の `Prog.ok` / `Prog.okA` も拒否する。
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`a_call_the_rule_refuses_names_why` の引数のバッファを持つ callee の拒否の文を、新しい文（`not a global variable`）に合わせた。拒否すること自体は変わらない。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：672 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。`scripts/rv32/{Dump,Sim,DumpTerm}.lean` も `lake env lean` で通る。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：145 件成功、失敗 0、ignored 1（`rv32_check` の文の修正の後）。`rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。U15a と同じ AArch64 の 12 件は、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：29 件成功（追加 2 件）。
+- `tests/rv32/fixtures/` のすべての `.ann` を `safe prove` で確かめた（作業用のスクリプトで、`not in the closed set` の文が名指す関数を足して繰り返す）：単独で 55 関数、閉じた集合で 20 関数が `proved`。`nc_sum_contradiction` は期待どおり `[sig]`。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 設計案からの違い
+
+- 設計は「範囲は数なので `decide` で決まる」とだけ書いた。実装では callee の大域に長さ 1 以上を求めた（`globCap`）。`Region.within` の証明で区間の端が 2^32 に届く場合を避けるためで、Rust の `global` の行は大きさ 0 のシンボルをもともと拒否する。
+- callee の `Separated` は呼び出し元から導けないので、`calleeSigOk` に `globSep` を足した（設計には書いていなかった）。
+- callee が大域しか持たないので、callee の範囲はすべて callee の共有の領域になる。そのため `Reach.widen` と `call_widen` は U15a のまま使えた。
+
+### 残ること
+
+- U15c（`gp`、`MODEM_CLOCK_instance` を含む）と U15d（発見法、計測、報告）。
+- 引数のバッファを callee に貸す呼び出し（`coverage.md` の `CALLEE:cap`）は、今も拒否する。
