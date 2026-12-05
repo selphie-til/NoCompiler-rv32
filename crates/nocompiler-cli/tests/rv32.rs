@@ -555,6 +555,41 @@ fn safe_check_rejects_with_the_rule_and_the_offset() {
     assert!(module.contains("example : fn.instr code 9 = false"));
 }
 
+/// A store to a block of the peripheral window that no store may write (U14c, CACHE) is a `[store]`
+/// rejection that names the block, and `safe prove` does not run Lean.
+#[test]
+fn safe_check_and_prove_refuse_a_store_to_a_denied_block() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("reject-deny");
+    let ann = dir.path("clear.ann");
+    std::fs::write(
+        &ann,
+        "#: fn esp_cache_err_clear_active_err []\n#:   stack  0\n",
+    )
+    .unwrap();
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "esp_cache_err_clear_active_err",
+            "--ann",
+            &ann,
+        ]);
+        let all = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{all}{}", stderr(&out));
+        assert!(
+            all.contains("esp_cache_err_clear_active_err: REJECTED esp_cache_err_clear_active_err+0xa (0x420012a8): [store] "),
+            "{all}"
+        );
+        assert!(
+            all.contains("is not known to be apart from CACHE [0x600c8000, 0x600d0000), a block no store may write"),
+            "{all}"
+        );
+    }
+}
+
 /// Bad inputs are status 3 and say which: the file and line of an annotation, the missing
 /// function, an unreadable `.ann`; and the flags that mean nothing for a riscv32 function (a
 /// proof request among them) are refused, not ignored.
@@ -1019,6 +1054,9 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             "esp_mspi_get_io",
             "pmu_hp_system_power_param_default",
             "pmu_hp_system_clock_param_default",
+            // U14c: stores to the peripheral window (HP_SYSTEM, LP_AON)
+            "spi_flash_encryption_hal_disable",
+            "esp_reset_reason_set_hint",
         ],
         &[
             "__esp_sys_init_fn_init_libc_stdio",
