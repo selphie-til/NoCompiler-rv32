@@ -21,6 +21,7 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     GLOBAL    a load or store whose base is a constant address or gp (the checker has no global capability)
     MEM       a load or store whose base is a pointer read from memory, or of unknown origin
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
+              (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`)
     TAIL      a jump out of the symbol without linking
     JUMP      a jump through a register that is not `ret` (jump table or register tail call)
     CTRL      a branch out of the symbol, or control that falls off its end
@@ -76,7 +77,7 @@ GROUPS = [
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
     ("tail calls (to a function of the ELF)", ["TAIL:direct"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
-    ("noreturn callees (n1)", ["CALL:noreturn"]),
+    ("noreturn callees on a live path (n2 or n3)", ["CALL:noreturn"]),
     ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
     ("callees with capabilities (passing borrows)", ["CALLEE:cap"]),
     ("lending borrows to callees: the line above and stack addresses", ["CALLEE:cap", "FRAME:addr-escape"]),
@@ -93,7 +94,7 @@ GROUPS = [
 GREEDY = {
     "peripheral registers (a model)",
     "globals, all (a global capability)", "ROM callee contracts", "tail calls (to a function of the ELF)",
-    "register calls and jump tables", "noreturn callees (n1)", "stack address escaping (Frame.addr)",
+    "register calls and jump tables", "noreturn callees on a live path (n2 or n3)", "stack address escaping (Frame.addr)",
     "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
@@ -467,6 +468,7 @@ class Unit:
         self.mem = Counter()  # access class -> count
         self.noreturn = False
         self.noreturn_why = None
+        self.dead_pcs = set()  # the points an entry constraint can rule out (n1, `dead_points`)
         self.loops = False
         self.frame_shape = "none"
         self.frame_size = 0
@@ -757,11 +759,13 @@ def analyse(world, u, noreturn_addrs):
                 if j != in_state[s]:
                     in_state[s] = j
                     work.append(s)
+    dead = dead_points(world, u, insns, in_state, succ_of, noreturn_call, idx, noreturn_addrs)
+    u.dead_pcs = {insns[k].pc for k in dead}
     # --- the events, from the final states
     for k, i in enumerate(insns):
         st = in_state[k]
-        if st is None:
-            continue  # unreachable instruction
+        if st is None or k in dead:
+            continue  # unreachable instruction, or one the entry constraint can rule out (n1)
         regs = st[0]
         sp_k = regs[SP]
         transfer(k, i, st, True)
@@ -836,6 +840,74 @@ def analyse(world, u, noreturn_addrs):
     return ev, in_state, reach
 
 
+FACT_KINDS = ("ARG", "ARGX", "CONST", "TY")
+# The branches whose arms carry facts (`brFacts`: `beq` and `bne`). `--n1-branches all` adds the
+# comparisons, as if `brFacts` gave `a < b` and its negation for them (not implemented).
+FACT_BRANCHES = {"beq", "bne"}
+
+
+def dead_points(world, u, insns, in_state, succ_of, noreturn_call, idx, noreturn_addrs):
+    """The points the checker can treat as dead under some entry constraint (unit U11, n1).
+
+    The checker accepts a point whose facts contradict each other without checking it. The facts that
+    can contradict an entry constraint come from `beq`/`bne` between registers whose types the entry
+    determines (`brFacts`): arguments, linear forms of them, constants, and annotated scalars. So the
+    model takes the points that cannot reach an exit (a `ret`, a jump out, ...: they end in a call to
+    a noreturn function) and keeps those that every way in reaches through an arm of such a branch.
+    A doomed point that some other edge reaches (a fall-through, an arm of `blt`/`bltu`, a branch on a
+    loaded or returned value) stays live. An upper bound: the facts must also contradict an entry
+    constraint that the callers meet, and the `.ann` must say it."""
+    n = len(insns)
+    reached = [st is not None for st in in_state]
+
+    def succs(k):
+        return succ_of(k, insns[k], in_state[k]) if not noreturn_call(in_state[k], insns[k]) else []
+
+    def is_exit(k):
+        i = insns[k]
+        if i.kind == "jalr" and i.rd == 0:
+            return True  # `ret`, or a jump out through a register
+        if i.kind == "jal" and i.rd == 0:
+            t = (i.pc + i.imm) & M32
+            return t not in idx and not (t in noreturn_addrs or world.is_noreturn_target(t))
+        if i.kind == "br" and ((i.pc + i.imm) & M32) not in idx:
+            return True
+        # falling off the end, unless the last instruction is a noreturn call
+        return k == n - 1 and not noreturn_call(in_state[k], i) and not (i.kind == "jal" and i.rd == 0)
+
+    can_exit = [False] * n
+    changed = True
+    while changed:
+        changed = False
+        for k in range(n - 1, -1, -1):
+            if reached[k] and not can_exit[k] and (is_exit(k) or any(can_exit[j] for j in succs(k))):
+                can_exit[k] = True
+                changed = True
+    doomed = {k for k in range(n) if reached[k] and not can_exit[k]}
+    if not doomed or 0 in doomed:
+        return set()  # nothing to rule out, or the function never returns (no entry constraint can help)
+
+    def factful(j, k):
+        i = insns[j]
+        if i.kind != "br" or i.op not in FACT_BRANCHES:
+            return False
+        regs = in_state[j][0]
+        return all(regs[r][0] in FACT_KINDS for r in (i.rs1, i.rs2))
+
+    # the doomed points some other edge reaches stay live, and so does what they reach
+    live = []
+    for j in range(n):
+        if reached[j] and j not in doomed:
+            live += [k for k in succs(j) if k in doomed and not factful(j, k)]
+    keep = set()
+    while live:
+        k = live.pop()
+        if k not in keep:
+            keep.add(k)
+            live += [x for x in succs(k) if x in doomed]
+    return doomed - keep
+
+
 def classify(world, u, noreturn_addrs):
     """Fill `u` from the dataflow. Returns nothing; u.own holds the blockers."""
     u.own = set()
@@ -865,6 +937,8 @@ def classify(world, u, noreturn_addrs):
     insns = u.insns
     # the rule table and peripheral constants
     for i in insns:
+        if i.pc in u.dead_pcs:
+            continue
         if not rule_ok(i):
             if i.kind == "jalr" and i.rd == 0:
                 continue  # JUMP, below
@@ -1191,10 +1265,12 @@ def md_table(headers, rows):
 
 
 FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vListInitialiseItem",
-                  "realtime_getres", "monotonic_getres", "esp_system_get_time_resolution"]
+                  "realtime_getres", "monotonic_getres", "esp_system_get_time_resolution",
+                  # U11: a noreturn call behind a `bne` on an argument
+                  "check_lock_nonzero", "regdma_link_get_config_mode", "esp_partition_get"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     "rtc_clk_xtal_freq_get": "PERIPH",
-    "check_lock_nonzero": "CALL:noreturn",
+    "esp_mspi_get_io": "CALL:noreturn",  # `assert(x <= 5)` is a `bgeu`, which gives no facts
     "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get reads a peripheral register
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
@@ -1212,11 +1288,16 @@ def main():
     ap.add_argument("--only", metavar="PATTERN", help="with --list: only those whose blockers are all matched by PATTERN")
     ap.add_argument("--show", nargs="+", metavar="NAME", help="print the classification of these functions")
     ap.add_argument("--smallest", type=int, default=25, help="how many smallest candidates to print")
+    ap.add_argument("--n1-branches", choices=["eq", "all"], default="eq",
+                    help="which branches give the facts that can rule out a path to a noreturn call (U11): "
+                         "`beq`/`bne` as the checker does, or also the comparisons (what-if)")
     ap.add_argument("--rules", choices=["strict", "lenient"], default="strict",
                     help="how the instructions the rule table lacks are modelled (see STRICT)")
     a = ap.parse_args()
     global STRICT
     STRICT = a.rules == "strict"
+    if a.n1_branches == "all":
+        FACT_BRANCHES.update({"blt", "bge", "bltu", "bgeu"})
     dump = a.dump or run_dump(a.elf, not a.no_build)
     syms, rom, objs = read_dump(dump)
     world = build(World(syms, rom, objs))
@@ -1239,6 +1320,8 @@ def main():
                 if name in u.names:
                     print(f"{u.name} @ {u.addr:#x} size {u.size} insns {len(u.insns)} aliases {u.names[1:]}")
                     print(f"  status: {status[u]}; screen: {u.screen}; noreturn: {u.noreturn} ({u.noreturn_why})")
+                    if u.dead_pcs:
+                        print(f"  dead under an entry constraint (n1, U11): {len(u.dead_pcs)} instructions from {min(u.dead_pcs):#x}")
                     print(f"  frame: {u.frame_shape} {u.frame_size}; addr_taken {u.addr_taken}; escape {u.addr_escape}; loops {u.loops}")
                     print(f"  mem: {dict(u.mem)}")
                     print(f"  calls: {u.calls}; tails: {u.tails}")
@@ -1266,6 +1349,11 @@ def main():
     P(f"candidate now (closed call sets, every rule the checker has): {len(ok0)}")
     P(f"candidate if the rule table had every instruction (ignoring RULE:*): {len(ok_task)}")
     P(f"candidate now, also allowing --assume callees (screen-passing leaves): {len(ok_asm)}")
+    dead_us = [u for u in U if u.dead_pcs]
+    P(f"paths to a noreturn call that an entry constraint can rule out (n1, U11; branches: "
+      f"{', '.join(sorted(FACT_BRANCHES))}): {len(dead_us)} functions, {sum(len(u.dead_pcs) for u in dead_us)} "
+      f"instructions; still calling a noreturn function on a live path: "
+      f"{sum(1 for u in U if 'CALL:noreturn' in u.own)} functions")
     P("")
     # profile
     prof = Counter()
