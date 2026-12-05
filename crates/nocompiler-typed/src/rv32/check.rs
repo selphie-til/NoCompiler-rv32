@@ -735,6 +735,81 @@ pub struct Fn {
 
 type R<T> = Result<T, Reject>;
 
+/// A borrowed global variable (`globCap`, unit U15b): its byte range `[base, base + len)` and mode.
+#[derive(Clone, Copy, Debug)]
+struct Glob {
+    base: i128,
+    len: i128,
+    rw: bool,
+}
+
+impl Glob {
+    fn end(&self) -> i128 {
+        self.base + self.len
+    }
+    /// The range lies inside `x`'s (`coversCap` without the mode).
+    fn contains(&self, x: &Glob) -> bool {
+        self.base <= x.base && x.end() <= self.end()
+    }
+    /// `coversCap`: inside, and read-write if `x` is.
+    fn covers(&self, x: &Glob) -> bool {
+        (self.rw || !x.rw) && self.contains(x)
+    }
+    fn meets(&self, x: &Glob) -> bool {
+        self.base < x.end() && x.base < self.end()
+    }
+    fn show(&self) -> String {
+        format!(
+            "bytes [{:#010x}, {:#010x}) {}",
+            self.base,
+            self.end(),
+            if self.rw { "rw" } else { "ro" }
+        )
+    }
+}
+
+/// `globCap`: a borrow of a global variable, an unguarded byte range whose base and length are
+/// numbers ([`witness::const_range`](super::witness::const_range)), without fields on entry or exit,
+/// not on the heap, at least one byte long and inside the address space. Err says what it is not.
+fn glob_cap(b: &crate::sig::SigCap) -> Result<Glob, String> {
+    if !super::witness::const_range(b) {
+        return Err("its base or length is not a number, or it is guarded".into());
+    }
+    if b.out_fields.as_ref().is_some_and(|f| !f.is_empty()) {
+        return Err("it has exit fields".into());
+    }
+    let CapKind::Bytes {
+        base,
+        len,
+        mode,
+        heap,
+        fields,
+        u8s,
+    } = &b.kind
+    else {
+        return Err("it is a token".into());
+    };
+    if *heap || !fields.is_empty() || !u8s.is_empty() {
+        return Err("it is on the heap or has fields".into());
+    }
+    let (base, len) = (base.konst, len.konst);
+    if !(0 <= base && 0 < len && base + len <= 1 << 32) {
+        return Err(format!(
+            "its range ({base:#x}, {len} bytes) is empty or leaves the address space"
+        ));
+    }
+    Ok(Glob {
+        base,
+        len,
+        rw: *mode == Mode::Rw,
+    })
+}
+
+/// `globApart`: two global variables of a callee may be lent together: both read-only, or apart.
+fn glob_apart(x: &Glob, y: &Glob) -> bool {
+    (!x.rw && !y.rw) || x.end() <= y.base || y.end() <= x.base
+}
+
 impl Fn {
     pub fn pc_of(&self, k: usize) -> u32 {
         self.entry.wrapping_add((2 * k) as u32)
@@ -1588,12 +1663,30 @@ impl Fn {
     }
 
     /// The shape of a callee's signature that a call can use (`calleeSigOk`). Err says what is
-    /// outside it.
+    /// outside it. (Unit U15b) Its only capabilities are borrowed global variables
+    /// ([`glob_cap`]), every two of which may be lent together (`globSep`).
     fn callee_sig_ok(g: &Sig) -> Result<(), String> {
-        if !(g.borrow.is_empty() && g.take.is_empty() && g.give.is_empty()) {
-            return Err(
-                "it has a capability (borrow, take or give), which a call does not support".into(),
-            );
+        if !(g.take.is_empty() && g.give.is_empty()) {
+            return Err("it takes or gives a capability, which a call does not support".into());
+        }
+        let mut globs = Vec::new();
+        for b in &g.borrow {
+            globs.push(glob_cap(b).map_err(|m| {
+                format!(
+                    "it borrows a range that is not a global variable ({m}); a callee may borrow only global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers)"
+                )
+            })?);
+        }
+        for (i, x) in globs.iter().enumerate() {
+            for y in &globs[i + 1..] {
+                if !glob_apart(x, y) {
+                    return Err(format!(
+                        "its global variables {} and {} overlap and one of them is read-write, so they cannot be lent together",
+                        x.show(),
+                        y.show()
+                    ));
+                }
+            }
         }
         if g.partial {
             return Err("it is `partial`".into());
@@ -1638,6 +1731,35 @@ impl Fn {
             || g.out_vars.iter().any(|y| g.params.contains(y))
         {
             return Err("a parameter or `out` variable appears twice".into());
+        }
+        Ok(())
+    }
+
+    /// (Unit U15b) Each global variable the callee `g` borrows is covered by one this function
+    /// borrows, of the same or a stronger mode (`coverOk`). Err says which is not and why.
+    fn cover_ok(&self, g: &Sig) -> Result<(), String> {
+        let mine: Vec<Glob> = self
+            .sig
+            .borrow
+            .iter()
+            .filter_map(|b| glob_cap(b).ok())
+            .collect();
+        for b in &g.borrow {
+            let Ok(x) = glob_cap(b) else { continue };
+            if mine.iter().any(|y| y.covers(&x)) {
+                continue;
+            }
+            let why = if mine.iter().any(|y| y.contains(&x)) {
+                "this function borrows it read-only only; a read-write global variable of the callee needs a read-write one (`global SYM rw`) here".to_string()
+            } else if let Some(y) = mine.iter().find(|y| y.meets(&x)) {
+                format!(
+                    "this function's global variable {} covers it only in part; one constant-range capability must hold the whole range",
+                    y.show()
+                )
+            } else {
+                "this function borrows no global variable that holds it; add `global SYM ro|rw` for it to this function's `.ann` (an argument buffer or the stack cannot cover a callee's global variable)".to_string()
+            };
+            return Err(format!("it borrows {} and {why}", x.show()));
         }
         Ok(())
     }
@@ -1747,6 +1869,12 @@ impl Fn {
         Self::callee_sig_ok(g).map_err(|m| {
             bad(format!(
                 "the callee `{}` has a signature a call cannot use: {m}",
+                c.name
+            ))
+        })?;
+        self.cover_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` touches a global variable this function does not lend: {m}",
                 c.name
             ))
         })?;
@@ -2104,6 +2232,12 @@ impl Fn {
         Self::callee_sig_ok(g).map_err(|m| {
             bad(format!(
                 "the callee `{}` has a signature a call cannot use: {m}",
+                c.name
+            ))
+        })?;
+        self.cover_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` touches a global variable this function does not lend: {m}",
                 c.name
             ))
         })?;
