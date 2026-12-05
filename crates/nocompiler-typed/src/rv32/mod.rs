@@ -100,9 +100,11 @@ impl Assumed {
 /// A failure of one function of a set (named), or of the set (the name is empty).
 pub type SetError = (String, Failure);
 
-/// The addresses a function's calls go to, found by reading the instructions in order: `jal ra`
-/// and `c.jal` go to their own target; `jalr ra, off(rs)` goes to `auipc`'s constant plus `off`
-/// when `rs` was made by an `auipc` that nothing has written over since. This only picks the
+/// The addresses a function's calls and tail calls go to, found by reading the instructions in
+/// order: `jal ra` and `c.jal` go to their own target, and so do `jal x0` and `c.j` when it is
+/// outside the function (a tail call, U12); `jalr ra, off(rs)` and `jalr x0, off(rs)` (other than
+/// the return) go to `auipc`'s constant plus `off` when `rs` was made by an `auipc` that nothing has
+/// written over since. This only picks the
 /// callees the function's table gets; the checker decides each call on the types, so a call
 /// this misses is refused there, and one it invents costs a table entry that nothing uses.
 pub fn call_targets(code: &Code) -> BTreeSet<u32> {
@@ -127,6 +129,17 @@ pub fn call_targets(code: &Code) -> BTreeSet<u32> {
                     out.insert(c.wrapping_add(off.signed() as u32) & !1);
                 }
                 consts.retain(|r, _| check::KEPT[1..].contains(r));
+            }
+            (Effect::Jump(off), _) => {
+                let t = pc.wrapping_add(off as u32);
+                if t.wrapping_sub(code.base) >= 2 * code.halves.len() as u32 {
+                    out.insert(t);
+                }
+            }
+            (Effect::Reject, Instr::Jalr(rd, rs1, off)) if rd.0 == 0 => {
+                if let Some(c) = consts.get(&rs1.0) {
+                    out.insert(c.wrapping_add(off.signed() as u32) & !1);
+                }
             }
             (Effect::Write(rd, _) | Effect::Load(_, rd, _, _), _) => {
                 consts.remove(&rd);

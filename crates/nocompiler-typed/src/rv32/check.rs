@@ -1741,22 +1741,22 @@ impl Fn {
         }
     }
 
-    /// The return check (`retOk`): the kept registers hold their entry values, and the `out`
-    /// registers and the exit constraint hold under an instantiation of the `out` variables.
-    fn ret_ok(&self, k: usize, s: &Ty) -> R<()> {
-        let bad = |m: String| Reject::at(Rule::Ret, k, m);
+    /// The kept registers hold their entry values (`keptOk`), at `what` (the return or a tail
+    /// call); a failure is under `rule`.
+    fn kept_ok(&self, k: usize, s: &Ty, rule: Rule, what: &str) -> R<()> {
+        let bad = |m: String| Reject::at(rule, k, m);
         for (r, x) in &self.reg_var {
             match s.reg(*r) {
                 None => {
                     return Err(bad(format!(
-                        "{} has no type at the return (it must hold its entry value)",
+                        "{} has no type at {what} (it must hold its entry value)",
                         reg_name(*r)
                     )));
                 }
                 Some(e) => {
                     if !self.ent_eq(s, &e, &Lin::var(*x)) {
                         return Err(bad(format!(
-                            "{} is {} at the return, not its entry value",
+                            "{} is {} at {what}, not its entry value",
                             reg_name(*r),
                             self.show_lin(&e)
                         )));
@@ -1764,6 +1764,13 @@ impl Fn {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The exit (`exitOk`): the `out` registers and the exit constraint hold under an
+    /// instantiation of the `out` variables, at `what`; a failure is under `rule`.
+    fn exit_ok(&self, k: usize, s: &Ty, rule: Rule, what: &str) -> R<()> {
+        let bad = |m: String| Reject::at(rule, k, m);
         let post = Formula::and(self.sig.post.clone());
         let out = Ty {
             regs: self
@@ -1781,14 +1788,14 @@ impl Fn {
             match s.reg(r.0) {
                 None => {
                     return Err(bad(format!(
-                        "the `out` register {} has no type at the return",
+                        "the `out` register {} has no type at {what}",
                         reg_name(r.0)
                     )));
                 }
                 Some(v) => {
                     if !self.ent_eq(s, &v, &want) {
                         return Err(bad(format!(
-                            "the `out` register {} is {} at the return, the signature says {}",
+                            "the `out` register {} is {} at {what}, the signature says {}",
                             reg_name(r.0),
                             self.show_lin(&v),
                             self.show_lin(&want)
@@ -1800,15 +1807,136 @@ impl Fn {
         let goal = Self::subst_formula(&post, &theta)?;
         if !self.ent(s, &goal) {
             return Err(bad(format!(
-                "the exit constraint {} does not follow at the return",
+                "the exit constraint {} does not follow at {what}",
                 self.show_formula(&goal)
             )));
         }
         Ok(())
     }
 
+    /// The return check (`retOk`): the kept registers hold their entry values, and the exit holds.
+    fn ret_ok(&self, k: usize, s: &Ty) -> R<()> {
+        self.kept_ok(k, s, Rule::Ret, "the return")?;
+        self.exit_ok(k, s, Rule::Ret, "the return")
+    }
+
+    /// The instruction is a jump without link out of the function: `jal x0` to an address that is
+    /// not a parcel of the function, or `jalr x0` other than the return. Only these are checked
+    /// as tail calls (`tailOk` also accepts nothing else that the other rules refuse).
+    fn tail_shaped(&self, k: usize, i: &Instr) -> bool {
+        match *i {
+            Instr::Jal(rd, off) => {
+                rd.0 == 0 && target_of(self.entry, self.size, k, off.signed()).is_none()
+            }
+            Instr::Jalr(rd, rs1, off) => rd.0 == 0 && !(rs1.0 == 1 && off.signed() == 0),
+            _ => false,
+        }
+    }
+
+    /// A tail call (`tailOk`, unit U12): a jump without link to a callee of the table, which
+    /// returns to this function's caller. At the jump the kept registers hold their entry values
+    /// (the frame is torn down), the callee's `in` registers and entry constraint hold as at a
+    /// call, its stack fits in this function's, and this function's exit follows from the type
+    /// after the callee returns (without the slots).
+    fn tail_ok(&self, k: usize, s: &Ty, i: &Instr) -> R<()> {
+        let bad = |m: String| {
+            Reject::at(
+                Rule::Call,
+                k,
+                format!("a tail call (a jump without link out of the function): {m}"),
+            )
+        };
+        let t = self.call_target(k, s, i).map_err(bad)?;
+        let Some(c) = self.callees.iter().find(|c| c.entry == t) else {
+            return Err(bad(self.outside_msg(t)));
+        };
+        let g = &c.sig;
+        let theta = Self::call_inst(s, g).map_err(bad)?;
+        Self::callee_sig_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` has a signature a call cannot use: {m}",
+                c.name
+            ))
+        })?;
+        if g.no_return() {
+            return Err(bad(format!(
+                "the callee `{}` never returns (its exit constraint is false); a tail call to it is refused",
+                c.name
+            )));
+        }
+        if t % 2 != 0 {
+            return Err(bad(format!("the target {t:#010x} is odd")));
+        }
+        if g.stack > self.sig.stack {
+            return Err(bad(format!(
+                "the callee `{}` uses `stack {}`, more than this function's `stack {}`; at a tail call the callee's stack is this function's, below the entry sp",
+                c.name, g.stack, self.sig.stack
+            )));
+        }
+        for (r, e) in &g.ins {
+            let want = Self::subst_lin(e, &theta)?;
+            match s.reg(r.0) {
+                Some(v) if self.ent_eq(s, &v, &want) => {}
+                Some(v) => {
+                    return Err(bad(format!(
+                        "{} is {} at the jump, the callee `{}` needs {} (mod 2^32)",
+                        reg_name(r.0),
+                        self.show_lin(&v),
+                        c.name,
+                        self.show_lin(&want)
+                    )));
+                }
+                None => {
+                    return Err(bad(format!(
+                        "{} has no type at the jump, the callee `{}` needs {}",
+                        reg_name(r.0),
+                        c.name,
+                        self.show_lin(&want)
+                    )));
+                }
+            }
+        }
+        let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
+        if !self.ent(s, &pre) {
+            return Err(bad(format!(
+                "the callee `{}`'s entry constraint {} does not follow at the jump",
+                c.name,
+                self.show_formula(&pre)
+            )));
+        }
+        let what = format!("the tail call to `{}`", c.name);
+        self.kept_ok(k, s, Rule::Call, &what).map_err(|r| {
+            Reject::at(
+                Rule::Call,
+                k,
+                format!(
+                    "{}: the callee returns to this function's caller, so the frame must be torn down first (sp at the entry sp, ra and the callee-saved registers restored)",
+                    r.msg
+                ),
+            )
+        })?;
+        let mut s0 = s.clone();
+        s0.slots.clear();
+        let after = self.after_call(&s0, g, &theta)?;
+        self.exit_ok(k, &after, Rule::Call, &what).map_err(|r| {
+            Reject::at(
+                Rule::Call,
+                k,
+                format!(
+                    "{}: this function's exit must follow from the callee's (`{}`'s `out` registers and exit constraint, and the registers it keeps)",
+                    r.msg, c.name
+                ),
+            )
+        })
+    }
+
     /// Check instruction `d` at point `k`, of type `s` (`ruleAt`).
+    /// A jump without link out of the function is checked as a tail call (`ruleAt k S d ||
+    /// tailOk k S d.instr`; the other rules refuse it).
     fn rule_at(&self, k: usize, s: &Ty, d: &Decoded) -> R<()> {
+        if self.tail_shaped(k, &d.instr) {
+            return self.tail_ok(k, s, &d.instr);
+        }
         match effect(&d.instr) {
             Effect::Ret => self.ret_ok(k, s),
             _ => {
