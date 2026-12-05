@@ -525,6 +525,25 @@ What this says.
   says the callee meets a signature with its globals. Refused with `[call]` and status 1: a callee
   global the caller does not hold, holds `ro` for a callee `rw`, or holds only in part (or across two
   of its globals), and a callee whose globals overlap while one is `rw`.
+- (Unit U15c, 2026-12-05, question 3 (a)) A global addressed from `gp` (`addi a0, gp, -580`): the
+  signature says what `gp` holds, `in gp: int(1082161924)`, the `.ann` writing `in gp: int(__global_pointer$)`
+  for the address of that linker symbol in the ELF. That is a conjunct of the precondition (`RegsHave`
+  in `Sig.Pre`), read in `fn.sig`; `Entry`, `Spec`, `Sem` and the rest of the trusted base are unchanged.
+  The checker reads the `in` clause of a kept register (`ra`, `sp`, `gp`, `tp`, `s0` to `s11`) as facts
+  about the variable of its entry value (`Fn.keptInFacts`, part of `Fn.globFacts`, `RV32/Check.lean`:
+  `x ≡ e (mod 2^32)` and `0 ≤ x < 2^32`), and gives the register that variable (`initTy`). So `gp` is
+  still a kept register: the function must give it back unchanged (`keptOk`, at a return and at a tail
+  call), and a gp-relative address is a known number. `init_holds` (`RV32/Sound/Entry.lean`) shows the
+  facts at the entry from `RegsHave`. A callee's `in gp` is an `in` register like any other: at a call,
+  a tail call and a call to an assumed callee, the caller's `gp` must have that value, which only the
+  caller's own `in gp` says (its `gp` is otherwise its unknown entry value). Refused with `[call]` and
+  status 1: a caller without `in gp`, or with another value. The witness of `pre_sat` sets `gp` to the
+  clause's value (`Wit.state` gives every `in` register its expression). Whether ESP-IDF's callers meet
+  the precondition is read, not proved: ESP-IDF v6.1.1 sets `gp` to `__global_pointer$` at start-up
+  (`call_start_cpu0`), gives every task's first frame the same value (`port.c`), and its interrupt entry
+  and exit do not change it (`vectors.S`); the only instructions of the fixture ELF that write `gp` are
+  those, and the restores of a saved `gp` after a panic and after sleep (docs/rv32/u15-globals-design.md,
+  "`gp` と `tp`").
 - `HwStep` is unchanged and deterministic. `HwEnvStep.toStep` says every result of `HwEnvStep P.sh` is a
   `Step` under `P`, and `Exec.hwenv_safe`, `hwenv_final`, `hwenv_terminates` and `VerifiedImg.hwenv`
   state the adequacy theorems for the machine with its peripherals and the other agents.
@@ -540,7 +559,7 @@ What this says.
   it is not a soundness fix, since the theorem for it holds under U7's assumption below. A borrow whose
   base the constraint leaves to a few values is not refused.
 
-Not in U15a or U15b: `gp`-relative globals (U15c), the report of the globals a function names and the screen of `--assume` (U15d). A
+Not in U15a to U15c: the report of the globals a function names and the screen of `--assume` (U15d), and `tp`-relative (thread-local) variables. A
 global cannot carry fields (the profile has none); a value of a global is never a known one.
 
 Environment assumptions for the ESP32-C61 under ESP-IDF (decided 2026-12-03). None of them
@@ -555,6 +574,11 @@ is part of a theorem:
   borrowed ranges over parameters; the constant ranges (globals, unit U15a) are not covered by this
   assumption, since the theorem lets anything write them.
 - Nothing writable holds the code, and the code is not changed while it runs.
+- (Unit U15c) `gp` holds `__global_pointer$` at every instruction, not only at entry and return: ESP-IDF's
+  interrupt entry does not set `gp`, and a handler addresses globals from it. The checker accepts a
+  function that changes `gp` and puts it back before it returns (`keptOk`, as for every kept register);
+  an interrupt between the two would run its handler with another `gp`. No function of the fixtures
+  writes `gp`; refusing every write to `gp` would be a change of the checker, not made.
 - What a peripheral access may do: IO-1 to IO-3 ("The peripheral window" above). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
 - ECALL, atomics, CSR instructions and fences are not in the model.
 

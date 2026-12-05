@@ -588,3 +588,75 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 
 - U15c（`gp`、`MODEM_CLOCK_instance` を含む）と U15d（発見法、計測、報告）。
 - 引数のバッファを callee に貸す呼び出し（`coverage.md` の `CALLEE:cap`）は、今も拒否する。
+
+## U15c の完了
+
+2026-12-05。U15c（`gp` 相対の大域、質問 3 の (a)）を実装した。コミットは `lean(rv32/U15c)` が 1 つ、`rust(rv32/U15c)` が 3 つ（3 つ目はドキュメントコメントの位置の修正）、`docs(rv32/U15c)`（この記録を含む）。信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `lean/NoCompiler/Typed/`、RV64、AArch64 は変えていない。生成するモジュールの文面と `lean::audit` が固定する文面も変わらない。CI は走らせていない（push していない）。
+
+### 規則（`RV32/Check.lean`）
+
+- `Fn.keptInFacts`：保存するレジスタ（`ra`、`sp`、`gp`、`tp`、`s0`〜`s11`）の `in` の句 `(r, e)` ごとに、`r` の入口の値の変数 `x`（`regVar`）について `eqMod32 (.var x) e` と `wordFacts x`（`0 ≤ x < 2^32`）。
+- `globFacts` を `pre :: (capFactsOf ... ++ keptInFacts)` にした。どの点でも成り立つ事実なので、`join` や `inv` が運ぶ必要はない。
+- `initTy` は、保存するレジスタの `in` の句をレジスタの型にせず、入口の値の変数だけを与える。`gp` の型は今までどおり `gp0` で、`keptOk` は戻るときと末尾呼び出しのときに `gp0` を求める。関数は `gp` を変えてもよいが、戻す必要がある。
+- `0 ≤ gp0 < 2^32` と `gp0 ≡ 1082161924 (mod 2^32)` から整数の `gp0 = 1082161924` が出るので、`addi a0, gp, -580` の番地は数になり、`loadOk` と `storeOk` は `global` の範囲と数で比べる。`eqMod32` だけでは `gp0` が `2^32` ずれた値を除けず、範囲の検査（整数の `≤`）が通らない。
+- 呼び出しの規則は変えていない。callee の `in gp` は他の `in` のレジスタと同じく `callAfter` と `tailOk` が確かめる（`--assume` の callee も同じ）。呼び出し元の `gp` の型は `gp0` なので、呼び出し元の `in gp` が `gp0` の値を事実にしない限り拒否される。
+
+### 健全性（`RV32/Sound/Entry.lean`、`Sound/Load.lean`、`Sound/Store.lean`）
+
+- `keptInFacts_spec`：`keptInFacts` の事実は、`in` の句 `q` と `regVar` の変数 `x` について `eqMod32 (.var x) q.2` か `wordFacts x` のどれか。
+- `globFacts_vars`：新しい事実の変数は `x`（保護される変数）と `q.2` の変数（`sigOk` でパラメータ）だけ。
+- `init_holds`：`Sig.Pre` の `RegsHave` が `(s0.reg q.1).toNat ≡ q.2 (mod 2^32)` を与え、入口の評価は `x` に `(s0.reg q.1).toNat` を与える（`entryVal_reg`）ので、新しい事実は `omega` で出る。`initTy` のレジスタの場合は `List.mem_filter` を足しただけ。
+- `Sound/Load.lean` と `Sound/Store.lean` の `hmem`（`capFactsOf` が `globFacts` に入ること）に `List.mem_append_left` を足した。
+- 呼び出し、末尾呼び出し、`Prog` の証明は変えていない。callee の `Sig.Pre` の `RegsHave` は U9b からの `in` のレジスタの議論で出る。
+
+### Rust
+
+- `check.rs`：`Fn::kept_in_facts`（`keptInFacts` の写し）、`Fn::sig_facts`（入口の制約と借用の範囲）、`glob_facts` はその 2 つの和。`init_ty` も Lean と同じ。callee の `in` のレジスタが保存するレジスタで拒否されたとき、文に「入口の値を保つので、値はこの関数の `in` の句だけが言う（`gp` なら `in gp: int(__global_pointer$)`）」を足した。
+- `witness.rs`：評価の探索は `sig_facts` だけを使う。`keptInFacts` の変数（`gp0`）はパラメータでなく、証拠の状態（`Wit.state`）は `in` のレジスタに式の値を入れるので、`gp` は句の値になる。
+- `ann::expand_gp`：ヘッダの `__global_pointer$` を、`nocompiler_rv::rv32_elf::symbol_addr`（`ET_EXEC` の像の、その名前の定義されたただ 1 つのシンボルの値。型と大きさは問わない）の値の数に置き換える。`__global_pointer$` は `NOTYPE` で大きさ 0 なので、`object` は使えない。ヘッダの外の `__global_pointer$` と、ELF のない `check_code` は注釈の誤り（終了コード 3）。`--assume` の callee の `.ann` も同じ `parse_ann` を通る。
+
+### 実際の関数（手元、macOS arm64、`safe prove`）
+
+フィクスチャに `.ann` を 6 つ足した。
+
+| 関数 | `gp` 相対の大域 | 時間 |
+| --- | --- | --- |
+| `modem_clock_device_context` | `dev.1 rw`（2 バイトの読み書き） | 12.0 秒（この日の最初の `safe prove`。Lean の読み込みを含むと推定）、全数の確認では 2.1 秒 |
+| `instance` | `s_retention ro`。添字は `where 0 ≤ n ∧ n < 2^32` の下の `bltu` の事実（U13）で 31 以下 | 8.4 秒、2.3 秒 |
+| `esp_register_shutdown_handler` | `shutdown_handlers rw`。`inv [i] a5: int(i), a4: int(1082163408 + 4i)` のループ | 2.7 秒、3.0 秒 |
+| `esp_flash_app_enable_os_functions` | `main_flash_arg rw`。ほかに引数のバッファ（`borrow p ↦ bytes[16] rw`）とフラッシュの `g_spi_lock_main_flash_dev ro` | 3.2 秒、3.4 秒 |
+| `MODEM_CLOCK_instance` → `modem_clock_device_context`、`modem_clock_domain_icg_config`（閉じた集合、`join` 4 つ） | `modem_clock_context.0 rw`、`modem_clock_hal.1 rw`、callee を覆う `dev.1 rw` | 6.0 秒、10.8 秒 |
+| `MODEM_CLOCK_instance`、`--assume modem_clock_device_context=...` | | `proved_assuming`、5.6 秒 |
+
+公理はすべて `propext`、`Classical.choice`、`Quot.sound`。`modem_clock_domain_icg_config` は `gp - 592` を返すだけでメモリに触れないので、`in gp` を持たない。設計の 5 関数のうち `fix_cache_generation_overflow` は、予想どおり証明できない。`s_log_cache_entry_count` から読んだ値がループの上限なので、`inv [i] a4: int(i) where 0 ≤ i` では `[load]` と `[store]`（`gp0 + 8i + 1508` が `s_log_cache` の 248 バイトに収まると示せない）と `[rank]`（測度が負でないと示せない）で拒否される。大域の値についての不変条件が要る。
+
+### テスト
+
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_functions_with_gp_relative_globals`（上の 5 つの集合と `proved_assuming`）、`safe_check_refuses_a_call_without_the_callees_gp`。後者は、`in gp` を足した `vTaskSuspendAll` への末尾呼び出しで、呼び出し元に `in gp` がない、`--assume` で同じ、別の値（`1082161928`）を `[call]` で拒否し、同じ句を持つ呼び出し元を `checked` にする。普通の呼び出し（`jal ra`）では、`in gp` を足した `efuse_hal_blk_version` を呼ぶ `charge_pump_init` を `[call]` で拒否する。自分の句の値が違う `instance` は、最後の語が `s_retention` の外になり `[load]`。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals` に、Rust が受理する 2 つ（`MODEM_CLOCK_instance` の閉じた集合、どちらも `in gp` を持つ末尾呼び出し）を Lean が証明し、Rust が拒否する 5 つ（末尾呼び出しで `in gp` がない、別の値、普通の呼び出しで `in gp` がない、句の値が違う葉、`--assume` で `in gp` がない）を Lean の `Prog.ok` / `Prog.okA` も拒否することを足した。`lean_decides_what_rust_decides` に、手書きの命令列 `gp_restore`（`addi gp, gp, 4`、`addi gp, gp, -4`、`ret`、受理）と `gp_write`（`addi gp, gp, 4`、`ret`、拒否）を足した（`tests/frames/mod.rs`）。
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`gp_with_an_in_clause_is_still_kept`（`gp_restore` が `checked`）。`gp_write` は `frames::REFUSED` に入り、`the_frame_refusals` が `[ret] gp is gp0 + 4 at the return, not its entry value` を確かめる。
+- `ann.rs` の単体テスト `the_global_pointer_expands_in_the_header`。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：672 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。`scripts/rv32/{Dump,Sim,DumpTerm}.lean` も `lake env lean` で通る。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：147 件成功、失敗 0、ignored 1。`rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。U15a と同じ AArch64 の 12 件は、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：31 件成功（追加 2 件）。
+- `tests/rv32/fixtures/` のすべての `.ann` を `safe prove` で確かめた（作業用のスクリプトで、`not in the closed set` の文が名指す関数を足して繰り返す）：単独で 60 関数、閉じた集合で 21 が `proved`。`nc_sum_contradiction`（関数は `nc_sum`）は期待どおり `[sig]`。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 設計案からの違い
+
+- 設計は「`initTy`（保存するレジスタの `in` を事実にする）」と書いた。事実は `initTy` の `facts` でなく `globFacts` に置いた。`initTy` の事実は入口の点にしかなく、後の点の型、`join`、`inv` がすべて運ぶ必要があるため。`initTy` は保存するレジスタの `in` の句を除くだけにした。
+- `eqMod32` に加えて `wordFacts` を置いた（「規則」の 4 つ目）。
+- `gp` だけでなく、保存するレジスタのどれの `in` の句も同じ規則で事実にする。`gp` を特別に扱うより短い。
+- `__global_pointer$` だけを置き換える。ほかのシンボルを `int(..)` に書く形は作っていない。
+- 設計の U15c の対象の 4 件（`modem_clock_device_context`、`instance`、`esp_register_shutdown_handler`、`MODEM_CLOCK_instance`）に加え、設計の 5 関数の 1 つ `esp_flash_app_enable_os_functions` も証明した。
+- `gp` を書く関数の拒否は、`gp` を書くこと自体ではなく、戻すときに入口の値でないこと（`keptOk`）で行う。書いて戻す関数は受理する（今までの保存するレジスタと同じ）。
+
+### 残ること
+
+- U15d（発見法、計測、報告）。`coverage.py` の模型は `gp` を追わないので、`gp` 相対の大域を持つ関数の数え方は U15d で変える。
+- 大域の値に依る関数（`fix_cache_generation_overflow`）。
+- `tp` 相対のスレッド局所の変数（質問 6 の (a) で対象外）。
