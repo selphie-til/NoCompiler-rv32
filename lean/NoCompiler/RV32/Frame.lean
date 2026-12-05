@@ -10,6 +10,10 @@ one-step frame `Step.frame` (RV32/Adequacy.lean) carried along the run by an inv
 that has a callee's `Meets` needs it to know what the callee left alone (phase5-widening-design.md,
 U7 and U9; the call rule is U9's).
 
+What `P.writable` holds, and so what the frame lets change: the read-write ranges, the stack region,
+the peripheral window (unit U14a) and the shared regions, the constant ranges a signature names as
+globals, read-only ones included (unit U15a): other agents may write those at any moment.
+
 Not part of the trusted base: the statements are about `Reach` and `Exec` (RV32/Spec.lean), which
 a reader checks, and are proved.
 -/
