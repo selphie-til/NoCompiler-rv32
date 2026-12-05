@@ -1382,7 +1382,7 @@ impl Fn {
     /// Why a call to `t` is not to a function of the closed set.
     fn outside_msg(&self, t: u32) -> String {
         // a call that is never made needs no callee (U11)
-        const DEAD: &str = ". A call on a path that the facts rule out is accepted without it: if the call is never made (an `assert` on an argument), say so in the entry constraint (`where`), with the bounds of the word (`0 < p ∧ p < 2^32`, not `p ≠ 0`)";
+        const DEAD: &str = ". A call on a path that the facts rule out is accepted without it: if the call is never made (an `assert` on an argument), say so in the entry constraint (`where`), with the bounds of the word (`0 < p ∧ p < 2^32`, not `p ≠ 0`); a comparison (`bltu`, `bge`, ...) tells only of operands inside its window (`0 ≤ x ∧ x ≤ 5`, not `x ≤ 5`)";
         let named = self.symbols.iter().find(|(a, _)| *a == t).map(|(_, n)| n);
         let msg = match named {
             Some(n) if n == &self.name => format!(
