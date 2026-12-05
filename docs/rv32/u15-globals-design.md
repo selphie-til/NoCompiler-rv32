@@ -428,3 +428,90 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 - ESP-IDF v6.1.1（2026-12-05 に `https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/` から取得）：`components/esp_system/ld/ld.dram.sections`、`components/esp_system/port/cpu_start.c`、`components/freertos/FreeRTOS-Kernel/portable/riscv/port.c`、`components/riscv/vectors.S`
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-nm`、`llvm-readelf`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`nocompiler safe disasm`、`scripts/rv32/coverage.py`
 - 実行（2026-12-05、手元、macOS arm64）：作業用の `.ann` で、`safe prove` を 17 関数に（すべて `proved`）、`safe check` を `spi_flash_op_lock`（`[call]`）と `modem_clock_device_context`（`[edge]`）に
+
+## U15a の完了
+
+2026-12-05。人間の決定（`AGENTS.md` の「U15 の方式」の行。質問 1〜7 はすべて推奨の答え）に従い、U15a を実装した。コミットは `lean(rv32/U15a)`、`rust(rv32/U15a)` の 2 つ、`docs(rv32/U15a)`（この記録を含む）。RV64、AArch64、共有の `lean/NoCompiler/Typed/`、`RV32/Machine.lean` は変えていない。`HwStep` は決定的なまま。CI は走らせていない（push していない）。
+
+### 信頼の根拠の変更
+
+`lean/NoCompiler/RV32/Step.lean`：
+
+- `Perm` に欄 `sh : List Region := []`（共有の領域、119 行目）。既定値があるので、`{ rd, wr, stk }` と書いた既存の字面は `sh = []` のまま通る。
+- `Perm.shMem`（126 行目）：`∃ r ∈ P.sh, r.mem x`。
+- `Perm.writable`（159 行目）に `∨ P.shMem x`。`ro` の定数の範囲も、フレームと `Protected` にとって書かれうるバイトになる。
+- `Perm.Havoc` の `mem`（245 行目）に `¬ P.shMem x →`。各ステップの後、共有の領域のバイトはすべて任意の値になりうる。
+- `HwEnvStep sh`（264 行目。質問 7 (a)）：`HwStep s s₁` の後、レジスタと pc は `s₁` のまま、窓と `sh` の外のメモリも `s₁` のまま、窓と `sh` のバイトは任意。`HwIoStep` は残した。
+
+`lean/NoCompiler/RV32/Spec.lean`：`Spec.shared`（95 行目、既定は空）と、`Spec.perm` の `sh := sp.shared a s`（103 行目）。
+
+`lean/NoCompiler/RV32/Sem.lean`：`Cap.constRange`（81 行目。ガードが `.tt` で、基底と長さの `terms` が空のバイトの能力）、`Sig.sharedRegions`（145 行目。入口の能力のうち `constRange` のものの領域）、`Sig.spec` の `shared a _ := sharedRegions σ a.1 a.2`（180 行目）。
+
+`Sig.Pre` は変えていない。共有の領域が窓とスタック領域から離れていることは、能力についての既存の連言から出る。
+
+### 新しい定理
+
+- `Reach.widen`（`RV32/Call.lean` 374 行目。設計の仮の名前 `havoc_widen`）：許可 `P` の下の実行は、共有の領域を `hs` だけ増やした許可 `P.widen hs` の下の実行でもある。条件は、増えたバイト（`hs` にあって `P.sh` にないもの、`Perm.New`）が `P` の範囲、スタック領域、窓に入らないこと。2 つの実行を `Perm.Agree`（レジスタと pc が等しく、増えたバイトの外でメモリが等しい）で 1 歩ずつ対応させる。命令の取得はイメージから行い、`exec` は `InstrOk` が許すバイトだけを読む（`exec_agree`、`loadVal_congr`、`writeLE_congr`）。停止も 1 歩ずつ移る。証明は設計の筋のとおりで、`Sig.Post` を読む部分は要らなかった（`Reach` の結論を `∃ u, Agree u t ∧ Q u` にした）。
+- `VerifiedImg.call_widen`（同 445 行目）：callee の許可より共有の領域が多い呼び出し元からの呼び出し。`Reach.widen` と `Reach.bind` を合わせる。
+- `Perm.Nest` に欄 `sh`（呼び出し元の共有の領域は callee のものを含む、83 行目）。`Step.nest_down` と `Reach.bind` は「callee の共有の領域は呼び出し元のものに入る」を仮定に取る。`VerifiedImg.call` も同じ仮定を取る（共有の領域が同じ場合）。
+- `HwEnvStep.toStep`、`HwStep.toEnv`、`Exec.hwenv_safe`、`Exec.hwenv_final`、`Exec.hwenv_terminates`、`VerifiedImg.hwenv`（`RV32/Adequacy.lean` 442〜537 行目）。
+- `stk_clear`、`sh_clear_io`（`RV32/Sound/Stack.lean` 173、186 行目）：`Sig.Pre` から、スタック領域は窓にも共有の領域にもないこと、共有の領域は窓にないこと。
+
+### 既存の証明の保ち方
+
+- 不変条件 `Holds` がメモリを見るのはスタックのスロットだけで、能力にはフィールドがない。`Holds.havoc` と `Holds.havoc_io` の仮定に「スロットのバイトは共有の領域にない」を足し、`stk_clear` から出す。`lands_havoc_of_sp` と `succs_sound` の `hstkio` は「窓でも共有の領域でもない」の連言になった（`Sound/Rules.lean`、`Sound/Main.lean`）。
+- 呼び出しと末尾呼び出し（`Sound/Call.lean`、`Sound/Tail.lean`）は `VerifiedImg.call_widen` を使う。U15a では callee の能力は空（`calleeSigOk`）なので、callee の許可の `rd`、`wr`、`sh` は空で、増えたバイトは呼び出し元の共有の領域のバイトである。それが callee のスタック領域にないことは、callee のスタック領域が呼び出し元のものに入ることと `stk_clear` から、窓にないことは `sh_clear_io` から出る。呼び出しの後のスロットは、`Agree`（スロットは共有の領域にない）と callee のフレームから保たれる。
+- `Fn.satOkIn`（`Sound/Sat.lean` 125 行目）は、コードの区画と比べる能力を `exclusive` から `exclusive || Cap.constRange` に広げた（`Protected` が `sh` を読むため）。`pre_sat_in` は `Protected` の 4 つ目の場合（共有の領域）を示す。
+- `readLE_congr` を `Sound/Stack.lean` から `Adequacy.lean` に移した（`Call.lean` の `exec_agree` が使う）。
+- TypedTests：`RV32Adequacy`、`RV32Image` の `Protected` に共有の領域の場合を足し、`RV32Io`、`RV32Frame` の手書きの `Havoc` に引数を 1 つ足し、`RV32Call` の `leaf5_call` は「呼び出し元に共有の領域がない」を仮定に取る。
+
+### 生成するモジュールと監査
+
+`meets`、`pre_sat`、`proved` の文面は変わらない。`Meets`、`Sig.spec`、`Protected` が指す定義が変わっただけなので、`lean::audit` が固定する文面は直していない。
+
+### Rust
+
+- `witness.rs`：`check_in`（`Fn.satOkIn` の写し）と `apart_facts` は、`ro` の定数の範囲（`const_range`）もコードの区画から離す。
+- `nocompiler_rv::rv32_elf::object`：`ET_EXEC` の像の、その名前のただ 1 つの `STT_OBJECT` のシンボル。大きさ 0、区画にないもの、割り当てられない区画のもの、区画からはみ出すものは拒否する。`writable` は区画の `SHF_WRITE`。
+- `ann::expand_globals`：ヘッダの `global SYM ro|rw` を `borrow ADDR ↦ bytes[SIZE] ro|rw` に置き換える。ヘッダの外の `global`、モードのない行、同じシンボルの 2 回目、`object` が拒否するもの、`SHF_WRITE` のない区画への `rw` を注釈の誤り（終了コード 3）にする。`check_code`（ELF のない入口）は `global` の行を拒否する。
+- `infer::fixed_borrows`（質問 5 (a)）：入口の制約が基底を 1 つの番地に固定する借用と、数の基底に数でない長さの借用を、注釈の誤りとして拒否する。固定の判定は、制約を変数の 2 つの写しに課して 2 つの基底が等しいことが Presburger で出るかで行う。制約が充足不能なら判定しない（`safe prove` は証拠がないので拒否する）。
+- `esp_mspi_get_io.ann` を `global s_mspi_io_num_default ro` に書き換えた（パラメータ `t` はなくなった）。
+
+### 設計案からの違い
+
+- 補題の名前：`havoc_widen` ではなく `Reach.widen`（実行についての主張）と `VerifiedImg.call_widen`（呼び出しの合成）。置き場所は `RV32/Call.lean`（`Reach.bind` と同じファイル）。
+- 固定した借用の拒否（質問 5 (a)）を、`where` で定数に固定したパラメータに限らず、基底が 1 つの番地に決まる借用全般と、数の基底で長さが数でない借用に広げた。後者は定数の範囲にならず共有されないので、同じ迂回になる。基底が少数の値に絞られるだけの借用は拒否しない（設計の対象外）。
+- 固定した借用を使っていた既存のテスト 4 つ（ウィンドウの抜け道、コードの上の書き込み範囲、証拠の探索の 2 つ）は、数の基底か狭い区間に書き換えた。主張は変わらない。
+- 文書の言語：`trust.md` と `cli.md` は英語の文書なので英語で書いた。この記録は日本語。
+
+### 新しい TypedTests（`lean/TypedTests/RV32Global.lean`）
+
+- `Twice.twice_not_meets`：`lui a5, 0x40809`、`c.lw a0, 36(a5)`、`c.lw a1, 36(a5)`、`beq a0, a1, 8`、`lw a2, 0(zero)`、`ret` は、`xTickCount` の 4 バイト（`borrow 1082167332 ↦ bytes[4] ro`、`global xTickCount ro` の展開）を借りる署名を満たさない。1 回目の読み出しの後のハボックで `0x40809024` のバイトを 1 にすると、2 回目の値が違い、番地 0 のロードで実行が詰まる。U15a の前は 2 つの読み出しが一致し、ロードに着かなかった。公理は `propext`、`Quot.sound`。
+
+### 実際の関数（手元、macOS arm64、`safe prove`）
+
+フィクスチャに置いてテストに入れたもの（`safe_prove_proves_functions_that_name_globals`）：
+
+| 関数 | `global` の行 | 時間 |
+| --- | --- | --- |
+| `xTaskGetTickCount` | `xTickCount ro` | 1.6 秒 |
+| `vTaskSuspendAll` | `uxSchedulerSuspended rw` | 1.7 秒 |
+| `vPortYieldFromISR` | `port_xSchedulerRunning rw`、`xPortSwitchFlag rw` | 1.7 秒 |
+| `charge_pump_init` と `efuse_hal_blk_version`（閉じた集合、`join` 1 つ） | `pvt_pump_enable_flag ro` | 5.6 秒 |
+| `esp_mspi_get_io`（書き換え） | `s_mspi_io_num_default ro` | 12.3 秒（初回） |
+
+「今のツールで証明できるもの」の 17 関数は、上の 4 つ（5 関数）と、作業用の `.ann`（コミットしていない）の 13 関数ですべて `proved` になった：`xTaskGetTickCountFromISR`（10.2 秒、最初の 1 件で Lean の読み込みを含む）、`rtos_current_tcb`（1.6）、`xTaskGetCurrentTaskHandle`（1.5）、`xPortInIsrContext`（1.5）、`uxTaskGetNumberOfTasks`（1.6）、`esp_reset_reason`（1.6）、`soc_get_available_memory_region_max_count`（1.9）、`s_get_cache_state`（3.4、`where c = 1 ∧ 0 ≤ t ∧ t ≤ 2`）、`vTaskMissedYield`（1.7）、`esp_log_util_set_cache_enabled_cb`（1.6）、`spi_flash_set_erasing_flag`（1.6）、`s_cache_hal_init_ctx`（2.9）、`rtc_clk_bbpll_disable`（2.3）。各 `.ann` は、設計の測定の数の借用を `global` の行に書き換えたものである。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：672 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：失敗 0（`rv32_lean` の修正後に再実行して 4 件成功）。`rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：27 件成功（追加 2 件）。Lean を使う `safe prove` のテストはすべて `proved` のまま。
+- `tests/rv32/fixtures/` のすべての `.ann` を `safe prove` で確かめた：単独で 53 関数、呼び出しを持つ 14 の関数は閉じた集合で `proved`（`nc_sum_contradiction` は期待どおり `[sig]`、CLI のテストが確かめる）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 残ること
+
+- U15b（定数の範囲の能力を持つ callee）、U15c（`gp`）、U15d（発見法、計測、報告）。callee に能力があれば、今も `[call]` で拒否する（`spi_flash_op_lock` → `vTaskSuspendAll`）。
+- `Reach.widen` は、callee の許可に範囲がある場合（U15b）にも、増えたバイトが callee の範囲に入らないことを示せば使える。U15b の呼び出しの規則はそれを確かめる必要がある。
