@@ -842,21 +842,24 @@ def analyse(world, u, noreturn_addrs):
 
 
 FACT_KINDS = ("ARG", "ARGX", "CONST", "TY")
-# The branches whose arms carry facts (`brFacts`: `beq` and `bne`). `--n1-branches all` adds the
-# comparisons, as if `brFacts` gave `a < b` and its negation for them (not implemented).
-FACT_BRANCHES = {"beq", "bne"}
+# The branches whose arms carry facts (`brFacts`): `beq` and `bne`, and since U13 the comparisons
+# (`a < b` and `b ≤ a` of the words read unsigned or signed). `--n1-branches eq` leaves the
+# comparisons out (the checker before U13).
+FACT_BRANCHES = {"beq", "bne", "blt", "bge", "bltu", "bgeu"}
 
 
 def dead_points(world, u, insns, in_state, succ_of, noreturn_call, idx, noreturn_addrs):
     """The points the checker can treat as dead under some entry constraint (unit U11, n1).
 
     The checker accepts a point whose facts contradict each other without checking it. The facts that
-    can contradict an entry constraint come from `beq`/`bne` between registers whose types the entry
-    determines (`brFacts`): arguments, linear forms of them, constants, and annotated scalars. So the
-    model takes the points that cannot reach an exit (a `ret`, a jump out, ...: they end in a call to
-    a noreturn function) and keeps those that every way in reaches through an arm of such a branch.
-    A doomed point that some other edge reaches (a fall-through, an arm of `blt`/`bltu`, a branch on a
-    loaded or returned value) stays live. An upper bound: the facts must also contradict an entry
+    can contradict an entry constraint come from `beq`/`bne` and the comparisons (U13) between
+    registers whose types the entry determines (`brFacts`): arguments, linear forms of them,
+    constants, and annotated scalars. So the model takes the points that cannot reach an exit (a
+    `ret`, a jump out, ...: they end in a call to a noreturn function) and keeps those that every way
+    in reaches through an arm of such a branch. A doomed point that some other edge reaches (a
+    fall-through, a branch on a loaded or returned value) stays live. A comparison's fact holds only
+    when the `.ann` puts the operands in the window (`0 ≤ x < 2^32` unsigned, `-2^31 ≤ x < 2^31`
+    signed), which the model does not see. An upper bound: the facts must also contradict an entry
     constraint that the callers meet, and the `.ann` must say it."""
     n = len(insns)
     reached = [st is not None for st in in_state]
@@ -1275,10 +1278,14 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   # U12: tail calls (`c.j`, `auipc t1` + `jalr x0`) and their targets
                   "xPortCheckValidTCBMem", "xPortcheckValidStackMem", "xPortCheckValidListMem",
                   "esp_ptr_byte_accessible", "esp_efuse_check_errors", "esp_efuse_utility_check_errors",
-                  "flash_init_state", "spi_flash_init_chip_state", "mspi_timing_flash_tuning"]
+                  "flash_init_state", "spi_flash_init_chip_state", "mspi_timing_flash_tuning",
+                  # U13: a noreturn call behind a `bgeu` on an argument (`assert(x <= N)`)
+                  "esp_mspi_get_io", "pmu_hp_system_power_param_default",
+                  "pmu_hp_system_clock_param_default", "pmu_hp_system_digital_param_default",
+                  "pmu_hp_system_analog_param_default", "pmu_hp_system_retention_param_default",
+                  "pmu_lp_system_power_param_default", "pmu_lp_system_analog_param_default"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     "rtc_clk_xtal_freq_get": "PERIPH",
-    "esp_mspi_get_io": "CALL:noreturn",  # `assert(x <= 5)` is a `bgeu`, which gives no facts
     "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get reads a peripheral register
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
@@ -1296,16 +1303,17 @@ def main():
     ap.add_argument("--only", metavar="PATTERN", help="with --list: only those whose blockers are all matched by PATTERN")
     ap.add_argument("--show", nargs="+", metavar="NAME", help="print the classification of these functions")
     ap.add_argument("--smallest", type=int, default=25, help="how many smallest candidates to print")
-    ap.add_argument("--n1-branches", choices=["eq", "all"], default="eq",
+    ap.add_argument("--n1-branches", choices=["eq", "all"], default="all",
                     help="which branches give the facts that can rule out a path to a noreturn call (U11): "
-                         "`beq`/`bne` as the checker does, or also the comparisons (what-if)")
+                         "`beq`/`bne` and the comparisons as the checker does (U13), or `beq`/`bne` only "
+                         "(the checker before U13)")
     ap.add_argument("--rules", choices=["strict", "lenient"], default="strict",
                     help="how the instructions the rule table lacks are modelled (see STRICT)")
     a = ap.parse_args()
     global STRICT
     STRICT = a.rules == "strict"
-    if a.n1_branches == "all":
-        FACT_BRANCHES.update({"blt", "bge", "bltu", "bgeu"})
+    if a.n1_branches == "eq":
+        FACT_BRANCHES.difference_update({"blt", "bge", "bltu", "bgeu"})
     dump = a.dump or run_dump(a.elf, not a.no_build)
     syms, rom, objs = read_dump(dump)
     world = build(World(syms, rom, objs))
