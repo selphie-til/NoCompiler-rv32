@@ -12,7 +12,11 @@
 //!   facts. A listed register overrides the inherited one; a register that is neither is any
 //!   word. The kept registers (ra, sp, gp, tp, s0 to s11) cannot be annotated;
 //! * any other point (no edge, or several, and no annotation) is an error: the record cannot be
-//!   made, and the message says where to add a `join` or `inv`.
+//!   made, and the message says where to add a `join` or `inv`;
+//! * a branch edge whose type is dead (`Fn::dead`, unit U11: the facts contradict each other, as
+//!   the fall-through of `bnez a0` does under `where 0 < p`) carries the type [`Ty::bottom`]; an
+//!   edge with it does not count at a join, and a point that only such edges reach is dead too
+//!   and has `bottom`, whatever its instruction (a call to `__assert_func`) and its annotation.
 //!
 //! A loop is a head with an `inv` and a backward edge to it; its `last` is the source of its last
 //! backward edge, its `vars` the bracketed variables, its measure the `decreases` expression.
@@ -382,6 +386,19 @@ pub fn build_in(
         let mut types: Vec<(usize, Ty)> = Vec::new();
         for (k, d) in &insns {
             let inc = incoming.remove(k).unwrap_or_default();
+            // the edges from dead types (U11) do not weaken the type here; a point that only
+            // they reach is dead itself, and so are the points after it
+            let all_dead = !inc.is_empty() && inc.iter().all(Ty::is_bottom);
+            let inc: Vec<Ty> = inc.into_iter().filter(|t| !t.is_bottom()).collect();
+            if all_dead {
+                let mut next = succ_targets(*k, d);
+                next.push(k + usize::from(d.len) / 2);
+                for kp in next.into_iter().filter(|kp| kp > k) {
+                    incoming.entry(kp).or_default().push(Ty::bottom());
+                }
+                types.push((*k, Ty::bottom()));
+                continue;
+            }
             let ty = match resolved.get(k) {
                 Some(r) => {
                     let written = match f0.loop_at(*k) {
@@ -418,10 +435,18 @@ pub fn build_in(
             if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject) {
                 match f0.succs(*k, &ty, d, false) {
                     Ok(outs) => {
+                        let branch = matches!(effect(&d.instr), Effect::Branch(..));
                         for (kp, sp) in outs {
+                            // a branch whose facts contradict the type's: the edge is never
+                            // taken (`edgeOk` accepts it, U11)
+                            let dead = branch && f0.dead(&sp);
                             if kp > *k {
-                                incoming.entry(kp).or_default().push(sp);
-                            } else {
+                                incoming.entry(kp).or_default().push(if dead {
+                                    Ty::bottom()
+                                } else {
+                                    sp
+                                });
+                            } else if !dead {
                                 backs.push((kp, sp));
                             }
                         }

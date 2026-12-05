@@ -164,6 +164,20 @@ fn word_facts(x: Var) -> Vec<Formula> {
 }
 
 impl Ty {
+    /// The type the record gives a dead point (unit U11): the fact `false`, nothing else.
+    pub fn bottom() -> Ty {
+        Ty {
+            regs: vec![],
+            facts: vec![Formula::False],
+            slots: vec![],
+        }
+    }
+
+    /// The type has the fact `false` (it is `bottom`, or a type made from it).
+    pub fn is_bottom(&self) -> bool {
+        self.facts.contains(&Formula::False)
+    }
+
     /// `Ty.reg`: x0 is `0`, a register not listed has no type.
     pub fn reg(&self, r: u8) -> Option<Lin> {
         if r == 0 {
@@ -673,6 +687,18 @@ impl Fn {
         presburger::prove(&hyps, goal) == Verdict::Proved
     }
 
+    /// The facts of `s` contradict each other (`Fn.dead`, unit U11): the negation of one of them
+    /// follows. The Lean checker asks `¬p` for each fact `p` (its procedure keeps only the facts
+    /// that share a variable with the goal, so the goal `false` would see none of them); this asks
+    /// the same, after a first query `false` with every fact (which fails on a live type, the usual
+    /// case). A spent budget is "not dead": this side may be stricter than Lean, not weaker.
+    pub fn dead(&self, s: &Ty) -> bool {
+        self.ent(s, &Formula::False)
+            && s.facts
+                .iter()
+                .any(|p| self.ent(s, &Formula::Not(Box::new(p.clone()))))
+    }
+
     /// `a == b (mod 2^32)` under Psi (`Fn.entEq`).
     pub fn ent_eq(&self, s: &Ty, a: &Lin, b: &Lin) -> bool {
         a == b || eq_mod32(a, b).is_some_and(|f| self.ent(s, &f))
@@ -1035,7 +1061,11 @@ impl Fn {
         ch.dedup();
         nv.extend(ch);
         let theta = Self::instantiate(s, sp, &nv);
-        self.edge_ok(k, s, sp, kp, &theta)
+        match self.edge_ok(k, s, sp, kp, &theta) {
+            // a path never taken (U11): `edgeOk0 || (k' < size && dead S)`
+            Err(_) if kp < self.size && self.dead(s) => Ok(()),
+            r => r,
+        }
     }
 
     // ---- rules ----
@@ -1305,8 +1335,10 @@ impl Fn {
 
     /// Why a call to `t` is not to a function of the closed set.
     fn outside_msg(&self, t: u32) -> String {
+        // a call that is never made needs no callee (U11)
+        const DEAD: &str = ". A call on a path that the facts rule out is accepted without it: if the call is never made (an `assert` on an argument), say so in the entry constraint (`where`), with the bounds of the word (`0 < p ∧ p < 2^32`, not `p ≠ 0`)";
         let named = self.symbols.iter().find(|(a, _)| *a == t).map(|(_, n)| n);
-        match named {
+        let msg = match named {
             Some(n) if n == &self.name => format!(
                 "the call goes to {t:#010x}, this function itself; a recursive call is not supported (the closed set has no cycle)"
             ),
@@ -1320,6 +1352,11 @@ impl Fn {
             None => format!(
                 "the call goes to {t:#010x}, which is not the entry of a function symbol of the image, and not in the closed set"
             ),
+        };
+        if named == Some(&self.name) {
+            msg
+        } else {
+            msg + DEAD
         }
     }
 
@@ -1784,18 +1821,24 @@ impl Fn {
     }
 
     /// Check the instruction at point `k` of the image (`instr`): a parcel without a recorded
-    /// type has nothing to check.
+    /// type has nothing to check, and neither has a point whose type is dead (U11).
     pub fn instr(&self, code: &Code, k: usize) -> R<()> {
         match self.ty_at(k) {
             None => Ok(()),
-            Some(s) => match fetch(code, k) {
-                Some(d) => self.rule_at(k, s, &d),
-                None => Err(Reject::at(
-                    Rule::Points,
-                    k,
-                    "the parcels here do not decode to an instruction of the profile",
-                )),
-            },
+            Some(s) => {
+                let r = match fetch(code, k) {
+                    Some(d) => self.rule_at(k, s, &d),
+                    None => Err(Reject::at(
+                        Rule::Points,
+                        k,
+                        "the parcels here do not decode to an instruction of the profile",
+                    )),
+                };
+                match r {
+                    Err(_) if self.dead(s) => Ok(()),
+                    r => r,
+                }
+            }
         }
     }
 
