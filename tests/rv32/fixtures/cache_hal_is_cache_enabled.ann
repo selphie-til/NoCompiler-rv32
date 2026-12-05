@@ -1,0 +1,14 @@
+# cache_hal_is_cache_enabled from esp32c61.elf (0x40805170, 2 bytes, IRAM): whether a cache is
+# enabled.
+#
+#   cache_hal_is_cache_enabled(cache_level c, cache_type t):  goto s_get_cache_state   -- `c.j`
+#
+# Safety only. The callee (a tail call) reads `ctx`, so this function names it read-only too (unit
+# U15b), with the callee's entry constraint.
+#: fn cache_hal_is_cache_enabled [c, t]
+#:   in     a0: int(c)
+#:   in     a1: int(t)
+#:   global ctx ro
+#:   where  c = 1 ∧ 0 ≤ t ∧ t ≤ 2
+#:   out    a0: int
+#:   stack  0

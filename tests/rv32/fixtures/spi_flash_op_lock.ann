@@ -1,0 +1,12 @@
+# spi_flash_op_lock from esp32c61.elf (0x420007c4, 4 bytes, flash): take the flash operation lock.
+#
+#   spi_flash_op_lock():  goto vTaskSuspendAll   -- `jal zero`, a tail call
+#
+# Safety only. The callee borrows `uxSchedulerSuspended` read-write (its `global ... rw` line), so
+# this function names the same global variable read-write (unit U15b): a call lends a callee only
+# global variables the caller holds in a constant-range capability of the same or a stronger mode.
+# The callee is proved in the same closed set (`--function vTaskSuspendAll`) or assumed
+# (`--assume vTaskSuspendAll=vTaskSuspendAll.ann`).
+#: fn spi_flash_op_lock []
+#:   global uxSchedulerSuspended rw
+#:   stack  0

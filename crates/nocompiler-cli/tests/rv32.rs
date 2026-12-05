@@ -1182,6 +1182,169 @@ fn safe_prove_proves_functions_that_name_globals() {
     }
 }
 
+/// U15b: callees that borrow global variables, covered by their callers' `global` lines. Three
+/// closed sets of tail calls (`spi_flash_op_lock` to `vTaskSuspendAll`, which writes
+/// `uxSchedulerSuspended`; `main_flash_op_status` to `spi_flash_set_erasing_flag`, which writes
+/// `flash_erasing`; `spi_flash_cache_enabled` three deep to `s_get_cache_state`, which reads `ctx`)
+/// are `proved`, and `spi_flash_op_lock` with `vTaskSuspendAll` assumed is `proved_assuming`. Needs
+/// Lean.
+#[test]
+fn safe_prove_proves_callers_of_callees_that_name_globals() {
+    const TEST: &str = "safe_prove_proves_callers_of_callees_that_name_globals";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-callee-globals");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 3] = [
+        &["spi_flash_op_lock", "vTaskSuspendAll"],
+        &["main_flash_op_status", "spi_flash_set_erasing_flag"],
+        &[
+            "spi_flash_cache_enabled",
+            "cache_hal_is_cache_enabled",
+            "s_get_cache_state",
+        ],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+    }
+    let lock = fixture_ann("spi_flash_op_lock");
+    let assumed = format!("vTaskSuspendAll={}", fixture_ann("vTaskSuspendAll"));
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "spi_flash_op_lock",
+        "--ann",
+        &lock,
+        "--assume",
+        &assumed,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("spi_flash_op_lock: proved_assuming (assumes vTaskSuspendAll@0x4200c09c: fn vTaskSuspendAll [] borrow 1082167296 ↦ bytes[4] rw stack 0; "),
+        "{text}"
+    );
+    assert!(
+        text.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+}
+
+/// U15b: a caller that does not cover its callee's global variable is a `[call]` rejection of the
+/// Rust checker: the global not held, held read-only for a read-write one, held only in part, the
+/// same with the callee assumed, and an assumed callee whose two global variables overlap while one
+/// is read-write.
+#[test]
+fn safe_check_refuses_uncovered_callee_globals() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-callee-globals");
+    let lock = std::fs::read_to_string(fixture_ann("spi_flash_op_lock")).unwrap();
+    let susp = fixture_ann("vTaskSuspendAll");
+    let line = "global uxSchedulerSuspended rw";
+    let overlap = dir.path("overlap.ann");
+    std::fs::write(
+        &overlap,
+        "#: fn vTaskSuspendAll []\n#:   borrow 1082167296 ↦ bytes[4] rw\n#:   borrow 1082167298 ↦ bytes[4] ro\n#:   stack  0\n",
+    )
+    .unwrap();
+    let cases: [(&str, String, Option<&str>, &str); 5] = [
+        (
+            "not held",
+            lock.replacen(&format!("#:   {line}\n"), "", 1),
+            None,
+            "this function borrows no global variable that holds it",
+        ),
+        (
+            "read-only",
+            lock.replacen(line, "global uxSchedulerSuspended ro", 1),
+            None,
+            "this function borrows it read-only only",
+        ),
+        (
+            "in part",
+            lock.replacen(line, "borrow 1082167296 ↦ bytes[2] rw", 1),
+            None,
+            "covers it only in part",
+        ),
+        (
+            "not held, assumed",
+            lock.replacen(&format!("#:   {line}\n"), "", 1),
+            Some(&susp),
+            "this function borrows no global variable that holds it",
+        ),
+        (
+            "overlapping globals, assumed",
+            lock.replacen(line, "borrow 1082167296 ↦ bytes[8] rw", 1),
+            Some(&overlap),
+            "overlap and one of them is read-write",
+        ),
+    ];
+    for (what, text, assumed, msg) in &cases {
+        let ann = dir.path("caller.ann");
+        std::fs::write(&ann, text).unwrap();
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf as &str,
+            "--function",
+            "spi_flash_op_lock",
+            "--ann",
+            &ann,
+        ];
+        let a;
+        match assumed {
+            Some(f) => {
+                a = format!("vTaskSuspendAll={f}");
+                args.extend(["--assume", &a]);
+            }
+            None => args.extend(["--function", "vTaskSuspendAll", "--ann", &susp]),
+        }
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+        assert!(
+            all.contains(
+                "spi_flash_op_lock: REJECTED spi_flash_op_lock+0x0 (0x420007c4): [call] a tail call"
+            ) && all.contains(msg),
+            "{what}: {all}"
+        );
+    }
+}
+
 /// U15a: what a `global` line may not name, and the borrows at a fixed address that are not constant
 /// ranges, are refused as annotations (status 3) before any checking; a store to a global named
 /// `ro` is a `[store]` rejection.

@@ -1119,3 +1119,167 @@ fn lean_decides_tail_calls() {
     }
     assert_eq!(mods.iter().filter(|(_, ok)| !ok).count(), 5);
 }
+
+/// Callees that borrow global variables (unit U15b): the closed sets Rust accepts (a tail call to a
+/// callee that writes a global, and three tail calls deep to one that reads one) are proved by
+/// Lean, and the callers Rust refuses (the callee's global not held, held read-only for a
+/// read-write one, held only in part, and the same caller with the callee assumed) are refused by
+/// Lean's `Prog.ok` / `Prog.okA` too. One Lean file.
+#[test]
+fn lean_decides_callee_globals() {
+    use nocompiler_typed::rv32::{SetChecked, check_set_assuming};
+    let Some(lake) = common::lake_or_skip("lean_decides_callee_globals") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let p = lean_check(&lake, &probe);
+    if !p.ok {
+        common::rv32_missing(
+            "lean_decides_callee_globals",
+            &format!(
+                "the built Lean project (cd lean && lake build NoCompiler): {}",
+                p.output.trim()
+            ),
+        );
+        return;
+    }
+    let elf = std::fs::read(common::root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap();
+    let set_of = |names: &[&str], assumed: &[&str], first: &str| -> SetChecked {
+        let anns: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                if i == 0 {
+                    first.to_string()
+                } else {
+                    fixture(n)
+                }
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = names
+            .iter()
+            .copied()
+            .zip(anns.iter().map(String::as_str))
+            .collect();
+        let aanns: Vec<String> = assumed.iter().map(|n| fixture(n)).collect();
+        let apairs: Vec<(&str, &str)> = assumed
+            .iter()
+            .copied()
+            .zip(aanns.iter().map(String::as_str))
+            .collect();
+        check_set_assuming(&elf, &pairs, &apairs).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    let module = |set: &SetChecked, id: &str| -> String {
+        let ws: Vec<witness::Witness> = set
+            .members
+            .iter()
+            .map(|m| witness::find_in(&m.record, &set.image).unwrap())
+            .collect();
+        let parts: Vec<lean::Member> = set
+            .members
+            .iter()
+            .zip(&ws)
+            .map(|(m, w)| lean::Member {
+                f: &m.record,
+                witness: w,
+            })
+            .collect();
+        lean::set_module(&parts, &set.assumed, &set.image, id)
+    };
+    // (module, Rust accepted every member, the theorem Lean must refuse)
+    let mut mods: Vec<(String, bool, &str)> = Vec::new();
+    for (i, names) in [
+        &["spi_flash_op_lock", "vTaskSuspendAll"][..],
+        &["main_flash_op_status", "spi_flash_set_erasing_flag"][..],
+        &[
+            "spi_flash_cache_enabled",
+            "cache_hal_is_cache_enabled",
+            "s_get_cache_state",
+        ][..],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let set = set_of(names, &[], &fixture(names[0]));
+        assert!(
+            set.members.iter().all(|m| m.outcome.accepted()),
+            "{names:?}"
+        );
+        mods.push((module(&set, &format!("GlobOk{i}")), true, ""));
+    }
+    let lock = fixture("spi_flash_op_lock");
+    let line = "#:   global uxSchedulerSuspended rw";
+    for (id, edit) in [
+        ("GlobNotHeld", mutate(&lock, &format!("{line}\n"), "")),
+        (
+            "GlobReadOnly",
+            mutate(&lock, line, "#:   global uxSchedulerSuspended ro"),
+        ),
+        (
+            "GlobPart",
+            mutate(&lock, line, "#:   borrow 1082167296 ↦ bytes[2] rw"),
+        ),
+    ] {
+        let set = set_of(&["spi_flash_op_lock", "vTaskSuspendAll"], &[], &edit);
+        assert!(!set.members[0].outcome.accepted(), "{id}");
+        mods.push((module(&set, id), false, "Prog.ok code prog = true"));
+    }
+    let set = set_of(
+        &["spi_flash_op_lock"],
+        &["vTaskSuspendAll"],
+        &mutate(&lock, &format!("{line}\n"), ""),
+    );
+    assert!(!set.members[0].outcome.accepted());
+    mods.push((
+        module(&set, "GlobAssumedNotHeld"),
+        false,
+        "Prog.okA code assumed prog = true",
+    ));
+    let mut text = String::from(
+        "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
+    );
+    let mut ranges = Vec::new();
+    for (m, _, _) in &mods {
+        let body: String = m
+            .lines()
+            .filter(|l| !l.starts_with("import "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let start = text.lines().count() + 1;
+        text.push_str(&body);
+        ranges.push(start..text.lines().count() + 1);
+    }
+    let file = dir.path().join("Glob.lean");
+    std::fs::write(&file, &text).unwrap();
+    let run = lean_check(&lake, &file);
+    let msgs = messages(&run.output);
+    for (i, (m, rust_ok, refused)) in mods.iter().enumerate() {
+        let id = m
+            .lines()
+            .find_map(|l| l.strip_prefix("namespace "))
+            .unwrap()
+            .to_string();
+        let errors: Vec<&str> = msgs
+            .iter()
+            .filter(|(n, m)| ranges[i].contains(n) && m.contains(": error"))
+            .map(|(_, m)| m.as_str())
+            .collect();
+        if *rust_ok {
+            assert!(errors.is_empty(), "{id}: {errors:?}");
+            assert!(
+                run.output.contains(&format!(
+                    "'{id}.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"
+                )),
+                "{id}: {}",
+                run.output
+            );
+        } else {
+            assert!(
+                errors.iter().any(|m| m.contains(refused)),
+                "{id}: Rust refuses, Lean must too: {errors:?}"
+            );
+        }
+    }
+}
