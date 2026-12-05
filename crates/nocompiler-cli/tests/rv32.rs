@@ -1127,6 +1127,160 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
     }
 }
 
+/// U15a: functions that name globals with `global SYM ro|rw` (docs/rv32/u15-globals-design.md). The
+/// bytes of each are shared: the theorem lets them change after every step. `xTaskGetTickCount` reads
+/// `xTickCount`, which the tick interrupt writes; `vTaskSuspendAll` reads and writes one global,
+/// `vPortYieldFromISR` writes two; `charge_pump_init` reads a 1-byte global and calls
+/// `efuse_hal_blk_version`, which names none (`VerifiedImg.call_widen`). Needs Lean.
+#[test]
+fn safe_prove_proves_functions_that_name_globals() {
+    const TEST: &str = "safe_prove_proves_functions_that_name_globals";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-globals");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 4] = [
+        &["xTaskGetTickCount"],
+        &["vTaskSuspendAll"],
+        &["vPortYieldFromISR"],
+        &["charge_pump_init", "efuse_hal_blk_version"],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+    }
+}
+
+/// U15a: what a `global` line may not name, and the borrows at a fixed address that are not constant
+/// ranges, are refused as annotations (status 3) before any checking; a store to a global named
+/// `ro` is a `[store]` rejection.
+#[test]
+fn safe_check_refuses_bad_global_lines() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-globals");
+    let tick = std::fs::read_to_string(fixture_ann("xTaskGetTickCount")).unwrap();
+    let mspi = std::fs::read_to_string(fixture_ann("esp_mspi_get_io")).unwrap();
+    let susp = std::fs::read_to_string(fixture_ann("vTaskSuspendAll")).unwrap();
+    let cases: [(&str, &str, String, &str); 7] = [
+        (
+            "rw in flash",
+            "esp_mspi_get_io",
+            mspi.replacen("s_mspi_io_num_default ro", "s_mspi_io_num_default rw", 1),
+            "is in .flash.rodata, which is not writable",
+        ),
+        (
+            "a function symbol",
+            "xTaskGetTickCount",
+            tick.replacen("global xTickCount ro", "global xTaskGetTickCount ro", 1),
+            "is not a data object",
+        ),
+        (
+            "no such symbol",
+            "xTaskGetTickCount",
+            tick.replacen("global xTickCount ro", "global no_such_global ro", 1),
+            "no symbol named no_such_global",
+        ),
+        (
+            "size 0",
+            "xTaskGetTickCount",
+            tick.replacen(
+                "global xTickCount ro",
+                "global rv_core_critical_regs_frame ro",
+                1,
+            ),
+            "has size 0",
+        ),
+        (
+            "no mode",
+            "xTaskGetTickCount",
+            tick.replacen("global xTickCount ro", "global xTickCount", 1),
+            "the mode is `ro` or `rw`",
+        ),
+        (
+            "a pinned parameter",
+            "esp_mspi_get_io",
+            mspi.replacen("fn esp_mspi_get_io [x]", "fn esp_mspi_get_io [x, t]", 1)
+                .replacen(
+                    "global s_mspi_io_num_default ro",
+                    "borrow t ↦ bytes[6] ro",
+                    1,
+                )
+                .replacen("where  0 ≤ x", "where  t = 1107369612 ∧ 0 ≤ x", 1),
+            "fixes this borrow's base to one address",
+        ),
+        (
+            "a fixed address with a variable length",
+            "xTaskGetTickCount",
+            tick.replacen("fn xTaskGetTickCount []", "fn xTaskGetTickCount [n]", 1)
+                .replacen("global xTickCount ro", "borrow 1082167332 ↦ bytes[n] ro", 1),
+            "a borrow at a fixed address needs a constant length",
+        ),
+    ];
+    for (what, f, text, msg) in &cases {
+        let ann = dir.path("bad.ann");
+        std::fs::write(&ann, text).unwrap();
+        let out = nc(&["safe", "check", &elf, "--function", f, "--ann", &ann]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{what}: {all}");
+        assert!(
+            all.contains("[annotation]") && all.contains(msg),
+            "{what}: {all}"
+        );
+    }
+    let ann = dir.path("ro.ann");
+    std::fs::write(
+        &ann,
+        susp.replacen("uxSchedulerSuspended rw", "uxSchedulerSuspended ro", 1),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "vTaskSuspendAll",
+        "--ann",
+        &ann,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("vTaskSuspendAll: REJECTED vTaskSuspendAll+0xa (0x4200c0a6): [store]"),
+        "{all}"
+    );
+}
+
 /// A tail call (U12) to a function that is not in the closed set is refused by the Rust checker,
 /// before Lean, and names the function to add; with it added the set is `checked`.
 #[test]
@@ -1194,11 +1348,11 @@ fn safe_prove_refuses_an_assert_whose_comparison_gives_no_fact() {
     let elf = fixture_elf();
     let dir = Scratch::new("prove-cmp");
     let good = std::fs::read_to_string(fixture_ann("esp_mspi_get_io")).unwrap();
-    let pre = "where  t = 1107369612 ∧ 0 ≤ x ∧ x ≤ 5";
+    let pre = "where  0 ≤ x ∧ x ≤ 5";
     assert!(good.contains(pre));
     for (what, to) in [
-        ("x ≤ 5 alone", "where  t = 1107369612 ∧ x ≤ 5"),
-        ("a signed range", "where  t = 1107369612 ∧ -3 ≤ x ∧ x ≤ 5"),
+        ("x ≤ 5 alone", "where  x ≤ 5"),
+        ("a signed range", "where  -3 ≤ x ∧ x ≤ 5"),
     ] {
         let ann = dir.path("cmp.ann");
         std::fs::write(&ann, good.replacen(pre, to, 1)).unwrap();
@@ -1796,8 +1950,9 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
     );
 }
 
-/// A read-write range that the precondition puts over the function's own code (`p = 0x4200b278`,
-/// `vListInitialise`'s address) can hold, and the checker accepts the stores into it, but then the
+/// A read-write range that the precondition puts over the function's own code (`p` within 8 bytes
+/// of `0x4200b278`, `vListInitialise`'s address; not pinned to one address, which U15a refuses as an
+/// annotation) can hold, and the checker accepts the stores into it, but then the
 /// permission is not `Protected` on the code, the premise of the machine theorem: `safe prove`
 /// finds no witness, says so and does not run Lean. Needs no Lean.
 #[test]
@@ -1806,7 +1961,11 @@ fn safe_prove_riscv32_refuses_a_writable_range_over_the_code() {
     let dir = Scratch::new("prove-over-code");
     let good = std::fs::read_to_string(fixture_ann("vListInitialise")).unwrap();
     let ann = dir.path("over.ann");
-    std::fs::write(&ann, good.replacen("4 ∣ p", "4 ∣ p ∧ p = 1107341944", 1)).unwrap();
+    std::fs::write(
+        &ann,
+        good.replacen("4 ∣ p", "4 ∣ p ∧ 1107341944 ≤ p ∧ p ≤ 1107341952", 1),
+    )
+    .unwrap();
     // `safe check` is the Rust checker alone and accepts it
     let out = nc(&[
         "safe",
@@ -1939,11 +2098,11 @@ fn safe_prove_riscv32_refuses_a_borrow_in_the_peripheral_window() {
     let elf = fixture_elf();
     let dir = Scratch::new("prove-io-borrow");
     let ann = dir.path("efuse_minor_borrow.ann");
+    // a constant range (unit U15a: a parameter pinned to the address is refused as an annotation)
     std::fs::write(
         &ann,
-        "#: fn efuse_hal_get_minor_chip_version [t]\n\
-         #:   borrow t ↦ bytes[80] ro\n\
-         #:   where  t = 1611352064\n\
+        "#: fn efuse_hal_get_minor_chip_version []\n\
+         #:   borrow 1611352064 ↦ bytes[80] ro\n\
          #:   out    a0: int\n\
          #:   stack  0\n",
     )
