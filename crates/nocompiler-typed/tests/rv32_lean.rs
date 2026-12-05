@@ -392,6 +392,32 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     for (name, _) in io::REFUSED_CODE {
         v.push((name, "not a word of the window", io::ann(name), false));
     }
+    // U14c: stores to the peripheral window
+    for name in [
+        "spi_flash_encryption_hal_disable",
+        "esp_reset_reason_set_hint",
+    ] {
+        v.push((name, "peripheral store", fixture(name), true));
+    }
+    for name in io::STORE_NAMES {
+        v.push((name, "peripheral store", io::ann(name), true));
+    }
+    for (name, from, to, _) in io::STORE_REFUSED {
+        v.push((
+            name,
+            "the range may reach a denied block",
+            mutate(&io::ann(name), from, to),
+            false,
+        ));
+    }
+    for (name, _) in io::STORE_REFUSED_CODE {
+        v.push((
+            name,
+            "not a word of the window a store may write",
+            io::ann(name),
+            false,
+        ));
+    }
     v
 }
 
@@ -675,6 +701,8 @@ fn lean_decides_what_rust_decides() {
             + cmp::NAMES.len()
             + 2
             + io::NAMES.len()
+            + 2
+            + io::STORE_NAMES.len()
     );
     assert!(
         rejected
@@ -684,9 +712,49 @@ fn lean_decides_what_rust_decides() {
                 + cmp::REFUSED.len()
                 + 1
                 + io::REFUSED.len()
-                + io::REFUSED_CODE.len(),
+                + io::REFUSED_CODE.len()
+                + io::STORE_REFUSED.len()
+                + io::STORE_REFUSED_CODE.len(),
         "{rejected}"
     );
+}
+
+/// The deny list of the Rust checker (`check::IO_DENY`) is the table the theorem states (`ioDeny` of
+/// `lean/NoCompiler/RV32/Step.lean`): Lean decides the equality, by `rfl`.
+#[test]
+fn lean_io_deny_is_the_rust_table() {
+    let Some(lake) = common::lake_or_skip("lean_io_deny_is_the_rust_table") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Step\n").unwrap();
+    let p = lean_check(&lake, &probe);
+    if !p.ok {
+        common::rv32_missing(
+            "lean_io_deny_is_the_rust_table",
+            &format!(
+                "the built Lean project (cd lean && lake build NoCompiler): {}",
+                p.output.trim()
+            ),
+        );
+        return;
+    }
+    let blocks: Vec<String> = nocompiler_typed::rv32::check::IO_DENY
+        .iter()
+        .map(|(_, b, n)| format!("⟨{b:#x}, {n:#x}⟩"))
+        .collect();
+    let file = dir.path().join("deny.lean");
+    std::fs::write(
+        &file,
+        format!(
+            "import NoCompiler.RV32.Step\n\nexample : NoCompiler.RV32.ioDeny = [{}] := rfl\n",
+            blocks.join(", ")
+        ),
+    )
+    .unwrap();
+    let run = lean_check(&lake, &file);
+    assert!(run.ok, "Lean's ioDeny is not IO_DENY:\n{}", run.output);
 }
 
 /// A closed set of functions (U9b): `realtime_getres` and the IRAM function it calls. Lean decides

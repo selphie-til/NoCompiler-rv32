@@ -1414,3 +1414,104 @@ fn the_firmware_functions_that_read_the_window_are_checked() {
         );
     }
 }
+
+// ---- stores to the peripheral window (unit U14c) ----
+
+#[test]
+fn a_word_of_the_window_outside_the_deny_list_may_be_written() {
+    for name in io::STORE_NAMES {
+        let c = io_check(name, &io::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_store_whose_range_may_reach_a_denied_block_is_refused() {
+    for (name, from, to, at) in io::STORE_REFUSED {
+        let c = io_check(name, &mutate(&io::ann(name), from, to));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Store, Some(*at)),
+            "{name}: {to}: {}",
+            r.msg
+        );
+        assert!(
+            r.msg
+                .contains("not a word of the peripheral window a store may write"),
+            "{name}: {to}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn a_store_that_is_not_a_writable_word_of_the_window_is_refused() {
+    for (name, at) in io::STORE_REFUSED_CODE {
+        let c = io_check(name, &io::ann(name));
+        assert!(!c.outcome.accepted(), "{name} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Store, Some(*at)),
+            "{name}: {}",
+            r.msg
+        );
+        // an address at or above the window's start says why; a store to a block of the deny list
+        // names the block
+        assert_eq!(
+            r.msg.contains("peripheral window"),
+            *name != "ios_below",
+            "{name}: {}",
+            r.msg
+        );
+        // ios_straddle fails the window's end first, before the deny list
+        let block = match *name {
+            "ios_cache" => Some("CACHE [0x600c8000, 0x600d0000)"),
+            "ios_first" => Some("MSPI0 [0x60002000, 0x60003000)"),
+            "ios_last" => Some("MSPI1 [0x60003000, 0x60004000)"),
+            _ => None,
+        };
+        if let Some(b) = block {
+            assert!(
+                r.msg
+                    .contains(&format!("is not known to be apart from {b}")),
+                "{name}: {}",
+                r.msg
+            );
+        }
+    }
+}
+
+#[test]
+fn the_firmware_functions_that_write_the_window_are_checked() {
+    accepted("spi_flash_encryption_hal_disable");
+    let c = accepted("esp_reset_reason_set_hint");
+    // the path to `jal __assert_func` (parcels 3 to 9) is dead under `p < 32768`
+    assert_eq!(dead_points(&c), vec![3, 4, 5, 6, 7, 8, 9]);
+    // p = 32768 is allowed: the call is made, and `__assert_func` is not in the set
+    let wide = mutate(
+        &ann("esp_reset_reason_set_hint"),
+        "where  0 ≤ p ∧ p < 32768",
+        "where  0 ≤ p ∧ p < 32769",
+    );
+    match run("esp_reset_reason_set_hint", &wide) {
+        Err(Failure::Record { rejects, .. }) => {
+            assert_eq!(rejects[0].rule, Rule::Call, "{}", rejects[0].msg);
+            assert_eq!(rejects[0].offset, Some(0x12));
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
+    }
+    // a store to CACHE, a block of the deny list
+    let (_, rs, msg) = rejected(
+        "esp_cache_err_clear_active_err",
+        "#: fn esp_cache_err_clear_active_err []\n#:   stack  0\n",
+    );
+    assert_eq!(rs, vec![(Rule::Store, Some(0xa))], "{msg}");
+    assert!(
+        msg.contains("is not known to be apart from CACHE [0x600c8000, 0x600d0000)"),
+        "{msg}"
+    );
+}

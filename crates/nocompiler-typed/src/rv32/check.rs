@@ -44,6 +44,26 @@ pub const SP: u8 = 2;
 pub const IO_LO: i128 = 0x6000_0000;
 pub const IO_HI: i128 = 0x600D_0000;
 
+/// The blocks of the window no store may write, `(name, base, size)`: `ioDeny` of `RV32/Step.lean`
+/// (unit U14a), in its order. `rv32_lean.rs` checks that Lean's table is this one.
+pub const IO_DENY: [(&str, i128, i128); 15] = [
+    ("MSPI0", 0x6000_2000, 0x1000),
+    ("MSPI1", 0x6000_3000, 0x1000),
+    ("INTMTX", 0x6001_0000, 0x3000),
+    ("AHB_DMA", 0x6008_0000, 0x1000),
+    ("SPI2", 0x6008_1000, 0x8000),
+    ("MEM_MONITOR", 0x6009_2000, 0x1000),
+    ("TEE", 0x6009_8000, 0x1000),
+    ("HP_APM", 0x6009_9000, 0x1000),
+    ("CPU_APM", 0x6009_A000, 0x16000),
+    ("LP_WDT", 0x600B_1C00, 0xC00),
+    ("LP_TEE", 0x600B_3400, 0x400),
+    ("LP_APM", 0x600B_3800, 0x800),
+    ("BUS_MONITOR", 0x600C_2000, 0x3000),
+    ("INTPRI", 0x600C_5000, 0x3000),
+    ("CACHE", 0x600C_8000, 0x8000),
+];
+
 pub type Subst = BTreeMap<Var, Lin>;
 
 /// The rule a rejection is under. `as_str` is what a diagnostic prints.
@@ -1238,13 +1258,25 @@ impl Fn {
     /// Err is `None` when the address is not known to be at or above the window's start (the
     /// access was not meant for the window), and otherwise names what failed.
     fn io_load_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), Option<String>> {
+        self.io_word_ok(s, e, w, false)
+    }
+
+    /// The conjuncts of `ioLoadOk`, for a load or (`store`) a store; only the width's message
+    /// differs.
+    fn io_word_ok(&self, s: &Ty, e: &Lin, w: u32, store: bool) -> Result<(), Option<String>> {
         if !Formula::le(&Lin::konst(IO_LO), e).is_some_and(|f| self.ent(s, &f)) {
             return Err(None);
         }
         if w != 4 {
-            return Err(Some(format!(
-                "a {w}-byte load from the peripheral window (only `lw`, a 4-byte word, may read it)"
-            )));
+            return Err(Some(if store {
+                format!(
+                    "a {w}-byte store to the peripheral window (only `sw`, a 4-byte word, may write it)"
+                )
+            } else {
+                format!(
+                    "a {w}-byte load from the peripheral window (only `lw`, a 4-byte word, may read it)"
+                )
+            }));
         }
         if !e
             .add_const(4)
@@ -1261,6 +1293,29 @@ impl Fn {
                 "the address {} in the peripheral window is not known to be a multiple of 4",
                 self.show_lin(e)
             )));
+        }
+        Ok(())
+    }
+
+    /// A store of `w` bytes at `e` is a word of the window that a store may write (`ioStoreOk`,
+    /// unit U14c): the conjuncts of `ioLoadOk`, then, for each block `[b, b + n)` of `IO_DENY` in
+    /// order, `e + 4 ≤ b ∨ b + n ≤ e`. Err as for `io_load_ok`; a block not shown apart is named.
+    fn io_store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), Option<String>> {
+        self.io_word_ok(s, e, w, true)?;
+        for (name, b, n) in IO_DENY {
+            let apart = e.add_const(4).and_then(|t| {
+                Some(Formula::Or(vec![
+                    Formula::le(&t, &Lin::konst(b))?,
+                    Formula::le(&Lin::konst(b + n), e)?,
+                ]))
+            });
+            if !apart.is_some_and(|f| self.ent(s, &f)) {
+                return Err(Some(format!(
+                    "the 4-byte store at {} is not known to be apart from {name} [{b:#x}, {:#x}), a block no store may write",
+                    self.show_lin(e),
+                    b + n
+                )));
+            }
         }
         Ok(())
     }
@@ -1793,15 +1848,27 @@ impl Fn {
                 if heap.is_ok() {
                     return Ok(vec![(next, s.clone())]);
                 }
-                match self.stack_ok(s, &e, op.width()) {
+                // `storeOk`, then `stackOk`, then `ioStoreOk` (U14c), in Lean's order
+                let why = match self.stack_ok(s, &e, op.width()) {
                     Ok(()) => {
                         let mut t = s.clone();
                         t.slots = self.slots_after(s, &e, op.width(), s.reg(rs2));
-                        Ok(vec![(next, t)])
+                        return Ok(vec![(next, t)]);
                     }
-                    Err(why) => {
+                    Err(why) => why,
+                };
+                match self.io_store_ok(s, &e, op.width()) {
+                    Ok(()) => Ok(vec![(next, s.clone())]),
+                    Err(io) => {
                         if side {
-                            Err(Reject::at(Rule::Store, k, self.access_msg(heap, why)))
+                            let mut msg = self.access_msg(heap, why);
+                            if let Some(io) = io {
+                                msg.push_str(
+                                    "; and it is not a word of the peripheral window a store may write: ",
+                                );
+                                msg.push_str(&io);
+                            }
+                            Err(Reject::at(Rule::Store, k, msg))
                         } else {
                             Ok(vec![(next, s.clone())])
                         }
