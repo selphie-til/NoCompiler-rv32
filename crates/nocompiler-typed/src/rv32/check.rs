@@ -40,6 +40,9 @@ pub const KEPT: [u8; 16] = [1, 2, 3, 4, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26
 /// The register sp.
 pub const SP: u8 = 2;
 
+/// The register gp.
+pub const GP: u8 = 3;
+
 /// The peripheral window `[IO_LO, IO_HI)` (`ioWindow` of `RV32/Step.lean`, unit U14a).
 pub const IO_LO: i128 = 0x6000_0000;
 pub const IO_HI: i128 = 0x600D_0000;
@@ -175,6 +178,8 @@ pub enum Rule {
     Rank,
     /// sp written with anything but the entry sp plus an offset in `[-stack, 0]` (`succs`).
     Sp,
+    /// gp written at all (`Effect.writesGp`, refused by `succs`).
+    Gp,
     /// A call that the call rule refuses (`callAfter`): a target outside the closed set, a callee
     /// whose entry conditions do not follow, a stack that does not fit.
     Call,
@@ -200,6 +205,7 @@ impl Rule {
             Rule::Edge => "edge",
             Rule::Rank => "rank",
             Rule::Sp => "sp",
+            Rule::Gp => "gp",
             Rule::Call => "call",
             Rule::Load => "load",
             Rule::Store => "store",
@@ -446,6 +452,17 @@ pub enum Effect {
     /// `Store(op, rs1, rs2, off)`: the base is `rs1`; the stored value is not recorded.
     Store(StOp, u8, u8, i32),
     Reject,
+}
+
+impl Effect {
+    /// The instruction writes gp: a register write, a load or an `auipc` into gp
+    /// (`Effect.writesGp`). `jal` and `jalr` into gp are [`Effect::Reject`] already.
+    pub fn writes_gp(self) -> bool {
+        matches!(
+            self,
+            Effect::Write(GP, _) | Effect::Load(_, GP, _, _) | Effect::Auipc(GP, _)
+        )
+    }
 }
 
 /// The rule table (`Instr.effect`).
@@ -1978,6 +1995,17 @@ impl Fn {
     /// builder uses that to still produce a record that the checker then rejects.
     pub fn succs(&self, k: usize, s: &Ty, d: &Decoded, side: bool) -> R<Vec<(usize, Ty)>> {
         let next = k + usize::from(d.len) / 2;
+        // no instruction writes gp: interrupt handlers address global variables from it
+        if side && effect(&d.instr).writes_gp() {
+            return Err(Reject::at(
+                Rule::Gp,
+                k,
+                format!(
+                    "`{}` writes gp; gp is never written (interrupt handlers address global variables from it)",
+                    d.instr.asm(self.pc_of(k))
+                ),
+            ));
+        }
         match effect(&d.instr) {
             Effect::Write(rd, form) if rd == SP => {
                 // sp is only written with `sp0 + d`, `-stack <= d <= 0`; the slots below it go

@@ -35,10 +35,14 @@ pub fn code(name: &str) -> Option<Code> {
         "byte_over" => &[0x1141, 0xc422, 0x04a3, 0x0001, 0x4422, 0x0141, 0x8082],
         // addi sp,-16; sw ra,10(sp); addi sp,16; ret
         "misaligned" => &[0x1141, 0x2523, 0x0011, 0x0141, 0x8082],
-        // (unit U15c, a kept register with an `in` clause) addi gp,4; ret
+        // (unit U15c, gp is never written) addi gp,4; ret
         "gp_write" => &[0x0191, 0x8082],
         // addi gp,4; addi gp,-4; ret
         "gp_restore" => &[0x0191, 0x11f1, 0x8082],
+        // c.lwsp gp,0(sp); ret
+        "gp_load" => &[0x4182, 0x8082],
+        // auipc gp,0; ret
+        "gp_auipc" => &[0x0197, 0x0000, 0x8082],
         _ => return None,
     };
     Some(Code {
@@ -55,8 +59,8 @@ pub fn ann(name: &str, stack: u32) -> String {
         "frame_loop" => format!(
             "#: fn {name} [p, q]\n#:   in     a0: int(p), a1: int(q)\n#:   where  0 ≤ q ∧ q < 4294967296\n#:   stack  {stack}\n\n[at .L{name}_6]\n#: inv [i] a5: int(i) where 0 ≤ i ≤ q decreases q − i\n"
         ),
-        // gp's value is given (`in gp`, unit U15c): still a kept register, given back unchanged
-        "gp_write" | "gp_restore" => {
+        // gp's value is given (`in gp`, unit U15c), and no instruction may write gp
+        "gp_write" | "gp_restore" | "gp_load" | "gp_auipc" => {
             format!("#: fn {name} []\n#:   in     gp: int(1082161924)\n#:   stack  {stack}\n")
         }
         _ => sig,
@@ -90,12 +94,21 @@ pub const REFUSED: &[(&str, u32, usize, &str, &str)] = &[
     // the frame is 16 bytes, `stack 8`
     ("frame_stack8", 8, 0, "sp", "below the entry sp"),
     ("misaligned", 16, 1, "store", "multiple of 4"),
-    // gp has an `in` clause and is still a kept register: written and not given back
+    // (unit U15c) no instruction writes gp, even one that puts it back, a load and an auipc
     (
         "gp_write",
         0,
-        1,
-        "ret",
-        "gp is gp0 + 4 at the return, not its entry value",
+        0,
+        "gp",
+        "`addi gp, gp, 4` writes gp; gp is never written",
     ),
+    (
+        "gp_restore",
+        0,
+        0,
+        "gp",
+        "`addi gp, gp, 4` writes gp; gp is never written",
+    ),
+    ("gp_load", 0, 0, "gp", "`lw gp, 0(sp)` writes gp"),
+    ("gp_auipc", 0, 0, "gp", "`auipc gp, 0` writes gp"),
 ];

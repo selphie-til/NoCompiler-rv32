@@ -316,12 +316,19 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             frames::ann("frame", 0),
             false,
         ),
-        // (unit U15c) gp with an `in` clause is still a kept register
-        ("gp_restore", "accepted", frames::ann("gp_restore", 0), true),
+        // (unit U15c) no instruction writes gp, even one that puts it back
+        ("gp_write", "gp written", frames::ann("gp_write", 0), false),
         (
-            "gp_write",
-            "gp not given back",
-            frames::ann("gp_write", 0),
+            "gp_restore",
+            "gp written and put back",
+            frames::ann("gp_restore", 0),
+            false,
+        ),
+        ("gp_load", "gp loaded", frames::ann("gp_load", 0), false),
+        (
+            "gp_auipc",
+            "gp written by auipc",
+            frames::ann("gp_auipc", 0),
             false,
         ),
     ];
@@ -716,7 +723,6 @@ fn lean_decides_what_rust_decides() {
             + io::NAMES.len()
             + 2
             + io::STORE_NAMES.len()
-            + 1 // gp_restore (unit U15c)
     );
     assert!(
         rejected
@@ -728,7 +734,8 @@ fn lean_decides_what_rust_decides() {
                 + io::REFUSED.len()
                 + io::REFUSED_CODE.len()
                 + io::STORE_REFUSED.len()
-                + io::STORE_REFUSED_CODE.len(),
+                + io::STORE_REFUSED_CODE.len()
+                + 3, // gp_restore, gp_load, gp_auipc (unit U15c; gp_write is in the 28)
         "{rejected}"
     );
 }
