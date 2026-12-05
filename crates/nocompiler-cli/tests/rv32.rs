@@ -1529,8 +1529,8 @@ fn safe_prove_assuming_a_callee_says_proved_assuming() {
     );
 }
 
-/// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a
-/// peripheral address, a call), no bytes in the image (a ROM function), nothing in the set calling
+/// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a store
+/// into a block of ioDeny, a call), no bytes in the image (a ROM function), nothing in the set calling
 /// it, a name that is also a function of the set, and a value that is not `SYM=FILE.ann`.
 #[test]
 fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
@@ -1556,9 +1556,10 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         (out.status.code(), all)
     };
     for cmd in ["check", "prove"] {
-        // reads a peripheral register (`lui a5, 0x60096`): refused, and the message says what the
-        // screen checks and that it is no proof
-        let a = ann_for("rtc_clk_xtal_freq_get");
+        // stores into CACHE, a block of ioDeny (unit U14d): the model has no step for the store, so
+        // the contract could not hold; refused, and the message says what the screen checks and
+        // that it is no proof
+        let a = ann_for("esp_cache_err_clear_active_err");
         let (code, all) = run(
             cmd,
             &[
@@ -1572,7 +1573,7 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         );
         assert_eq!(code, Some(1), "{cmd}: {all}");
         assert!(
-            all.contains("rtc_clk_xtal_freq_get: REJECTED [assume] `lui` at 0x40800d6a (+0x0) builds 0x60096000, in the peripheral registers' window")
+            all.contains("esp_cache_err_clear_active_err: REJECTED [assume] the 4-byte store at 0x420012a8 (+0xa) writes 0x600c816c, in the peripheral window, but CACHE [0x600c8000, 0x600d0000) is a block no store may write (ioDeny)")
                 && all.contains("What the screen checks:")
                 && all.contains("not a proof"),
             "{cmd}: {all}"

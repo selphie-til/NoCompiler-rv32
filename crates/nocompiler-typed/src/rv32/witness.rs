@@ -34,7 +34,7 @@
 //!
 //! [`check`] is `Fn.satOk` in Rust, so a witness that Lean would refuse is found here first.
 
-use super::check::{Fn, TWO32};
+use super::check::{Fn, IO_HI, IO_LO, TWO32};
 use crate::formula::Formula;
 use crate::lin::{Lin, Var};
 use crate::presburger::{self, Verdict};
@@ -45,10 +45,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// What `safe prove` says when no witness exists (the rule is `[sig]`).
 pub const NONE_FOUND: &str = "the precondition has no satisfying assignment found";
-
-/// The peripheral window, `[IO_LO, IO_HI)`: `ioWindow` of `lean/NoCompiler/RV32/Step.lean`.
-const IO_LO: i128 = 0x6000_0000;
-const IO_HI: i128 = 0x600D_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Witness {

@@ -8,7 +8,9 @@
 //!
 //! `--assume SYM=FILE.ann` (unit U9c) names a callee that is not proved: its bytes join the image,
 //! the signature is the `.ann`'s, `rv32::assume::screen` refuses it if its disassembly visibly
-//! touches a peripheral window, calls out or has no return path, and the module (`Prog.okA`,
+//! calls out, has no return path, accesses the peripheral window in a way the model has no step
+//! for (a store into a block of `ioDeny`, a byte or half-word) or reads it in a loop (unit U14d),
+//! and the module (`Prog.okA`,
 //! `Prog.soundA`) states `meets_i`, `proved_i` and `proved` under the hypothesis `hA : ∀ p ∈
 //! assumed, Meets code p.2.2 p.1 T p.2.1`. The result is `proved_assuming (assumes SYM@ADDR: SIG;
 //! ...)`, the row's `result` is `proved_assuming` and the ledger lists `callees_assumed`; nothing
@@ -448,7 +450,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that touches a peripheral, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;

@@ -719,7 +719,7 @@ fn lean_decides_what_rust_decides() {
     );
 }
 
-/// The deny list of the Rust checker (`check::IO_DENY`) is the table the theorem states (`ioDeny` of
+/// The deny list of the Rust checker (`check::io_deny`, the denied blocks of `check::IO_BLOCKS`) is the table the theorem states (`ioDeny` of
 /// `lean/NoCompiler/RV32/Step.lean`): Lean decides the equality, by `rfl`.
 #[test]
 fn lean_io_deny_is_the_rust_table() {
@@ -740,8 +740,7 @@ fn lean_io_deny_is_the_rust_table() {
         );
         return;
     }
-    let blocks: Vec<String> = nocompiler_typed::rv32::check::IO_DENY
-        .iter()
+    let blocks: Vec<String> = nocompiler_typed::rv32::check::io_deny()
         .map(|(_, b, n)| format!("⟨{b:#x}, {n:#x}⟩"))
         .collect();
     let file = dir.path().join("deny.lean");
@@ -754,7 +753,7 @@ fn lean_io_deny_is_the_rust_table() {
     )
     .unwrap();
     let run = lean_check(&lake, &file);
-    assert!(run.ok, "Lean's ioDeny is not IO_DENY:\n{}", run.output);
+    assert!(run.ok, "Lean's ioDeny is not io_deny():\n{}", run.output);
 }
 
 /// A closed set of functions (U9b): `realtime_getres` and the IRAM function it calls. Lean decides

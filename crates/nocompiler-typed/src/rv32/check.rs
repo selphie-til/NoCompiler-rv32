@@ -44,25 +44,98 @@ pub const SP: u8 = 2;
 pub const IO_LO: i128 = 0x6000_0000;
 pub const IO_HI: i128 = 0x600D_0000;
 
-/// The blocks of the window no store may write, `(name, base, size)`: `ioDeny` of `RV32/Step.lean`
-/// (unit U14a), in its order. `rv32_lean.rs` checks that Lean's table is this one.
-pub const IO_DENY: [(&str, i128, i128); 15] = [
-    ("MSPI0", 0x6000_2000, 0x1000),
-    ("MSPI1", 0x6000_3000, 0x1000),
-    ("INTMTX", 0x6001_0000, 0x3000),
-    ("AHB_DMA", 0x6008_0000, 0x1000),
-    ("SPI2", 0x6008_1000, 0x8000),
-    ("MEM_MONITOR", 0x6009_2000, 0x1000),
-    ("TEE", 0x6009_8000, 0x1000),
-    ("HP_APM", 0x6009_9000, 0x1000),
-    ("CPU_APM", 0x6009_A000, 0x16000),
-    ("LP_WDT", 0x600B_1C00, 0xC00),
-    ("LP_TEE", 0x600B_3400, 0x400),
-    ("LP_APM", 0x600B_3800, 0x800),
-    ("BUS_MONITOR", 0x600C_2000, 0x3000),
-    ("INTPRI", 0x600C_5000, 0x3000),
-    ("CACHE", 0x600C_8000, 0x8000),
+/// The blocks of the peripheral window, `(name, base, denied)`, in address order: the bases of
+/// ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h` inside the window, by the names
+/// of docs/rv32/u14-periph-design.md (its table of `reg_base.h`). A block runs from its base to the
+/// next one (CACHE, the last, to [`IO_HI`]), so every word of the window is in exactly one block;
+/// CPU_APM covers MODEM_SYSCON (`0x600A9C00`) and MODEM_LPCON (`0x600AF000`), which `reg_base.h`
+/// does not list. `denied`: no store may write the block, the table `ioDeny` of `RV32/Step.lean`
+/// (unit U14a), which [`io_deny`] lists and `rv32_lean.rs` checks against Lean. The other blocks
+/// are only names, for the report of the blocks a function touches ([`io_block_at`]).
+pub const IO_BLOCKS: [(&str, i128, bool); 51] = [
+    ("UART0", 0x6000_0000, false),
+    ("UART1", 0x6000_1000, false),
+    ("MSPI0", 0x6000_2000, true),
+    ("MSPI1", 0x6000_3000, true),
+    ("I2C", 0x6000_4000, false),
+    ("UART2", 0x6000_6000, false),
+    ("LEDC", 0x6000_7000, false),
+    ("TIMG0", 0x6000_8000, false),
+    ("TIMG1", 0x6000_9000, false),
+    ("SYSTIMER", 0x6000_A000, false),
+    ("I2S", 0x6000_C000, false),
+    ("SARADC", 0x6000_E000, false),
+    ("USB_SERIAL_JTAG", 0x6000_F000, false),
+    ("INTMTX", 0x6001_0000, true),
+    ("SOC_ETM", 0x6001_3000, false),
+    ("HINF", 0x6001_6000, false),
+    ("SLC", 0x6001_7000, false),
+    ("HOST", 0x6001_8000, false),
+    ("PVT", 0x6001_9000, false),
+    ("AHB_DMA", 0x6008_0000, true),
+    ("SPI2", 0x6008_1000, true),
+    ("SHA", 0x6008_9000, false),
+    ("ECC_MULT", 0x6008_B000, false),
+    ("ECDSA", 0x6008_E000, false),
+    ("IO_MUX", 0x6009_0000, false),
+    ("GPIO", 0x6009_1000, false),
+    ("GPIO_EXT", 0x6009_1E00, false),
+    ("MEM_MONITOR", 0x6009_2000, true),
+    ("PAU", 0x6009_3000, false),
+    ("HP_SYSTEM", 0x6009_5000, false),
+    ("PCR", 0x6009_6000, false),
+    ("TEE", 0x6009_8000, true),
+    ("HP_APM", 0x6009_9000, true),
+    ("CPU_APM", 0x6009_A000, true),
+    ("PMU", 0x600B_0000, false),
+    ("LP_CLKRST", 0x600B_0400, false),
+    ("LP_TIMER", 0x600B_0C00, false),
+    ("LP_AON", 0x600B_1000, false),
+    ("LP_WDT", 0x600B_1C00, true),
+    ("LPPERI", 0x600B_2800, false),
+    ("LP_ANA", 0x600B_2C00, false),
+    ("LP_TEE", 0x600B_3400, true),
+    ("LP_APM", 0x600B_3800, true),
+    ("LP_IO_MUX", 0x600B_4000, false),
+    ("LP_GPIO", 0x600B_4400, false),
+    ("EFUSE0", 0x600B_4800, false),
+    ("OTP_DEBUG", 0x600B_4C00, false),
+    ("TRACE", 0x600C_0000, false),
+    ("BUS_MONITOR", 0x600C_2000, true),
+    ("INTPRI", 0x600C_5000, true),
+    ("CACHE", 0x600C_8000, true),
 ];
+
+/// The end of the `i`th block of [`IO_BLOCKS`]: the next base, or [`IO_HI`] for the last.
+fn io_block_end(i: usize) -> i128 {
+    IO_BLOCKS.get(i + 1).map_or(IO_HI, |b| b.1)
+}
+
+/// The blocks no store may write, `(name, base, size)`: `ioDeny` of `RV32/Step.lean`, in its
+/// order (the address order of [`IO_BLOCKS`]).
+pub fn io_deny() -> impl Iterator<Item = (&'static str, i128, i128)> {
+    IO_BLOCKS
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.2)
+        .map(|(i, &(name, base, _))| (name, base, io_block_end(i) - base))
+}
+
+/// The block of the window that holds the byte at `a`, if `a` is in the window.
+pub fn io_block_at(a: i128) -> Option<&'static str> {
+    (IO_LO..IO_HI).contains(&a).then(|| {
+        let i = IO_BLOCKS.partition_point(|b| b.1 <= a) - 1;
+        IO_BLOCKS[i].0
+    })
+}
+
+/// Every block with its extent, `(name, base, end)`.
+pub fn io_blocks() -> impl Iterator<Item = (&'static str, i128, i128)> {
+    IO_BLOCKS
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, base, _))| (name, base, io_block_end(i)))
+}
 
 pub type Subst = BTreeMap<Var, Lin>;
 
@@ -1298,11 +1371,11 @@ impl Fn {
     }
 
     /// A store of `w` bytes at `e` is a word of the window that a store may write (`ioStoreOk`,
-    /// unit U14c): the conjuncts of `ioLoadOk`, then, for each block `[b, b + n)` of `IO_DENY` in
+    /// unit U14c): the conjuncts of `ioLoadOk`, then, for each block `[b, b + n)` of `io_deny()` in
     /// order, `e + 4 ≤ b ∨ b + n ≤ e`. Err as for `io_load_ok`; a block not shown apart is named.
     fn io_store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), Option<String>> {
         self.io_word_ok(s, e, w, true)?;
-        for (name, b, n) in IO_DENY {
+        for (name, b, n) in io_deny() {
             let apart = e.add_const(4).and_then(|t| {
                 Some(Formula::Or(vec![
                     Formula::le(&t, &Lin::konst(b))?,
@@ -2382,5 +2455,25 @@ impl Fn {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_blocks_tile_the_window_and_name_each_word() {
+        assert_eq!(IO_BLOCKS[0].1, IO_LO);
+        assert!(IO_BLOCKS.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(io_block_at(0x600B_484C), Some("EFUSE0"));
+        assert_eq!(io_block_at(0x600A_F018), Some("CPU_APM"));
+        assert_eq!(io_block_at(0x600C_FFFC), Some("CACHE"));
+        assert_eq!(io_block_at(IO_HI), None);
+        assert_eq!(io_block_at(IO_LO - 4), None);
+        // the denied blocks and their sizes (base to the next base), as U14a fixed them
+        let deny: Vec<_> = io_deny().map(|(n, _, size)| (n, size)).collect();
+        assert_eq!(deny.len(), 15);
+        assert!(deny.contains(&("CPU_APM", 0x16000)) && deny.contains(&("CACHE", 0x8000)));
     }
 }

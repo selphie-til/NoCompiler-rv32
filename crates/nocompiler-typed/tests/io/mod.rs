@@ -10,8 +10,8 @@
 //! use the value read as a pointer or claim something of it.
 //!
 //! A `sw` whose address the checker shows to be a 4-aligned word of the window apart from every
-//! block of `IO_DENY` is accepted, and the type does not change (`STORE_NAMES`). The refused stores
-//! hit a block of `IO_DENY` (its first or last word), or miss the width, the alignment or the
+//! block of `io_deny()` is accepted, and the type does not change (`STORE_NAMES`). The refused stores
+//! hit a block of `io_deny()` (its first or last word), or miss the width, the alignment or the
 //! window.
 
 #![allow(dead_code)]
@@ -173,7 +173,7 @@ pub const STORE_NAMES: &[&str] = &[
 ];
 
 /// (name, from, to, byte offset): a variant of `ios_param`'s `.ann` whose range for `p` reaches a
-/// block of `IO_DENY`; the checker refuses it at the store.
+/// block of `io_deny()`; the checker refuses it at the store.
 pub const STORE_REFUSED: &[(&str, &str, &str, u32)] = &[
     // p may be 0x60098000, the first word of TEE
     (

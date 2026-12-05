@@ -1,8 +1,8 @@
-//! The screen an assumed callee's bytes pass before its contract may be assumed (unit U9c).
+//! The screen an assumed callee's bytes pass before its contract may be assumed (units U9c, U14d).
 //!
 //! `safe prove ... --assume SYM=FILE.ann` makes the theorem say: if `SYM`, run on its own bytes,
 //! meets the signature in `FILE.ann`, then the proved functions meet theirs. Nothing here checks
-//! that contract; the screen only looks for two ways the hypothesis would visibly be false, and
+//! that contract; the screen only looks for ways the hypothesis would visibly be false, and
 //! refuses the callee when it finds one, so that a proof is not built on a hypothesis that no
 //! machine state satisfies. It is a Rust heuristic over the callee's disassembly. It is not a
 //! proof, and a callee that passes may still touch a peripheral through a pointer, run forever in
@@ -12,32 +12,35 @@
 //!
 //! 1. every parcel decodes to an RV32IMC instruction the model has (a literal pool, data, an
 //!    unsupported instruction or a CSR access ends the screen);
-//! 2. no `lui` or `auipc` makes a constant in the peripheral window
-//!    [`PERIPHERAL`] (`0x60000000..0x80000000`): the model has no step for a peripheral register,
-//!    so a callee that reads or writes one has a contract that is false in the model;
-//! 3. no call (`jal ra`, `jalr ra`), no other `jal`/`jalr` with a link register and no jump
+//! 2. no call (`jal ra`, `jalr ra`), no other `jal`/`jalr` with a link register and no jump
 //!    through a register except `ret` (`jalr x0, 0(ra)`): the contract is stated on the callee's
 //!    own region, and a call or a tail call leaves it;
-//! 4. every branch and jump lands on an instruction inside the range, and control cannot fall
+//! 3. every branch and jump lands on an instruction inside the range, and control cannot fall
 //!    off the end;
-//! 5. a `ret` is reachable from the entry, and from every instruction reachable from the entry
-//!    some `ret` is reachable (so there is no path into a loop that cannot exit, a trap or `j .`).
+//! 4. a `ret` is reachable from the entry, and from every instruction reachable from the entry
+//!    some `ret` is reachable (so there is no path into a loop that cannot exit, a trap or `j .`);
+//! 5. every load or store whose address is a known constant (`lui`, `auipc`, `addi` and `add` of
+//!    known constants, followed along the paths from the entry; [`consts`]) and touches the
+//!    peripheral window `[IO_LO, IO_HI)` is one the model has a step for (unit U14a): a 4-aligned
+//!    `lw` of a word of the window, or a 4-aligned `sw` of a word apart from every block of
+//!    `ioDeny` ([`check::io_deny`]). Any other access (a byte or half-word, a word that runs past
+//!    the window's end, a store into a denied block) gets the run stuck in the model, so the
+//!    contract could not hold (P5 of docs/rv32/phase5-widening-design.md);
+//! 6. no read of the window by item 5 is inside a loop (between a backward branch or jump and its
+//!    target): every read of the window is an arbitrary word in the model, so a loop that waits
+//!    for a status bit may never end, and the contract, which says the callee returns, could not
+//!    hold. A value read once before a loop is not looked at.
 //!
-//! Item 5 is a graph property of the instructions. A loop with an exit passes it whether or not
-//! it terminates, so "always returns" is not established.
+//! Item 4 is a graph property of the instructions. A loop with an exit passes it whether or not
+//! it terminates, so "always returns" is not established. Item 5 sees only constant addresses: a
+//! window access through a pointer the callee is given or loads is not seen.
 
-use super::check::{Dom, fetch, target_of};
+use super::check::{self, Dom, Effect, Form, IO_HI, IO_LO, effect, fetch, target_of};
 use nocompiler_rv::rv32::Instr;
 use nocompiler_rv::rv32_elf::Code;
-use std::ops::Range;
-
-/// The addresses taken to be peripheral registers: the ESP32-C61's peripherals end at
-/// `0x600CFFFF` (TRM table 5.3-1, `docs/rv32/phase0.md`), and nothing else is mapped between
-/// `0x60000000` and `0x80000000`.
-pub const PERIPHERAL: Range<u32> = 0x6000_0000..0x8000_0000;
 
 /// What the screen checks, for the message of a refusal and the documentation.
-pub const WHAT: &str = "every parcel decodes; no lui/auipc builds an address in 0x60000000..0x7fffffff (peripheral registers); no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable. It is a heuristic over the disassembly, not a proof";
+pub const WHAT: &str = "every parcel decodes; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no such `lw` is inside a loop. It is a heuristic over the disassembly, not a proof";
 
 /// The region the assumed contract is about: the symbol's own bytes.
 pub fn dom(code: &Code) -> Dom {
@@ -94,30 +97,6 @@ pub fn screen(code: &Code) -> Result<(), String> {
                 })
         };
         let s = match d.instr {
-            Instr::Lui(_, imm) => {
-                let c = (imm.value & 0xf_ffff) << 12;
-                if PERIPHERAL.contains(&c) {
-                    return Err(format!(
-                        "`lui` at {} builds {c:#010x}, in the peripheral registers' window ({:#010x}..{:#010x}): the model has no step for a peripheral access, so its contract could not hold",
-                        at(*k),
-                        PERIPHERAL.start,
-                        PERIPHERAL.end
-                    ));
-                }
-                vec![fall("a `lui`")?]
-            }
-            Instr::Auipc(_, imm) => {
-                let c = entry
-                    .wrapping_add(2 * *k as u32)
-                    .wrapping_add((imm.value & 0xf_ffff) << 12);
-                if PERIPHERAL.contains(&c) {
-                    return Err(format!(
-                        "`auipc` at {} builds an address near {c:#010x}, in the peripheral registers' window: the model has no step for a peripheral access, so its contract could not hold",
-                        at(*k)
-                    ));
-                }
-                vec![fall("an `auipc`")?]
-            }
             Instr::Jal(rd, off) if rd.0 == 0 => vec![jump_to(off.signed(), "jump")?],
             Instr::Jal(rd, _) => {
                 return Err(format!(
@@ -177,7 +156,130 @@ pub fn screen(code: &Code) -> Result<(), String> {
             at(insns[n].0)
         ));
     }
+    // the accesses to the peripheral window at a constant address
+    let known = consts(entry, &insns, &succs);
+    let mut reads = Vec::new();
+    for (n, (k, d)) in insns.iter().enumerate() {
+        let Some(regs) = &known[n] else { continue };
+        let (base, off, w, store) = match effect(&d.instr) {
+            Effect::Load(op, _, rs1, off) => (rs1, off, op.width(), false),
+            Effect::Store(op, rs1, _, off) => (rs1, off, op.width(), true),
+            _ => continue,
+        };
+        let Some(c) = regs[usize::from(base)] else {
+            continue;
+        };
+        let a = i128::from(c.wrapping_add(off as u32));
+        if let Some(why) = io_refusal(a, w, store) {
+            return Err(format!(
+                "the {w}-byte {} at {} {} {a:#010x}, in the peripheral window, but {why}: the model has no step for it, so the contract could not hold",
+                if store { "store" } else { "load" },
+                at(*k),
+                if store { "writes" } else { "reads" },
+            ));
+        }
+        if !store {
+            reads.push((n, a));
+        }
+    }
+    // a loop is a backward branch or jump (every other edge goes forward) from `n` to `t`; a read
+    // between the two is taken to be in the loop
+    for (n, ss) in succs.iter().enumerate().filter(|(n, _)| reach[*n]) {
+        for &t in ss.iter().filter(|t| **t <= n) {
+            if let Some((m, a)) = reads.iter().find(|(m, _)| t <= *m && *m <= n) {
+                return Err(format!(
+                    "the load at {} reads the peripheral window ({a:#010x}) inside the loop that the branch or jump at {} closes: every read of the window is an arbitrary word in the model, so a loop that waits on one may never end and the contract (which says the callee returns) could not hold",
+                    at(insns[*m].0),
+                    at(insns[n].0)
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Why the model has no step for an access of `w` bytes at `a` that touches the window, or `None`
+/// if it has one or the access misses the window (`InstrOk`: a load is a 4-aligned word of the
+/// window, a store also apart from every block of `ioDeny`; `exec` refuses a misaligned access).
+fn io_refusal(a: i128, w: u32, store: bool) -> Option<String> {
+    let w = i128::from(w);
+    if a + w <= IO_LO || IO_HI <= a {
+        return None;
+    }
+    if w != 4 {
+        return Some(format!(
+            "only a 4-byte `{}` may {} the window",
+            if store { "sw" } else { "lw" },
+            if store { "write" } else { "read" }
+        ));
+    }
+    if a < IO_LO || IO_HI < a + 4 {
+        return Some("the word is not inside the window".into());
+    }
+    if a % 4 != 0 {
+        return Some("the address is not a multiple of 4".into());
+    }
+    if store && let Some((name, b, n)) = check::io_deny().find(|(_, b, n)| a < b + n && *b < a + 4)
+    {
+        return Some(format!(
+            "{name} [{b:#x}, {:#x}) is a block no store may write (ioDeny)",
+            b + n
+        ));
+    }
+    None
+}
+
+/// The registers that hold a known constant before each instruction (indices into `insns`), for
+/// the instructions reachable from the entry (`None` for the others): `lui`, `auipc`, and `addi`
+/// or `add` of known constants make one, any other write forgets it, and where paths meet only
+/// the constants they agree on are kept. x0 is 0.
+fn consts(
+    entry: u32,
+    insns: &[(usize, nocompiler_rv::rv32::Decoded)],
+    succs: &[Vec<usize>],
+) -> Vec<Option<[Option<u32>; 32]>> {
+    let mut zero = [None; 32];
+    zero[0] = Some(0);
+    let mut state: Vec<Option<[Option<u32>; 32]>> = vec![None; insns.len()];
+    state[0] = Some(zero);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (n, (k, d)) in insns.iter().enumerate() {
+            let Some(mut r) = state[n] else { continue };
+            let get = |r: &[Option<u32>; 32], x: u8| r[usize::from(x)];
+            let (rd, v) = match effect(&d.instr) {
+                Effect::Write(rd, Form::Const(c)) => (rd, Some(c)),
+                Effect::Write(rd, Form::Addi(rs, imm)) => {
+                    (rd, get(&r, rs).map(|c| c.wrapping_add(imm as u32)))
+                }
+                Effect::Write(rd, Form::Add(a, b)) => (
+                    rd,
+                    get(&r, a).zip(get(&r, b)).map(|(x, y)| x.wrapping_add(y)),
+                ),
+                Effect::Write(rd, _) | Effect::Load(_, rd, _, _) => (rd, None),
+                Effect::Auipc(rd, imm) => (
+                    rd,
+                    Some(entry.wrapping_add(2 * *k as u32).wrapping_add(imm << 12)),
+                ),
+                _ => (0, None),
+            };
+            if rd != 0 {
+                r[usize::from(rd)] = v;
+            }
+            for &s in &succs[n] {
+                let next = match state[s] {
+                    None => r,
+                    Some(old) => std::array::from_fn(|i| old[i].filter(|_| old[i] == r[i])),
+                };
+                if state[s] != Some(next) {
+                    state[s] = Some(next);
+                    changed = true;
+                }
+            }
+        }
+    }
+    state
 }
 
 #[cfg(test)]
@@ -203,13 +305,60 @@ mod tests {
         assert_eq!(screen(&code(&[BEQZ_A0_4, LI_A0_1, RET])), Ok(()));
     }
 
+    // lui a5, 0x60096 (PCR); lui a5, 0x600c2 (BUS_MONITOR, a block of ioDeny)
+    const LUI_PCR: [u16; 2] = [0x67b7, 0x6009];
+    const LUI_BUS_MONITOR: [u16; 2] = [0x27b7, 0x600c];
+    // c.lw a0, 0(a5); c.lw a4, 0(a5); c.beqz a4, -2
+    const C_LW_A0: u16 = 0x4388;
+    const C_LW_A4: u16 = 0x4398;
+    const BEQZ_A4_BACK: u16 = 0xdf7d;
+
     #[test]
-    fn a_peripheral_address_is_refused() {
-        // lui a5, 0x60096; ret
-        let e = screen(&code(&[0x67b7, 0x6009, RET])).unwrap_err();
-        assert!(e.contains("peripheral") && e.contains("0x60096000"), "{e}");
-        // lui a5, 0x42000 (flash) is not
-        assert_eq!(screen(&code(&[0x67b7, 0x4200, RET])), Ok(()));
+    fn a_word_read_of_the_window_passes_and_a_stuck_access_is_refused() {
+        // a word of PCR, or of BUS_MONITOR (a block of ioDeny only limits stores): the model reads it
+        let pcr = [&LUI_PCR[..], &[C_LW_A0, RET]].concat();
+        assert_eq!(screen(&code(&pcr)), Ok(()));
+        let bus = [&LUI_BUS_MONITOR[..], &[C_LW_A0, RET]].concat();
+        assert_eq!(screen(&code(&bus)), Ok(()));
+        // a constant outside the window is no peripheral (strcmp's mask: lui a5, 0x7f7f8)
+        assert_eq!(screen(&code(&[0x87b7, 0x7f7f, RET])), Ok(()));
+        // esp_cache_err_clear_active_err: lui a5, 0x600c8; addi a5, a5, 0; li a4, 31;
+        // sw a4, 364(a5) (CACHE, denied)
+        let e = screen(&code(&[
+            0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa623, 0x16e7, RET,
+        ]))
+        .unwrap_err();
+        assert!(
+            e.contains("store at 0x4080000a (+0xa) writes 0x600c816c") && e.contains("CACHE"),
+            "{e}"
+        );
+        // lui a5, 0x60004 (I2C); sw zero, -2048(a5): the address is in MSPI1, a denied block
+        let e = screen(&code(&[0x47b7, 0x6000, 0xa023, 0x8007, RET])).unwrap_err();
+        assert!(e.contains("0x60003800") && e.contains("MSPI1"), "{e}");
+        // lbu a0, 0(a5): a byte of the window
+        let e = screen(&code(&[&LUI_PCR[..], &[0xc503, 0x0007, RET]].concat())).unwrap_err();
+        assert!(
+            e.contains("1-byte load") && e.contains("only a 4-byte `lw`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_loop_that_reads_the_window_is_refused() {
+        // lui a5, 0x60096; L: c.lw a4, 0(a5); c.beqz a4, L; ret: polls a status word
+        let poll = [&LUI_PCR[..], &[C_LW_A4, BEQZ_A4_BACK, RET]].concat();
+        let e = screen(&code(&poll)).unwrap_err();
+        assert!(
+            e.contains("may never end") && e.contains("0x60096000"),
+            "{e}"
+        );
+        // a word read once before a loop: lui a5, 0x60096; c.lw a4, 0(a5); L: c.beqz a4, L; ret
+        // (the screen does not follow the value)
+        let once = [&LUI_PCR[..], &[C_LW_A4, 0xc301, RET]].concat();
+        assert_eq!(screen(&code(&once)), Ok(()));
+        // the same loop on a register that is not a known constant reads no window the screen sees
+        let ram = [LI_A0_1, C_LW_A4, BEQZ_A4_BACK, RET];
+        assert_eq!(screen(&code(&ram)), Ok(()));
     }
 
     #[test]
