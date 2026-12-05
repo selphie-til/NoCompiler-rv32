@@ -402,3 +402,76 @@ def Perm.writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ 
 - ハードウェア：ESP32-C61 TRM v1.0 表 5.3-1（[`phase0.md`](phase0.md) 経由）、ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h`（`https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/components/soc/esp32c61/register/soc/reg_base.h`、2026-12-05 取得）
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-nm`、`nocompiler safe disasm`、`scripts/rv32/coverage.py`
 - 実行（2026-12-05、手元、macOS arm64）：`safe check` と `safe prove` を、作業用の `.ann` で `efuse_hal_get_minor_chip_version`（周辺レジスタの借用）と `spi_flash_hal_supports_direct_write`（引数の借用）に対して実行し、どちらも `proved`
+
+## U14a の完了
+
+2026-12-05。人間の決定（`AGENTS.md` の 2026-12-05 の行。質問 1〜8 はすべて推奨の答え）に従い、U14a（信頼の根拠の変更。検査器は変えない）を実装した。コミットは `lean(rv32/U14a)`、`rust(rv32/U14a)`、`docs(rv32/U14a)`（この記録を含む）。RV64、AArch64、共有の `lean/NoCompiler/Typed/`、`RV32/Machine.lean` は変えていない。CI は走らせていない（push していない）。
+
+### 信頼の根拠の変更
+
+`lean/NoCompiler/RV32/Step.lean`：
+
+- `ioWindow : Region := ⟨0x60000000, 0xD0000⟩`（窓、59 行目）、`ioDeny : List Region`（書き込みを拒む 15 ブロック、66 行目）、`ioMem`（84 行目）、`ioWritable`（窓の中で `ioDeny` のどのブロックにも入らないバイト、87 行目）。
+- `Perm.writable`（145 行目）に `∨ ioMem x`。窓は `ioDeny` のブロックも含めて全体が変わりうるので、フレームと `Protected` にとって書かれうるバイトになる。
+- `InstrOk`（163 行目）：ロードは `P.canRead … ∨ (op.width = 4 ∧ ∀ i < 4, ioMem (ea + i))`、ストアは `P.canWrite … ∨ (op.width = 4 ∧ ∀ i < 4, ioWritable (ea + i))`。
+- `Perm.Havoc`（225 行目）の `mem` に `¬ ioMem x →` を足した。各ステップの後、窓のバイトはすべて任意の値になりうる。
+- `HwIoStep`（239 行目）：`HwStep s s₁` の後、レジスタと pc は `s₁` のまま、窓の外のメモリも `s₁` のまま、窓のバイトは任意。`HwStep` は変えず、決定的なまま。
+
+`lean/NoCompiler/RV32/Sem.lean` の `Sig.Pre`（138 行目）の最後に 2 つの連言を足した：capability の足跡と、スタック領域のどのバイトも `ioMem` でない。
+
+### 設計案からの違い
+
+- `Perm` に `ioR`、`ioW` の欄を足さず、窓と拒否の表を `Step.lean` の大域の定数にした。(a) では窓がどの関数でも同じ定数なので、欄にしても値は常に同じで、`Spec.perm`、`Perm.Nest`（包含が自明）、`{ rd, wr, stk }` の字面をすべて書き換えることになる。設計案は形を「案」としていた（「形は案で、名前は実装時に決める」）。その結果、`Spec.perm` は変えていない（作業単位の「`Spec.perm` が窓の定数を入れる」はしていない）。定理の主張は同じである。
+- 書き込みを許す範囲を `ioW`（許すブロックの一覧）ではなく、拒否の表 `ioDeny` で書いた。人間の決定の「拒否の表を信頼の根拠の定数にする」をそのまま写すため。
+- ブロックの大きさの決め方：各ブロックは `reg_base.h` の基底から、そのファイルの次の基底まで（CACHE は窓の終わり `0x600D0000` まで）。設計の計測（番地をブロック名に引く）と同じ切り方で、実際のブロックより広く拒否しうる。CPU_APM は `0x6009A000` から PMU の `0x600B0000` までで、ELF が名前を持つが `reg_base.h` にない `MODEM_SYSCON`（`0x600A9C00`）と `MODEM_LPCON`（`0x600AF000`）を含む。SPI2 は `0x8000` バイト、INTMTX は `0x3000` バイト。広く拒否すると、書き込みの許可が狭まるだけである。基底は 2026-12-05 に `reg_base.h` を取得して照合した。ブロックの実際の大きさは TRM で確かめていない。U14c で MODEM ブロックへの書き込みを持つ関数が拒否される可能性がある（数えていない）。
+- 4 バイト境界は `InstrOk` に入れていない。`exec` が境界のずれたアクセスに結果を返さないので、`Step` の 1 歩になる窓のアクセスは必ず 4 バイト境界である（`trust.md` に書いた）。幅 4 は `InstrOk` で要求する（RV32IMC で幅 4 のロードは `lw` だけ、ストアは `sw` だけ）。
+
+### 既存の証明の保ち方
+
+- `Havoc.eq_of_sp`（sp を変えない歩は `s' = s₁`）は偽になったので、`Havoc.mem_of_sp`（窓の外で `s'.mem = s₁.mem`）に置き換えた。
+- 不変条件 `Holds` がメモリを見るのはスタックのスロットだけである。`Holds.havoc` の仮定に「スロットのバイトは窓にない」を足し、`Holds.havoc_io`（`Sound/Stack.lean`）を加えた。スロットはスタック領域にあり（`slot_mem`）、`Sig.Pre` の新しい連言がスタック領域を窓から離す。`lands_havoc_of_sp` と `succs_sound` は、この連言（`hstkio`）を受け取る。
+- 戻り（`Sound/Main.lean`）：ハボックの後の状態に `Holds` を移し（窓だけが違う）、`ret_sound` をその状態に使う。`exit_sound` は、capability にフィールドがないのでメモリを読まない。
+- 呼び出しと末尾呼び出し（`Sound/Call.lean`、`Sound/Tail.lean`）：callee の入口を、ハボックの後の状態（レジスタと pc は `exec` の結果のまま）に取り直した。callee の `Sig.Pre` には「callee のスタック領域は窓にない」が要り、`Perm.Nest` で呼び出し元のスタック領域に入ることから出す（`callee_io`）。`callee_pre` はその仮定を受け取る。呼び出しの後のスロットの保存は、callee のフレームの定理（`writable` に窓が入った）と、スロットが窓にないことから出す。
+- `InstrOk` が選言になったので、既存のロードとストアの規則の証明を `Or.inl` で包んだ（`Sound/Load.lean`、`Sound/Stack.lean`、`Sound/Rules.lean`、`Call.lean` の `Nest.instrOk`）。`Step.nest_up` と `nest_down` はハボックの追加の仮定をそのまま渡す。
+- `Fn.satOkIn`（`Sound/Sat.lean`）に 3 つの検査を足した：capability の範囲、スタック領域、コードの各セグメントが窓の外。`pre_sat_in` は新しい連言と、`Protected` の窓の場合を示す。補題 `ioMem_nat` と `stackRegion_io` は `Sound/Basic.lean`。
+- `Adequacy.lean`：`exec_frame`、`Step.frame` を窓に合わせ、`HwIoStep.toStep`、`HwStep.toIo`、`HwIoRun`、`Exec.hwio_run`、`Exec.hwio_safe`、`Exec.hwio_final`、`Exec.hwio_terminates`、`VerifiedImg.hwio` を加えた。`HwStep` の定理（`Exec.hw_safe` など）はそのまま残る。
+- TypedTests：`RV32Spec`、`RV32Adequacy`、`RV32Frame`、`RV32Image`、`RV32Call` の手書きの前提と `Protected` に新しい場合を足した。`RV32Frame` の 3 つの定理（`raise_not_meets`、`raise_wrap_not_meets`、`lower_below_base_not_meets`）は、前提の証明が `Classical.choice` を使うようになり、`#guard_msgs` の公理の一覧を `[propext, Classical.choice, Quot.sound]` に直した（許された 3 つの中）。
+
+### 生成するモジュールと監査
+
+`meets`、`pre_sat`、`proved` の文面（`crates/nocompiler-typed/src/rv32/lean.rs` の `PRE_SAT_THEOREM`、`PROVED_THEOREM` と、閉じた集合の文）は変わらない。`Meets`、`Sig.spec … pre`、`Protected` の名前が指す定義が変わっただけなので、`lean::audit` と `audit_set` が固定する文面は直していない。
+
+### Rust
+
+`crates/nocompiler-typed/src/rv32/witness.rs`：`check_in`（`Fn.satOkIn` の写し）に同じ 3 つの検査を足し、`apart_facts` に「各範囲は窓の外」の選言を足した。基底が自由な借用は窓の外に置かれ、窓の中に固定された借用には証拠がない。既存のフィクスチャの証拠は変わらない（sp `0x40820000`、範囲は RAM、セグメントはフラッシュと IRAM）。
+
+### 抜け道の結果
+
+「抜け道」の節の `.ann`（`efuse_hal_get_minor_chip_version`、`borrow t ↦ bytes[80] ro`、`where t = 1611352064`）は、`safe check` では `checked` のまま、`safe prove` では次になった（終了コード 1、Lean は走らない）。
+
+```text
+efuse_hal_get_minor_chip_version: REJECTED [sig] the precondition has no satisfying assignment found (no assignment keeps the read-write ranges apart from each other and from the code, and every range off the peripheral window)
+efuse_hal_get_minor_chip_version: not proved (the precondition cannot hold; Lean was not run)
+```
+
+CLI のテスト `safe_prove_riscv32_refuses_a_borrow_in_the_peripheral_window`（`crates/nocompiler-cli/tests/rv32.rs`、Lean は要らない）がこれを確かめる。Lean の側では `TypedTests/RV32Io.lean` の `Hatch.hatch_pre_false` が、この署名の前提を満たす状態がないことを示す。
+
+### 新しい TypedTests（`lean/TypedTests/RV32Io.lean`）
+
+- `Twice.twice_not_meets`：`lui a5, 0x60000`、`c.lw a0, 0(a5)`、`c.lw a1, 0(a5)`、`beq a0, a1, 8`、`lw a2, 0(zero)`、`ret` は空の署名を満たさない。1 回目の読み出しの後のハボックで `0x60000000` のバイトを 1 にすると、2 回目の値が違い、番地 0 のロードで実行が詰まる。窓が値を保つメモリなら（借用として書いた場合）、2 つの値は等しく、ロードに着かない。公理は `propext`、`Quot.sound`。
+- `Hatch.hatch_pre_false`：上の署名には入口の状態がない。公理は `propext`。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：668 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：130 件成功、失敗 0、ignored 1。RV32 の `rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。AArch64 と RV64 の 10 件ほどは、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行。U14a はそれらに触れない）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：23 件成功（追加 1 件）。Lean を使う `safe prove` のテスト（単独の 5 関数、調査で証明した関数、閉じた集合、`proved_assuming`）は `proved` のまま。
+- テストにない `.ann`（`pmu_hp_system_analog_param_default`、`pmu_hp_system_digital_param_default`、`pmu_hp_system_retention_param_default`、`pmu_lp_system_analog_param_default`、`pmu_lp_system_power_param_default`、`spi_flash_chip_gd_get_caps`、`systimer_us_to_ticks`）も、`safe prove` で 1 つずつ `proved` を確かめた。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 残ること
+
+- 検査器の規則（U14b の `ioLoadOk`、U14c の `ioStoreOk`）。今の検査器は窓へのアクセスを `[load]`、`[store]` で拒否する。
+- 発見法と計測の窓（U14d）。`rv32::assume::screen` と `coverage.py` は `0x60000000..0x7fffffff` のまま。
+- 読んだ値で決まる終わらない経路とポーリングのループ（質問 7）は扱わない。
