@@ -54,6 +54,15 @@ theorem ent (h : Holds f ι0 S s ι) {ψ : Constr} (he : f.ent S ψ = true) : ψ
     · exact h.glob p hp
     · exact h.facts p hp)
 
+/-- No state has a `dead` type (unit U11): a fact `p` holds, and `¬p` follows. -/
+theorem not_dead (h : Holds f ι0 S s ι) (hd : f.dead S = true) : False := by
+  unfold Fn.dead at hd
+  obtain ⟨p, hp, hn⟩ := List.any_eq_true.1 hd
+  have h1 := h.facts p hp
+  have h2 := h.ent hn
+  simp only [Constr.holds, Constr.eval, Bool.not_eq_true'] at h1 h2
+  rw [h1] at h2; cases h2
+
 /-- `a ≡ b (mod 2^32)`. -/
 theorem entEq (h : Holds f ι0 S s ι) {a b : IExpr} (he : f.entEq S a b = true) :
     (a.eval ι - b.eval ι) % 2 ^ 32 = 0 := by
@@ -274,6 +283,13 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (∀ k₀, k = some k₀ → k' ≤ k₀ → ∃ K ∈ f.spans,
       K.head = k' ∧ K.Inside k₀ ∧ 0 ≤ K.meas ι ∧ K.meas (IExpr.upd ι θ) < K.meas ι) := by
   unfold Fn.edgeOk at he
+  simp only [Bool.or_eq_true] at he
+  rcases he with he | he
+  rotate_left
+  · -- a dead type (U11): no state has it
+    simp only [Bool.and_eq_true] at he
+    exact (h.not_dead he.2).elim
+  unfold Fn.edgeOk0 at he
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at he
   obtain ⟨⟨⟨hk', hθ⟩, hsub⟩, hback⟩ := he
   have hθp : ∀ p ∈ θ, p.1 ∉ f.protectedVars := fun p hp => by

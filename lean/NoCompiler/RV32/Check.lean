@@ -60,6 +60,12 @@ callee's types and the exit constraint is a fact; every other register is an unk
 gives `rd` a constant. Tail calls and calls through a register of unknown value are refused, and so is
 a callee with a capability or a partial signature.
 
+Dead points (U11, docs/rv32/u11-noreturn.md): a type whose facts contradict each other (`dead`: the
+negation of one of them follows) is never reached. An edge from such a type is accepted whatever its
+target (`edgeOk`), and so is the instruction at a point with such a type (`instr`). This is how a
+call to `__assert_func` or `abort` is accepted: the branch that leads to it adds a fact that the
+entry constraint contradicts, so the call is never made and nothing is asked of its callee.
+
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
 namespace NoCompiler.RV32
@@ -381,12 +387,17 @@ def loopAt (k : Nat) : Option Loop := f.loops.find? (·.head == k)
 
 /-! ### Edges -/
 
-/-- Check the edge from instruction `k` (or the entry, `k = none`) to `k'`, the type after the
-    instruction being `S`: to a point of the function, binding no protected variable and, along an
-    edge inside a loop (other than a backward one to its head), no variable of its measure; a
-    backward edge (to an earlier or the same point) goes to the head of a loop holding its source
-    and lowers the loop's non-negative measure. -/
-def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+/-- The facts of `S` contradict each other (unit U11): the negation of one of them follows, by the
+    entailment procedure. No state has such a type, so an edge or a point with it is never taken.
+    (The goal is `¬p`, not `ff`: the procedure keeps only the facts that share a variable with the
+    goal, and `ff` has none.) The type `{facts := [.ff]}` that the record gives a dead point is one. -/
+def dead (S : Ty) : Bool := S.facts.any fun p => f.ent S (.not p)
+
+/-- `edgeOk` along a path that may be taken: to a point of the function, binding no protected
+    variable and, along an edge inside a loop (other than a backward one to its head), no variable
+    of its measure; a backward edge (to an earlier or the same point) goes to the head of a loop
+    holding its source and lowers the loop's non-negative measure. -/
+def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
   let back := match k with | some k => decide (k' ≤ k) | none => false
   decide (k' < f.size) &&
   θ.all (fun p => !f.protectedVars.contains p.1 &&
@@ -401,6 +412,12 @@ def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
         f.ent S (.lt (L.meas.subst θ) L.meas)
     | _, _ => false
    else true)
+
+/-- Check the edge from instruction `k` (or the entry, `k = none`) to `k'`, the type after the
+    instruction being `S`: `edgeOk0`, or `S` is `dead` (a path never taken, U11: the target's type
+    and the measure need not follow from it). -/
+def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+  f.edgeOk0 k S S' k' θ || (decide (k' < f.size) && f.dead S)
 
 /-- The type as the instantiation heuristic reads it (`STy` keeps `0` as the zero register, as `Ty`
     does). -/
@@ -691,14 +708,16 @@ def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
     | none => false
 
 /-- Check the instruction at point `k` of the image. A point is a parcel index from the entry; the
-    image may be larger than the function. -/
+    image may be larger than the function. A point whose type is `dead` is never reached, and its
+    instruction is accepted whatever it is (U11: a call to a function that does not return, behind
+    a branch that the facts rule out). -/
 def instr (c : Code) (k : Nat) : Bool :=
   match f.tyAt k with
   | none => true
   | some S =>
-    match c.fetch (f.pcOf k) with
-    | some d => f.ruleAt k S d
-    | none => false
+    (match c.fetch (f.pcOf k) with
+     | some d => f.ruleAt k S d
+     | none => false) || f.dead S
 
 /-! ### Structure -/
 

@@ -60,8 +60,12 @@ theorem edge_lt {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat} (he : f.edge k S k
     k' < f.size := by
   obtain ⟨S', θ, -, hok⟩ := edge_sound he
   unfold Fn.edgeOk at hok
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-  exact hok.1.1.1
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hok | hok
+  · unfold Fn.edgeOk0 at hok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    exact hok.1.1.1
+  · exact hok.1
 
 /-- A call instruction's only successor is the next instruction, typed by the type after the call. -/
 theorem succs_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat × Ty)}
@@ -95,6 +99,13 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
   have hi0 := hck k hk
   unfold Fn.instr at hi0
   rw [hS] at hi0
+  -- a dead point (U11) is never reached
+  have hdd : f.dead S = false := by
+    cases hd : f.dead S
+    · rfl
+    · exact (h.not_dead hd).elim
+  dsimp only at hi0
+  rw [hdd, Bool.or_false] at hi0
   cases hf : c.fetch (f.pcOf k) with
   | none => rw [hf] at hi0; cases hi0
   | some d =>
