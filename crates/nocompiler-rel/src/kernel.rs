@@ -299,7 +299,9 @@ fn run_job(
     let out = &job.out;
     let rc = job.rc;
     let ax = evidence.report(&job);
-    let err = out.lines().find(|l| l.contains("error"));
+    // Lean's diagnostics read `FILE:LINE:COL: error: ...`; a bare "error" would also match the
+    // axiom report of a theorem named after a function such as `esp_efuse_check_errors`
+    let err = out.lines().find(|l| l.contains("error:"));
     if let Some(d) = &o.log_dir {
         let _ = std::fs::write(
             Path::new(d).join(format!("{id}.log")),
