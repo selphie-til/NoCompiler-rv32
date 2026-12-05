@@ -22,7 +22,9 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     MEM       a load or store whose base is a pointer read from memory, or of unknown origin
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
               (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`)
-    TAIL      a jump out of the symbol without linking
+    TAIL      a jump out of the symbol without linking, to the ROM or to no function of the ELF (a tail
+              call to a function of the ELF, U12, is not a blocker: its target joins the callees, and sp
+              must be the entry sp at the jump, as at `ret`)
     JUMP      a jump through a register that is not `ret` (jump table or register tail call)
     CTRL      a branch out of the symbol, or control that falls off its end
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
@@ -75,7 +77,6 @@ GROUPS = [
     ("globals, SRAM / gp / other (read and write)", ["GLOBAL:sram-load", "GLOBAL:sram-store", "GLOBAL:gp", "GLOBAL:other", "GLOBAL:rom"]),
     ("globals, all (a global capability)", ["GLOBAL:*"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
-    ("tail calls (to a function of the ELF)", ["TAIL:direct"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
     ("noreturn callees on a live path (n2 or n3)", ["CALL:noreturn"]),
     ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
@@ -93,7 +94,7 @@ GROUPS = [
 # arithmetic rule is the cheapest thing to add, so the second order puts it last to show what is left.
 GREEDY = {
     "peripheral registers (a model)",
-    "globals, all (a global capability)", "ROM callee contracts", "tail calls (to a function of the ELF)",
+    "globals, all (a global capability)", "ROM callee contracts",
     "register calls and jump tables", "noreturn callees on a live path (n2 or n3)", "stack address escaping (Frame.addr)",
     "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
     "pointers a callee returned (postconditions with capabilities)",
@@ -781,7 +782,7 @@ def analyse(world, u, noreturn_addrs):
         elif i.kind == "jal" and i.rd == 0:
             t = (i.pc + i.imm) & M32
             if not (u.addr <= t < end and t in idx):
-                ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")]))
+                ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")], sp_k))
         elif i.kind == "jalr" and i.rd == 0:
             if is_ret(i):
                 ev["rets"].append((i.pc, sp_k))
@@ -792,7 +793,7 @@ def analyse(world, u, noreturn_addrs):
                     if u.addr <= t < end:
                         ev["jumpreg"].append(i.pc)
                     else:
-                        ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")]))
+                        ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")], sp_k))
                 else:
                     ev["jumpreg"].append(i.pc)
         elif i.kind == "br":
@@ -989,14 +990,14 @@ def classify(world, u, noreturn_addrs):
             u.addr_escape = True
             u.block("FRAME:addr-escape", pc, "stack address in " + ",".join(f"a{r - 10}" for r in spargs))
         u.calls.append(entry)
-    for pc, t, spargs in ev["tails"]:
+    for pc, t, spargs, _ in ev["tails"]:
         entry = {"pc": pc, "target": t}
         cu, exact = world.find_unit(t)
         if rng(t, ROM):
             u.block("TAIL:rom", pc, f"{t:#x} {world.rom_name(t)}")
             entry["kind"] = "rom"
         elif cu is not None and exact and cu is not u:
-            u.block("TAIL:direct", pc, cu.name)
+            # U12: checked as a tail call (`Fn.tailOk`), its target a callee of the set
             entry["kind"] = "direct"
             entry["name"] = cu.name
             if cu.addr in noreturn_addrs:
@@ -1091,8 +1092,11 @@ def classify(world, u, noreturn_addrs):
         if spk != ("SPA", 0):
             u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
             sp_bad = True
-    for pc, t, _ in ev["tails"]:
-        pass
+    for pc, t, _, spk in ev["tails"]:
+        # U12: the frame is torn down before a tail call (`keptOk`)
+        if spk != ("SPA", 0):
+            u.block("FRAME:inconsistent", pc, "sp is not the entry sp at a tail call")
+            sp_bad = True
     u.frame_size = -min_c
     has_alloc = any(ok for pc, ok in ev["sp_writes"])
     if any(not ok for pc, ok in ev["sp_writes"]):
@@ -1267,7 +1271,11 @@ def md_table(headers, rows):
 FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vListInitialiseItem",
                   "realtime_getres", "monotonic_getres", "esp_system_get_time_resolution",
                   # U11: a noreturn call behind a `bne` on an argument
-                  "check_lock_nonzero", "regdma_link_get_config_mode", "esp_partition_get"]
+                  "check_lock_nonzero", "regdma_link_get_config_mode", "esp_partition_get",
+                  # U12: tail calls (`c.j`, `auipc t1` + `jalr x0`) and their targets
+                  "xPortCheckValidTCBMem", "xPortcheckValidStackMem", "xPortCheckValidListMem",
+                  "esp_ptr_byte_accessible", "esp_efuse_check_errors", "esp_efuse_utility_check_errors",
+                  "flash_init_state", "spi_flash_init_chip_state", "mspi_timing_flash_tuning"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     "rtc_clk_xtal_freq_get": "PERIPH",
     "esp_mspi_get_io": "CALL:noreturn",  # `assert(x <= 5)` is a `bgeu`, which gives no facts
