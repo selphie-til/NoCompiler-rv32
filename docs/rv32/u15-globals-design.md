@@ -565,8 +565,8 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 
 ### テスト
 
-- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_callers_of_callees_that_name_globals`（上の 3 つの閉じた集合と `proved_assuming`）、`safe_check_refuses_uncovered_callee_globals`（呼び出し元が callee の大域を持たない、`ro` しか持たない、一部だけ持つ、同じものを `--assume` で、`--assume` の callee の大域が重なる。すべて末尾呼び出しの `[call]`、終了コード 1）。
-- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals`。Rust が受理する 3 つの集合を Lean が証明し、Rust が拒否する 4 つ（持たない、`ro`、一部、`--assume` で持たない）を Lean の `Prog.ok` / `Prog.okA` も拒否する。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_callers_of_callees_that_name_globals`（上の 3 つの閉じた集合と `proved_assuming`）、`safe_check_refuses_uncovered_callee_globals`（末尾呼び出しで、呼び出し元が callee の大域を持たない、`ro` しか持たない、一部だけ持つ、同じものを `--assume` で、`--assume` の callee の大域が重なる。普通の呼び出し（`jal ra`）で、`charge_pump_init` が `pvt_pump_enable_flag` を `ro` で持ち、callee の `efuse_hal_blk_version` にテストの中で `global pvt_pump_enable_flag rw` か `global xTickCount ro` を足したもの。すべて `[call]`、終了コード 1）。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals`。Rust が受理する 4 つの集合（上の 3 つと、`efuse_hal_blk_version` に `global pvt_pump_enable_flag ro` を足した `charge_pump_init` の閉じた集合。フレームのスロットに ra を置いたまま、大域を持つ callee を普通に呼ぶ経路）を Lean が証明し、Rust が拒否する 7 つ（末尾呼び出しで持たない、`ro`、一部、普通の呼び出しで `ro`、持たない、`--assume` で持たない、`--assume` の callee の大域が重なる）を Lean の `Prog.ok` / `Prog.okA` も拒否する。
 - `crates/nocompiler-typed/tests/rv32_check.rs`：`a_call_the_rule_refuses_names_why` の引数のバッファを持つ callee の拒否の文を、新しい文（`not a global variable`）に合わせた。拒否すること自体は変わらない。
 
 ### 検査（手元、macOS arm64）
