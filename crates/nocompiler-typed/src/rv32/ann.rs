@@ -58,6 +58,9 @@ pub struct Block {
 pub struct Ann {
     pub header: Vec<AnnText>,
     pub blocks: Vec<Block>,
+    /// The data objects the header's `global` lines named, `(symbol, address, size)`, in the order
+    /// written ([`expand_globals`]); the report of the globals a function touches names them.
+    pub globals: Vec<(String, u32, u32)>,
 }
 
 const START_KW: &[&str] = &["fn", "unsafe", "extern", "partial", "inv", "join", "with"];
@@ -247,6 +250,7 @@ pub fn expand_globals(
                 )));
             }
             out.push(format!("borrow {} ↦ bytes[{}] {mode}", o.addr, o.size));
+            ann.globals.push((sym.to_string(), o.addr, o.size));
             i += 3;
         }
         h.text = out.join(" ");
@@ -331,6 +335,7 @@ mod tests {
             a.header[0].text,
             "fn f [] borrow 1082167332 ↦ bytes[4] ro out a0: int stack 0"
         );
+        assert_eq!(a.globals, [("xTickCount".to_string(), 0x40809024, 4)]);
         let rw = "#: fn f []\n#:   global x rw\n";
         let mut a = parse(rw, "f").unwrap();
         let e = expand_globals(&mut a, |_| Ok(obj(false))).unwrap_err();

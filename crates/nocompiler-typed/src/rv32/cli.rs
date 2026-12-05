@@ -10,7 +10,9 @@
 //! ```
 //!
 //! A function that reads or writes the peripheral window gets `; peripheral reads EFUSE0` and
-//! `; peripheral writes ...` inside the parentheses ([`io_note`]): a report, not a verdict.
+//! `; peripheral writes ...` inside the parentheses ([`io_note`]), and one that reads or writes a
+//! global variable `; global reads xTickCount` and `; global writes ...` before them
+//! ([`globals_note`], unit U15d): reports, not verdicts.
 //!
 //! Exit status 0 when accepted, 1 when rejected, 3 on invalid input (an unreadable file, no such
 //! function, a `.ann` that does not parse or cannot make a record), 2 on usage.
@@ -191,6 +193,19 @@ pub fn io_note(b: &check::IoBlocks) -> String {
     out
 }
 
+/// `; global reads G, ...; global writes G, ...` for the global variables a function reads and
+/// writes (the parts that are empty are left out), or nothing. It is a report of the Rust checker's
+/// view, not part of `checked` or `proved`.
+pub fn globals_note(g: &check::Globals) -> String {
+    let mut out = String::new();
+    for (verb, list) in [("reads", &g.reads), ("writes", &g.writes)] {
+        if !list.is_empty() {
+            out.push_str(&format!("; global {verb} {}", list.join(", ")));
+        }
+    }
+    out
+}
+
 /// Print the rejections of a checked function, one line each.
 pub fn print_rejects(function: &str, checked: &super::Checked) {
     for r in &checked.outcome.rejects {
@@ -218,9 +233,10 @@ pub fn run(req: &Request) -> ExitCode {
         };
         if m.outcome.accepted() {
             println!(
-                "{name}: checked ({} queries, {micros} µs{}{})",
+                "{name}: checked ({} queries, {micros} µs{}{}{})",
                 m.record.queries.get(),
                 assumes_note(&set.assumed),
+                globals_note(&m.globals()),
                 io_note(&m.io_blocks())
             );
         } else {

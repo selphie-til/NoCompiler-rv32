@@ -1598,3 +1598,77 @@ fn the_blocks_a_function_reads_and_writes_are_reported() {
     assert!(!c.outcome.accepted());
     assert_eq!(blocks(&c), (none.clone(), none));
 }
+
+// ---- the global variables a function touches (unit U15d, a report) ----
+
+#[test]
+fn the_globals_a_function_reads_and_writes_are_reported() {
+    let globals = |c: &Checked| {
+        let asked = c.record.queries.get();
+        let g = c.globals();
+        // the report asks entailments of its own, which `queries` does not count
+        assert_eq!(c.record.queries.get(), asked);
+        (g.reads, g.writes)
+    };
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    // reads one global; reads and writes one; writes two, in the order of the `global` lines
+    let c = accepted("xTaskGetTickCount");
+    assert_eq!(globals(&c), (s(&["xTickCount"]), s(&[])));
+    let c = accepted("vTaskSuspendAll");
+    assert_eq!(
+        globals(&c),
+        (s(&["uxSchedulerSuspended"]), s(&["uxSchedulerSuspended"]))
+    );
+    let c = accepted("vPortYieldFromISR");
+    assert_eq!(
+        globals(&c),
+        (s(&[]), s(&["port_xSchedulerRunning", "xPortSwitchFlag"]))
+    );
+    // addressed from gp (`in gp`, unit U15c), and through an index the facts bound
+    let c = accepted("modem_clock_device_context");
+    assert_eq!(globals(&c), (s(&["dev.1"]), s(&["dev.1"])));
+    let c = accepted("instance");
+    assert_eq!(globals(&c), (s(&["s_retention"]), s(&[])));
+    // a flash object read at a constant address, a global written from gp; the stores into the
+    // buffer `p` names (`sw a4, 8(a0)`, `sw a5, 12(a0)`) are no global
+    let c = accepted("esp_flash_app_enable_os_functions");
+    assert_eq!(
+        globals(&c),
+        (s(&["g_spi_lock_main_flash_dev"]), s(&["main_flash_arg"]))
+    );
+    // a global written as numbers is shown as its range
+    let numeric = mutate(
+        &ann("xTaskGetTickCount"),
+        "global xTickCount ro",
+        "borrow 1082167332 ↦ bytes[4] ro",
+    );
+    let c = run("xTaskGetTickCount", &numeric).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    assert_eq!(globals(&c), (s(&["[0x40809024, 0x40809028)"]), s(&[])));
+    // a tail call is not an access: the callee's line has it
+    let set = check_set(
+        &elf(),
+        &[
+            ("spi_flash_op_lock", &ann("spi_flash_op_lock")),
+            ("vTaskSuspendAll", &ann("vTaskSuspendAll")),
+        ],
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    let m = |n: &str| set.members.iter().find(|m| m.record.name == n).unwrap();
+    assert_eq!(globals(m("spi_flash_op_lock")), (s(&[]), s(&[])));
+    assert_eq!(
+        globals(m("vTaskSuspendAll")),
+        (s(&["uxSchedulerSuspended"]), s(&["uxSchedulerSuspended"]))
+    );
+    // nothing for a function without globals, nor for a rejected one
+    let c = accepted("nc_sum");
+    assert_eq!(globals(&c), (s(&[]), s(&[])));
+    let no_rw = mutate(
+        &ann("vTaskSuspendAll"),
+        "global uxSchedulerSuspended rw",
+        "global uxSchedulerSuspended ro",
+    );
+    let c = run("vTaskSuspendAll", &no_rw).unwrap();
+    assert!(!c.outcome.accepted());
+    assert_eq!(globals(&c), (s(&[]), s(&[])));
+}

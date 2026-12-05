@@ -32,6 +32,8 @@ pub struct Checked {
     /// The record that was decided (its `queries` count the entailments asked).
     pub record: check::Fn,
     pub outcome: check::Outcome,
+    /// The data objects the `.ann`'s `global` lines named (`ann::Ann::globals`), for the report.
+    pub global_names: Vec<(String, u32, u32)>,
 }
 
 impl Checked {
@@ -42,6 +44,16 @@ impl Checked {
             self.record.io_blocks(&self.code)
         } else {
             check::IoBlocks::default()
+        }
+    }
+
+    /// The global variables the function reads and writes, if it is accepted (none otherwise): a
+    /// report for the output, not part of the verdict ([`check::Fn::globals`]).
+    pub fn globals(&self) -> check::Globals {
+        if self.outcome.accepted() {
+            self.record.globals(&self.code, &self.global_names)
+        } else {
+            check::Globals::default()
         }
     }
 }
@@ -404,6 +416,7 @@ pub fn check_set_assuming(
                 code,
                 record,
                 outcome,
+                global_names: anns[i].globals.clone(),
             },
         );
     }
@@ -479,6 +492,7 @@ pub fn check_code(code: Code, name: &str, ann_text: &str) -> Result<Checked, Fai
         code,
         record,
         outcome,
+        global_names: Vec::new(),
     })
 }
 

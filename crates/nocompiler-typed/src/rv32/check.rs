@@ -155,6 +155,22 @@ impl IoBlocks {
     }
 }
 
+/// The global variables a function reads and writes ([`Fn::globals`]), each in the order of the
+/// signature's borrows: the symbol a `global` line named, or `[0x.., 0x..)` for a borrow written with
+/// numbers. A report, not part of any verdict: the theorem says which ranges a function may touch,
+/// not which it does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Globals {
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+}
+
+impl Globals {
+    pub fn is_empty(&self) -> bool {
+        self.reads.is_empty() && self.writes.is_empty()
+    }
+}
+
 pub type Subst = BTreeMap<Var, Lin>;
 
 /// The rule a rejection is under. `as_str` is what a diagnostic prints.
@@ -2398,8 +2414,6 @@ impl Fn {
         }
     }
 
-    /// Check the instruction at point `k` of the image (`instr`): a parcel without a recorded
-    /// type has nothing to check, and neither has a point whose type is dead (U11).
     /// The blocks of the window that the loads and stores of an accepted function may touch,
     /// for the report of `safe check` and `safe prove` (unit U14d; it decides nothing). An access
     /// counts when its rule is the window's (`ioLoadOk`, `ioStoreOk`: not a borrowed range, not
@@ -2457,6 +2471,77 @@ impl Fn {
         }
     }
 
+    /// The global variables (the signature's borrows whose base and length are numbers,
+    /// `Cap.constRange`) that the loads and stores of an accepted function read and write, for the
+    /// report of `safe check` and `safe prove` (unit U15d; it decides nothing). An access counts for
+    /// each global it is entailed to lie inside, at a point that is not dead; a store counts only
+    /// for read-write ones. A call or tail call is not an access: a callee's own accesses are on
+    /// its own line (an assumed callee's are not seen). `names` are the `global` lines' symbols
+    /// (`ann::Ann::globals`); a range with no symbol is shown as numbers. The entailments asked
+    /// here are not counted in `queries`.
+    pub fn globals(&self, code: &Code, names: &[(String, u32, u32)]) -> Globals {
+        let asked = self.queries.get();
+        let globs: Vec<(Lin, Lin, bool, String)> = self
+            .sig
+            .borrow
+            .iter()
+            .filter(|b| super::witness::const_range(b))
+            .filter_map(|b| match &b.kind {
+                CapKind::Bytes {
+                    base, len, mode, ..
+                } => {
+                    let (lo, n) = (base.konst, len.konst);
+                    let name = names
+                        .iter()
+                        .find(|(_, a, sz)| i128::from(*a) == lo && i128::from(*sz) == n)
+                        .map_or_else(
+                            || format!("[{lo:#010x}, {:#010x})", lo + n),
+                            |(s, _, _)| s.clone(),
+                        );
+                    Some((base.clone(), len.clone(), *mode == Mode::Rw, name))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for (k, s) in &self.types {
+            let Some(d) = fetch(code, *k) else { continue };
+            let (rs1, off, w, store) = match effect(&d.instr) {
+                Effect::Load(op, _, rs1, off) => (rs1, off, op.width(), false),
+                Effect::Store(op, rs1, _, off) => (rs1, off, op.width(), true),
+                _ => continue,
+            };
+            if globs.is_empty() || s.is_bottom() || self.dead(s) {
+                continue;
+            }
+            let Some(e) = s.reg(rs1).and_then(|a| a.add_const(i128::from(off))) else {
+                continue;
+            };
+            for (i, (base, len, rw, _)) in globs.iter().enumerate() {
+                if store && !rw {
+                    continue;
+                }
+                let inside = Formula::le(base, &e).zip(
+                    e.add_const(i128::from(w))
+                        .zip(base.add(len))
+                        .and_then(|(a, b)| Formula::le(&a, &b)),
+                );
+                if inside.is_some_and(|(lo, hi)| self.ent(s, &lo) && self.ent(s, &hi)) {
+                    if store { &mut writes } else { &mut reads }.insert(i);
+                }
+            }
+        }
+        self.queries.set(asked);
+        let names = |set: BTreeSet<usize>| set.into_iter().map(|i| globs[i].3.clone()).collect();
+        Globals {
+            reads: names(reads),
+            writes: names(writes),
+        }
+    }
+
+    /// Check the instruction at point `k` of the image (`instr`): a parcel without a recorded
+    /// type has nothing to check, and neither has a point whose type is dead (U11).
     pub fn instr(&self, code: &Code, k: usize) -> R<()> {
         match self.ty_at(k) {
             None => Ok(()),

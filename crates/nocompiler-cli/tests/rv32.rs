@@ -1155,15 +1155,41 @@ fn safe_prove_proves_functions_that_name_globals() {
         return;
     }
     let elf = fixture_elf();
-    let sets: [&[&str]; 4] = [
-        &["xTaskGetTickCount"],
-        &["vTaskSuspendAll"],
-        &["vPortYieldFromISR"],
-        &["charge_pump_init", "efuse_hal_blk_version"],
+    // each function with the report of the globals it reads and writes (unit U15d), just before the
+    // peripheral blocks and the theorem
+    let sets: [&[(&str, &str)]; 4] = [
+        &[("xTaskGetTickCount", "global reads xTickCount; ")],
+        &[(
+            "vTaskSuspendAll",
+            "global reads uxSchedulerSuspended; global writes uxSchedulerSuspended; ",
+        )],
+        &[(
+            "vPortYieldFromISR",
+            "global writes port_xSchedulerRunning, xPortSwitchFlag; ",
+        )],
+        &[
+            (
+                "charge_pump_init",
+                "global reads pvt_pump_enable_flag; peripheral reads PVT; peripheral writes PVT; ",
+            ),
+            ("efuse_hal_blk_version", "; peripheral reads EFUSE0; "),
+        ],
     ];
-    for names in sets {
+    let dir = Scratch::new("prove-globals-rows");
+    for set in sets {
+        let names: Vec<&str> = set.iter().map(|(n, _)| *n).collect();
         let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
-        let mut args = vec!["safe", "prove", &elf as &str];
+        let rows = dir.path(&format!("{}.jsonl", names[0]));
+        let ledger = dir.path(&format!("{}.ledger.json", names[0]));
+        let mut args = vec![
+            "safe",
+            "prove",
+            &elf as &str,
+            "--out",
+            &rows,
+            "--ledger",
+            &ledger,
+        ];
         for (n, a) in names.iter().zip(&anns) {
             args.extend(["--function", n, "--ann", a]);
         }
@@ -1172,12 +1198,40 @@ fn safe_prove_proves_functions_that_name_globals() {
         assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), names.len(), "{text}");
-        for (n, line) in names.iter().zip(&lines) {
+        for ((n, note), line) in set.iter().zip(&lines) {
             assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(line.contains(&format!("{note}theorem ")), "{line}");
             assert!(
                 line.contains("axioms propext, Classical.choice, Quot.sound; "),
                 "{line}"
             );
+        }
+        // the rows and the ledger carry the same report
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let fs = led["files"][0]["functions"].as_array().unwrap();
+        assert!(
+            led["meaning"]
+                .as_str()
+                .unwrap()
+                .contains("globals: the global variables")
+        );
+        if names[0] == "vTaskSuspendAll" {
+            let want = serde_json::json!({
+                "reads": ["uxSchedulerSuspended"],
+                "writes": ["uxSchedulerSuspended"],
+            });
+            assert_eq!(rows[0]["globals"], want, "{}", rows[0]);
+            assert_eq!(fs[0]["globals"], want, "{}", fs[0]);
+        }
+        if names[0] == "charge_pump_init" {
+            let none = serde_json::json!({ "reads": [], "writes": [] });
+            assert_eq!(rows[1]["globals"], none, "{}", rows[1]);
         }
     }
 }
