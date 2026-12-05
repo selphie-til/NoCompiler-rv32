@@ -1023,6 +1023,8 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             "esp_ptr_byte_accessible",
             "__log10Pow2",
             "s_compare_reserved_regions",
+            // U11: `jal __assert_func` on a path the entry constraint rules out
+            "check_lock_nonzero",
         ],
     ];
     for names in sets {
@@ -1062,6 +1064,73 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             assert_eq!(f["evidence"]["callees_assumed"], serde_json::json!([]));
         }
     }
+}
+
+/// A call that is never made (U11): `check_lock_nonzero` calls `__assert_func` only when a0 is 0.
+/// Without the bounds of the word in the entry constraint the path may be taken, and the call is
+/// refused without Lean; an entry constraint that contradicts itself (every path dead) is refused
+/// by the witness search (`pre_sat`), so a dead path does not make a vacuous `proved`.
+#[test]
+fn safe_prove_refuses_a_call_to_a_noreturn_function_that_may_be_made() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-noreturn");
+    let good = std::fs::read_to_string(fixture_ann("check_lock_nonzero")).unwrap();
+    for (what, to) in [
+        ("p ≠ 0 (p = 2^32 is a model)", "where  p ≠ 0"),
+        ("no entry constraint", "where  true"),
+    ] {
+        let ann = dir.path("ne.ann");
+        std::fs::write(&ann, good.replacen("where  0 < p ∧ p < 2^32", to, 1)).unwrap();
+        for cmd in ["check", "prove"] {
+            let out = nc(&[
+                "safe",
+                cmd,
+                &elf,
+                "--function",
+                "check_lock_nonzero",
+                "--ann",
+                &ann,
+            ]);
+            let all = format!("{}{}", stdout(&out), stderr(&out));
+            assert_eq!(out.status.code(), Some(1), "{what}, {cmd}: {all}");
+            assert!(
+                all.contains("check_lock_nonzero: REJECTED check_lock_nonzero+0xc (0x408015cc): [call] the call goes to `__assert_func` (0x40804036), which is not in the closed set"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                all.contains("A call on a path that the facts rule out is accepted without it"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                !all.contains(": proved") && !all.contains(": checked"),
+                "{what}, {cmd}: {all}"
+            );
+        }
+    }
+    let ann = dir.path("contradiction.ann");
+    std::fs::write(
+        &ann,
+        good.replacen("where  0 < p ∧ p < 2^32", "where  0 < p ∧ p < 0", 1),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "check_lock_nonzero",
+        "--ann",
+        &ann,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(
+            "check_lock_nonzero: REJECTED [sig] the precondition has no satisfying assignment found"
+        ),
+        "{all}"
+    );
+    assert!(!all.contains(": proved"), "{all}");
 }
 
 /// What is refused without Lean: a call to a function that is not in the set (the message names
