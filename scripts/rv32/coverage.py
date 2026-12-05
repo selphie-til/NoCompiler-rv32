@@ -27,7 +27,17 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               constant address is not a blocker (U14b, `ioLoadOk`), nor is a `sw` of one outside `ioDeny`
               (U14c, `ioStoreOk`), nor a `lui` or `auipc` that builds a window constant (the checker types it
               as a constant)
-    GLOBAL    a load or store whose base is a constant address or gp (the checker has no global capability)
+    GLOBAL    a load or store at a constant address outside the window (gp is the constant `__global_pointer$`,
+              which `in gp` says, unit U15c) that a `global SYM ro|rw` line cannot cover (U15a): no data
+              object (`STT_OBJECT`, size > 0, in a section) holds it (`GLOBAL:outside`: ROM-used SRAM words, the
+              ROM, bytes without a symbol; out of scope by the design's question 6), a store to an object
+              whose section is not writable (`GLOBAL:ro-store`), a misaligned word or half-word
+              (`GLOBAL:misaligned`), or an indexed access inside a loop whose exit compares the index with a
+              word read from memory (`GLOBAL:value`: the bound is a value of a global, which the checker does
+              not know; `fix_cache_generation_overflow`). `GLOBAL:gp` is a gp-relative access when the ELF has
+              no `__global_pointer$`. An access an object holds is no blocker, indexed or not (the `.ann`
+              bounds the index, as for an argument pointer)
+    GP        an instruction that writes gp (`[gp]`, unit U15c: gp is never written)
     MEM       a load or store whose base is a pointer read from memory, or of unknown origin
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
               (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`)
@@ -35,10 +45,13 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               call to a function of the ELF, U12, is not a blocker: its target joins the callees, and sp
               must be the entry sp at the jump, as at `ret`)
     JUMP      a jump through a register that is not `ret` (jump table or register tail call)
-    CTRL      a branch out of the symbol, or control that falls off its end
+    CTRL      a branch out of the symbol, or control that falls off its end (`CTRL:out`); a backward
+              branch or jump to a shared tail that cannot reach it (`CTRL:back-tail`: the checker takes
+              every backward edge for a loop's and wants a measure that the edge lowers, `[rank]`)
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
-    CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities (reads or writes
-              memory other than its own stack and the window words the model has a step for), or a call cycle
+    CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
+              variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
+              or a call cycle. A callee with global variables is no blocker (U15b: the caller names them too)
 """
 
 import argparse
@@ -120,9 +133,11 @@ GROUPS = [
     ("peripheral stores to MODEM_SYSCON and MODEM_LPCON (in CPU_APM's ioDeny block)", ["PERIPH:store-deny-modem"]),
     ("peripheral stores to ioDeny, all", ["PERIPH:store-deny*"]),
     ("peripheral registers, all", ["PERIPH:*"]),
-    ("globals, read-only flash tables", ["GLOBAL:flash-load"]),
-    ("globals, SRAM / gp / other (read and write)", ["GLOBAL:sram-load", "GLOBAL:sram-store", "GLOBAL:gp", "GLOBAL:other", "GLOBAL:rom"]),
-    ("globals, all (a global capability)", ["GLOBAL:*"]),
+    ("globals outside the data objects (ROM-used SRAM words, ROM, unnamed bytes)", ["GLOBAL:outside"]),
+    ("globals whose index a value read from memory bounds (invariants on global values)", ["GLOBAL:value"]),
+    ("globals, all that remain", ["GLOBAL:*"]),
+    ("writes to gp", ["GP:*"]),
+    ("backward jumps to a shared tail (no loop, a `[rank]` refusal)", ["CTRL:back-tail"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
     ("noreturn callees on a live path (n2 or n3)", ["CALL:noreturn"]),
@@ -141,15 +156,17 @@ GROUPS = [
 # arithmetic rule is the cheapest thing to add, so the second order puts it last to show what is left.
 GREEDY = {
     "peripheral registers, all",
-    "globals, all (a global capability)", "ROM callee contracts",
+    "globals, all that remain", "ROM callee contracts",
     "register calls and jump tables", "noreturn callees on a live path (n2 or n3)", "stack address escaping (Frame.addr)",
     "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
-    "profile: Zicsr / fence / ecall",
+    "profile: Zicsr / fence / ecall", "backward jumps to a shared tail (no loop, a `[rank]` refusal)",
 }
-ORDER = ["PROFILE", "SELECT", "RULE", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE"]
-ORDER_HARD = ["PROFILE", "SELECT", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE", "RULE"]
+ORDER = ["PROFILE", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE"]
+ORDER_HARD = ["PROFILE", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE", "RULE"]
+STT_OBJECT = 1
+GP_SYM = "__global_pointer$"
 
 
 def rng(v, r):
@@ -210,7 +227,8 @@ def read_dump(path):
         elif t == "R":
             rom[int(f[2], 16)] = f[1]
         elif t == "O":
-            objs.append((int(f[2], 16), int(f[3]), f[1]))
+            # name, address, size, symbol type, and (since U15d) whether the section is writable
+            objs.append((int(f[2], 16), int(f[3]), f[1], int(f[4]), len(f) > 5 and f[5] == "1"))
     return syms, rom, sorted(objs)
 
 
@@ -446,6 +464,10 @@ def add_kinds(a, b):
         a, b = b, a
     # now `a` is not a constant
     if is_const(b):
+        # an address plus a number (an argument or a typed number, the index): an indexed global (since
+        # U15 gp is a constant address too; a pointer plus an address is no pointer)
+        if a[0] in ("TY", "TYF", "ARG", "ARGX") and addr_like(b[1]):
+            return ("CONSTX", b[1])
         # a plus a constant
         if a[0] in ("ARG", "ARGX", "GP", "GPX", "CONSTX", "LOADED", "RET", "SPX", "TY", "TYF"):
             return a
@@ -518,6 +540,11 @@ class Unit:
         self.insns = sym.insns
         self.xs = sym.xs
         self.statuses = [sym.status]
+        self.uses_gp = False  # reads gp (the `.ann` needs `in gp: int(__global_pointer$)`, U15c)
+        self.const_reads = []  # the pcs of the loads at a constant address (the window or a global)
+        self.globals = set()  # the data objects its constant-address accesses touch (U15a)
+        self.glob_indexed = []  # the pcs of the indexed accesses to them
+        self.glob_bad = False  # an access at a constant address that no global variable can hold
         self.own = set()
         self.reasons = defaultdict(list)  # blocker -> a few (pc, text)
         self.calls = []  # (pc, target or None, kind)
@@ -584,6 +611,10 @@ class World:
         self.syms = syms
         self.rom = rom
         self.objs = objs
+        # what a `global SYM ro|rw` line can name (`rv32_elf::object`): data objects with a size
+        self.data = sorted((a, n, name, w) for a, n, name, kind, w in objs if kind == STT_OBJECT and n > 0)
+        gps = [a for a, n, name, kind, w in objs if name == GP_SYM]
+        self.gp = gps[0] if len(gps) == 1 else None
         by_addr = {}
         for s in syms:
             if s.addr in by_addr:
@@ -625,6 +656,15 @@ class World:
         if lo and self.units[lo - 1].addr <= t < self.units[lo - 1].addr + max(self.units[lo - 1].size, 1):
             return self.units[lo - 1], False
         return None, False
+
+    def object_at(self, a, w):
+        """A data object that holds the `w` bytes from `a`, or None."""
+        for oa, n, name, wr in self.data:
+            if oa <= a and a + w <= oa + n:
+                return oa, n, name, wr
+            if oa > a:
+                break
+        return None
 
     def is_noreturn_target(self, t):
         if t in self.noreturn_addrs:
@@ -675,7 +715,8 @@ def analyse(world, u, noreturn_addrs):
         regs[ZERO] = const(0)
         regs[RA] = ("RA", None)
         regs[SP] = ("SPA", 0)
-        regs[GP] = ("GP", None)
+        # U15c: `in gp: int(__global_pointer$)` makes gp the constant (a fact of every point)
+        regs[GP] = const(world.gp) if world.gp is not None else ("GP", None)
         for a in ARG_REGS:
             regs[a] = ("ARG", a - 10)
         return (tuple(regs), ())
@@ -978,6 +1019,8 @@ def classify(world, u, noreturn_addrs):
     u.callee_units = []
     u.nonstack = False
     u.io_reads, u.io_bad = [], False
+    u.uses_gp, u.const_reads = False, []
+    u.globals, u.glob_indexed, u.glob_bad = set(), [], False
     u.addr_taken = u.addr_escape = False
     u.has_call = False
     # selection
@@ -1010,6 +1053,14 @@ def classify(world, u, noreturn_addrs):
                 u.block("RULE:jal-link", i.pc, f"jal x{i.rd}")
             else:
                 u.block("RULE:" + i.op, i.pc, asm(i))
+    # gp: read (the `.ann` says its value, U15c), never written (`[gp]`)
+    for k, i in enumerate(insns):
+        if i.pc in u.dead_pcs or in_state[k] is None:
+            continue
+        if GP in (i.rs1, i.rs2):
+            u.uses_gp = True
+        if i.rd == GP and i.kind in ("lui", "auipc", "iop", "sh", "rop", "ld"):
+            u.block("GP:write", i.pc, asm(i))
     # control
     for pc, why in ev["ctrl"]:
         u.block("CTRL:out", pc, why)
@@ -1017,6 +1068,28 @@ def classify(world, u, noreturn_addrs):
         u.block("JUMP:reg", pc)
     if any(i.pc + i.imm <= i.pc for i in insns if i.kind in ("br",) or (i.kind == "jal" and i.rd == 0)):
         u.loops = True
+    # a backward branch or jump whose target cannot reach it (a shared tail laid out before the jump) is no
+    # loop, but the checker takes every backward edge for a loop's: its target needs `inv .. decreases ..`,
+    # and no measure lowers along an edge from outside the loop (`[rank]`)
+    succ_of = u.cfg[0]
+    for k, i in enumerate(insns):
+        if i.pc in u.dead_pcs or in_state[k] is None:
+            continue
+        if not (i.kind == "br" or (i.kind == "jal" and i.rd == 0)) or i.pc + i.imm > i.pc:
+            continue
+        t = next((j for j, x in enumerate(insns) if x.pc == (i.pc + i.imm) & M32), None)
+        if t is None:
+            continue
+        seen, todo = set(), [t]
+        while todo:
+            x = todo.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if x != k:
+                todo += succ_of(x, insns[x], in_state[x])
+        if k not in seen:
+            u.block("CTRL:back-tail", i.pc, f"backward edge to {(i.pc + i.imm) & M32:#x}, which cannot reach it")
     # calls
     for pc, t, spargs in ev["calls"]:
         u.has_call = True
@@ -1122,10 +1195,12 @@ def classify(world, u, noreturn_addrs):
             u.mem["global_" + cls] += 1
             ea = (v + off) & M32
             word = t == "CONST" and w == 4 and ea % 4 == 0 and PERIPH[0] <= ea and ea + 4 <= PERIPH[1]
-            # a word of the window the model has a step for needs no capability (U14b, U14c)
-            if not (cls == "periph" and word and (kd == "ld" or deny_of(ea) is None)):
-                u.nonstack = True
+            if t == "CONST" and kd == "ld":
+                u.const_reads.append(pc)
             if cls == "periph":
+                # a word of the window the model has a step for needs no capability (U14b, U14c)
+                if not (word and (kd == "ld" or deny_of(ea) is None)):
+                    u.nonstack = True
                 if kd == "ld" and word:
                     u.mem["periph_load"] += 1  # U14b: `ioLoadOk`
                     u.io_reads.append(pc)
@@ -1142,14 +1217,27 @@ def classify(world, u, noreturn_addrs):
                 else:
                     u.block("PERIPH:store", pc, f"{w}-byte store at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
                     u.io_bad |= t == "CONST"
-            elif cls == "flash" and kd == "ld":
-                u.block("GLOBAL:flash-load", pc, f"{v:#x}")
-            elif cls == "sram":
-                u.block("GLOBAL:sram-load" if kd == "ld" else "GLOBAL:sram-store", pc, f"{v:#x}")
-            elif cls == "rom":
-                u.block("GLOBAL:rom", pc, f"{v:#x}")
             else:
-                u.block("GLOBAL:other", pc, f"{v:#x}")
+                # U15a: a `global` line covers an access that a data object holds (an indexed one at the
+                # object of its base; the `.ann` bounds the index)
+                obj = world.object_at(ea, w if t == "CONST" else 1)
+                if obj is None:
+                    u.block("GLOBAL:outside", pc, f"{w}-byte {'load' if kd == 'ld' else 'store'} at {ea:#x} ({cls})"
+                            + (" + index" if t == "CONSTX" else ""))
+                    u.nonstack = True
+                    u.glob_bad |= t == "CONST"
+                elif kd == "st" and not obj[3]:
+                    u.block("GLOBAL:ro-store", pc, f"{obj[2]} ({obj[0]:#x})")
+                    u.nonstack = True
+                    u.glob_bad |= t == "CONST"
+                elif t == "CONST" and ea % w:
+                    u.block("GLOBAL:misaligned", pc, f"{w}-byte access at {ea:#x}")
+                    u.nonstack = True
+                    u.glob_bad = True
+                else:
+                    u.globals.add(obj[2])
+                    if t == "CONSTX":
+                        u.glob_indexed.append(pc)
         elif t == "LOADED":
             u.mem["loaded_ptr"] += 1
             u.nonstack = True
@@ -1166,6 +1254,28 @@ def classify(world, u, noreturn_addrs):
             u.mem["unknown_base"] += 1
             u.nonstack = True
             u.block("MEM:unknown-base", pc, t)
+    # GLOBAL:value: an indexed access to a global inside a loop (a backward branch or jump and its target)
+    # that a branch comparing a word read from memory with an index (a loop counter, an indexed address)
+    # closes or leaves:
+    # the bound is the value of a global, which the checker does not know (`fix_cache_generation_overflow`)
+    if u.glob_indexed:
+        idx = {i.pc: k for k, i in enumerate(insns)}
+        loops = [(idx[(i.pc + i.imm) & M32], k) for k, i in enumerate(insns)
+                 if in_state[k] is not None and i.pc not in u.dead_pcs
+                 and (i.kind == "br" or (i.kind == "jal" and i.rd == 0))
+                 and ((i.pc + i.imm) & M32) in idx and idx[(i.pc + i.imm) & M32] <= k]
+
+        def by_value(j):
+            i = insns[j]
+            if i.kind != "br" or in_state[j] is None:
+                return False
+            ks = [in_state[j][0][r] for r in (i.rs1, i.rs2)]
+            # a word read from memory against an index (a loop counter or an indexed address)
+            return any(x[0] in ("LOADED", "RET") for x in ks) and any(x[0] in ("TY", "CONSTX", "ARGX") for x in ks)
+        for pc in u.glob_indexed:
+            m = idx[pc]
+            if any(t <= m <= k and any(by_value(j) for j in range(t, k + 1)) for t, k in loops):
+                u.block("GLOBAL:value", pc, "an indexed global in a loop bounded by a value read from memory")
     for pc, spk in ev["rets"]:
         if spk != ("SPA", 0):
             u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
@@ -1188,8 +1298,9 @@ def classify(world, u, noreturn_addrs):
     else:
         u.frame_shape = "none"
     # the screen (rv32::assume::screen): decodes, no call, no jump out, a ret reachable from the entry
-    # and from every reachable instruction, no window access the model gets stuck at, no window read
-    # in a loop (U14d)
+    # and from every reachable instruction, no window access the model gets stuck at, no load at a
+    # constant address in a loop (U14d), no write to gp, no access at a constant address outside the
+    # window that a global variable of the signature cannot hold (U15d)
     u.screen = screen_ok(u, ev, in_state, reach)
 
 
@@ -1198,6 +1309,10 @@ def screen_ok(u, ev, in_state, reach):
         return False
     # U14d: an access at a constant address in the window that the model gets stuck at
     if u.io_bad:
+        return False
+    # U15d: a write to gp; an access at a constant address outside the window that no global variable of
+    # a signature can hold (outside the data objects, a store to a read-only one, misaligned)
+    if u.glob_bad or any(b.startswith("GP:") for b in u.own):
         return False
     for i in u.insns:
         if i.kind == "jal" and i.rd != 0:
@@ -1244,8 +1359,9 @@ def screen_ok(u, ev, in_state, reach):
             st.extend(pred[k])
     if not (any(seen[r] for r in rets) and all(back[k] for k in range(n) if seen[k])):
         return False
-    # U14d: no read of a window word inside a loop (between a backward edge and its target)
-    reads = [idx[pc] for pc in u.io_reads if pc in idx]
+    # U14d, U15d: no load at a constant address (a window word or a global) inside a loop (between a
+    # backward edge and its target)
+    reads = [idx[pc] for pc in u.const_reads if pc in idx]
     return not any(t <= m <= k for k in range(n) if seen[k] for t in succ[k] if t <= k for m in reads)
 
 
@@ -1287,7 +1403,8 @@ def closure(world, removed):
 
 def closure_assuming(world, removed=()):
     """The same, where a callee may also be assumed (`--assume`): it passes the screen and
-    touches no memory but its stack and the window words the model has a step for (U14d)."""
+    touches no memory but its stack, the window words the model has a step for (U14d) and global
+    variables its signature names (U15d)."""
     ok, _, own_r = closure(world, removed)
     ok2 = set(ok)
     changed = True
@@ -1371,7 +1488,15 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   # U14c: a `sw` of a word of the peripheral window outside `ioDeny`
                   "spi_flash_encryption_hal_disable", "esp_reset_reason_set_hint", "rtc_clk_32k_enable.part.0",
                   "rtc_clk_32k_enable", "rtc_clk_32k_disable_external", "rtc_time_get",
-                  "esp_crypto_dpa_protection_startup", "__esp_sys_init_fn_esp_security_init"]
+                  "esp_crypto_dpa_protection_startup", "__esp_sys_init_fn_esp_security_init",
+                  # U15a: `global SYM ro|rw` lines
+                  "xTaskGetTickCount", "vTaskSuspendAll", "vPortYieldFromISR", "charge_pump_init",
+                  # U15b: callees with global variables
+                  "spi_flash_op_lock", "main_flash_op_status", "spi_flash_set_erasing_flag",
+                  "spi_flash_cache_enabled", "cache_hal_is_cache_enabled", "s_get_cache_state",
+                  # U15c: gp-relative globals (`in gp: int(__global_pointer$)`)
+                  "modem_clock_device_context", "instance", "esp_register_shutdown_handler",
+                  "esp_flash_app_enable_os_functions", "MODEM_CLOCK_instance", "modem_clock_domain_icg_config"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
@@ -1379,6 +1504,9 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on wh
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
     "esp_cache_err_clear_active_err": "PERIPH:store-deny",  # writes CACHE, a block of `ioDeny` (U14c)
+    # U15c: the loop bound is `s_log_cache_entry_count`, a value read from memory
+    "fix_cache_generation_overflow": "GLOBAL:value",
+    "call_start_cpu0": "GP:write",  # `auipc gp` / `addi gp` at start-up (U15c: gp is never written)
 }
 
 
@@ -1535,6 +1663,19 @@ def main():
             mc["only argument pointers and stack"] += 1
     P(md_table(["class", "functions"], sorted(mc.items(), key=lambda kv: -kv[1])))
     P(f"loops (a branch or jump to the same or an earlier address): {sum(1 for u in U if u.loops)}")
+    P("")
+    # globals (U15): the accesses at a constant address outside the window
+    gl = [u for u in U if u.globals or any(b.startswith("GLOBAL:") for b in u.own)]
+    P("== globals (U15: `global SYM ro|rw`, `in gp`, callees with globals) ==")
+    P(f"functions with a load or store at a constant address outside the window: {len(gl)}; "
+      f"all of them held by data objects (a `global` line covers them): "
+      f"{sum(1 for u in gl if not any(b.startswith('GLOBAL:') for b in u.own))}")
+    gb = Counter(b for u in U for b in u.own if b.startswith("GLOBAL:") or b.startswith("GP:"))
+    P(md_table(["blocker", "functions"], sorted(gb.items(), key=lambda kv: -kv[1])))
+    cg = [u for u in ok0 if u.globals]
+    P(f"candidates that name globals: {len(cg)}; that read gp (the `.ann` needs `in gp: int(__global_pointer$)`): "
+      f"{sum(1 for u in ok0 if u.uses_gp)}; that call a callee with globals: "
+      f"{sum(1 for u in ok0 if any(v.globals for v in u.callee_units))}")
     P("")
     # sizes
     sz = sorted(u.size for u in sized)
