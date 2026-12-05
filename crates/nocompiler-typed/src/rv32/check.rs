@@ -13,7 +13,7 @@
 //!
 //! [`Fn::check`] is `Fn.check` of the Lean file, conjunct by conjunct and in the same order:
 //! `struct_ok` (`structOk`), `points_ok` (`pointsOk`), the entry `edge`, then `instr` at every
-//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `ioLoadOk`, `storeOk`). A rejection names the
+//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `ioLoadOk`, `storeOk`, `ioStoreOk`). A rejection names the
 //! parcel offset and the rule. The Lean checker proves a record sound; this one decides the
 //! same record in Rust, with the quantifier-free Presburger procedure (`presburger::prove`) where
 //! Lean runs `STy.ent`. Where the two could differ (completeness of the entailment procedure and
