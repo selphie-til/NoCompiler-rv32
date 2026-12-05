@@ -28,8 +28,8 @@
 //! not this module's.
 
 use crate::elf::{
-    Class, EM_RISCV, ET_EXEC, ET_REL, Elf, SHF_ALLOC, SHF_COMPRESSED, SHF_EXECINSTR, SHT_PROGBITS,
-    STT_FUNC, Section,
+    Class, EM_RISCV, ET_EXEC, ET_REL, Elf, SHF_ALLOC, SHF_COMPRESSED, SHF_EXECINSTR, SHF_WRITE,
+    SHT_PROGBITS, STT_FUNC, Section,
 };
 use crate::rv32::{Decoded, decode_at};
 
@@ -165,6 +165,106 @@ pub fn function_symbols(elf_bytes: &[u8]) -> Result<Vec<(u32, u32, String)>, Str
         })
         .map(|s| (s.value as u32, s.size as u32, s.name.clone()))
         .collect())
+}
+
+/// `STT_OBJECT`: a data object (a variable, an array).
+const STT_OBJECT: u8 = 1;
+
+/// A data object of an ELF32 image, for the `global SYM ro|rw` line of an `.ann` (unit U15a).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub addr: u32,
+    pub size: u32,
+    /// The section that holds it, by name (`.dram0.bss`, `.flash.rodata`, ...).
+    pub section: String,
+    /// Its section has `SHF_WRITE`: a store to it is a store to RAM the program owns.
+    pub writable: bool,
+}
+
+/// The data object `name` of an `ET_EXEC` RV32 image: exactly one `STT_OBJECT` symbol of that
+/// name, of nonzero size, defined in an allocated section that holds all of its bytes, inside the
+/// 32-bit address space. Nothing about the bytes is read.
+///
+/// Errors: what [`function`] refuses of the file; an `ET_REL` object (its symbol values are
+/// offsets, not addresses); no symbol of that name, one that is not `STT_OBJECT`, or more than one;
+/// size 0; not defined in a section, or in one that is not allocated or does not hold its bytes.
+pub fn object(elf_bytes: &[u8], name: &str) -> Result<Object, String> {
+    let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
+    if elf.class != Class::Elf32 {
+        return Err("not ELFCLASS32; RV32 code is in a 32-bit ELF file".into());
+    }
+    if elf.machine != EM_RISCV {
+        return Err(format!(
+            "e_machine {} is not RISC-V ({EM_RISCV})",
+            elf.machine
+        ));
+    }
+    if elf.e_type != ET_EXEC {
+        return Err(format!(
+            "e_type {} is not ET_EXEC ({ET_EXEC}); a global is named by its address in a linked image",
+            elf.e_type
+        ));
+    }
+    let named: Vec<_> = elf.symbols.iter().filter(|s| s.name == name).collect();
+    let objs: Vec<_> = named.iter().filter(|s| s.kind == STT_OBJECT).collect();
+    let sym = match objs.as_slice() {
+        [s] => **s,
+        [] => {
+            return Err(match named.first() {
+                None => format!("no symbol named {name}"),
+                Some(s) => format!(
+                    "the symbol {name} is not a data object (symbol type {}, not {STT_OBJECT})",
+                    s.kind
+                ),
+            });
+        }
+        many => {
+            let at: Vec<String> = many.iter().map(|s| format!("{:#x}", s.value)).collect();
+            return Err(format!(
+                "{} object symbols are named {name}, at {}",
+                many.len(),
+                at.join(", ")
+            ));
+        }
+    };
+    if sym.size == 0 {
+        return Err(format!("object {name} has size 0"));
+    }
+    if sym.shndx == 0 || sym.shndx >= SHN_LORESERVE {
+        return Err(format!(
+            "object {name} is not defined in a section (section index {:#x})",
+            sym.shndx
+        ));
+    }
+    if sym.value + sym.size > 1 << 32 {
+        return Err(format!(
+            "object {name} does not fit in the 32-bit address space"
+        ));
+    }
+    let sec = elf
+        .sections
+        .get(usize::from(sym.shndx))
+        .ok_or_else(|| format!("symbol section index {} is out of range", sym.shndx))?;
+    if sec.flags & SHF_ALLOC == 0 {
+        return Err(format!(
+            "object {name} is in section {}, which is not allocated",
+            sec.name
+        ));
+    }
+    if !(sec.addr <= sym.value && sym.value + sym.size <= sec.addr + sec.size) {
+        return Err(format!(
+            "object {name} [{:#x}, {:#x}) is not inside its section {}",
+            sym.value,
+            sym.value + sym.size,
+            sec.name
+        ));
+    }
+    Ok(Object {
+        addr: sym.value as u32,
+        size: sym.size as u32,
+        section: sec.name.clone(),
+        writable: sec.flags & SHF_WRITE != 0,
+    })
 }
 
 /// The `e_flags` rules of the module documentation.

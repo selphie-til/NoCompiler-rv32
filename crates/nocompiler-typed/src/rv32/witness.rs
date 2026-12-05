@@ -21,6 +21,9 @@
 //!   its code). Both are disjunctions of integer intervals, added to the facts the valuation is
 //!   chosen under, so that a signature whose borrowed address is free gets a place away from the
 //!   code and the other ranges.
+//! * (unit U15a) A read-only range with a constant base and length (a global variable, `Cap.constRange`)
+//!   is shared: its bytes may change after every step, so they count as writable for `Protected`, and
+//!   it keeps clear of the image too.
 //! * Every range keeps clear of the peripheral window (unit U14a: `Sig.Pre` says no capability
 //!   meets it), another disjunction of intervals added to the facts. A signature that fixes a range
 //!   inside the window has no witness: that is how `safe prove` refuses a peripheral register given
@@ -249,8 +252,10 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
         return Err("the stack does not fit below sp".into());
     }
     let segs = segments(image);
-    let mut ranges: Vec<(i128, i128, bool)> = Vec::new();
+    // (base, length, read-write, kept off the code: read-write or a constant range)
+    let mut ranges: Vec<(i128, i128, bool, bool)> = Vec::new();
     for c in f.sig.borrow.iter().chain(&f.sig.take) {
+        let shared = const_range(c);
         let CapKind::Bytes {
             base, len, mode, ..
         } = &c.kind
@@ -268,27 +273,28 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
         if !(n == 0 || b + n <= IO_LO || IO_HI <= b) {
             return Err("a borrowed range meets the peripheral window".into());
         }
-        ranges.push((b, n, *mode == Mode::Rw));
+        ranges.push((b, n, *mode == Mode::Rw, *mode == Mode::Rw || shared));
     }
     if !(stack == 0 || sp as i128 <= IO_LO || IO_HI + stack <= sp as i128) {
         return Err("the stack region meets the peripheral window".into());
     }
     // `Separated`: a read-write range meets no other capability's range
-    for (i, &(b, n, rw)) in ranges.iter().enumerate() {
-        for (j, &(b2, n2, _)) in ranges.iter().enumerate() {
+    for (i, &(b, n, rw, _)) in ranges.iter().enumerate() {
+        for (j, &(b2, n2, _, _)) in ranges.iter().enumerate() {
             if i != j && rw && !(n == 0 || n2 == 0 || b + n <= b2 || b2 + n2 <= b) {
                 return Err("a read-write range meets another borrowed range".into());
             }
         }
     }
-    // `Protected`: no byte the run may write is a byte of any segment of the image
+    // `Protected`: no byte the run may write, nor a byte of a shared range, is a byte of any segment
+    // of the image
     for &(cb, cn) in &segs {
         if cb + cn > TWO32 {
             return Err("the image wraps around the address space".into());
         }
-        for &(b, n, rw) in &ranges {
-            if rw && !(n == 0 || b + n <= cb || cb + cn <= b) {
-                return Err("a read-write range meets the function's code".into());
+        for &(b, n, _, prot) in &ranges {
+            if prot && !(n == 0 || b + n <= cb || cb + cn <= b) {
+                return Err("a read-write or constant range meets the function's code".into());
             }
         }
         if !(stack == 0 || sp as i128 <= cb || cb + cn + stack <= sp as i128) {
@@ -309,12 +315,19 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
     Ok(())
 }
 
+/// `Cap.constRange`: an unguarded byte range whose base and length are constants (unit U15a, a global
+/// variable). Its bytes are shared (`Sig.sharedRegions`): they may change after every step.
+pub fn const_range(c: &crate::sig::SigCap) -> bool {
+    c.guard == Formula::True
+        && matches!(&c.kind, CapKind::Bytes { base, len, .. } if base.is_const() && len.is_const())
+}
+
 /// The facts that keep the read-write ranges apart from the other ranges and from every segment, and
 /// every range off the peripheral window, as disjunctions of integer intervals (`Separated`,
 /// `Protected` and the window conjunct of `Sig.Pre`).
 fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
     let segs = segments(image);
-    let ranges: Vec<(&Lin, &Lin, bool)> = f
+    let ranges: Vec<(&Lin, &Lin, bool, bool)> = f
         .sig
         .borrow
         .iter()
@@ -322,20 +335,25 @@ fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
         .filter_map(|c| match &c.kind {
             CapKind::Bytes {
                 base, len, mode, ..
-            } => Some((base, len, *mode == Mode::Rw)),
+            } => Some((
+                base,
+                len,
+                *mode == Mode::Rw,
+                *mode == Mode::Rw || const_range(c),
+            )),
             CapKind::Token(_) => None,
         })
         .collect();
     let mut out = Vec::new();
-    for &(b, n, _) in &ranges {
+    for &(b, n, _, _) in &ranges {
         out.push(Formula::or(vec![
             Formula::Eq(n.clone()),
             Formula::le(&b.add(n)?, &Lin::konst(IO_LO))?,
             Formula::le(&Lin::konst(IO_HI), b)?,
         ]));
     }
-    for (i, &(b, n, rw)) in ranges.iter().enumerate() {
-        if !rw {
+    for (i, &(b, n, rw, prot)) in ranges.iter().enumerate() {
+        if !prot {
             continue;
         }
         let end = b.add(n)?;
@@ -346,7 +364,10 @@ fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
                 Formula::le(&Lin::konst(cb + cn), b)?,
             ]));
         }
-        for (j, &(b2, n2, _)) in ranges.iter().enumerate() {
+        if !rw {
+            continue;
+        }
+        for (j, &(b2, n2, _, _)) in ranges.iter().enumerate() {
             if i != j {
                 out.push(Formula::or(vec![
                     Formula::Eq(n.clone()),

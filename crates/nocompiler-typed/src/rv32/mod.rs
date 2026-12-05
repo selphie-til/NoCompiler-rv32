@@ -263,7 +263,7 @@ pub fn check_set_assuming(
         })?;
         assume::screen(&c)
             .map_err(|m| refuse(format!("{m}. What the screen checks: {}", assume::WHAT)))?;
-        let a = ann::parse(text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
+        let a = parse_ann(elf, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
         let sig = infer::signature(n, &a).map_err(|rejects| {
             (
                 n.to_string(),
@@ -303,7 +303,7 @@ pub fn check_set_assuming(
     }
     let anns: Vec<ann::Ann> = fns
         .iter()
-        .map(|(n, text)| ann::parse(text, n).map_err(|e| (n.to_string(), Failure::Ann(e))))
+        .map(|(n, text)| parse_ann(elf, text, n).map_err(|e| (n.to_string(), Failure::Ann(e))))
         .collect::<Result<_, _>>()?;
     // the call graph on the set's functions
     let by_entry: BTreeMap<u32, usize> =
@@ -437,11 +437,31 @@ pub fn check_set_assuming(
     })
 }
 
+/// Read the `.ann` text of the function `sym`, with its `global SYM ro|rw` lines expanded from the
+/// data objects of the ELF32 image `elf` (unit U15a, [`ann::expand_globals`]).
+fn parse_ann(elf: &[u8], text: &str, sym: &str) -> Result<ann::Ann, ann::AnnError> {
+    let mut a = ann::parse(text, sym)?;
+    ann::expand_globals(&mut a, |name| {
+        let o = nocompiler_rv::rv32_elf::object(elf, name)?;
+        Ok(ann::GlobalObj {
+            addr: o.addr,
+            size: o.size,
+            writable: o.writable,
+            section: o.section,
+        })
+    })?;
+    Ok(a)
+}
+
 /// Check the function `name` given as parcels (`Code`) against the `.ann` text: what
 /// [`check_function`] does after it has read the function out of an ELF. The tests use it for
 /// hand-written parcel sequences (`lean/TypedTests/RV32Frame.lean`).
 pub fn check_code(code: Code, name: &str, ann_text: &str) -> Result<Checked, Failure> {
-    let ann = ann::parse(ann_text, name).map_err(Failure::Ann)?;
+    let mut ann = ann::parse(ann_text, name).map_err(Failure::Ann)?;
+    ann::expand_globals(&mut ann, |_| {
+        Err("no ELF image to look the symbol up in; write `borrow ADDR ↦ bytes[N] ro|rw`".into())
+    })
+    .map_err(Failure::Ann)?;
     let record = infer::build(&code, name, &ann).map_err(|rejects| Failure::Record {
         entry: code.base,
         rejects,

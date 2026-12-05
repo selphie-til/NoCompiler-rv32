@@ -21,6 +21,11 @@
 //! `extern`, `partial`, `inv`, `join` or `with` begins an annotation; any other `#:` line
 //! continues the one before it. Which annotations a point may carry, and what they mean, is
 //! `infer.rs`.
+//!
+//! (unit U15a) A header line `global SYM ro|rw` names a data object of the image: [`expand_globals`]
+//! replaces it with `borrow ADDR ↦ bytes[SIZE] ro|rw`, the address and size of the symbol, before the
+//! signature is read. A borrow with numbers for its base and length is a constant range, whose bytes
+//! other agents may write at any moment (`Cap.constRange`, docs/isa/trust.md).
 
 /// A problem with the file, at a 1-based line.
 #[derive(Debug, PartialEq, Eq)]
@@ -174,6 +179,78 @@ pub fn parse(text: &str, sym: &str) -> Result<Ann, AnnError> {
     Ok(ann)
 }
 
+/// A data object as [`expand_globals`] needs it: address, size, and whether its section is writable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalObj {
+    pub addr: u32,
+    pub size: u32,
+    pub writable: bool,
+    /// Where it is, for the messages.
+    pub section: String,
+}
+
+/// Replace each clause `global SYM ro|rw` of the header with `borrow ADDR ↦ bytes[SIZE] ro|rw`,
+/// looking the symbol up with `lookup`. Refused: a `global` outside the header, a clause without a
+/// symbol and a mode, a symbol `lookup` refuses, `rw` on an object whose section is not writable,
+/// and the same symbol twice.
+pub fn expand_globals(
+    ann: &mut Ann,
+    lookup: impl Fn(&str) -> Result<GlobalObj, String>,
+) -> Result<(), AnnError> {
+    for b in &ann.blocks {
+        for a in &b.annots {
+            if a.text.split_whitespace().any(|w| w == "global") {
+                return Err(AnnError {
+                    line: a.line,
+                    msg: "`global` belongs in the header (the signature)".into(),
+                });
+            }
+        }
+    }
+    for h in &mut ann.header {
+        if !h.text.split_whitespace().any(|w| w == "global") {
+            continue;
+        }
+        let err = |msg: String| AnnError { line: h.line, msg };
+        let words: Vec<&str> = h.text.split_whitespace().collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            if words[i] != "global" {
+                out.push(words[i].to_string());
+                i += 1;
+                continue;
+            }
+            let (Some(sym), Some(mode)) = (words.get(i + 1), words.get(i + 2)) else {
+                return Err(err(
+                    "`global` needs a symbol and a mode: `global SYM ro|rw`".into(),
+                ));
+            };
+            if *mode != "ro" && *mode != "rw" {
+                return Err(err(format!(
+                    "`global {sym} {mode}`: the mode is `ro` or `rw`"
+                )));
+            }
+            if seen.contains(sym) {
+                return Err(err(format!("`global {sym}` is named twice")));
+            }
+            seen.push(sym);
+            let o = lookup(sym).map_err(|m| err(format!("`global {sym}`: {m}")))?;
+            if *mode == "rw" && !o.writable {
+                return Err(err(format!(
+                    "`global {sym} rw`: {sym} is in {}, which is not writable (no SHF_WRITE); a store to it does not change it as a store to RAM does",
+                    o.section
+                )));
+            }
+            out.push(format!("borrow {} ↦ bytes[{}] {mode}", o.addr, o.size));
+            i += 3;
+        }
+        h.text = out.join(" ");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +277,40 @@ mod tests {
         assert_eq!(a.blocks[0].offset, 4);
         assert_eq!(a.blocks[0].annots.len(), 2);
         assert_eq!(a.blocks[0].annots[0].text, "inv [i] a5: int(i)");
+    }
+
+    #[test]
+    fn globals_expand_in_the_header() {
+        let obj = |w: bool| GlobalObj {
+            addr: 0x40809024,
+            size: 4,
+            writable: w,
+            section: ".dram0.bss".into(),
+        };
+        let t = "#: fn f []\n#:   global xTickCount ro\n#:   out a0: int\n#:   stack 0\n";
+        let mut a = parse(t, "f").unwrap();
+        expand_globals(&mut a, |s| {
+            assert_eq!(s, "xTickCount");
+            Ok(obj(true))
+        })
+        .unwrap();
+        assert_eq!(
+            a.header[0].text,
+            "fn f [] borrow 1082167332 ↦ bytes[4] ro out a0: int stack 0"
+        );
+        let rw = "#: fn f []\n#:   global x rw\n";
+        let mut a = parse(rw, "f").unwrap();
+        let e = expand_globals(&mut a, |_| Ok(obj(false))).unwrap_err();
+        assert!(e.msg.contains("not writable"), "{}", e.msg);
+        let mut a = parse(rw, "f").unwrap();
+        let e = expand_globals(&mut a, |_| Err("no symbol named x".into())).unwrap_err();
+        assert!(e.msg.contains("no symbol named x"), "{}", e.msg);
+        let mut a = parse("#: fn f []\n#:   global x\n", "f").unwrap();
+        assert!(expand_globals(&mut a, |_| Ok(obj(true))).is_err());
+        let mut a = parse("#: fn f []\n#:   global x ro\n#:   global x ro\n", "f").unwrap();
+        assert!(expand_globals(&mut a, |_| Ok(obj(true))).is_err());
+        let mut a = parse("#: fn f []\n[at .Lf_4]\n#: inv [] global x ro\n", "f").unwrap();
+        assert!(expand_globals(&mut a, |_| Ok(obj(true))).is_err());
     }
 
     #[test]

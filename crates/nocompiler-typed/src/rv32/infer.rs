@@ -114,7 +114,71 @@ fn header_sig(name: &str, ann: &Ann) -> Result<(sig::Sig, Names), Rejects> {
         Target::Riscv32,
     )
     .map_err(|m| vec![ann_err(header.line, m)])?;
+    fixed_borrows(&sig).map_err(|m| vec![ann_err(header.line, m)])?;
     Ok((sig, names))
+}
+
+/// Refuse a borrow at a fixed address that is not a constant range (unit U15a, question 5 (a) of
+/// docs/rv32/u15-globals-design.md). The region of a borrow whose base and length are numbers
+/// (`Cap.constRange`, what `global SYM ro|rw` expands to) is shared: the theorem lets other agents
+/// write it at any moment. A borrow whose base the entry constraint fixes to one value
+/// (`borrow t ↦ bytes[6] ro where t = 1107369612`), or a numeric base with a length that is not a
+/// number, would name the same memory as an exclusive range, which no other agent writes. That is
+/// U7's meaning, under its assumption, but not what a global is; write `global SYM ro|rw` or the
+/// numbers instead.
+///
+/// The base is fixed when the constraint, taken twice over two copies of the variables, gives that
+/// the two bases are equal. A constraint with no solution fixes nothing here (`safe prove` refuses
+/// it for want of a witness).
+fn fixed_borrows(sig: &sig::Sig) -> Result<(), String> {
+    use crate::presburger::{Verdict, prove};
+    use crate::sig::CapKind;
+    let pre = &sig.pre;
+    if prove(pre, &Formula::False) == Verdict::Proved {
+        return Ok(());
+    }
+    let mut vars: BTreeSet<Var> = BTreeSet::new();
+    for p in pre {
+        p.vars(&mut vars);
+    }
+    for c in &sig.borrow {
+        if let CapKind::Bytes { base, len, .. } = &c.kind {
+            vars.extend(base.vars().chain(len.vars()));
+        }
+    }
+    let top = vars.iter().map(|v| v.0).max().unwrap_or(0) + 1;
+    let copy: BTreeMap<Var, Lin> = vars
+        .iter()
+        .map(|v| (*v, Lin::var(Var(v.0 + top))))
+        .collect();
+    let mut hyps = pre.clone();
+    for p in pre {
+        match p.map_lin(&mut |l| l.subst_all(&copy)) {
+            Some(q) => hyps.push(q),
+            None => return Ok(()),
+        }
+    }
+    for c in &sig.borrow {
+        let CapKind::Bytes { base, len, .. } = &c.kind else {
+            continue;
+        };
+        if base.is_const() && len.is_const() {
+            continue;
+        }
+        let fixed = base.is_const()
+            || match base.subst_all(&copy).and_then(|b2| base.sub(&b2)) {
+                Some(d) => prove(&hyps, &Formula::Eq(d)) == Verdict::Proved,
+                None => false,
+            };
+        if fixed {
+            return Err(if base.is_const() {
+                "a borrow at a fixed address needs a constant length: it is a global, whose bytes other agents may write; write `global SYM ro|rw` or `borrow ADDR ↦ bytes[N] ro|rw` with numbers".into()
+            } else {
+                "the entry constraint fixes this borrow's base to one address: name a global with `global SYM ro|rw` (or `borrow ADDR ↦ bytes[N] ro|rw` with numbers), whose bytes other agents may write, not with a parameter pinned to its address".into()
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The signature of the function `name` from its `.ann` header alone. An assumed callee (U9c)

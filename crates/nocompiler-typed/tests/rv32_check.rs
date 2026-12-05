@@ -268,11 +268,43 @@ fn a_borrow_with_a_field_is_outside_the_profile() {
 }
 
 #[test]
+fn a_witness_keeps_a_constant_range_off_the_code() {
+    use nocompiler_typed::rv32::witness;
+    // U15a: a read-only range with a constant base and length is a global, whose bytes may change
+    // after every step; over the function's own code `Protected` cannot hold, and no witness exists
+    let over = mutate(
+        &ann("vListInitialise"),
+        "borrow p ↦ bytes[20] rw",
+        "borrow p ↦ bytes[20] rw, 1107341944 ↦ bytes[4] ro",
+    );
+    let c = run("vListInitialise", &over).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    let e = witness::find(&c.record, &c.code).unwrap_err();
+    assert!(e.starts_with(witness::NONE_FOUND), "{e}");
+    // the same range elsewhere (xTickCount's word) has one; a read-only range over a parameter is
+    // not shared and may still meet the code
+    let away = mutate(
+        &ann("vListInitialise"),
+        "borrow p ↦ bytes[20] rw",
+        "borrow p ↦ bytes[20] rw, 1082167332 ↦ bytes[4] ro",
+    );
+    let c = run("vListInitialise", &away).unwrap();
+    witness::find(&c.record, &c.code).unwrap();
+    assert!(witness::const_range(&c.record.sig.borrow[1]));
+    assert!(!witness::const_range(&c.record.sig.borrow[0]));
+}
+
+#[test]
 fn a_witness_keeps_the_writable_range_apart() {
     use nocompiler_typed::rv32::witness;
-    // the precondition fixes the address on the function's own code: the range it may write is the
-    // code, so `Protected` cannot hold and no witness is found, though the record is accepted
-    let a = mutate(&ann("vListInitialise"), "4 ∣ p", "4 ∣ p ∧ p = 1107341944");
+    // the precondition puts the address on the function's own code (within 8 bytes of its start; a
+    // single address is a pinned borrow, refused since U15a): the range it may write is the code, so
+    // `Protected` cannot hold and no witness is found, though the record is accepted
+    let a = mutate(
+        &ann("vListInitialise"),
+        "4 ∣ p",
+        "4 ∣ p ∧ 1107341944 ≤ p ∧ p ≤ 1107341952",
+    );
     let c = run("vListInitialise", &a).unwrap();
     assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
     let e = witness::find(&c.record, &c.code).unwrap_err();
@@ -533,11 +565,11 @@ fn a_witness_for_the_precondition() {
         );
     }
     // a value no small number gives (found by bisection), a large one, a stack that the first
-    // sp would hit
+    // sp would hit (p in a short interval: one address is a pinned borrow, refused since U15a)
     for (what, text, vals, sp) in [
         (
-            "p and n fixed",
-            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 123456 ∧ n = 77"),
+            "p in an interval, n fixed",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 123456 ≤ p ∧ p ≤ 123460 ∧ n = 77"),
             vec![(0, 123456), (1, 77)],
             None,
         ),
@@ -550,7 +582,11 @@ fn a_witness_for_the_precondition() {
         (
             "the stack meets the first sp",
             mutate(
-                &mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 1082261000 ∧ n = 1000"),
+                &mutate(
+                    &sum,
+                    "4 ∣ p",
+                    "4 ∣ p ∧ 1082261000 ≤ p ∧ p ≤ 1082261004 ∧ n = 1000",
+                ),
                 "stack  0",
                 "stack  16",
             ),

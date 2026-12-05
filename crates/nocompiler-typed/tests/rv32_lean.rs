@@ -96,10 +96,11 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
         ("nc_qmul", "accepted", qmul.clone(), true),
         ("nc_pixel_index", "accepted", pixel.clone(), true),
         // accepted, with a witness that is not the all-zero valuation and a sp that is not the first
+        // (p in a short interval: one address is a pinned borrow, refused since U15a)
         (
             "nc_sum",
-            "p and n fixed",
-            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 123456 ∧ n = 77"),
+            "p in an interval, n fixed",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 123456 ≤ p ∧ p ≤ 123460 ∧ n = 77"),
             true,
         ),
         (
@@ -112,7 +113,11 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             "nc_sum",
             "stack meets the first sp",
             mutate(
-                &mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p = 1082261000 ∧ n = 1000"),
+                &mutate(
+                    &sum,
+                    "4 ∣ p",
+                    "4 ∣ p ∧ 1082261000 ≤ p ∧ p ≤ 1082261004 ∧ n = 1000",
+                ),
                 "stack  0",
                 "stack  16",
             ),
