@@ -21,7 +21,14 @@ and one makes it larger:
   writes it may have made are all covered by letting the byte take any value when it goes below sp
   and when it comes back from below;
 * an instruction whose result has sp outside `[base, top]` of the stack region (`top` is the entry sp,
-  `Perm.spOk`) is not a step: the run is stuck there.
+  `Perm.spOk`) is not a step: the run is stuck there;
+* (unit U14a) a load may also read a word of the peripheral window (`ioMem`) and a store may write one
+  outside the blocks of `ioDeny`, with `lw` and `sw` only; after every step every byte of the window may
+  hold any value (`Perm.Havoc`). A peripheral register changes between instructions (a counter, a status
+  bit, the effect of a write), so a read returns an arbitrary word, two reads of one register may differ,
+  and nothing a store writes there is read back.
+
+`HwIoStep` is the machine with its peripherals: a `HwStep`, after which the window may hold anything.
 
 `HwStep`'s result is always one of the results `Step` allows when `Step` allows the instruction at
 all (`HwStep.toStep`).
@@ -44,6 +51,40 @@ def mem (r : Region) (x : Word) : Prop := (x - r.base).toNat < r.size
 /-- The `n` bytes from `a` all lie in `r`. -/
 def covers (r : Region) (a : Word) (n : Nat) : Prop := (a - r.base).toNat + n ≤ r.size
 end Region
+
+/-! ## The peripheral window (unit U14a) -/
+
+/-- The peripheral registers of the ESP32-C61: `0x60000000` to `0x600CFFFF` (TRM v1.0, table 5.3-1).
+    The same for every function (docs/rv32/u14-periph-design.md, option (a)). -/
+def ioWindow : Region := ⟨0x60000000, 0xD0000⟩
+
+/-- The blocks of the window no run may write (docs/rv32/u14-periph-design.md, question 3 (iii)): the
+    ones that fetch instructions or start DMA, and those of access permissions, interrupts, the watchdog
+    and bus monitoring. Each runs from its base in ESP-IDF v6.1.1 `soc/esp32c61/register/soc/reg_base.h`
+    to the next base there (CACHE to the end of the window), so a block covers any unnamed addresses
+    after it: CPU_APM runs to PMU's base and covers `MODEM_SYSCON` and `MODEM_LPCON`. -/
+def ioDeny : List Region :=
+  [ ⟨0x60002000, 0x1000⟩    -- MSPI0
+  , ⟨0x60003000, 0x1000⟩    -- MSPI1
+  , ⟨0x60010000, 0x3000⟩    -- INTMTX
+  , ⟨0x60080000, 0x1000⟩    -- AHB_DMA
+  , ⟨0x60081000, 0x8000⟩    -- SPI2
+  , ⟨0x60092000, 0x1000⟩    -- MEM_MONITOR
+  , ⟨0x60098000, 0x1000⟩    -- TEE
+  , ⟨0x60099000, 0x1000⟩    -- HP_APM
+  , ⟨0x6009A000, 0x16000⟩   -- CPU_APM
+  , ⟨0x600B1C00, 0xC00⟩     -- LP_WDT
+  , ⟨0x600B3400, 0x400⟩     -- LP_TEE
+  , ⟨0x600B3800, 0x800⟩     -- LP_APM
+  , ⟨0x600C2000, 0x3000⟩    -- BUS_MONITOR
+  , ⟨0x600C5000, 0x3000⟩    -- INTPRI
+  , ⟨0x600C8000, 0x8000⟩ ]  -- CACHE
+
+/-- The byte at `x` is a byte of the peripheral window. -/
+def ioMem (x : Word) : Prop := ioWindow.mem x
+
+/-- The byte at `x` is a byte of the window a store may write: in no block of `ioDeny`. -/
+def ioWritable (x : Word) : Prop := ioMem x ∧ ∀ r ∈ ioDeny, ¬ r.mem x
 
 namespace Reg
 abbrev zero : Reg := 0
@@ -98,9 +139,10 @@ def readableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.rd ++ P.wr, r.mem
 /-- The byte at `x` may be written when the stack pointer is `sp`. -/
 def writableAt (P : Perm) (sp x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stackAt sp x
 
-/-- The byte at `x` may be written when the stack pointer is some value: the bytes `P` could ever
-    let a run write. `Protected` and the memory frame read this, so they do not depend on a state. -/
-def writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x
+/-- The byte at `x` may change in a run for some value of the stack pointer: the bytes `P` could ever
+    let a run write, and every byte of the peripheral window, which changes on its own (the blocks of
+    `ioDeny` too). `Protected` and the memory frame read this, so they do not depend on a state. -/
+def writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x ∨ ioMem x
 
 /-- Every byte of the `n` bytes from `a` may be read when the stack pointer is `sp`; the bytes need
     not lie in one region. -/
@@ -111,14 +153,18 @@ def canWrite (P : Perm) (sp a : Word) (n : Nat) : Prop :=
   ∀ i, i < n → P.writableAt sp (a + BitVec.ofNat 32 i)
 
 theorem writable_of_at {P : Perm} {sp x : Word} (h : P.writableAt sp x) : P.writable x :=
-  h.elim Or.inl fun h => Or.inr h.1
+  h.elim Or.inl fun h => Or.inr (Or.inl h.1)
 end Perm
 
 /-- What an instruction at state `s` needs from the permission: the accesses lie in it for the sp of
-    `s`, the state before the instruction. -/
+    `s`, the state before the instruction, or (unit U14a) the access is a word (`lw`, `sw`: width 4) of
+    the peripheral window, outside the blocks of `ioDeny` for a store. `exec` has no result for a
+    misaligned access, so a word of the window that a step reads or writes is 4-aligned. -/
 def InstrOk (P : Perm) : Instr → State → Prop
-  | .load op _ rs1 off, s => P.canRead (s.reg Reg.sp) (ea s rs1 off) op.width
-  | .store op rs1 _ off, s => P.canWrite (s.reg Reg.sp) (ea s rs1 off) op.width
+  | .load op _ rs1 off, s => P.canRead (s.reg Reg.sp) (ea s rs1 off) op.width ∨
+      (op.width = 4 ∧ ∀ i, i < 4 → ioMem (ea s rs1 off + BitVec.ofNat 32 i))
+  | .store op rs1 _ off, s => P.canWrite (s.reg Reg.sp) (ea s rs1 off) op.width ∨
+      (op.width = 4 ∧ ∀ i, i < 4 → ioWritable (ea s rs1 off + BitVec.ofNat 32 i))
   | _, _ => True
 
 /-! ## The code image -/
@@ -174,24 +220,32 @@ def fetchMem (m : Word → Byte) (pc : Word) : Option Decoded :=
 
 /-- `s'` is `s₁`, the state `s` steps to, except that the bytes of the stack region that this step
     moved across the stack pointer, in either direction (`Perm.lost` and `Perm.gained`, for the sp of
-    `s` and the sp of `s₁`), may hold any value. Only memory differs: the registers and the pc are
-    `s₁`'s. -/
+    `s` and the sp of `s₁`), and every byte of the peripheral window (`ioMem`, unit U14a) may hold any
+    value. Only memory differs: the registers and the pc are `s₁`'s. -/
 structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
   regs : s'.regs = s₁.regs
   pc : s'.pc = s₁.pc
   mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) x →
-    s'.mem x = s₁.mem x
+    ¬ ioMem x → s'.mem x = s₁.mem x
 
 /-- The machine. -/
 inductive HwStep : State → State → Prop
   | exec {s s' : State} {d : Decoded} :
       aligned s.pc 2 → fetchMem s.mem s.pc = some d → exec d.instr d.len s = some s' → HwStep s s'
 
-/-- What proofs step through: instructions from the image, accesses within `P`, the sp after the
-    instruction not above the top of the stack region (`Perm.spOk`), and the bytes of the stack
-    region that the instruction moves across the stack pointer take any value (`Perm.Havoc`).
-    `s'` is the result of `exec` (`s₁`) when no byte moves, which is every instruction that does not
-    change sp. -/
+/-- The machine with its peripherals (unit U14a): a machine step to `s₁`, after which every byte of
+    the peripheral window may hold any value. The registers, the pc and the bytes outside the window are
+    `s₁`'s. -/
+inductive HwIoStep : State → State → Prop
+  | step {s s₁ s' : State} :
+      HwStep s s₁ → s'.regs = s₁.regs → s'.pc = s₁.pc → (∀ x, ¬ ioMem x → s'.mem x = s₁.mem x) →
+      HwIoStep s s'
+
+/-- What proofs step through: instructions from the image, accesses within `P` or the peripheral
+    window, the sp after the instruction not above the top of the stack region (`Perm.spOk`), and the
+    bytes of the stack region that the instruction moves across the stack pointer and the bytes of the
+    window take any value (`Perm.Havoc`). `s'` is the result of `exec` (`s₁`) outside the window when
+    no byte moves, which is every instruction that does not change sp. -/
 inductive Step (c : Code) (P : Perm) : State → State → Prop
   | exec {s s₁ s' : State} {d : Decoded} :
       c.fetch s.pc = some d → InstrOk P d.instr s → exec d.instr d.len s = some s₁ →
@@ -201,16 +255,13 @@ namespace Perm
 variable {P : Perm} {s s₁ s' : State}
 
 /-- The no-havoc choice: `s₁` itself. -/
-theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ _ => rfl⟩
+theorem Havoc.refl (P : Perm) (s s₁ : State) : P.Havoc s s₁ s₁ := ⟨rfl, rfl, fun _ _ _ _ => rfl⟩
 
-/-- A step that leaves sp as it was moves no byte, so the result is `s₁`. -/
-theorem Havoc.eq_of_sp (h : P.Havoc s s₁ s') (hsp : s₁.reg Reg.sp = s.reg Reg.sp) : s' = s₁ := by
-  have hm : s'.mem = s₁.mem := funext fun x =>
-    h.mem x (fun hl => hl.2 (by rw [hsp]; exact hl.1)) (fun hg => hg.1 (by rw [← hsp]; exact hg.2))
-  cases s'
-  cases s₁
-  simp only [State.mk.injEq]
-  exact ⟨h.regs, h.pc, hm⟩
+/-- A step that leaves sp as it was moves no byte of the stack region, so the result is `s₁` outside
+    the peripheral window. -/
+theorem Havoc.mem_of_sp (h : P.Havoc s s₁ s') (hsp : s₁.reg Reg.sp = s.reg Reg.sp) :
+    ∀ x, ¬ ioMem x → s'.mem x = s₁.mem x := fun x =>
+  h.mem x (fun hl => hl.2 (by rw [hsp]; exact hl.1)) (fun hg => hg.1 (by rw [← hsp]; exact hg.2))
 
 end Perm
 

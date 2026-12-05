@@ -16,17 +16,22 @@ every machine execution from the starting state that has not yet left the region
 * `Exec.hw_final`: satisfies the postcondition when it leaves `D`;
 * `Exec.hw_terminates`: cannot stay in `D` forever;
 
-and `VerifiedImg.hw` states the three for a function specification. They are proved once, here,
-for every program. This file is not part of the trusted base: the definitions a reader checks
-are `HwStep` and `fetchMem` (RV32/Step.lean), `Code.Loaded` and `Protected` below.
+and `VerifiedImg.hw` states the three for a function specification. The same three hold of the
+machine with its peripherals (`HwIoStep`: after every machine step the peripheral window may hold
+anything, unit U14a): `Exec.hwio_safe`, `Exec.hwio_final`, `Exec.hwio_terminates` and
+`VerifiedImg.hwio`. They are proved once, here, for every program. This file is not part of the
+trusted base: the definitions a reader checks are `HwStep`, `HwIoStep` and `fetchMem`
+(RV32/Step.lean), `Code.Loaded` and `Protected` below.
 
-`HwStep` is deterministic and has no interrupts. `Step` also lets the bytes of the stack region that
-an instruction moves across the sp take any value (`Perm.Havoc`, RV32/Step.lean), and has no result
-whose sp is above the top of the stack region (`Perm.spOk`). Where `Step` allows an instruction at all,
-the machine's result is one of the results it allows (`HwStep.toStep`: the no-havoc choice), so the
-theorems above hold of the machine as they did; and a `Step` is a machine step but for those bytes
-(`Step.toHw`). The frame (`Step.frame`) does not change: the bytes `Step` may havoc are bytes of the
-stack region, which `P.writable` holds whole.
+`HwStep` is deterministic and has no interrupts and no peripherals. `Step` also lets the bytes of the
+stack region that an instruction moves across the sp and the bytes of the peripheral window take any
+value (`Perm.Havoc`, RV32/Step.lean), and has no result whose sp is above the top of the stack region
+(`Perm.spOk`). Where `Step` allows an instruction at all, the machine's result is one of the results
+it allows (`HwStep.toStep`: the no-havoc choice), and so is every result of `HwIoStep`
+(`HwIoStep.toStep`: the window's bytes are among those the havoc frees), so the theorems above hold of
+both; and a `Step` is a machine step but for those bytes (`Step.toHw`). The frame (`Step.frame`) does
+not change: the bytes `Step` may havoc are bytes of the stack region and of the window, which
+`P.writable` holds whole.
 
 ## What the premises stand for on the ESP32-C61
 
@@ -137,20 +142,24 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
     · cases h
       refine writeLE_frame _ _ _ _ _ (fun i hi he => hx ?_)
       rw [he]
-      exact Perm.writable_of_at (hok i hi)
+      rcases hok with hok | ⟨hw, hok⟩
+      · exact Perm.writable_of_at (hok i hi)
+      · exact Or.inr (Or.inr (hok i (hw ▸ hi)).1)
     · cases h
   | iop op rd rs1 imm => cases h; exact mem_eq (State.setReg_mem ..)
   | shift op rd rs1 sh => cases h; exact mem_eq (State.setReg_mem ..)
   | rop op rd rs1 rs2 => cases h; exact mem_eq (State.setReg_mem ..)
 
-/-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`, `Perm.gained`) are bytes of
-    the stack region, which `P.writable` holds whole, so the frame does not depend on the havoc. -/
+/-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`, `Perm.gained`,
+    `ioMem`) are bytes of the stack region and of the peripheral window, which `P.writable` holds
+    whole, so the frame does not depend on the havoc. -/
 theorem Step.frame {c : Code} {P : Perm} {s s' : State} (h : Step c P s s') :
     ∀ x, ¬ P.writable x → s'.mem x = s.mem x := by
   cases h with
   | exec _ hok hx _ hh =>
     intro x hw
-    rw [hh.mem x (fun hl => hw (Or.inr hl.1.1)) (fun hg => hw (Or.inr hg.2.1))]
+    rw [hh.mem x (fun hl => hw (Or.inr (Or.inl hl.1.1))) (fun hg => hw (Or.inr (Or.inl hg.2.1)))
+      (fun hi => hw (Or.inr (Or.inr hi)))]
     exact exec_frame hok hx x hw
 
 /-! ## The image stays loaded -/
@@ -197,6 +206,22 @@ theorem HwStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s
       rw [hxs] at hx1
       cases hx1
       exact .exec hf hok hxs hsp1 (Perm.Havoc.refl P s _)
+
+/-- A machine step with its peripherals from a state where `P` allows a step is a `P`-step: the
+    window bytes it changes are among those `Perm.Havoc` frees. -/
+theorem HwIoStep.toStep {c : Code} {P : Perm} {s s₁ s' : State} (hl : c.Loaded s.mem)
+    (hP : Step c P s s₁) (h : HwIoStep s s') : Step c P s s' := by
+  cases h with
+  | step hs hr hpc hm =>
+    cases hP with
+    | exec hf hok hx1 hsp1 _ =>
+      cases hs with
+      | exec _ hd hxs =>
+        rw [Code.fetchMem_eq hl hf] at hd
+        cases hd
+        rw [hxs] at hx1
+        cases hx1
+        exact .exec hf hok hxs hsp1 ⟨hr, hpc, fun x _ _ hi => hm x hi⟩
 
 /-- A `P`-step is a machine step with some bytes havoced, when the image is 2-byte aligned (the pc
     is then too): the machine can step to `s₁`, and the `P`-step's result is `s₁` but for the bytes
@@ -285,6 +310,82 @@ theorem Exec.hw_terminates {s : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem
 
 end
 
+/-! ## The machine with its peripherals (unit U14a) -/
+
+/-- A machine execution with peripherals from `s` to `t` whose every state before `t` is in `D`. -/
+inductive HwIoRun (D : Dom) : State → State → Prop
+  | refl {s : State} : HwIoRun D s s
+  | step {s s₁ t : State} : D.mem s.pc → HwIoStep s s₁ → HwIoRun D s₁ t → HwIoRun D s t
+
+/-- A machine step is a machine step with peripherals that leaves the window as it is. -/
+theorem HwStep.toIo {s s' : State} (h : HwStep s s') : HwIoStep s s' :=
+  .step h rfl rfl fun _ _ => rfl
+
+section
+variable {c : Code} {P : Perm} {D : Dom} {Q : State → Prop}
+
+/-- Every state a machine execution with peripherals reaches inside `D` still satisfies `Exec`. -/
+theorem Exec.hwio_run {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) (hr : HwIoRun D s t) : Exec c P D Q t ∧ c.Loaded t.mem := by
+  induction hr with
+  | refl => exact ⟨h, hl⟩
+  | step hd hs _ ih =>
+    unfold Exec NoCompiler.Core.Exec at h
+    cases h with
+    | done hq => exact absurd hd hq.1
+    | step _ hex hall =>
+      obtain ⟨s₁, h₁⟩ := hex
+      have hstep := hs.toStep hl h₁
+      exact ih (hall _ hstep) (hstep.loaded hp hl)
+
+/-- No fault and memory safety with peripherals: inside `D`, the machine can always step, and every
+    step it can take, whatever the peripherals then do to the window, is one `P` allows. -/
+theorem Exec.hwio_safe {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) (hb : c.Aligned) (hr : HwIoRun D s t) (hd : D.mem t.pc) :
+    (∃ t', HwIoStep t t') ∧ ∀ t', HwIoStep t t' → Step c P t t' := by
+  obtain ⟨ht, hlt⟩ := Exec.hwio_run h hl hp hr
+  unfold Exec NoCompiler.Core.Exec at ht
+  cases ht with
+  | done hq => exact absurd hd hq.1
+  | step _ hex _ =>
+    obtain ⟨t₁, h₁⟩ := hex
+    obtain ⟨t₂, h₂, -⟩ := h₁.toHw hlt hb
+    exact ⟨⟨t₂, h₂.toIo⟩, fun t' h' => h'.toStep hlt h₁⟩
+
+/-- Leaving `D` (returning) with peripherals, the postcondition holds. -/
+theorem Exec.hwio_final {s t : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) (hr : HwIoRun D s t) (hf : ¬ D.mem t.pc) : Q t := by
+  obtain ⟨ht, _⟩ := Exec.hwio_run h hl hp hr
+  unfold Exec NoCompiler.Core.Exec at ht
+  cases ht with
+  | done hq => exact hq.2
+  | step hd _ _ => exact absurd hd hf
+
+/-- Termination with peripherals: no machine execution with peripherals stays in `D` forever. -/
+theorem Exec.hwio_terminates {s : State} (h : Exec c P D Q s) (hl : c.Loaded s.mem)
+    (hp : Protected c P) :
+    ¬ ∃ f : Nat → State, f 0 = s ∧ ∀ n, D.mem (f n).pc ∧ HwIoStep (f n) (f (n + 1)) := by
+  rintro ⟨f, hf0, hf⟩
+  suffices ∀ u, Exec c P D Q u → ∀ k, f k = u → c.Loaded u.mem → False from
+    this s h 0 hf0 hl
+  intro u hu
+  unfold Exec NoCompiler.Core.Exec at hu
+  induction hu with
+  | done hq =>
+    intro k hk _
+    obtain ⟨hd, _⟩ := hf k
+    rw [hk] at hd
+    exact hq.1 hd
+  | step _ hex _ ih =>
+    intro k hk hl'
+    obtain ⟨_, h₁⟩ := hex
+    obtain ⟨_, hs⟩ := hf k
+    rw [hk] at hs
+    have hstep := hs.toStep hl' h₁
+    exact ih _ hstep (k + 1) rfl (hstep.loaded hp hl')
+
+end
+
 /-- A verified function on the machine: entered as `Entry` says, with the precondition, the
     code loaded in memory and not writable under the function's permission, and an image whose
     segments are 2-byte aligned, every machine execution of it can step while in `D` and steps as the
@@ -301,5 +402,19 @@ theorem VerifiedImg.hw {α : Type} {c : Code} {D : Dom} {entry : Word} {sp : Spe
   have h := hv a s he hpre
   ⟨fun _ hr hd => Exec.hw_safe h hl hp hb hr hd, fun _ hr hf => Exec.hw_final h hl hp hr hf,
     Exec.hw_terminates h hl hp⟩
+
+/-- A verified function on the machine with its peripherals (unit U14a): as `VerifiedImg.hw`, for
+    the executions in which the peripheral window may change after every step (`HwIoStep`). -/
+theorem VerifiedImg.hwio {α : Type} {c : Code} {D : Dom} {entry : Word} {sp : Spec α}
+    (hv : VerifiedImg c D entry sp) {a : α} {s : State}
+    (he : Entry D entry s) (hpre : sp.pre a s)
+    (hp : Protected c (sp.perm a s)) (hl : c.Loaded s.mem) (hb : c.Aligned) :
+    (∀ t, HwIoRun D s t → D.mem t.pc →
+      (∃ t', HwIoStep t t') ∧ ∀ t', HwIoStep t t' → Step c (sp.perm a s) t t') ∧
+    (∀ t, HwIoRun D s t → ¬ D.mem t.pc → sp.Done a s t) ∧
+    ¬ ∃ f : Nat → State, f 0 = s ∧ ∀ n, D.mem (f n).pc ∧ HwIoStep (f n) (f (n + 1)) :=
+  have h := hv a s he hpre
+  ⟨fun _ hr hd => Exec.hwio_safe h hl hp hb hr hd, fun _ hr hf => Exec.hwio_final h hl hp hr hf,
+    Exec.hwio_terminates h hl hp⟩
 
 end NoCompiler.RV32

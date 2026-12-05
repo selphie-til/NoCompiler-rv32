@@ -71,7 +71,7 @@ theorem pixel_meets_two (T : TokEnv) : Meets twoCode [(0x40801888, 26)] 0x408018
     IRAM segment and before the flash one), and has no stack. -/
 def gapPerm : Perm := { rd := [], wr := [⟨0x40a00000, 64⟩], stk := ⟨0x40a00100, 0⟩ }
 
-/-- Writable memory between the segments is not code. An image of one span from the IRAM segment
+/-- Writable memory between the segments is not code, nor is the peripheral window. An image of one span from the IRAM segment
     to the flash one would contain it. -/
 theorem gap_protected : Protected twoCode gapPerm := by
   rintro x hx ⟨g, hg, hm⟩
@@ -79,11 +79,15 @@ theorem gap_protected : Protected twoCode gapPerm := by
     List.mem_singleton] at hg
   unfold Perm.writable at hx
   simp only [gapPerm, List.mem_singleton, exists_eq_left, Region.mem] at hx
-  rcases hg with rfl | rfl <;> rcases hx with hx | hx
+  rcases hg with rfl | rfl <;> rcases hx with hx | hx | hx
   · change (x - 0x4200626e).toNat < 2 * 8 at hm; bv_omega
   · change (x - 0x4200626e).toNat < 2 * 8 at hm; change (x - 0x40a00100).toNat < 0 at hx; omega
+  · change (x - 0x4200626e).toNat < 2 * 8 at hm; change (x - 0x60000000).toNat < 0xD0000 at hx
+    bv_omega
   · change (x - 0x40801888).toNat < 2 * 13 at hm; bv_omega
   · change (x - 0x40801888).toNat < 2 * 13 at hm; change (x - 0x40a00100).toNat < 0 at hx; omega
+  · change (x - 0x40801888).toNat < 2 * 13 at hm; change (x - 0x60000000).toNat < 0xD0000 at hx
+    bv_omega
 
 /-- A permission that lets a run write the first 4 bytes of the IRAM segment is not protected. -/
 theorem iram_unprotected : ¬ Protected twoCode { gapPerm with wr := [⟨0x40801888, 4⟩] } := by

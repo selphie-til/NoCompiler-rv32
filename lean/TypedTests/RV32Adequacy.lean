@@ -34,7 +34,9 @@ theorem start_pre (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) :
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hc
   · intro i j hi; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hi
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hc
-  · exact Nat.zero_le _
+  · refine ⟨Nat.zero_le _, fun c hc => ?_, fun x hx => ?_⟩
+    · simp [NoCompiler.Typed.Sig.entryCaps, sig] at hc
+    · simp [Spec.stackRegion, Region.mem, sig] at hx
 
 theorem loaded : code.Loaded start.mem := by
   intro g hg
@@ -48,12 +50,19 @@ theorem loaded : code.Loaded start.mem := by
 
 theorem aligned_base : code.Aligned := by decide
 
-/-- No capability and no stack: nothing is writable, so nothing overlaps the code. -/
+/-- No capability and no stack: nothing is writable but the peripheral window, which the code
+    misses. -/
 theorem prot (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) (s : State) :
     Protected code ((Sig.spec sig T).perm a s) := by
-  rintro x (⟨r, hr, hm⟩ | hm)
+  rintro x (⟨r, hr, hm⟩ | hm | hm)
   · simp [Spec.perm, Sig.spec, Sig.writeRegions, NoCompiler.Typed.Sig.entryCaps, sig] at hr
   · exact absurd hm (by simp [Spec.perm, Sig.spec, sig, Spec.stackRegion, Region.mem])
+  · rintro ⟨g, hg, hgm⟩
+    simp only [code, Code.single, List.mem_singleton] at hg
+    subst hg
+    change (x - 0x42000000).toNat < 2 * 1 at hgm
+    change (x - 0x60000000).toNat < 0xD0000 at hm
+    bv_omega
 
 /-- The run the machine takes: one step, from the fetch of 0x8082 in memory to ra. -/
 theorem run : HwRun D start (start.setPc (start.reg 1)) := by

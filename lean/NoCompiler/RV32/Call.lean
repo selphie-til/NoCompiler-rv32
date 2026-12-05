@@ -110,8 +110,8 @@ theorem Nest.writableAt (h : Pg.Nest P) {sp x : Word} (hr : Pg.writableAt sp x) 
 theorem Nest.instrOk (h : Pg.Nest P) {i : Instr} {s : State} (hok : InstrOk Pg i s) :
     InstrOk P i s := by
   cases i with
-  | load op rd rs1 off => exact fun j hj => h.readableAt (hok j hj)
-  | store op rs1 rs2 off => exact fun j hj => h.writableAt (hok j hj)
+  | load op rd rs1 off => exact hok.imp_left fun hok j hj => h.readableAt (hok j hj)
+  | store op rs1 rs2 off => exact hok.imp_left fun hok j hj => h.writableAt (hok j hj)
   | _ => trivial
 
 /-- The sp bounds of the callee are the caller's. -/

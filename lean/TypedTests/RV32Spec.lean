@@ -66,9 +66,12 @@ theorem meets (T : TokEnv) : Meets code D entry T sig := by
       cases hf
       rw [hx] at hx'
       cases hx'
-      -- the return leaves sp alone: nothing is havoced
-      rw [hh.eq_of_sp rfl]
-      refine .done ⟨he.ret, rfl, fun _ _ => rfl, ι, F, fun _ _ => rfl, ?_, rfl, ?_, ?_, ?_, ?_⟩
+      -- the return leaves sp alone: only the bytes of the peripheral window may change, and the
+      -- empty signature reads no memory
+      have hr' : ∀ r, s'.reg r = s.reg r := fun r => by simp only [State.reg, hh.regs, State.setPc]
+      have hpc' : s'.pc = s.reg 1 := hh.pc
+      refine .done ⟨by show ¬ D.mem s'.pc; rw [hpc']; exact he.ret, hpc', fun r _ => hr' r, ι, F,
+        fun _ _ => rfl, ?_, rfl, ?_, ?_, ?_, ?_⟩
       · exact fun p hp => nomatch hp
       · intro c hc; simp [NoCompiler.Typed.Sig.exitCaps, sig] at hc
       · intro i j hi; simp [NoCompiler.Typed.Sig.exitCaps, sig] at hi
@@ -92,13 +95,14 @@ theorem start_pre (T : TokEnv) (a : NoCompiler.Typed.Val × TokFp) :
     (Sig.spec sig T).pre a start := by
   unfold Sig.spec Sig.Pre
   dsimp only
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, Nat.zero_le _, ?_, ?_⟩
   · intro p hp; simp [sig] at hp
   · exact rfl
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hc
   · intro i j hi; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hi
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hc
-  · exact Nat.zero_le _
+  · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sig] at hc
+  · intro x hx; simp [Spec.stackRegion, Region.mem, sig] at hx
 
 /-- With an exit constraint that is `false`, no run ends well, so the function does not meet it. -/
 theorem not_meets_ff (T : TokEnv) :

@@ -22,7 +22,8 @@ environment, the region of a capability, its footprint, validity and separation,
 Entry (P1–P6): `Entry` gives P1 (pc at the entry, `ra` 2-aligned and outside the function)
 and 16 ∣ sp; `pre` gives the rest: registers as `in` says, the entry constraint, every
 `borrow`/`take` capability valid, the capabilities separated, none of them meeting the stack
-region, and the stack fitting below sp.
+region, and the stack fitting below sp; and (unit U14a) neither a capability nor the stack region
+meeting the peripheral window.
 
 During the run: the permission is one region per capability (read-only for `ro`, writable for
 `rw` and for the regions of a token) and the stack region. Every access stays in it (byte by
@@ -131,12 +132,16 @@ def writeRegions (ι : Typed.Val) (F : TokFp) : List Region :=
 def RegsHave (ι : Typed.Val) (s : State) (rs : List (Reg × Typed.IExpr)) : Prop :=
   ∀ p ∈ rs, HasInt ι (s.reg p.1) p.2
 
-/-- The entry conditions P2–P6 (P1 and 16 ∣ sp are `Entry`). -/
+/-- The entry conditions P2–P6 (P1 and 16 ∣ sp are `Entry`), and (unit U14a) no byte of a
+    capability or of the stack region is in the peripheral window: a peripheral register is not
+    memory a function holds. -/
 def Pre (T : TokEnv) (ι : Typed.Val) (F : TokFp) (s : State) : Prop :=
   RegsHave ι s σ.inRegs ∧ σ.pre.holds ι ∧
     (∀ c ∈ σ.entryCaps, Cap.valid T ι F s.mem c) ∧ Separated ι F σ.entryCaps ∧
     (∀ c ∈ σ.entryCaps, ∀ x, Cap.fp ι F c x → ¬ (Spec.stackRegion s σ.stack).mem x) ∧
-    σ.stack ≤ (s.reg Reg.sp).toNat
+    σ.stack ≤ (s.reg Reg.sp).toNat ∧
+    (∀ c ∈ σ.entryCaps, ∀ x, Cap.fp ι F c x → ¬ ioMem x) ∧
+    (∀ x, (Spec.stackRegion s σ.stack).mem x → ¬ ioMem x)
 
 /-- The exit conditions Q2–Q4 (Q1 is `Spec.Done`'s `Preserved`), and Q5. -/
 def Post (T : TokEnv) (ι : Typed.Val) (F : TokFp) (s : State) (s' : State) : Prop :=

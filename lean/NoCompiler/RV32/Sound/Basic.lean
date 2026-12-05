@@ -15,6 +15,25 @@ theorem holds_congr_vars {ι ι' : Typed.Val} {p : Typed.Constr}
     (h : ∀ y ∈ p.vars, ι y = ι' y) : p.holds ι ↔ p.holds ι' := by
   unfold Typed.Constr.holds; rw [Typed.Constr.eval_congr p h]
 
+/-! ### The peripheral window (unit U14a) -/
+
+/-- A byte of the peripheral window, as a number. -/
+theorem ioMem_nat {x : Word} (h : ioMem x) : 0x60000000 ≤ x.toNat ∧ x.toNat < 0x600D0000 := by
+  have h' : (x - 0x60000000).toNat < 0xD0000 := h
+  bv_omega
+
+/-- A stack region that does not wrap and lies below the window or above it misses it. -/
+theorem stackRegion_io {s : State} {n : Nat} (hn : n ≤ (s.reg Reg.sp).toNat)
+    (h : n = 0 ∨ (s.reg Reg.sp).toNat ≤ 0x60000000 ∨ 0x600D0000 + n ≤ (s.reg Reg.sp).toNat) :
+    ∀ x, (Spec.stackRegion s n).mem x → ¬ ioMem x := by
+  intro x hx hio
+  have a3 := ioMem_nat hio
+  have hx' : (x - (s.reg Reg.sp - BitVec.ofNat 32 n)).toNat < n := hx
+  have := (s.reg Reg.sp).isLt
+  have := x.isLt
+  rw [BitVec.toNat_sub, BitVec.toNat_sub, BitVec.toNat_ofNat] at hx'
+  omega
+
 /-! ### The invariant -/
 
 /-- The type `S` describes state `s` under valuation `ι`; `ι0` is the entry valuation, which the

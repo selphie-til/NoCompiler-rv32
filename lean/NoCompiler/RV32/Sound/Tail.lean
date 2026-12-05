@@ -84,7 +84,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
       (fun s2 => ¬ InD D s2 ∧ (Sig.spec f.sig T).Done (ιp, F) s0 s2) s := by
   have hshape := tail_shape htl
-  have hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat := hpre.2.2.2.2.2
+  have hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat := hpre.2.2.2.2.2.1
   unfold Fn.tailOk at htl
   rw [Bool.and_eq_true] at htl
   obtain ⟨-, htl⟩ := htl
@@ -115,11 +115,13 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   refine .step hd ⟨s.setPc t, .exec hf hin1 hex hspok (Perm.Havoc.refl _ _ _)⟩ (fun s' hst' => ?_)
   obtain ⟨s1', hx1, -, hh⟩ := Step.inv hf hst'
   rw [hex] at hx1; cases hx1
-  rw [hh.eq_of_sp rfl]
+  -- the callee is entered from `s'`: the jump's result, but for the bytes of the peripheral window
+  have hr' : ∀ r, s'.reg r = s.reg r := fun r => by simp only [State.reg, hh.regs, State.setPc]
+  have hpc' : s'.pc = t := hh.pc
   -- the callee's entry: this function's ra, and sp at the entry sp
   obtain ⟨hθ1, hθ2⟩ := callInst_spec hI
   let ιc : Val := IExpr.upd ι θ
-  have hinreg : Sig.RegsHave ιc (s.setPc t) g.inRegs := by
+  have hinreg : Sig.RegsHave ιc s' g.inRegs := by
     intro p hp
     have hpp := hinr p hp
     cases hr : S.reg p.1 with
@@ -127,7 +129,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     | some e =>
       rw [hr] at hpp
       have hv := (h.reg hr).congr' (ι' := ι) (e' := p.2.subst θ) (h.entEq hpp)
-      rw [State.reg_setPc]
+      rw [hr']
       unfold HasInt at hv ⊢
       rw [IExpr.eval_subst] at hv
       exact hv
@@ -136,28 +138,32 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     unfold Constr.holds at this ⊢
     rw [Typed.Constr.eval_subst] at this
     exact this
-  have hn : g.stack ≤ ((s.setPc t).reg Reg.sp).toNat := by
-    rw [State.reg_setPc, hsp0]; omega
-  have hentry : Entry Dg t (s.setPc t) :=
-    ⟨rfl, by rw [State.reg_setPc, hra]; exact fun hm => he.ret (hsub _ hm),
-      by rw [State.reg_setPc, hra]; exact he.retAligned, by rw [State.reg_setPc, hsp0]; exact he.sp⟩
-  have hN : ((Sig.spec g T).perm (ιc, F) (s.setPc t)).Nest ((Sig.spec f.sig T).perm (ιp, F) s0) := by
+  have hn : g.stack ≤ (s'.reg Reg.sp).toNat := by
+    rw [hr', hsp0]; omega
+  have hentry : Entry Dg t s' :=
+    ⟨hpc', by rw [hr', hra]; exact fun hm => he.ret (hsub _ hm),
+      by rw [hr', hra]; exact he.retAligned, by rw [hr', hsp0]; exact he.sp⟩
+  have hN : ((Sig.spec g T).perm (ιc, F) s').Nest ((Sig.spec f.sig T).perm (ιp, F) s0) := by
     rw [spec_perm_eq hok]
-    exact nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [State.reg_setPc, hsp0]; omega)
-      (by rw [State.reg_setPc, hsp0]; exact Nat.le_refl _)
-  refine VerifiedImg.call hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn) hn hsub hN
+    exact nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
+      (by rw [hr', hsp0]; exact Nat.le_refl _)
+  have hgio : ∀ x, (Spec.stackRegion s' g.stack).mem x → ¬ ioMem x := by
+    have := callee_io hN rfl hpre.2.2.2.2.2.2.2
+    rw [spec_perm_eq hok] at this
+    exact this
+  refine VerifiedImg.call hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
     (fun s2 hdone _ => .done ?_)
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hdone
-  have hpc2' : s2.pc = s0.reg Reg.ra := by rw [hpc2, State.reg_setPc, hra]
+  have hpc2' : s2.pc = s0.reg Reg.ra := by rw [hpc2, hr', hra]
   -- the type after the callee returns, without the slots, describes `s2`
   have h0 : Holds f (f.entryVal ιp s0) { S with slots := [] } s ι :=
     h.slots_sub rfl rfl (fun p hp => absurd hp List.not_mem_nil)
   have hH := afterCall_holds hpf hgv h0 hok ((instOf_slots g.params).trans hI) hag hregs hpost
-    (fun r hr => by rw [hpres r hr, State.reg_setPc])
+    (fun r hr => by rw [hpres r hr, hr'])
     (fun p hp => absurd hp List.not_mem_nil)
   refine ⟨by unfold InD; rw [hpc2']; exact he.ret, hpc2', fun r hr => ?_,
     exit_sound hst hpre hH hexit⟩
-  rw [hpres r hr, State.reg_setPc]
+  rw [hpres r hr, hr']
   exact hk0 r (List.mem_cons_of_mem _ hr)
 
 end NoCompiler.RV32

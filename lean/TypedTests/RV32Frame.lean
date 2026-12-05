@@ -254,7 +254,8 @@ theorem start_pre (T : TokEnv) :
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
   · intro i j hi; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hi
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
-  · decide
+  · refine ⟨by decide, fun c hc => ?_, stackRegion_io (by decide) (by decide)⟩
+    simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
 
 /-- The state after `addi sp, sp, imm` (2 bytes). -/
 def addiSp (s : State) (imm : BitVec 12) : State :=
@@ -292,7 +293,7 @@ theorem step_addi {c : Code} {P : Perm} {s : State} {imm : BitVec 12}
 theorem step_store {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s1.pc = some ⟨.store .sw Reg.sp 8 8, 2⟩) :
     Step relowerCode P s1 s2 :=
-  .exec hf (fun i hi => Or.inr (by
+  .exec hf (Or.inl fun i hi => Or.inr (by
     show P.stk.mem _ ∧ _
     rw [hP]
     have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [StOp.width] at hi; omega
@@ -302,7 +303,7 @@ theorem step_store {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
 theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s4.pc = some ⟨.load .lw 8 Reg.sp 8, 2⟩) :
     Step relowerCode P s4 s5 :=
-  .exec hf (fun i hi => Or.inr (by
+  .exec hf (Or.inl fun i hi => Or.inr (by
     show P.stk.mem _ ∧ _
     rw [hP]
     have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [LdOp.width] at hi; omega
@@ -316,7 +317,7 @@ theorem step_raise {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : relowerCode.fetch s2.pc = some ⟨.iop .addi Reg.sp Reg.sp 16, 2⟩) :
     Step relowerCode P s2 s3' :=
   .exec hf trivial rfl (Spec.spOk_of_bounds hP (by decide) (by decide) (by decide))
-    ⟨rfl, rfl, fun x hx _ => by
+    ⟨rfl, rfl, fun x hx _ _ => by
       show (if x = sp0 - 8 then 1 else s3.mem x) = s3.mem x
       by_cases hxe : x = sp0 - 8
       · exfalso
@@ -403,7 +404,7 @@ theorem raise_not_meets (T : TokEnv) : ¬ Meets raiseCode D entry T (sigOf 16) :
       rw [Spec.top_of_stk hP] at hsp
       exact absurd hsp.2 (by decide)
 
-/-- info: 'TypedTests.RV32Frame.Raise.raise_not_meets' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'TypedTests.RV32Frame.Raise.raise_not_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms raise_not_meets
 
@@ -428,7 +429,7 @@ theorem step_lower {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : lowerCode.fetch start.pc = some ⟨.iop .addi Reg.sp Reg.sp (-16), 2⟩) :
     Step lowerCode P start t1' :=
   .exec hf trivial rfl (Spec.spOk_of_bounds hP (by decide) (by decide) (by decide))
-    ⟨rfl, rfl, fun x _ hg => by
+    ⟨rfl, rfl, fun x _ hg _ => by
       show (if x = sp0 - 8 then 1 else t1.mem x) = t1.mem x
       by_cases hxe : x = sp0 - 8
       · exfalso
@@ -445,7 +446,7 @@ theorem step_lower {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
 theorem step_load {P : Perm} (hP : P.stk = Spec.stackRegion start 16)
     (hf : lowerCode.fetch t1'.pc = some ⟨.load .lw 8 Reg.sp 8, 2⟩) :
     Step lowerCode P t1' t2 :=
-  .exec hf (fun i hi => Or.inr (by
+  .exec hf (Or.inl fun i hi => Or.inr (by
     show P.stk.mem _ ∧ _
     rw [hP]
     have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by simp [LdOp.width] at hi; omega
@@ -532,7 +533,8 @@ theorem startW_pre (T : TokEnv) :
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
   · intro i j hi; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hi
   · intro c hc; simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
-  · decide
+  · refine ⟨by decide, fun c hc => ?_, stackRegion_io (by decide) (by decide)⟩
+    simp [NoCompiler.Typed.Sig.entryCaps, sigOf] at hc
 
 /-- `c.addi sp, 16`, `ret` (the code of `Raise`). With sp = 0xFFFFFFF0 at the entry the result of the
     first instruction is 0, which is not above the top of the region (0xFFFFFFF0) but is below its base
@@ -555,11 +557,11 @@ theorem lower_below_base_not_meets (T : TokEnv) : ¬ Meets lowerBelowCode D entr
       rw [Spec.top_of_stk hP, hP]
       decide)
 
-/-- info: 'TypedTests.RV32Frame.Stuck.raise_wrap_not_meets' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'TypedTests.RV32Frame.Stuck.raise_wrap_not_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms raise_wrap_not_meets
 
-/-- info: 'TypedTests.RV32Frame.Stuck.lower_below_base_not_meets' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'TypedTests.RV32Frame.Stuck.lower_below_base_not_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms lower_below_base_not_meets
 

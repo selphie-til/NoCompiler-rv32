@@ -50,7 +50,7 @@ theorem load_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P :
     simp only [IExpr.eval_add, IExpr.eval_lit] at hea ⊢
     omega
   simp only [IExpr.eval_add, IExpr.eval_lit] at hw c1 c2
-  refine ⟨fun i hi => ?_, ?_⟩
+  refine ⟨Or.inl fun i hi => ?_, ?_⟩
   · refine Or.inl ⟨_, hP b hb x hk, ?_⟩
     exact mem_region (L := x.len.eval ιp) (by omega) (by omega) (by omega) (by omega) hw
   · rcases halign with h1 | h1

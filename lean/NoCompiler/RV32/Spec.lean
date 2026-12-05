@@ -22,6 +22,10 @@ every execution
   (`Perm.lost`, `Perm.gained`, `Step`), so what a later access reads back is a value the run stored
   while the byte was not below sp, or an arbitrary one; an instruction that leaves sp above the
   entry sp or below the bottom of the stack region (`Perm.spOk`) is stuck;
+* (unit U14a) may also read words of the peripheral window (`ioWindow`, the same for every function)
+  and write words of it outside the blocks of `ioDeny`, with `lw` and `sw` only; every byte of the
+  window takes any value after every step (`Perm.Havoc`), so a read of a peripheral register is an
+  arbitrary word;
 * returns with sp, gp, tp and s0 to s11 as they were (`Preserved`), and the postcondition.
 
 Unlike RV64's, an RV32 state has no exit status (there is no ECALL), so a run either returns
@@ -33,7 +37,8 @@ are unchanged), and the machine-level theorems (`HwStep`, `Code.Loaded`, `Protec
 come with the adequacy file.
 
 The environment assumed (one thread of control, interrupts that write only below the current
-sp, no DMA into the memory the function holds) is in docs/isa/trust.md. What the model says of sp
+sp, no DMA into the memory the function holds, and what a peripheral access may do, IO-1 to IO-3)
+is in docs/isa/trust.md. What the model says of sp
 is `Perm.stackAt` (the accesses), `Perm.lost` and `Perm.gained` (the bytes that go below sp, and
 those that come back from below) and `Perm.spOk` (sp within the stack region's bounds); a stack byte that was
 below sp between a store and a load of it reads back as an arbitrary value (trust.md).

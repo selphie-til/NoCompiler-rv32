@@ -338,10 +338,17 @@ theorem spec_perm_eq {g : Typed.Sig} (hok : CalleeSpec g) (T : TokEnv) (a : Val 
 
 theorem callee_pre {g : Typed.Sig} (hok : CalleeSpec g) {T : TokEnv} {ιc : Val} {F : TokFp} {s1 : State}
     (hin : Sig.RegsHave ιc s1 g.inRegs) (hpre : g.pre.holds ιc)
-    (hn : g.stack ≤ (s1.reg Reg.sp).toNat) : (Sig.spec g T).pre (ιc, F) s1 := by
+    (hn : g.stack ≤ (s1.reg Reg.sp).toNat)
+    (hio : ∀ x, (Spec.stackRegion s1 g.stack).mem x → ¬ ioMem x) : (Sig.spec g T).pre (ιc, F) s1 := by
   show Sig.Pre g T ιc F s1
   have hc : g.entryCaps = [] := by simp [Typed.Sig.entryCaps, hok.borrow, hok.take]
-  refine ⟨hin, hpre, ?_, ?_, ?_, hn⟩ <;> simp [hc, Separated]
+  refine ⟨hin, hpre, ?_, ?_, ?_, hn, ?_, hio⟩ <;> simp [hc, Separated]
+
+/-- The callee's stack region misses the peripheral window when the caller's does: it lies inside
+    it (`Perm.Nest`). -/
+theorem callee_io {Pg P : Perm} {s0 : State} {sf : Nat} (hN : Pg.Nest P)
+    (hP : P.stk = Spec.stackRegion s0 sf) (hio : ∀ x, (Spec.stackRegion s0 sf).mem x → ¬ ioMem x) :
+    ∀ x, Pg.stk.mem x → ¬ ioMem x := fun x hx => hio x (hP ▸ hN.stk_mem hx)
 
 theorem stackRegion_base {s : State} {n : Nat} (h : n ≤ (s.reg Reg.sp).toNat) :
     (Spec.stackRegion s n).base.toNat = (s.reg Reg.sp).toNat - n := by
@@ -381,6 +388,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
     (hal : aligned (s0.reg Reg.sp) 16) (hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size)
@@ -429,9 +437,21 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     rcases effect_call hc with ⟨off, hi⟩ | ⟨rs1, off, hi⟩ <;> rw [hi] <;> trivial
   have hdom : (f.dom).mem (f.pcOf (k + d.len / 2)) := Fn.pcOf_mem hsz hk'
   have hnd : ¬ Dg.mem (f.pcOf (k + d.len / 2)) := Dom.apart_spec hap _ hdom
+  refine .step (hDf _ (by rw [hpc]; exact Fn.pcOf_mem hsz hk)) ⟨s1, .exec hf hin1 hex hspok
+    (Perm.Havoc.refl _ _ _)⟩ (fun s1' hst' => ?_)
+  obtain ⟨s1'', hx1, -, hh⟩ := Step.inv hf hst'
+  rw [hex] at hx1; cases hx1
+  -- the callee is entered from `s1'`: the call's result, but for the bytes of the peripheral window
+  have hr1' : ∀ r, s1'.reg r = s1.reg r := fun r => by simp only [State.reg, hh.regs]
+  replace hr1 : ∀ r, r ≠ Reg.ra → s1'.reg r = s.reg r := fun r hr => (hr1' r).trans (hr1 r hr)
+  replace hra1 : s1'.reg Reg.ra = f.pcOf (k + d.len / 2) := (hr1' _).trans hra1
+  have hmem1 : ∀ x, ¬ ioMem x → s1'.mem x = s.mem x := fun x hx => by
+    rw [hh.mem_of_sp hsp1 x hx, hmem1]
+  replace hpc1 : s1'.pc = t := hh.pc.trans hpc1
+  replace hsp1 : s1'.reg Reg.sp = s.reg Reg.sp := (hr1' _).trans hsp1
   -- the callee's entry
   let ιc : Val := IExpr.upd ι θ
-  have hinreg : Sig.RegsHave ιc s1 g.inRegs := by
+  have hinreg : Sig.RegsHave ιc s1' g.inRegs := by
     intro p hp
     have hpp := hinr p hp
     cases hr : S.reg p.1 with
@@ -448,28 +468,29 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     unfold Constr.holds at this ⊢
     rw [Typed.Constr.eval_subst] at this
     exact this
-  have hn : g.stack ≤ (s1.reg Reg.sp).toNat := by rw [hsp1]; omega
-  have hentry : Entry Dg t s1 :=
+  have hn : g.stack ≤ (s1'.reg Reg.sp).toNat := by rw [hsp1]; omega
+  have hentry : Entry Dg t s1' :=
     ⟨hpc1, by rw [hra1]; exact hnd, by rw [hra1]; exact Fn.pcOf_aligned hev _,
       by rw [hsp1]; unfold aligned; exact cs3⟩
-  have hN : ((Sig.spec g T).perm (ιc, F) s1).Nest P := by
+  have hN : ((Sig.spec g T).perm (ιc, F) s1').Nest P := by
     rw [spec_perm_eq hok]
     exact nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2)
-  refine .step (hDf _ (by rw [hpc]; exact Fn.pcOf_mem hsz hk)) ⟨s1, .exec hf hin1 hex hspok
-    (Perm.Havoc.refl _ _ _)⟩ (fun s' hst' => ?_)
-  obtain ⟨s1', hx1, -, hh⟩ := Step.inv hf hst'
-  rw [hex] at hx1; cases hx1
-  rw [hh.eq_of_sp hsp1]
-  refine VerifiedImg.call hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn) hn hsub hN
+  have hgio : ∀ x, (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x := by
+    have := callee_io hN hstkP hstkio
+    rw [spec_perm_eq hok] at this
+    exact this
+  refine VerifiedImg.call hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
     (fun s2 hd hm => .done ?_)
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hd
-  have hm2 : ∀ x, ¬ (Spec.stackRegion s1 g.stack).mem x → s2.mem x = s.mem x := fun x hx => by
-    rw [← hmem1]
-    refine hm x (fun hw => ?_)
-    rw [spec_perm_eq hok] at hw
-    rcases hw with ⟨r, hr, -⟩ | hw
-    · exact absurd hr List.not_mem_nil
-    · exact hx hw
+  have hm2 : ∀ x, ¬ (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x → s2.mem x = s.mem x :=
+    fun x hx hxi => by
+      rw [← hmem1 x hxi]
+      refine hm x (fun hw => ?_)
+      rw [spec_perm_eq hok] at hw
+      rcases hw with ⟨r, hr, -⟩ | hw | hw
+      · exact absurd hr List.not_mem_nil
+      · exact hx hw
+      · exact hxi hw
   refine ⟨(k + d.len / 2, f.afterCall S g θ), List.mem_singleton_self _, ?_,
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [hpc2, hra1]
@@ -482,10 +503,11 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       have hsa := h.slotsAbove p hp x hx
       unfold read32
       congr 1
-      refine readLE_congr _ _ 4 _ (fun i hi => hm2 _ ?_)
+      refine readLE_congr _ _ 4 _ (fun i hi => hm2 _ ?_
+        (hstkio _ (slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi).1))
       obtain ⟨-, hv⟩ := slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi
-      have hb := stackRegion_base (s := s1) (n := g.stack) (by omega)
-      have hsz' : (Spec.stackRegion s1 g.stack).size = g.stack := rfl
+      have hb := stackRegion_base (s := s1') (n := g.stack) (by omega)
+      have hsz' : (Spec.stackRegion s1' g.stack).size = g.stack := rfl
       have := (s.reg Reg.sp).isLt
       rw [Region.mem_iff (by rw [hsz', hb, hsp1]; omega), hsz', hb, hsp1]
       omega

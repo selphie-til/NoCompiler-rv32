@@ -204,7 +204,8 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
     (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s')
     (hs : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ∀ i, i < 4 →
       ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
-      ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
+      ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
+      ¬ ioMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
     Holds f ι0 S s' ι := by
   have hr : ∀ r, s'.reg r = s₁.reg r := fun r => by simp only [State.reg, hh.regs]
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
@@ -215,9 +216,23 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
   have : read32 s'.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s₁.mem (BitVec.ofInt 32 (ι x + p.1)) := by
     unfold read32
     congr 1
-    exact readLE_congr _ _ 4 _ (fun i hi => hh.mem _ (hs p hp x hx i hi).1 (hs p hp x hx i hi).2)
+    exact readLE_congr _ _ 4 _ (fun i hi =>
+      hh.mem _ (hs p hp x hx i hi).1 (hs p hp x hx i hi).2.1 (hs p hp x hx i hi).2.2)
   rw [this]
   exact r3
+
+/-- A step that leaves sp where it was keeps the invariant whatever the havoc does to the peripheral
+    window (unit U14a), when the stack region misses the window (`Sig.Pre`): the slots are in the stack
+    region. `sp₀` is the entry sp, the value of the entry sp's variable under the entry valuation. -/
+theorem Holds.havoc_io {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' s0 : State} {ι : Val} {P : Perm}
+    (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s') (hsp1 : s₁.reg Reg.sp = s.reg Reg.sp)
+    (hsp : ∀ x, f.spVar = some x → ι0 x = (s0.reg Reg.sp).toNat)
+    (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x) : Holds f ι0 S s' ι :=
+  h.havoc hh fun p hp x hx i hi =>
+    have ⟨r1, r2, _⟩ := h.slots p hp x hx
+    ⟨fun hl => hl.2 (by rw [hsp1]; exact hl.1), fun hg => hg.1 (by rw [← hsp1]; exact hg.2),
+      hio _ (slot_mem ((h.prot x (spVar_protected hx)).trans (hsp x hx)) hstk r1 r2 hi).1⟩
 
 /-- A store outside the stack region keeps the invariant (the slots are in the stack region). -/
 theorem Holds.store_out {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Val}
@@ -350,7 +365,7 @@ theorem load_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val}
     hasInt_add (h.reg ha) (hasInt_signExtend ι off)
   have hw0 : 0 < op.width := by cases op <;> simp [LdOp.width]
   obtain ⟨x, hx, hae, hlo, hhi, hbytes, hal'⟩ := stack_access h hsp hal hstk hea hw0 hc
-  refine ⟨fun i hi => Or.inr ?_, ?_, ?_⟩
+  refine ⟨Or.inl fun i hi => Or.inr ?_, ?_, ?_⟩
   · show P.stk.mem _ ∧ _
     rw [hP]; exact hbytes i hi
   · rcases hal' with h1 | h1
@@ -393,7 +408,7 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
     hasInt_add (h.reg ha) (hasInt_signExtend ι off)
   have hw0 : 0 < op.width := by cases op <;> simp [StOp.width]
   obtain ⟨x, hx, hae, hlo, hhi, hbytes, hal'⟩ := stack_access h hsp hal hstk hea hw0 hc
-  refine ⟨fun i hi => Or.inr ?_, ?_, ?_⟩
+  refine ⟨Or.inl fun i hi => Or.inr ?_, ?_, ?_⟩
   · show P.stk.mem _ ∧ _
     rw [hP]; exact hbytes i hi
   · rcases hal' with h1 | h1

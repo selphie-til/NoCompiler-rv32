@@ -117,7 +117,7 @@ theorem leaf5_call (T : TokEnv) {P : Perm} {D : Dom} (s : State) (hD : Dom.sub [
     Reach imgJal P D (fun s' => s'.reg a0 = 5 ∧ s'.pc = s.reg Reg.ra ∧
       ∀ x, ¬ ((Sig.spec leaf5Sig T).perm (fun _ => 0, fun _ => []) s).writable x → s'.mem x = s.mem x) s :=
   VerifiedImg.call (leaf5_meets T) _ he hpre
-    (by have := hpre.2.2.2.2.2; exact this) hD hN
+    (by have := hpre.2.2.2.2.2.1; exact this) hD hN
     (fun s' hd hm => by
       obtain ⟨hpc, -, ι', F', -, hregs, -, -⟩ := hd
       refine .done ⟨?_, hpc, hm⟩
