@@ -1,0 +1,404 @@
+# U14 の設計案：周辺レジスタ（メモリマップされた I/O）
+
+2026-12-05 時点。対象はブランチ `feat/rv32-esp32c61` の `a483e244`。これは設計案で、コードは変更していない。RV32 の信頼の根拠（`RV32/Step.lean`、`RV32/Sem.lean` の `Sig.Pre`、`docs/isa/trust.md`）を変えるので、実装は人間の決定の後に始める（`AGENTS.md` の「解釈、範囲の拡大、破壊的変更は、選択肢と推奨案を示して人間の決定を待つ」）。
+
+関数の数は、`scripts/rv32/coverage.py`（`a483e244`、`--no-build`、既定の `--rules strict` と `--n1-branches all`）の模型と、それを読み込んで周辺レジスタのアクセスを細かく分けたスクリプトで数えた。スクリプトはコミットしていない（方法は「計測の方法」に書く）。模型の数は上限であり、`.ann` を書いて `proved` になった数ではない。
+
+## 目的
+
+人間は、次に広げる規則として周辺レジスタを選んだ（`AGENTS.md` の 2026-12-04「Actions の無料枠切れ」の行の再開手順）。`coverage.py` は「周辺レジスタの模型」で受理されうる関数が 51 増えると見積もる（[`coverage.md`](coverage.md) の「U13 の後」）。
+
+周辺レジスタは普通のメモリではない。読むたびに値が変わりうるし、読み書きが周辺回路の状態を変える。書き込みが DMA を始めたり、命令を取るフラッシュのキャッシュを変えたりもする。この文書は、それを RV32 のモデルにどう入れるかの選択肢を比べ、推奨案、作業単位、人間が決めることを示す。
+
+## 現状
+
+### モデルは周辺レジスタへのアクセスをどう扱うか
+
+| 層 | 今の扱い | 場所 |
+| --- | --- | --- |
+| `Step`（証明が辿る遷移） | ロードとストアは `InstrOk` が `P.canRead` / `P.canWrite` を要求する。番地が `rd`、`wr`、`stk`（現在の sp 以上）のどれにもなければ後続がなく、実行は詰まり、`Meets` は偽になる | `RV32/Step.lean` の `InstrOk`、`Step.exec` |
+| `HwStep`（機械） | 周辺レジスタを区別しない。ロードは `s.mem` を読み、ストアは `s.mem` に書く。決定的で、割り込みも周辺回路もない | `RV32/Step.lean` の `HwStep`、`RV32/Machine.lean` の `exec` |
+| 検査器 | `loadOk` / `storeOk` が、番地が借用したバイト列に入ることを含意で示せなければ拒否する（`[load]`、`[store]`）。ロードした値は常に新しい未知の語（`writeTy S rd .any`） | `RV32/Check.lean` の `loadOk`、`storeOk`、`Fn.instr` |
+| `trust.md` の環境の仮定 | 「No peripheral register is given as a capability: the model has ordinary memory only.」と書くだけで、道具は確かめない | `docs/isa/trust.md` の RV32 の節の末尾 |
+| `--assume` の発見法 | `rv32::assume::screen` が、`lui` / `auipc` で `0x60000000..0x7fffffff` の定数を作る callee を拒否する（P5 を避けるため） | `crates/nocompiler-typed/src/rv32/assume.rs` の `PERIPHERAL` |
+| 計測 | `coverage.py` の `PERIPH` は、同じ窓の定数を `lui` / `auipc` で作るか、その番地を基にロード・ストアする関数 | `scripts/rv32/coverage.py` の `PERIPH` |
+
+AArch64 にも前例はない（`trust.md` の Known gaps：「AArch64: no exceptions, interrupts or MMIO」）。
+
+### 塞がれていない抜け道：周辺レジスタを借用として渡す
+
+周辺レジスタの番地を、借用したバイト列として `.ann` に書くと、今のツールは `proved` を出す。`esp_mspi_get_io` がフラッシュの表を `where t = 1107369612` で指したのと同じ書き方で、番地を EFUSE の窓に置く。
+
+```text
+#: fn efuse_hal_get_minor_chip_version [t]
+#:   borrow t ↦ bytes[80] ro
+#:   where  t = 1611352064          -- 0x600B4800、EFUSE0
+#:   out    a0: int
+#:   stack  0
+```
+
+```sh
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf \
+  --function efuse_hal_get_minor_chip_version --ann efuse_minor_borrow.ann
+# efuse_hal_get_minor_chip_version: proved (theorem RV32Prove.fn_efuse_hal_get_minor_chip_version.proved;
+#   axioms propext, Classical.choice, Quot.sound)
+```
+
+2026-12-05 に手元（macOS arm64）で実行した。`.ann` は作業用の一時ファイルで、コミットしていない。`Fn.satOk`、`Sig.Pre`、Rust の検査器のどれも、借用が周辺レジスタの窓に入ることを拒否しない。この `proved` は次の点で誤解を招く。
+
+- 読み出しを、変わらないメモリとして扱う。同じレジスタを 2 回読むと、モデルでは必ず同じ値になる。実機ではそうとは限らない（`efuse_hal_blk_version` は `0x600B484C` を 2 回読む。「実際の関数」の節）。
+- フレームの定理 `VerifiedImg.frame` は、`ro` の借用のバイトが呼び出しの間変わらないと述べる。周辺レジスタでは偽になりうる。
+- `rw` で借用すれば、ストアは普通の書き込みとしてモデル化される。書き込みでビットが消えるレジスタ（write-1-to-clear）や、書き込みで DMA が始まるレジスタの効果は、モデルに出ない。
+
+既存の `tests/rv32/fixtures/*.ann` に、借用を `0x60000000` 以上へ置くものはない（10 桁の数を検索して確かめた）。どの選択肢を採っても、この抜け道を塞ぐかどうかを決める必要がある（質問 4）。
+
+### 計測の方法
+
+`coverage.py` をモジュールとして読み込み、`build` の後に `PERIPH` を持つ関数ごとに `analyse` をやり直した。データフローの結果から、窓の中の定数を基底とするロードとストア（種類、幅、番地）を取り出し、番地をブロックの名前に引いた。ブロックの名前は ESP-IDF の `reg_base.h`（次節）による。選択肢ごとに、`PERIPH` を「その選択肢でも拒否される関数」だけに残して `closure` を計算し直した。callee を通して増える関数も数える。スクリプトは作業用のディレクトリにあり、コミットしていない。
+
+### 実際の関数（計測）
+
+| 項目 | 関数の数 |
+| --- | --- |
+| `PERIPH` を持つ | 124 |
+| うち、窓の番地へのロードかストアを模型が追える | 100（ロードあり 92、ストアあり 72） |
+| うち、窓の定数を作るがアクセスを追えない | 24 |
+| `PERIPH` だけが自分の阻害要因 | 54 |
+| `PERIPH` を外すと受理されうる（callee を含む） | 51 |
+
+51 の内訳は次のとおりである。
+
+| 内訳 | 数 | 関数 |
+| --- | --- | --- |
+| 周辺レジスタに触れない（模型の誤り） | 3 | `spi_flash_hal_supports_direct_read`、`spi_flash_hal_supports_direct_write`（引数の構造体から読んだポインタを `0x60003000` と比べるだけ）、`strcmp`（`lui` が作る `0x7f7f8000` はマスクで、番地ではない） |
+| 終わらない callee への経路が、周辺レジスタから読んだ値で決まる | 6 | `rtc_clk_xtal_freq_get`、`mmu_hal_pages_to_bytes`、`regi2c_enable_block`、`rtc_clk_cpu_freq_get_config` と、それを呼ぶ `esp_clk_xtal_freq`、`rtc_clk_cpu_freq_mhz_to_config` |
+| 残り | 42 | 下の表 |
+
+`spi_flash_hal_supports_direct_write` は、`borrow p ↦ bytes[8] ro`、`where 4 ∣ p` の `.ann` で、今のツールのまま `proved` になった（2026-12-05、手元）。模型が `lui` だけで `PERIPH` を付けたためである。窓を `0x7fffffff` まで取るので、`strcmp` のマスクも拾う。TRM の窓は `0x600CFFFF` で終わる（次節）。
+
+2 つ目の 6 関数は、たとえば `rtc_clk_xtal_freq_get` が `0x600960E8`（PCR）を読み、値が 40 でなければ `__assert_func` を呼ぶ。読んだ値はどの選択肢でも新しい未知の語なので、入口の事実でこの経路を到達不能にはできない（U11 の死んだ点の規則が使えない）。模型の `dead_points` は値の出所を見ないので、死にうると数えた。これらは終わらない callee の (n2) が要る（質問 7）。
+
+残る 42 関数のうち、少なくとも `spi_flash_encryption_hal_done` は状態ビットが変わるまで回るループ（`beq a5, a3` で同じ `lw` に戻る）を持つ。RV32 の `Meets` は停止を主張するので、読むたびに任意の値を返すモデルでは証明できない。ループを持つと模型が数えたのは 7 関数で、確かめたのは 5 つ（ポーリングは 1 つ）である。42 は上限である。
+
+選択肢ごとの増分（上の 3 関数を今も受理されるものとして基準に入れ、6 関数を拒否として数えた）：
+
+| 選択肢 | 増分（上限） |
+| --- | --- |
+| 窓の中のロードとストアをすべて認める | 42 |
+| ロードだけ（ストアは拒否） | 24 |
+| ストアのうち、命令の取得と DMA に関わるブロック（MSPI0、MSPI1、CACHE、AHB_DMA、SPI2）を拒否 | 33 |
+| さらに権限、割り込み、ウォッチドッグ、監視のブロック（TEE、HP_APM、CPU_APM、LP_TEE、LP_APM、INTMTX、INTPRI、LP_WDT、BUS_MONITOR、MEM_MONITOR）へのストアも拒否 | 32 |
+| 4 バイトの語のアクセス（`lw`、`sw`）だけ | 42（失うものなし） |
+| 番地が定数（添字なし）のアクセスだけ | 42（失うものなし） |
+
+124 関数の窓へのアクセスで模型が追えたものは、すべて `lw` と `sw` だった。添字を付けたアクセスは 1 関数だけで、増える 42 関数には入らない。窓にアクセスする 100 関数のうち 81 は、1 つのブロックの中だけを読み書きする。
+
+ブロック別に、窓にアクセスする 100 関数のうち触れる数と書く数：
+
+| ブロック | 触れる | 書く | ブロック | 触れる | 書く |
+| --- | --- | --- | --- | --- | --- |
+| PCR | 24 | 16 | MSPI1 | 6 | 6 |
+| MSPI0 | 15 | 13 | BUS_MONITOR | 5 | 1 |
+| EFUSE0 | 10 | 0 | PVT | 4 | 4 |
+| PMU | 10 | 8 | LP_ANA、HP_SYSTEM、TIMG0 | 各 3 | 各 3 |
+| CPU_APM | 9 | 9 | INTPRI | 3 | 2 |
+| LP_AON | 9 | 6 | ほか 9 ブロック | 各 1 | 各 1 |
+| CACHE | 7 | 4 | | | |
+| LP_CLKRST | 7 | 6 | | | |
+
+HAL の関数の多くは、周辺レジスタの構造体へのポインタを引数か構造体のフィールドで受け取る。模型はそれを引数のポインタ（`arg_const`）か読み出したポインタ（`MEM:loaded-ptr`）として数え、`PERIPH` には数えない。124 は下限である（`coverage.md` の「分からないこと」）。
+
+## ハードウェアの事実
+
+| 事実 | 出典 | 確かめた範囲 |
+| --- | --- | --- |
+| 周辺レジスタの窓は `0x60000000` から `0x600CFFFF` まで。SRAM（`0x40800000`〜）、外部メモリの写像（`0x42000000`〜`0x43FFFFFF`）、ROM（`0x40000000`〜）とは番地が重ならない | ESP32-C61 TRM v1.0 表 5.3-1（[`phase0.md`](phase0.md) の「アドレス空間」） | Phase 0 で表を読んだ |
+| ブロックの基底番地（下の表） | ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h`（2026-12-05 に `raw.githubusercontent.com` から `curl` で取得） | ファイルの `DR_REG_*_BASE` を抜き出し、下の表と照合した。ELF の絶対シンボルとも、両方にある 29 ブロックで一致する |
+| フィクスチャの ELF は 29 個のブロックの基底を絶対シンボル（`llvm-nm` の型 `A`）として持つ。`reg_base.h` と番地が一致する（名前は `SPIMEM0` = MSPI0、`TIMERG0` = TIMG0、`ADC` = SARADC、`GPSPI2` = SPI2）。`MODEM_SYSCON`（`0x600A9C00`）と `MODEM_LPCON`（`0x600AF000`）は `reg_base.h` にない | `llvm-nm -n tests/rv32/fixtures/esp32c61.elf` | 実行した。シンボルを定義するリンカスクリプトのファイル名は確かめていない |
+| CPU 内の CLINT は `0x20000000`（窓の外） | `reg_base.h` の `DR_REG_CLINT_M_BASE` | ファイルを読んだ。この設計では扱わない |
+| 読むたびに値が変わるレジスタがある（カウンタ、状態ビット） | 一般的な性質。`rtc_time_get` は LP_TIMER の `+0x10` にビットを立ててから `+0x14` と `+0x18` を読む（更新の合図とその後の読み出しに見える） | コードからの推定。TRM のレジスタの記述は読んでいない |
+| 読み出しに副作用があるレジスタがある（FIFO の取り出し、読むと消えるビット） | 一般的な性質 | ESP32-C61 のどのレジスタがそうかは読んでいない |
+| 書き込みに特別な意味があるレジスタがある（1 を書いて消す、書くと動作が始まる） | 一般的な性質。`esp_cache_err_clear_active_err` は CACHE の `+0x16C` に 31 を書く（関数名から割り込みを消すレジスタと推定） | TRM のアクセス種別は読んでいない |
+| 書き込みで DMA が始まりうるブロック：AHB_DMA（`0x60080000`、汎用 DMA）、SPI2（`0x60081000`、DMA を使う SPI）。DMA は SRAM に書く | `reg_base.h` の名前と一般的な性質 | SHA、ECC、ECDSA などが DMA を使うかは確かめていない |
+| CACHE（`0x600C8000`）と MSPI0（`0x60002000`。MMU の設定を含む。`mmu_hal_pages_to_bytes` は `+0x384` を読む）、MSPI1 は、フラッシュから命令を取る経路（XIP）を制御する。書き込みは、フラッシュの番地で取れる命令を変えうる | ESP-IDF の関数名（`cache_*`、`mmu_hal_*`、`spi_flash_*`）からの推定 | TRM の章は読んでいない |
+| TEE、HP_APM、CPU_APM、LP_TEE、LP_APM はアクセス権を制御する。書き込みは、後のアクセスを例外にしうる | `reg_base.h` の名前からの推定。`apm_hal_enable_ctrl_filter_all` がこれらに書く | 確かめていない |
+| INTMTX、INTPRI は割り込みの経路と優先度を制御する。書き込みで割り込みが起こりうる | `reg_base.h` の名前からの推定 | 確かめていない |
+| LP_WDT、PMU、LP_AON への書き込みで、チップのリセットやスリープが起こりうる | 一般的な性質と名前からの推定 | どのレジスタかは確かめていない |
+| ブロックの間の空き番地へのアクセスがバスエラーになるか、0 を返すか | — | 分からない |
+| 周辺レジスタが 1 バイトや 2 バイトのアクセスを受け付けるか | — | 分からない。この ELF の窓へのアクセスで模型が追えたものは、すべて 4 バイト |
+| ESP-IDF のアプリケーションが動く特権モードで、APM が既定で窓のアクセスを妨げないか | — | 分からない |
+| 窓の中のブロックが別の番地にも見える（別名）か | — | 分からない。TRM の表 5.3-1 は窓を 1 つだけ挙げる |
+
+`reg_base.h` の基底番地（窓の中、番地順）：
+
+| 番地 | ブロック | 番地 | ブロック | 番地 | ブロック |
+| --- | --- | --- | --- | --- | --- |
+| `0x60000000` | UART0 | `0x60080000` | AHB_DMA | `0x600B0000` | PMU |
+| `0x60001000` | UART1 | `0x60081000` | SPI2 | `0x600B0400` | LP_CLKRST |
+| `0x60002000` | MSPI0 | `0x60089000` | SHA | `0x600B0C00` | LP_TIMER |
+| `0x60003000` | MSPI1 | `0x6008B000` | ECC_MULT | `0x600B1000` | LP_AON |
+| `0x60004000` | I2C | `0x6008E000` | ECDSA | `0x600B1C00` | LP_WDT |
+| `0x60006000` | UART2 | `0x60090000` | IO_MUX | `0x600B2800` | LPPERI |
+| `0x60007000` | LEDC | `0x60091000` | GPIO | `0x600B2C00` | LP_ANA |
+| `0x60008000` | TIMG0 | `0x60091E00` | GPIO_EXT | `0x600B3400` | LP_TEE |
+| `0x60009000` | TIMG1 | `0x60092000` | MEM_MONITOR | `0x600B3800` | LP_APM |
+| `0x6000A000` | SYSTIMER | `0x60093000` | PAU | `0x600B4000` | LP_IO_MUX |
+| `0x6000C000` | I2S | `0x60095000` | HP_SYSTEM | `0x600B4400` | LP_GPIO |
+| `0x6000E000` | SARADC | `0x60096000` | PCR | `0x600B4800` | EFUSE0 |
+| `0x6000F000` | USB_SERIAL_JTAG | `0x60098000` | TEE | `0x600B4C00` | OTP_DEBUG |
+| `0x60010000` | INTMTX | `0x60099000` | HP_APM | `0x600C0000` | TRACE |
+| `0x60013000` | SOC_ETM | `0x6009A000` | CPU_APM | `0x600C2000` | BUS_MONITOR |
+| `0x60016000` | HINF | | | `0x600C5000` | INTPRI |
+| `0x60017000` | SLC | | | `0x600C8000` | CACHE |
+| `0x60018000` | HOST | | | | |
+| `0x60019000` | PVT | | | | |
+
+## 値の変化を `Step` にどう入れるか
+
+どの選択肢でも、周辺レジスタの読み出しは「読むたびに任意の値」でなければならない。定理の主張がそれを言わなければ、検査器が値の安定に頼っていなくても、信頼する文面（`Meets` とフレーム）が実機について偽になる。入れ方は 2 つある。
+
+### (h) U8-5 のハボックを広げる（推奨）
+
+`Perm` に周辺レジスタの領域を足し、`Perm.Havoc` が、各ステップの後にその領域のバイトをすべて任意の値にしてよいとする。U8-5 と U8-6 が、sp をまたいだスタックのバイトに対してしたことと同じ形である。
+
+```lean
+structure Perm where
+  rd : List Region
+  wr : List Region
+  stk : Region
+  ioR : List Region   -- 読める周辺レジスタ
+  ioW : List Region   -- 書ける周辺レジスタ（ioR に含まれる）
+
+def Perm.ioMem (P : Perm) (x : Word) : Prop := ∃ r ∈ P.ioR, r.mem x
+
+def InstrOk (P : Perm) : Instr → State → Prop
+  | .load op _ rs1 off, s => P.canRead (s.reg Reg.sp) (ea s rs1 off) op.width ∨
+      (op.width = 4 ∧ P.ioCovers P.ioR (ea s rs1 off) 4)
+  | .store op rs1 _ off, s => P.canWrite (s.reg Reg.sp) (ea s rs1 off) op.width ∨
+      (op.width = 4 ∧ P.ioCovers P.ioW (ea s rs1 off) 4)
+  | _, _ => True
+
+structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
+  regs : s'.regs = s₁.regs
+  pc : s'.pc = s₁.pc
+  mem : ∀ x, ¬ P.lost .. x → ¬ P.gained .. x → ¬ P.ioMem x → s'.mem x = s₁.mem x
+
+def Perm.writable (P : Perm) (x : Word) : Prop := (∃ r ∈ P.wr, r.mem x) ∨ P.stk.mem x ∨ P.ioMem x
+```
+
+（形は案で、名前は実装時に決める。`op.width = 4` は質問 5 の推奨。）
+
+- 読み出し：周辺レジスタのバイトは、直前のステップのハボックで任意の値になっている。入口の状態のそのバイトも、`Sig.Pre` が何も言わない（借用は窓と交わらない、質問 4）ので任意である。したがって、どの読み出しも任意の語を返す。同じレジスタを 2 回読めば、別々の任意の値になる。
+- 書き込み：`exec` はバイトを書くが、次のハボックで消える。書いた値は残らない。1 を書いて消すレジスタや、書くと動作が始まるレジスタも、この意味で覆われる（周辺回路の内部状態は、窓のバイトの任意の変化として現れる）。
+- `RV32/Machine.lean` の `exec` と `HwStep` は変わらない。`HwStep` は決定的なままで、`HwStep.toStep` は今と同じく「ハボックしない」選択で成り立つ。`Step.toHw` も主張は変わらない（`∃ s₁, HwStep s s₁ ∧ P.Havoc s s₁ s'`）。
+- フレーム：`Step.frame` は「`P.writable` でないバイトは変わらない」である。ハボックするバイトを `writable` に入れないと、この定理が壊れる。そこで `writable` に `ioMem` を入れる（ストアを許さない読み出し専用のレジスタも、値が変わるので入れる）。フレームの定理は「周辺レジスタは変わりうる」と述べることになり、実機に忠実になる。
+- `Protected`：`writable` が窓を含むので、`Protected` はコードのセグメントが窓と交わらないことも要求する。定数の比較で、`decide` で決まる。フラッシュ（`0x420...`）と IRAM（`0x408...`）のコードは交わらない。
+- 健全性：不変条件 `Holds`（`RV32/Sound/Basic.lean`）がメモリに触れるのはスタックのスロットだけである（`slots`）。スタック領域が窓と交わらなければ（質問 4）、ハボックはスロットに届かない。今の `Holds.havoc` に、その場合分けを 1 つ足すことになる見込み（推定。証明は書いていない）。周辺レジスタのロードの結果は `.any` で、どの値でも型が成り立つ。
+
+### (o) ロードの遷移で任意の値を返す
+
+`Step` に周辺レジスタのロードの構成子を足し、`rd` に任意の語を入れる。ストアはメモリを変えない構成子にする。
+
+- `Machine.lean` の `exec` は変えずに済むが、`HwStep` のストアは `s.mem` に書き、`Step` のストアは書かないので、2 つの状態が一致しない。`HwStep.toStep` を「窓の外で一致する」という模倣の関係に作り直す必要があり、`Adequacy.lean` の定理がすべてそれを運ぶ。
+- 代わりに `HwStep` に外からの値（オラクル）を持たせると、`State` か `exec` が変わる。信頼の根拠の `Machine.lean` に及ぶ。
+
+| | (h) ハボック | (o) ロードの遷移 |
+| --- | --- | --- |
+| `Step.lean` | `Perm` に 2 つの欄、`InstrOk`、`Havoc`、`writable` | `Step` に構成子 2 つ、`Perm` に欄 |
+| `Machine.lean` | 変えない | 変えない（オラクルなら変える） |
+| `HwStep` | 変えない。決定的 | 変えない（オラクルなら変える） |
+| `Adequacy.lean` | `HwStep.toStep`、`Step.toHw` の主張は変わらない | 模倣の関係を通して書き直す |
+| 前例 | U8-5、U8-6 | なし |
+
+### 機械の上での主張（Adequacy）
+
+`HwStep` には周辺回路がないので、`Exec.hw_safe` などの定理は、窓のバイトが変わらない機械の実行について述べる。実機の実行は、命令の間に窓のバイトが変わる。(h) では、それが `Step` の実行に含まれる。これを機械の言葉で述べるには、`HwStep` の後に窓のバイトを任意に変える遷移 `HwIoStep` を定義し（信頼の根拠に入る定義が 1 つ増える）、`Exec.hw_safe` と同じ形の定理を `HwIoStep` について証明する。証明は `Step.toHw` と同じ考えで、`HwIoStep` の 1 歩が `Step` の 1 歩になる（ハボックが窓の変化を含む）ことから出る見込み。割り込みについては今、`HwStep` に入れず `trust.md` の文章で扱っている。どちらにするかは質問 8。
+
+## 選択肢
+
+### (0) 今のまま：周辺レジスタを借用として書く
+
+上の「抜け道」の節のとおり、今のツールで `proved` が出る。信頼の根拠を変えないが、主張が実機について偽になりうる（読み出しの安定、フレーム、書き込みの効果）。採らない。
+
+### (a) 大域の窓（推奨の土台）
+
+`Spec.perm` が、どの関数にも同じ定数の領域を与える。
+
+| 項目 | 内容 |
+| --- | --- |
+| `Perm` / `Step` | 上の (h)。`ioR` と `ioW` は `Step.lean` に定義する定数（`ioR = [⟨0x60000000, 0xD0000⟩]`）。`ioW` は `ioR` から書き込みを拒むブロックを除いたもの（質問 3） |
+| `Spec` / `Sem` | `Spec.perm` が `ioR`、`ioW` を入れる。`Sig.Pre` に「借用の範囲とスタック領域が窓と交わらない」を足す（質問 4）。`Meets` の引数は変わらない |
+| 定理が言うこと | 今の `Meets` に加えて「周辺レジスタの窓の中の語だけを読み、書いてよいブロックの語だけに書く。周辺レジスタの値は読むたびに任意」 |
+| `.ann` | 変わらない。周辺レジスタの範囲を書く行はない |
+| 検査器の規則 | `ioLoadOk`：番地 `e` が `0x60000000 ≤ e ∧ e + 4 ≤ 0x600D0000` と `4 ∣ e` を含意で示せ、幅が 4。結果は `.any`。`ioStoreOk`：番地が `ioW` のどれかの範囲に入り、幅が 4。何も記録しない（スロットは窓と交わらないので消さなくてよい） |
+| 呼び出し | `Perm.Nest` に `ioR`、`ioW` の包含が要るが、同じ定数なので自明。周辺レジスタに触れる callee も今の呼び出し規則で通る（能力ではないので `calleeSigOk` に引っかからない） |
+| `pre_sat` | `Fn.satOk` に、借用の範囲、スタック領域、コードのセグメントが窓と交わらないことの検査を足す。証拠の探索（`witness.rs`）は sp と借用を窓の外に選ぶ |
+| 増分 | 42（質問 3 の推奨で 32） |
+
+`trust.md` に足す仮定（名前は案）：
+
+- IO-1（記憶への効果）：関数が周辺レジスタに対して行うアクセスは、呼び出しの間、窓の外のメモリを変えない。DMA を始めず、命令を取る経路（キャッシュ、MMU、フラッシュの制御器）を変えず、関数が権限を持つメモリを変えない。書き込みを拒むブロック（質問 3）は、この仮定が成り立たないと分かっているものを定理から除くためにある。残りのブロックについては仮定である。
+- IO-2（故障しない）：定理が許す窓へのアクセスは、バスエラーや例外を起こさない（番地が実装されている、APM が許す、4 バイトのアクセスを受け付ける）。今の「Every address of a capability is RAM the hart may access」の周辺レジスタ版である。
+- IO-3（止まらない）：関数の書き込みは、呼び出しの間、チップをリセットせず、CPU を止めず、スリープさせない。`Meets` は戻ることを主張するので、これが破れると実機で戻らない実行がある。
+- 割り込み：書き込みが起こした割り込みは、今の割り込みの仮定（ハンドラは現在の sp より下と、関数が権限を持たないメモリにだけ書き、レジスタを戻す）で覆う。ハンドラが周辺レジスタに書くことは、ハボックで覆われる。
+- 今の「No peripheral register is given as a capability」は、`Sig.Pre` の条件になり（質問 4 の推奨）、仮定から外れる。
+
+危険：定理は、ある関数がどのブロックに触れるかを言わない。IO-1〜IO-3 が成り立つかは、関数のコードか Rust の出力（信頼の外）を見て判断することになる。書き込みを拒むブロックの表を信頼の根拠に入れれば、少なくともその表の外には書かないことが定理になる。
+
+### (b) 関数ごとに宣言した範囲
+
+`.ann` に関数が触れる周辺レジスタの範囲を書き（たとえば `#:   io ro 0x600B4800 0x400`）、定理がその範囲を名指す。
+
+| 項目 | 内容 |
+| --- | --- |
+| `Perm` / `Step` | (h) と同じ欄。値は関数ごと |
+| `Spec` / `Sem` | 署名 `Typed.Sig`（`lean/NoCompiler/Typed/Lang.lean`）は RV64 と AArch64 と共有で、U7 の決定は共有の Typed を変えないとした。範囲は RV32 の `Fn` の欄として持ち、`Sig.spec σ T io`、`Meets code D entry T σ io` のように引数を足す。`Spec` か `Pre` に「宣言した範囲は窓の中」を入れる |
+| 定理が言うこと | 「宣言した範囲の語だけを読み書きする」。範囲は生成するモジュールの文面に出る |
+| `.ann` | `io` の行が増える。呼び出し元は、callee の範囲を含む範囲を宣言する |
+| 検査器の規則 | (a) と同じ形で、範囲が関数の宣言 |
+| 呼び出し | `Perm.Nest` に「callee の範囲 ⊆ 呼び出し元の範囲」。呼び出し規則で検査する。`--assume` の `assumed` の各項目に範囲が入る |
+| `pre_sat` | (a) と同じ検査を、宣言した範囲について行う |
+| 増分 | (a) と同じ（範囲を宣言すれば失うものはない） |
+
+仮定は (a) と同じだが、IO-1〜IO-3 を範囲ごとに判断できる。たとえば EFUSE0 を読むだけの関数なら、IO-1 と IO-3 は「EFUSE の読み出しは DMA もリセットも起こさない」という小さな主張になる。
+
+費用：`Meets` の形が変わるので、生成するモジュールの文面と `lean::audit` が固定した文面がすべて変わる。`.ann` の構文、Rust の読み込み、呼び出しの包含の規則、`assumed` の形が増える。範囲を後から (a) から (b) に変えると、文面の変更が 2 回になる。
+
+### (c) より狭い選択肢
+
+| 案 | 変更 | 増分 | 仮定への効果 |
+| --- | --- | --- | --- |
+| (c1) 読み出しだけ | (a) か (b) で `ioW = []` | 24 | 書き込みがないので IO-3 はほぼ不要。IO-1 は「読み出しは DMA も命令の経路の変化も起こさない」に縮む。読み出しの副作用（FIFO の取り出しなど）は窓の中の変化として覆われる |
+| (c2) 書き込みを拒むブロックの表 | `ioW` からブロックを除く（質問 3） | 33 または 32 | 除いたブロックについて IO-1 と IO-3 が不要になる |
+| (c3) 番地が定数のアクセスだけ | 検査器が、番地の式が定数であることも要求する | 42（失わない） | 変わらない。引数で周辺レジスタの構造体を受け取る HAL の関数（下記）を閉め出すだけで、得るものがない |
+| (c4) 4 バイトのアクセスだけ | `InstrOk` で幅 4 を要求する | 42（失わない） | IO-2 のうちアクセス幅の不明点を定理から除く |
+
+### (d) モデル化しない
+
+今の拒否を続ける。増分は 0 である。この場合も、抜け道（質問 4）は塞ぐのがよい。
+
+### 共通の論点
+
+- 読み出した値の型：今の `loadOk` と同じく `.any`（新しい未知の語）にする。ポインタにはしない。その値を基底にしたアクセスは、範囲を示せないので拒否される（`MEM:unknown-base` と同じ扱い）。値を比べてから使う範囲の検査は、U13 の比較の事実がそのまま使える。
+- 終わらない callee：読んだ値で `__assert_func` への経路が決まる関数（6 関数）は、どの選択肢でも、入口の事実でその経路を消せない。(n2)（「戻るか、宣言した終わらない関数を呼ぶ」を `Done` にする）が要る。
+- ポーリングのループ：状態ビットが変わるまで回るループは、読むたびに任意の値というモデルでは停止を示せない。部分的な意味（(n3)）か、「ハードウェアはいずれビットを立てる」という新しい仮定が要る。U14 の範囲の外とする。
+- 周辺レジスタの構造体を引数で受け取る HAL の関数：検査器の規則は「番地が窓（か宣言した範囲）に入ることを含意で示す」なので、借用ではなく入口の制約で扱える。たとえば `where 0x60000000 ≤ p ∧ p + 0x1000 ≤ 0x600D0000 ∧ 4 ∣ p` とする。呼び出し元は定数（`0x60000000` など）を渡し、呼び出し規則が入口の制約を確かめる。ただし ESP-IDF の HAL の多くは、そのポインタを構造体のフィールドから読む（`host->spi`）。これは読み出したポインタ（[`phase4-design.md`](phase4-design.md) の質問 8、`MEM:loaded-ptr`）が先に要る。何関数がこの形かは数えていない。
+- U8 のスタックと割り込み：窓はスタック領域と交わらない（`Sig.Pre`）。`spOk`、`lost`、`gained` は変わらない。割り込みの仮定は、ハンドラが周辺レジスタに書いてよいことを除いて変わらない。
+- `pre_sat`：証拠は、借用、スタック領域、コードのセグメントがすべて窓の外にあることを示す。`.ann` が借用を窓の中に固定すると、前提が満たせず `REJECTED [sig]` になる。これが抜け道を塞ぐ仕組みである。
+- 閉じた集合と `--assume`（P5）：(a) では callee の権限の周辺レジスタは呼び出し元と同じなので、閉じた集合は今の規則で通る。`--assume` で仮定する callee が周辺レジスタに触れても、`hA` はもはやモデルの都合で偽にならない（P5 の解消）。ただし `rv32::assume::screen` は `lui` / `auipc` が窓の定数を作る callee を拒否し続けるので、発見法も変える必要がある（ロードは許し、書き込みを拒むブロックへの定数は拒否する、など）。発見法を変えなければ、P5 は定理の側でだけ解けて、ツールの挙動は変わらない。
+- 窓の幅：`assume::screen` と `coverage.py` は `0x60000000..0x7fffffff` を窓とする。TRM の窓は `0x600CFFFF` で終わる。広い窓は `strcmp` のマスク `0x7f7f8000` を周辺レジスタと誤る。モデルの定数は TRM の窓にし、発見法と計測もそれに合わせるのがよい（質問 6）。
+
+## 推奨
+
+(a) の大域の窓を、(h) のハボックで入れる。次を組み合わせる。
+
+1. 読み出しは窓 `0x60000000..0x600CFFFF` 全体の 4 バイトの語。
+2. 書き込みは、窓から命令の取得、DMA、権限、割り込み、ウォッチドッグ、監視のブロック（MSPI0、MSPI1、CACHE、AHB_DMA、SPI2、TEE、HP_APM、CPU_APM、LP_TEE、LP_APM、INTMTX、INTPRI、LP_WDT、BUS_MONITOR、MEM_MONITOR）を除いた範囲の 4 バイトの語。表は `Step.lean` の定数にし、定理がそれを述べる。
+3. `Sig.Pre` に「借用の範囲とスタック領域が窓と交わらない」を足し、抜け道を塞ぐ。
+4. 機械の上の主張として `HwIoStep` と、それについての `Exec.hw_safe` などの定理を足す。
+5. Rust は、関数が触れたブロックの一覧を出力と台帳に出す（信頼の外）。
+
+理由：
+
+- (h) は U8-5 と U8-6 の形をそのまま使い、`Machine.lean`、`exec`、`HwStep` を変えない。`HwStep.toStep` と `Step.toHw` の主張も変わらない。
+- (a) は `Meets` の形、`.ann` の構文、呼び出しの規則を変えない。(b) の利点（定理が関数ごとのブロックを名指す）の多くは、書き込みを拒むブロックの表を信頼の根拠に入れることで、大域の主張として得られる。読み出しは 4 バイトで、IO-1 と IO-3 に関わりにくい。
+- 書き込みの表は、増分を 42 から 32 に減らすだけで、仮定 IO-1 と IO-3 のうち成り立たないと分かっているものを定理から除く。広い表は狭い表（MSPI0/MSPI1/CACHE/AHB_DMA/SPI2 だけ、33）より 1 関数（`apm_hal_enable_ctrl_filter_all`）しか失わない。
+- 4 バイトに限っても、定数の番地に限っても、この ELF では何も失わない。幅は IO-2 の不明点を減らすので入れる。定数の番地は HAL の関数を閉め出すだけなので入れない。
+- 抜け道の封鎖は、(h) の健全性にも要る（スタックのスロットが窓と交わらないこと）。どの選択肢でも `Sig.Pre` の変更は避けられない。
+
+(b) は、関数ごとの名指しが要るとなったときに、RV32 の `Fn` の欄として後から足せる。そのときは `Meets` の文面が変わる。
+
+## 作業単位
+
+各単位の終わりに検査がある。CI は人間に確認して PR で走らせる（`AGENTS.md` の CI の節）。以下は、質問 1〜5 と 8 に推奨の答えを選んだときの単位である。質問 8 が (b) なら、U14a から `HwIoStep` とその定理を除き、`trust.md` の文章に置き換える。質問 3 が (iv) なら U14c はない。
+
+### U14a：信頼の根拠（検査器は変えない）
+
+- `RV32/Step.lean`：`Perm.ioR`、`ioW`、`ioMem`、`InstrOk`、`Havoc`、`writable` と窓の定数。`HwIoStep` の定義。
+- `RV32/Spec.lean`：`Spec.perm` が窓の定数を入れる。
+- `RV32/Sem.lean`：`Sig.Pre` に窓との離れ。
+- `RV32/Adequacy.lean`、`RV32/Frame.lean`、`RV32/Call.lean`（`Perm.Nest`）、`RV32/Sound/`（`Holds.havoc`、`Sat`）：証明の追従。`Fn.satOk` と `witness.rs` に窓の検査。
+- `docs/isa/trust.md`：IO-1〜IO-3、「No peripheral register is given as a capability」を条件に移したこと。
+- 検査：
+  - `lake build` と、既存の `safe prove` の関数がすべて `proved` のまま（`crates/nocompiler-cli/tests/rv32.rs`）。
+  - `lean/TypedTests/` に、手書きの parcel 列で「同じ番地を 2 回読み、値が違えば範囲外を読む」関数が `Meets` を満たさないことの証明（変わらないメモリのモデルなら満たす。`Relower.relower_not_meets` と同じ作り）。
+  - 「抜け道」の節の `.ann` が `REJECTED [sig] the precondition has no satisfying assignment found` になる Rust のテスト。
+
+### U14b：読み出しの規則
+
+- `RV32/Check.lean` の `ioLoadOk`、`RV32/Sound/Load.lean` の場合分け、Rust の写し（`crates/nocompiler-typed/src/rv32/check.rs`）、[`docs/typed/cli.md`](../typed/cli.md)。
+- 対象の関数（`.ann` を `tests/rv32/fixtures/` に置き、`safe prove` で `proved`）：
+  - `esp_hw_stack_guard_get_pc`（`0x420017E8`、8 バイト）：`lui a5, 0x600C2` / `lw a0, 64(a5)` / `ret`。BUS_MONITOR の `0x600C2040` を読む。
+  - `efuse_hal_get_minor_chip_version`（`0x40800718`、14 バイト）：`lui` / `addi` で `0x600B4800`、`lw a0, 76(a5)`（`0x600B484C`）、`andi a0, a0, 15`、`ret`。
+  - `get_act_lp_dbias`（`0x420037A8`、52 バイト）と callee の `efuse_hal_blk_version`（`0x408006BA`、32 バイト）の閉じた集合。callee は同じ `0x600B484C` を 2 回読み（`lw a5, 76(a4)`、`lw a0, 76(a4)`）、値を別々に使う。呼び出し元はフレームを作り、`auipc ra` + `jalr ra` で呼び、EFUSE0 の `+0x50` を読んで比べる。
+- 検査：上の 3 件が `proved`。`efuse_hal_get_minor_chip_version` に窓の外の番地を読ませた手書きの例が `[load]` で拒否される。
+
+### U14c：書き込みの規則
+
+- `ioStoreOk`、`RV32/Sound/Store.lean` の場合分け、Rust の写し。
+- 対象の関数：
+  - `spi_flash_encryption_hal_disable`（`0x40801E1E`、12 バイト）：`lui a4, 0x60095`（HP_SYSTEM）/ `lw a5, 0(a4)` / `andi a5, a5, -2` / `sw a5, 0(a4)` / `ret`。読んで書き戻す形。
+  - `esp_reset_reason_set_hint`（`0x4080449C`、42 バイト）：引数が `0x8000` 未満でなければ `__assert_func` を呼び（`where a0 < 32768` で死んだ点になる、U11 と U13）、`0x80000000 | a0 << 16 | a0` を LP_AON の `+0x18` に `sw` する。
+- 検査：上の 2 件が `proved`。書き込みを拒むブロックへのストア（`esp_cache_err_clear_active_err`、CACHE の `+0x16C`）が `[store]` で拒否される。
+
+### U14d：発見法と計測
+
+- `rv32::assume::screen` と `coverage.py` の窓を `0x600D0000` までにする。発見法は、窓の定数を作るだけの callee を許し、書き込みを拒むブロックの定数を作る callee を拒否する。`coverage.py` の `PERIPH` を、ロード、許すストア、拒むストアに分ける。
+- `--assume` の例：`get_act_hp_dbias` から `efuse_hal_blk_version` を仮定する `proved_assuming` と、閉じた集合の `Meets` から仮定を外す TypedTests（`RV32Call.lean` の `getres_discharged` と同じ形）。
+- 検査：`coverage.py` の自己検査が通る。[`coverage.md`](coverage.md) に「U14 の後」の数を足す。
+
+規模は見積もらない。周辺レジスタの前例は RV64 にも AArch64 にもない。
+
+## 人間が決めること
+
+1. 方式
+   - (a) 大域の窓。`.ann` と `Meets` の形は変わらない（推奨）
+   - (b) 関数ごとに宣言した範囲。RV32 の `Fn` の欄として持ち、`Meets` に引数が増える
+   - (c1) 読み出しだけ（(a) か (b) の上で）
+   - (d) モデル化しない
+2. 値の変化の入れ方
+   - (h) `Perm.Havoc` が各ステップの後に窓のバイトを任意にする。`Machine.lean` と `HwStep` は変えない（推奨）
+   - (o) `Step` に周辺レジスタのロードとストアの構成子を足す。`Adequacy.lean` を模倣の関係で書き直す
+   - (o') `HwStep` に外からの値を持たせる（`Machine.lean` の変更）
+3. 書き込んでよいブロック
+   - (i) 窓全体
+   - (ii) 命令の取得と DMA のブロック（MSPI0、MSPI1、CACHE、AHB_DMA、SPI2）を除く（増分 33）
+   - (iii) さらに権限、割り込み、ウォッチドッグ、監視のブロック（TEE、HP_APM、CPU_APM、LP_TEE、LP_APM、INTMTX、INTPRI、LP_WDT、BUS_MONITOR、MEM_MONITOR）を除く（増分 32。推奨）
+   - (iv) 書き込みは認めない（増分 24）
+   - 表を信頼の根拠（`Step.lean` の定数）に置くか、検査器だけに置くか：信頼の根拠に置く（推奨）。検査器だけに置くと、定理は窓全体への書き込みを許す
+4. 抜け道（周辺レジスタを借用として書く `.ann` が `proved` になる）
+   - (i) `Sig.Pre` に「借用の範囲とスタック領域が窓と交わらない」を足す。信頼する主張が変わり、`pre_sat` が拒否する（推奨。(h) の健全性にも要る）
+   - (ii) `Fn.satOk` だけで検査する。証拠の 1 つの状態について調べるだけで、主張は変わらないので、塞いだことにならない
+   - (iii) Rust の検査器だけで拒否する。`checked` と `proved` の判定に Rust を信頼することになる
+   - (iv) 今のまま `trust.md` の仮定にとどめる
+5. アクセスの幅
+   - (a) 窓へのアクセスは `lw` と `sw`（4 バイト、4 バイト境界）だけ。`InstrOk` で要求する（推奨。この ELF で失う関数はない）
+   - (b) 幅を問わない。1 バイトと 2 バイトのアクセスの挙動は IO-2 の仮定にする
+6. 発見法と計測の窓
+   - (a) `assume::screen` と `coverage.py` の窓を TRM の `0x60000000..0x600CFFFF` に狭める（推奨。`strcmp` のマスクの誤りが消える）
+   - (b) `0x7fffffff` までのまま
+7. 読んだ値で決まる終わらない経路（6 関数）とポーリングのループ（少なくとも 1 関数）
+   - (a) U14 では扱わず、記録する。(n2) と (n3) は別に決める（推奨）
+   - (b) U14 で (n2) も入れる（RV32 の `Spec` の変更）
+8. 機械の上での主張
+   - (a) `HwIoStep`（`HwStep` の後に窓のバイトを任意に変える）を定義し、`Exec.hw_safe` などを証明する。信頼の根拠の定義が 1 つ増える（推奨）
+   - (b) `HwStep` の定理は今のままにし、命令の間に窓が変わる実機の実行が `Step` の実行であることを `trust.md` の文章で述べる（割り込みと同じ扱い）
+
+## 分からないこと
+
+- 周辺レジスタのアクセス種別（読むと消える、1 を書いて消す、書くと動作が始まる）は、ESP32-C61 TRM のレジスタの記述を読んでいない。(h) はどの種別も窓の任意の変化として覆うので、モデルの健全性には要らないが、IO-1 と IO-3 を判断するには要る。
+- ブロックの間の空き番地へのアクセス、1 バイトと 2 バイトのアクセス、APM の既定の設定で、例外が起こるか。IO-2 の中身である。
+- 書き込みを拒むブロックの表が十分か。SHA、ECC_MULT、ECDSA、I2S、HOST、SLC などが DMA を使うか、PMU や LP_AON のどの書き込みがリセットやスリープを起こすかは確かめていない。表は名前からの推定である。
+- 窓の中のブロックが別の番地にも見えるか。TRM の表 5.3-1 は窓を 1 つだけ挙げる。
+- 関数の数は `coverage.py` の模型による上限である。42 のうち `.ann` を書いて確かめたものはない。ループを持つ 7 関数のうち、ポーリングかどうか確かめたのは 5 つ。`panic_soc_fill_info` と `rtc_clk_32k_enable` の「ループ」は確かめていない。
+- 窓の定数を作るがアクセスを追えない 24 関数のうち、本当に周辺レジスタに触れないものがいくつあるか。2 つ（`spi_flash_hal_supports_direct_read`、`spi_flash_hal_supports_direct_write`）は触れないことをコードで確かめ、後者は `proved` にした。
+- 周辺レジスタの構造体へのポインタを引数か構造体のフィールドで受け取る HAL の関数の数。模型からは見えない。
+- (h) の健全性の追加が `Holds.havoc` への場合分けで済むことは、`Holds` の定義を読んだうえでの推定で、証明は書いていない。
+- `HwIoStep` の定理の証明の量は見積もっていない。
+
+## 出典
+
+- RV32：`lean/NoCompiler/RV32/{Step,Spec,Sem,Check,Adequacy,Frame,Call}.lean`、`lean/NoCompiler/RV32/Sound/Basic.lean`、`lean/NoCompiler/Typed/Lang.lean`、`crates/nocompiler-typed/src/rv32/assume.rs`、`docs/isa/trust.md`、[`phase5-widening-design.md`](phase5-widening-design.md)（U9 の (iii) と P5）、[`coverage.md`](coverage.md)、[`phase0.md`](phase0.md)
+- ハードウェア：ESP32-C61 TRM v1.0 表 5.3-1（[`phase0.md`](phase0.md) 経由）、ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h`（`https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/components/soc/esp32c61/register/soc/reg_base.h`、2026-12-05 取得）
+- ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-nm`、`nocompiler safe disasm`、`scripts/rv32/coverage.py`
+- 実行（2026-12-05、手元、macOS arm64）：`safe check` と `safe prove` を、作業用の `.ann` で `efuse_hal_get_minor_chip_version`（周辺レジスタの借用）と `spi_flash_hal_supports_direct_write`（引数の借用）に対して実行し、どちらも `proved`
