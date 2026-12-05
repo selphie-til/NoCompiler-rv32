@@ -45,9 +45,10 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               call to a function of the ELF, U12, is not a blocker: its target joins the callees, and sp
               must be the entry sp at the jump, as at `ret`)
     JUMP      a jump through a register that is not `ret` (jump table or register tail call)
-    CTRL      a branch out of the symbol, or control that falls off its end (`CTRL:out`); a backward
-              branch or jump to a shared tail that cannot reach it (`CTRL:back-tail`: the checker takes
-              every backward edge for a loop's and wants a measure that the edge lowers, `[rank]`)
+    CTRL      a branch out of the symbol, or control that falls off its end (`CTRL:out`). A backward
+              branch or jump to a shared tail that cannot reach it is no blocker (unit U16: the record
+              calls the tail's points a tail, `Fn.tails`, and the edge needs no loop; counted as
+              `back_tails`)
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
     CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
               variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
@@ -137,7 +138,6 @@ GROUPS = [
     ("globals whose index a value read from memory bounds (invariants on global values)", ["GLOBAL:value"]),
     ("globals, all that remain", ["GLOBAL:*"]),
     ("writes to gp", ["GP:*"]),
-    ("backward jumps to a shared tail (no loop, a `[rank]` refusal)", ["CTRL:back-tail"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
     ("noreturn callees on a live path (n2 or n3)", ["CALL:noreturn"]),
@@ -161,7 +161,7 @@ GREEDY = {
     "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
-    "profile: Zicsr / fence / ecall", "backward jumps to a shared tail (no loop, a `[rank]` refusal)",
+    "profile: Zicsr / fence / ecall",
 }
 ORDER = ["PROFILE", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE"]
 ORDER_HARD = ["PROFILE", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE", "RULE"]
@@ -554,6 +554,7 @@ class Unit:
         self.noreturn_why = None
         self.dead_pcs = set()  # the points an entry constraint can rule out (n1, `dead_points`)
         self.loops = False
+        self.back_tails = []  # backward edges into a shared tail (U16, no blocker): their pcs
         self.frame_shape = "none"
         self.frame_size = 0
         self.addr_taken = False
@@ -1069,8 +1070,8 @@ def classify(world, u, noreturn_addrs):
     if any(i.pc + i.imm <= i.pc for i in insns if i.kind in ("br",) or (i.kind == "jal" and i.rd == 0)):
         u.loops = True
     # a backward branch or jump whose target cannot reach it (a shared tail laid out before the jump) is no
-    # loop, but the checker takes every backward edge for a loop's: its target needs `inv .. decreases ..`,
-    # and no measure lowers along an edge from outside the loop (`[rank]`)
+    # loop: the target's reachable points are a tail (U16, `Fn.tails`, what `infer.rs` computes over the
+    # same successors), and the edge needs no measure. No blocker; counted
     succ_of = u.cfg[0]
     for k, i in enumerate(insns):
         if i.pc in u.dead_pcs or in_state[k] is None:
@@ -1089,7 +1090,7 @@ def classify(world, u, noreturn_addrs):
             if x != k:
                 todo += succ_of(x, insns[x], in_state[x])
         if k not in seen:
-            u.block("CTRL:back-tail", i.pc, f"backward edge to {(i.pc + i.imm) & M32:#x}, which cannot reach it")
+            u.back_tails.append(i.pc)
     # calls
     for pc, t, spargs in ev["calls"]:
         u.has_call = True
@@ -1500,7 +1501,11 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   # U15d: candidates the recount added (globals, gp, an address plus an index)
                   "mmu_hal_ctx_init", "spi_flash_brownout_need_reset", "vTaskInternalSetTimeOutState",
                   "xTaskGetCurrentTaskHandleForCore", "xTaskGetSchedulerState", "intr_handler_get",
-                  "intr_handler_set", "esp_app_format_init_elf_sha256.part.0"]
+                  "intr_handler_set", "esp_app_format_init_elf_sha256.part.0",
+                  # U16: backward edges into a shared tail
+                  "charge_pump_enable", "s_update_cache_state", "spi_flash_chip_gd_detect_size",
+                  "spi_flash_chip_generic_detect_size", "esp_ptr_executable", "memspi_host_read_data_slicer",
+                  "memspi_host_write_data_slicer", "__bufio_setvbuf", "vTaskGetSnapshot", "panic_soc_fill_info"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
@@ -1667,6 +1672,8 @@ def main():
             mc["only argument pointers and stack"] += 1
     P(md_table(["class", "functions"], sorted(mc.items(), key=lambda kv: -kv[1])))
     P(f"loops (a branch or jump to the same or an earlier address): {sum(1 for u in U if u.loops)}")
+    P(f"backward edges into a shared tail (U16, no blocker): {sum(len(u.back_tails) for u in U)} in "
+      f"{sum(1 for u in U if u.back_tails)} functions, {sum(1 for u in ok0 if u.back_tails)} of them candidates")
     P("")
     # globals (U15): the accesses at a constant address outside the window
     gl = [u for u in U if u.globals or any(b.startswith("GLOBAL:") for b in u.own)]
@@ -1795,7 +1802,7 @@ def main():
                 "status": status[u], "own": sorted(u.own), "effective": sorted(eff[u]),
                 "first": first_blocker(eff[u]) if eff[u] else None,
                 "first_hard": first_blocker(eff[u], ORDER_HARD) if eff[u] else None,
-                "frame": u.frame_shape, "frame_bytes": u.frame_size, "loops": u.loops,
+                "frame": u.frame_shape, "frame_bytes": u.frame_size, "loops": u.loops, "back_tails": len(u.back_tails),
                 "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
                 "screen": u.screen, "candidate_assuming": u in ok_asm,
             })
