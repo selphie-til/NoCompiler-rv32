@@ -205,6 +205,19 @@ fn ty(t: &Ty) -> String {
     )
 }
 
+/// The tails (unit U16), as Lean's `List (List Nat)`.
+fn tails(f: &Fn) -> String {
+    let ts: Vec<String> = f
+        .tails
+        .iter()
+        .map(|t| {
+            let ks: Vec<String> = t.iter().map(|k| k.to_string()).collect();
+            format!("[{}]", ks.join(", "))
+        })
+        .collect();
+    format!("[{}]", ts.join(", "))
+}
+
 fn lp(l: &Loop) -> String {
     let vars: Vec<String> = l.vars.iter().map(|v| v.0.to_string()).collect();
     format!(
@@ -314,12 +327,13 @@ pub fn module(
     let _ = writeln!(s, "]\n");
     let _ = writeln!(
         s,
-        "def fn : NoCompiler.RV32.Fn :=\n  {{ sig := sig, entry := 0x{:08x}#32, size := {}, regVar := [{}],\n    loops := [{}], types := types, fresh := {} }}\n",
+        "def fn : NoCompiler.RV32.Fn :=\n  {{ sig := sig, entry := 0x{:08x}#32, size := {}, regVar := [{}],\n    loops := [{}], types := types, fresh := {}, tails := {} }}\n",
         f.entry,
         f.size,
         reg_var.join(", "),
         loops.join(", "),
-        f.fresh
+        f.fresh,
+        tails(f)
     );
     match outcome.first {
         None => {
@@ -692,12 +706,13 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
             .collect();
         let _ = writeln!(
             s,
-            "def fn_{i} : NoCompiler.RV32.Fn :=\n  {{ sig := sig_{i}, entry := 0x{:08x}#32, size := {}, regVar := [{}],\n    loops := [{}], types := types_{i}, fresh := {},\n    callees := [{}] }}\n",
+            "def fn_{i} : NoCompiler.RV32.Fn :=\n  {{ sig := sig_{i}, entry := 0x{:08x}#32, size := {}, regVar := [{}],\n    loops := [{}], types := types_{i}, fresh := {}, tails := {},\n    callees := [{}] }}\n",
             f.entry,
             f.size,
             reg_var.join(", "),
             loops.join(", "),
             f.fresh,
+            tails(f),
             callees.join(", ")
         );
     }

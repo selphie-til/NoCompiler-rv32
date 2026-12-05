@@ -779,6 +779,9 @@ pub struct Fn {
     pub callees: Vec<Callee>,
     /// The names of the function symbols of the image, for the diagnostics of a refused call.
     pub symbols: Vec<(u32, String)>,
+    /// The tails (unit U16, `tails`): sets of points that no edge leaves. A backward edge into a
+    /// tail that does not hold its source needs no loop.
+    pub tails: Vec<Vec<usize>>,
 }
 
 type R<T> = Result<T, Reject>;
@@ -1230,6 +1233,20 @@ impl Fn {
         self.loops.iter().find(|l| l.head == k)
     }
 
+    /// The edge from `k` to `kp` enters a tail: `kp` is in one that `k` is not in (`entersTail`).
+    pub fn enters_tail(&self, k: usize, kp: usize) -> bool {
+        self.tails
+            .iter()
+            .any(|t| t.contains(&kp) && !t.contains(&k))
+    }
+
+    /// A tail holding `k` that does not hold `kp` (the edge leaves it, `tailsClosed`).
+    fn tail_left(&self, k: usize, kp: usize) -> Option<&Vec<usize>> {
+        self.tails
+            .iter()
+            .find(|t| t.contains(&k) && !t.contains(&kp))
+    }
+
     /// Check the edge from instruction `k` (or the entry, `k = None`) to `kp`, the type after
     /// the instruction being `s`, under `theta` (`Fn.edgeOk`).
     fn edge_ok(&self, k: Option<usize>, s: &Ty, sp: &Ty, kp: usize, theta: &Subst) -> R<()> {
@@ -1264,18 +1281,33 @@ impl Fn {
                 }
             }
         }
+        // a backward edge into a tail needs no loop (U16)
+        let back = back && !k.is_some_and(|k| self.enters_tail(k, kp));
         if back && self.loop_at(kp).is_none() {
             return Err(Reject::at(
                 Rule::Rank,
                 k.expect("back edge has a source"),
                 format!(
-                    "backward edge to offset {:#x}, which is not the head of a loop (annotate it with `inv [..] .. decreases ..`)",
+                    "backward edge to offset {:#x}, which is not the head of a loop (annotate it with `inv [..] .. decreases ..`) and from which the edge's source can be reached again",
                     2 * kp
                 ),
             ));
         }
         self.sub(s, theta, sp)
             .map_err(|e| at(format!("edge to offset {:#x}: {}", 2 * kp, e.msg)))?;
+        if let Some(k) = k
+            && let Some(t) = self.tail_left(k, kp)
+        {
+            return Err(Reject::at(
+                Rule::Rank,
+                k,
+                format!(
+                    "the edge to offset {:#x} leaves the tail from offset {:#x}",
+                    2 * kp,
+                    2 * t.iter().min().copied().unwrap_or(k)
+                ),
+            ));
+        }
         if back {
             let k = k.expect("back edge has a source");
             let l = self.loop_at(kp).expect("a loop head, checked above");

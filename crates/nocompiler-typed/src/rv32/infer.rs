@@ -420,6 +420,49 @@ pub fn build_in(
     }
     loops.sort_by_key(|l| l.head);
 
+    // ---- the tails (U16) ----
+    //
+    // A backward edge `k -> j` to a point that is no loop head, where `k` cannot be reached from
+    // `j`: the points reachable from `j` are a tail. They are closed under `succ_all`, which holds
+    // every edge `succs` gives, so no edge of the record leaves them (`tailsClosed`).
+    let insn_at: BTreeMap<usize, &Decoded> = insns.iter().map(|(k, d)| (*k, d)).collect();
+    let reach = |j: usize| -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![j];
+        while let Some(x) = todo.pop() {
+            let Some(d) = insn_at.get(&x) else { continue };
+            if seen.insert(x) {
+                todo.extend(succ_all(x, d));
+            }
+        }
+        seen
+    };
+    let mut tails: Vec<Vec<usize>> = Vec::new();
+    for (k, d) in &insns {
+        for j in succ_targets(*k, d) {
+            if j > *k || loops.iter().any(|l| l.head == j) {
+                continue;
+            }
+            let c = reach(j);
+            let t: Vec<usize> = c.iter().copied().collect();
+            if !c.contains(k) && !tails.contains(&t) {
+                tails.push(t);
+            }
+        }
+    }
+    // the order the types are made in: the rank's (`Fn.rk`), outside more tails first, then by
+    // index, so that every edge but a loop's goes to a later point
+    let mut order: Vec<usize> = insns.iter().map(|(k, _)| *k).collect();
+    order.sort_by_key(|k| {
+        let inside: Vec<bool> = tails.iter().map(|t| t.contains(k)).collect();
+        (inside, *k)
+    });
+    let pos: BTreeMap<usize, usize> = order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+    let later = |k: usize, kp: usize| match (pos.get(&k), pos.get(&kp)) {
+        (Some(a), Some(b)) => b > a,
+        _ => kp > k,
+    };
+
     let fresh = names.len() as u32;
     let f0 = Fn {
         name: name.to_string(),
@@ -434,6 +477,7 @@ pub fn build_in(
         queries: Cell::new(0),
         callees,
         symbols,
+        tails,
     };
 
     // ---- the types, forward ----
@@ -448,7 +492,8 @@ pub fn build_in(
         incoming.entry(0).or_default().push(f0.init_ty());
         let mut backs: Vec<(usize, Ty)> = Vec::new();
         let mut types: Vec<(usize, Ty)> = Vec::new();
-        for (k, d) in &insns {
+        for k in &order {
+            let d = insn_at[k];
             let inc = incoming.remove(k).unwrap_or_default();
             // the edges from dead types (U11) do not weaken the type here; a point that only
             // they reach is dead itself, and so are the points after it
@@ -457,7 +502,7 @@ pub fn build_in(
             if all_dead {
                 let mut next = succ_targets(*k, d);
                 next.push(k + usize::from(d.len) / 2);
-                for kp in next.into_iter().filter(|kp| kp > k) {
+                for kp in next.into_iter().filter(|kp| later(*k, *kp)) {
                     incoming.entry(kp).or_default().push(Ty::bottom());
                 }
                 types.push((*k, Ty::bottom()));
@@ -504,7 +549,7 @@ pub fn build_in(
                             // a branch whose facts contradict the type's: the edge is never
                             // taken (`edgeOk` accepts it, U11)
                             let dead = branch && f0.dead(&sp);
-                            if kp > *k {
+                            if later(*k, kp) {
                                 incoming.entry(kp).or_default().push(if dead {
                                     Ty::bottom()
                                 } else {
@@ -526,6 +571,7 @@ pub fn build_in(
             }
             types.push((*k, ty));
         }
+        types.sort_by_key(|(k, _)| *k);
         (types, backs, errs)
     };
     let mut dropped: BTreeMap<usize, BTreeSet<i128>> = BTreeMap::new();
