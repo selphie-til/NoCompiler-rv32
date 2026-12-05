@@ -1,5 +1,4 @@
-import NoCompiler.RV32.Sound.Ret
-import NoCompiler.RV32.Sound.Call
+import NoCompiler.RV32.Sound.Tail
 import NoCompiler.RV32.Sound.Rules
 import NoCompiler.RV32.Sound.Sat
 
@@ -79,7 +78,8 @@ theorem succs_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat �
   | some S' => rw [hca] at h; cases h; exact ⟨S', rfl, rfl⟩
 
 /-- One point: its instruction steps to the return, or to a point with fewer parcels left. A call
-    runs the callee (`hcalls`: verified, with its region inside `D`). -/
+    runs the callee (`hcalls`: verified, with its region inside `D`); a tail call runs it and
+    returns. -/
 theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     (hck : ∀ k < f.size, f.instr c k = true) {T : TokEnv} {ιp : Val} {F : TokFp}
     (hDf : f.dom.sub D)
@@ -113,6 +113,16 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     simp only at hi0
     have hf' : c.fetch s.pc = some d := by rw [hpc]; exact hf
     have hlen := fetch_len hf'
+    -- a tail call (U12) returns from this function
+    cases htl : f.tailOk k S d.instr
+    case true =>
+      have hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat := fun x hx => by
+        rw [h.prot x (spVar_protected hx)]
+        have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
+        simpa using this
+      exact Core.Reach.mono (fun _ hq => .inl hq)
+        (tail_sound hst he hpre hsp hspv hpf hgv h hpc hf' hd hcalls htl)
+    rw [htl, Bool.or_false] at hi0
     unfold Fn.ruleAt at hi0
     split at hi0
     · -- the return

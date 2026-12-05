@@ -55,11 +55,9 @@ theorem separated_params {f : Fn} (hs : f.sigOk = true) {ι ι' : Val}
 
 /-- The kept registers hold their entry values where `retOk` says so. -/
 theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S : Ty} {s : State}
-    {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι)
-    (hk : f.regVar.all (fun (r, x) => match S.reg r with
-      | some e => f.entEq S e (.var x)
-      | none => false) = true) :
+    {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι) (hk : f.keptOk S = true) :
     ∀ r ∈ keptRegs, s.reg r = s0.reg r := by
+  unfold Fn.keptOk at hk
   obtain ⟨-, hrv, hn, -⟩ := structOk_spec hst
   intro r hr
   rw [← hrv] at hr
@@ -76,22 +74,18 @@ theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S :
     exact hv.word_eq (hasInt_var ι _ x0 hx)
   · cases this
 
-theorem ret_sound {f : Fn} {D : Dom} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}
-    {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+/-- The exit: at a state the type describes where `exitOk` holds, the signature's exit conditions
+    (`Sig.Post`) hold, against the entry state `s0`. -/
+theorem exit_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}
+    {s0 : State} (hpre : Sig.Pre f.sig T ιp F s0)
     {S : Ty} {s : State} {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι)
-    (hr : f.retOk S = true) :
-    ¬ InD D (s.setPc (s.reg Reg.ra)) ∧
-      (Sig.spec f.sig T).Done (ιp, F) s0 (s.setPc (s.reg Reg.ra)) := by
+    (hx : f.exitOk S = true) : Sig.Post f.sig T ιp F s0 s := by
   obtain ⟨hs, hrv, hn, -, hout, -⟩ := structOk_spec hst
   obtain ⟨-, -, hcaps, hsep, -⟩ := hpre
   obtain ⟨-, -, -, -, -, hor, hpv, hov⟩ := sigOk_spec hs
-  unfold Fn.retOk at hr
-  simp only [Bool.and_eq_true, List.all_eq_true, and_assoc] at hr
-  obtain ⟨hk, hθ, ho, hpost⟩ := hr
-  have hkept := kept_eq hst h (List.all_eq_true.2 hk)
-  have hpc : s.reg Reg.ra = s0.reg Reg.ra := hkept _ (List.mem_cons_self ..)
-  refine ⟨by simp only [InD, State.setPc, hpc]; exact he.ret, by simp [State.setPc, hpc],
-    fun r hr => hkept r (List.mem_cons_of_mem _ hr), ?_⟩
+  unfold Fn.exitOk at hx
+  simp only [Bool.and_eq_true, List.all_eq_true, and_assoc] at hx
+  obtain ⟨hθ, ho, hpost⟩ := hx
   -- the exit conditions, under the entry valuation extended at the `out` variables
   generalize hθdef : (Fn.heur S).instantiate f.outHeur f.sig.outVars = θ at hθ ho hpost
   have hθo : ∀ p ∈ θ, p.1 ∈ f.sig.outVars := fun p hp => by simpa using hθ p hp
@@ -140,5 +134,19 @@ theorem ret_sound {f : Fn} {D : Dom} (hst : f.structOk = true) {T : TokEnv} {ιp
   · rw [exitCaps_eq hs]
     exact separated_params hs (fun y hy => (hpar' y hy).symm) hsep
   · intro c hc; rw [fresh_nil hs] at hc; cases hc
+
+theorem ret_sound {f : Fn} {D : Dom} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}
+    {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+    {S : Ty} {s : State} {ι : Val} (h : Holds f (f.entryVal ιp s0) S s ι)
+    (hr : f.retOk S = true) :
+    ¬ InD D (s.setPc (s.reg Reg.ra)) ∧
+      (Sig.spec f.sig T).Done (ιp, F) s0 (s.setPc (s.reg Reg.ra)) := by
+  unfold Fn.retOk at hr
+  simp only [Bool.and_eq_true] at hr
+  obtain ⟨hk, hx⟩ := hr
+  have hkept := kept_eq hst h hk
+  have hpc : s.reg Reg.ra = s0.reg Reg.ra := hkept _ (List.mem_cons_self ..)
+  exact ⟨by simp only [InD, State.setPc, hpc]; exact he.ret, by simp [State.setPc, hpc],
+    fun r hr => hkept r (List.mem_cons_of_mem _ hr), exit_sound hst hpre (h.of_regs (s' := s.setPc _) (fun _ => rfl) rfl) hx⟩
 
 end NoCompiler.RV32

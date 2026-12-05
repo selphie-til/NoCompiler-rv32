@@ -57,8 +57,13 @@ for (a parameter is the type of the register that carries it), its entry constra
 16-aligned, and the callee's stack fits in what is left of this function's (`callStackOk`). After it
 returns, sp, gp, tp and s0 to s11 keep their types and the slots stay; the `out` registers have the
 callee's types and the exit constraint is a fact; every other register is an unknown word. `auipc rd`
-gives `rd` a constant. Tail calls and calls through a register of unknown value are refused, and so is
-a callee with a capability or a partial signature.
+gives `rd` a constant. Calls through a register of unknown value are refused, and so is a callee with
+a capability or a partial signature.
+
+Tail calls (U12, docs/rv32/u12-tail.md): `jal x0` (`c.j`) or `jalr x0` through a known constant to a
+callee of the same table (`tailOk`). The function hands its return to the callee, so at the jump ra,
+sp, gp, tp and s0 to s11 hold their entry values (the frame is torn down) and this function's exit
+must follow from the callee's.
 
 Dead points (U11, docs/rv32/u11-noreturn.md): a type whose facts contradict each other (`dead`: the
 negation of one of them follows) is never reached. An edge from such a type is accepted whatever its
@@ -685,18 +690,51 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
 /-- The exit, as the instantiation heuristic reads it. -/
 def outHeur : STy := { regs := f.sig.outRegs, facts := [f.sig.post] }
 
-/-- The return check: the kept registers hold their entry values, and the `out` registers and the
-    exit constraint hold under an instantiation of the `out` variables. -/
-def retOk (S : Ty) : Bool :=
+/-- The kept registers (ra, sp, gp, tp, s0 to s11) hold their entry values. -/
+def keptOk (S : Ty) : Bool :=
   f.regVar.all (fun (r, x) => match S.reg r with
     | some e => f.entEq S e (.var x)
-    | none => false) &&
+    | none => false)
+
+/-- The exit: the `out` registers and the exit constraint hold under an instantiation of the `out`
+    variables. -/
+def exitOk (S : Ty) : Bool :=
   let θ := (heur S).instantiate f.outHeur f.sig.outVars
   θ.all (fun p => f.sig.outVars.contains p.1) &&
   f.sig.outRegs.all (fun (r, e) => match S.reg r with
     | some v => f.entEq S v (e.subst θ)
     | none => false) &&
   f.ent S (f.sig.post.subst θ)
+
+/-- The return check: the kept registers hold their entry values, and the exit holds. -/
+def retOk (S : Ty) : Bool := f.keptOk S && f.exitOk S
+
+/-- A tail call (unit U12, docs/rv32/u12-tail.md): `jal x0` or `jalr x0` to a callee of the table,
+    which returns to this function's caller. At the jump the kept registers hold their entry values
+    (`keptOk`: the frame is torn down, ra and the callee-saved registers are restored, sp is `sp₀`),
+    the callee's `in` registers and entry constraint hold as at a call, its stack fits in this
+    function's, and this function's exit follows from the callee's: `exitOk` of the type after the
+    callee returns (`afterCall`; no slots, since the stack below `sp₀` is the callee's). -/
+def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
+  (match i with
+   | .jal rd _ => decide (rd = 0)
+   | .jalr rd _ _ => decide (rd = 0)
+   | _ => false) &&
+  match f.callTarget k S i with
+  | none => false
+  | some t =>
+    match f.callees.lookup t with
+    | none => false
+    | some (g, _) =>
+      match callInst S g with
+      | none => false
+      | some θ =>
+        calleeSigOk g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
+          (g.inRegs.all fun p => match S.reg p.1 with
+            | some e => f.entEq S e (p.2.subst θ)
+            | none => false) &&
+          f.ent S (g.pre.subst θ) && f.keptOk S &&
+          f.exitOk (f.afterCall { S with slots := [] } g θ)
 
 /-- Check instruction `d` at point `k`, of type `S`. -/
 def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
@@ -708,15 +746,16 @@ def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
     | none => false
 
 /-- Check the instruction at point `k` of the image. A point is a parcel index from the entry; the
-    image may be larger than the function. A point whose type is `dead` is never reached, and its
-    instruction is accepted whatever it is (U11: a call to a function that does not return, behind
-    a branch that the facts rule out). -/
+    image may be larger than the function. The instruction passes its rule, or is a tail call
+    (`tailOk`, U12). A point whose type is `dead` is never reached, and its instruction is accepted
+    whatever it is (U11: a call to a function that does not return, behind a branch that the facts
+    rule out). -/
 def instr (c : Code) (k : Nat) : Bool :=
   match f.tyAt k with
   | none => true
   | some S =>
     (match c.fetch (f.pcOf k) with
-     | some d => f.ruleAt k S d
+     | some d => f.ruleAt k S d || f.tailOk k S d.instr
      | none => false) || f.dead S
 
 /-! ### Structure -/
