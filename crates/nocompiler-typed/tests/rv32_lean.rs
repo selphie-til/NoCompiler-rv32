@@ -316,6 +316,14 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             frames::ann("frame", 0),
             false,
         ),
+        // (unit U15c) gp with an `in` clause is still a kept register
+        ("gp_restore", "accepted", frames::ann("gp_restore", 0), true),
+        (
+            "gp_write",
+            "gp not given back",
+            frames::ann("gp_write", 0),
+            false,
+        ),
     ];
     // the arithmetic rules (unit U10): every program with its claim, and the variants that claim more
     for name in arith::NAMES {
@@ -708,10 +716,11 @@ fn lean_decides_what_rust_decides() {
             + io::NAMES.len()
             + 2
             + io::STORE_NAMES.len()
+            + 1 // gp_restore (unit U15c)
     );
     assert!(
         rejected
-            >= 27
+            >= 28
                 + arith::REFUSED.len()
                 + noreturn::REFUSED.len()
                 + cmp::REFUSED.len()
@@ -1126,7 +1135,11 @@ fn lean_decides_tail_calls() {
 /// callers Rust refuses (at a tail call: the callee's global not held, held read-only for a
 /// read-write one, held only in part; at an ordinary call: held read-only for a read-write one, not
 /// held; with the callee assumed: not held, and an assumed callee whose globals overlap while one is
-/// read-write) are refused by Lean's `Prog.ok` / `Prog.okA` too. One Lean file.
+/// read-write) are refused by Lean's `Prog.ok` / `Prog.okA` too. (Unit U15c) The same for gp: the
+/// closed set of `MODEM_CLOCK_instance`, which says what gp holds and calls a callee that does too,
+/// and a tail call between two functions that both say it, are proved; a caller that does not say
+/// it (tail call, ordinary call, assumed callee), says another value, or a leaf whose wrong value
+/// puts a load outside its object, is refused. One Lean file.
 #[test]
 fn lean_decides_callee_globals() {
     use nocompiler_typed::rv32::{SetChecked, check_set_assuming};
@@ -1265,6 +1278,82 @@ fn lean_decides_callee_globals() {
         assert!(!set.members[0].outcome.accepted(), "{id}");
         mods.push((module(&set, id), false, "Prog.okA code assumed prog = true"));
     }
+    // (unit U15c) gp: callees given an `in gp` clause they do not need
+    let gp = "#:   in     gp: int(__global_pointer$)\n";
+    let with_gp = |name: &str| {
+        let head = format!("#: fn {name} []\n");
+        mutate(&fixture(name), &head, &format!("{head}{gp}"))
+    };
+    let lock_with = |v: &str| mutate(&with_gp("spi_flash_op_lock"), "__global_pointer$", v);
+    for (id, fns) in [
+        (
+            "GpSet",
+            named(&[
+                "MODEM_CLOCK_instance",
+                "modem_clock_device_context",
+                "modem_clock_domain_icg_config",
+            ]),
+        ),
+        (
+            "GpTail",
+            vec![
+                ("spi_flash_op_lock", with_gp("spi_flash_op_lock")),
+                ("vTaskSuspendAll", with_gp("vTaskSuspendAll")),
+            ],
+        ),
+    ] {
+        let set = set_of(&fns, &[]);
+        assert!(set.members.iter().all(|m| m.outcome.accepted()), "{id}");
+        mods.push((module(&set, id), true, ""));
+    }
+    for (id, fns) in [
+        (
+            "GpTailNotHeld",
+            vec![
+                ("spi_flash_op_lock", lock.clone()),
+                ("vTaskSuspendAll", with_gp("vTaskSuspendAll")),
+            ],
+        ),
+        (
+            "GpTailWrong",
+            vec![
+                ("spi_flash_op_lock", lock_with("1082161928")),
+                ("vTaskSuspendAll", with_gp("vTaskSuspendAll")),
+            ],
+        ),
+        (
+            "GpCallNotHeld",
+            vec![
+                ("charge_pump_init", fixture("charge_pump_init")),
+                ("efuse_hal_blk_version", with_gp("efuse_hal_blk_version")),
+            ],
+        ),
+        (
+            "GpLeafWrong",
+            vec![(
+                "instance",
+                mutate(
+                    &fixture("instance"),
+                    "gp: int(__global_pointer$)",
+                    "gp: int(1082161928)",
+                ),
+            )],
+        ),
+    ] {
+        let set = set_of(&fns, &[]);
+        assert!(!set.members[0].outcome.accepted(), "{id}");
+        mods.push((module(&set, id), false, "Prog.ok code prog = true"));
+    }
+    let set = set_of(
+        &[("spi_flash_op_lock", lock.clone())],
+        &[("vTaskSuspendAll", with_gp("vTaskSuspendAll"))],
+    );
+    assert!(!set.members[0].outcome.accepted(), "GpAssumedNotHeld");
+    mods.push((
+        module(&set, "GpAssumedNotHeld"),
+        false,
+        "Prog.okA code assumed prog = true",
+    ));
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );

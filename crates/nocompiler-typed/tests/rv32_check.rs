@@ -685,6 +685,14 @@ fn the_frame_refusals() {
     }
 }
 
+/// (Unit U15c) An `in` clause on gp makes its value a fact, and gp stays a kept register: a function
+/// that writes it and puts it back is checked (`gp_write`, which does not, is in `frames::REFUSED`).
+#[test]
+fn gp_with_an_in_clause_is_still_kept() {
+    let c = hand("gp_restore", 0);
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+}
+
 #[test]
 fn the_slot_filter_alone_refuses_the_read_after_sp_is_lowered_again() {
     // `relower`: the load at parcel 4 is accepted (in the stack region, not below the current sp)

@@ -1391,6 +1391,232 @@ fn safe_check_refuses_uncovered_callee_globals() {
     }
 }
 
+/// U15c: functions that reach global variables from gp. Each says what gp holds,
+/// `in gp: int(__global_pointer$)`, read from the ELF. `modem_clock_device_context`, `instance`,
+/// `esp_register_shutdown_handler` (a loop) and `esp_flash_app_enable_os_functions` (with an argument
+/// buffer) are `proved` alone. `MODEM_CLOCK_instance` calls `modem_clock_device_context`, whose `in gp`
+/// the call checks: a closed set, and `proved_assuming` with that callee assumed. Needs Lean.
+#[test]
+fn safe_prove_proves_functions_with_gp_relative_globals() {
+    const TEST: &str = "safe_prove_proves_functions_with_gp_relative_globals";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-gp");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 5] = [
+        &["modem_clock_device_context"],
+        &["instance"],
+        &["esp_register_shutdown_handler"],
+        &["esp_flash_app_enable_os_functions"],
+        &[
+            "MODEM_CLOCK_instance",
+            "modem_clock_device_context",
+            "modem_clock_domain_icg_config",
+        ],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+    }
+    let inst = fixture_ann("MODEM_CLOCK_instance");
+    let icg = fixture_ann("modem_clock_domain_icg_config");
+    let assumed = format!(
+        "modem_clock_device_context={}",
+        fixture_ann("modem_clock_device_context")
+    );
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "MODEM_CLOCK_instance",
+        "--ann",
+        &inst,
+        "--function",
+        "modem_clock_domain_icg_config",
+        "--ann",
+        &icg,
+        "--assume",
+        &assumed,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("MODEM_CLOCK_instance: proved_assuming (assumes modem_clock_device_context@0x40801510: fn modem_clock_device_context [] in gp: int(1082161924) borrow 1082161344 ↦ bytes[60] rw out a0: int stack 0; "),
+        "{text}"
+    );
+}
+
+/// U15c: what gp holds is a fact only where the signature says it (`in gp`). A caller that does not
+/// say it, or says another value, cannot call a callee that does: a `[call]` rejection at a tail call
+/// (the callee proved in the set or assumed) and at an ordinary call. The callees are fixtures given
+/// an `in gp` they do not need; with the same clause in the caller the tail call is checked. A wrong
+/// value in a function's own clause puts its gp-relative load outside the object (`[load]`).
+#[test]
+fn safe_check_refuses_a_call_without_the_callees_gp() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-gp");
+    let gp = "#:   in     gp: int(__global_pointer$)\n";
+    let with_gp = |name: &str, head: &str| {
+        let text = std::fs::read_to_string(fixture_ann(name)).unwrap();
+        assert!(text.contains(head), "{name}");
+        text.replacen(head, &format!("{head}{gp}"), 1)
+    };
+    let susp = dir.path("vTaskSuspendAll.ann");
+    std::fs::write(
+        &susp,
+        with_gp("vTaskSuspendAll", "#: fn vTaskSuspendAll []\n"),
+    )
+    .unwrap();
+    let lock = std::fs::read_to_string(fixture_ann("spi_flash_op_lock")).unwrap();
+    let lock_wrong = with_gp("spi_flash_op_lock", "#: fn spi_flash_op_lock []\n").replacen(
+        "__global_pointer$",
+        "1082161928",
+        1,
+    );
+    let lock_gp = with_gp("spi_flash_op_lock", "#: fn spi_flash_op_lock []\n");
+    let tail = "spi_flash_op_lock: REJECTED spi_flash_op_lock+0x0 (0x420007c4): [call] a tail call";
+    let cases: [(&str, &str, bool, Option<&str>); 4] = [
+        (
+            "no in gp",
+            &lock,
+            false,
+            Some(
+                "gp is gp0 at the jump, the callee `vTaskSuspendAll` needs 1082161924 (mod 2^32); gp keeps its entry value here",
+            ),
+        ),
+        (
+            "no in gp, assumed",
+            &lock,
+            true,
+            Some("gp is gp0 at the jump, the callee `vTaskSuspendAll` needs 1082161924"),
+        ),
+        (
+            "another value",
+            &lock_wrong,
+            false,
+            Some("gp is gp0 at the jump, the callee `vTaskSuspendAll` needs 1082161924"),
+        ),
+        ("the same value", &lock_gp, false, None),
+    ];
+    for (what, text, assume, msg) in cases {
+        let ann = dir.path("caller.ann");
+        std::fs::write(&ann, text).unwrap();
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf as &str,
+            "--function",
+            "spi_flash_op_lock",
+            "--ann",
+            &ann,
+        ];
+        let a = format!("vTaskSuspendAll={susp}");
+        if assume {
+            args.extend(["--assume", &a]);
+        } else {
+            args.extend(["--function", "vTaskSuspendAll", "--ann", &susp]);
+        }
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        match msg {
+            Some(msg) => {
+                assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+                assert!(all.contains(tail) && all.contains(msg), "{what}: {all}");
+            }
+            None => {
+                assert_eq!(out.status.code(), Some(0), "{what}: {all}");
+                assert!(
+                    all.contains("spi_flash_op_lock: checked ("),
+                    "{what}: {all}"
+                );
+            }
+        }
+    }
+    // an ordinary call (`jal ra`): charge_pump_init says nothing of gp
+    let blk = dir.path("efuse_hal_blk_version.ann");
+    std::fs::write(
+        &blk,
+        with_gp("efuse_hal_blk_version", "#: fn efuse_hal_blk_version []\n"),
+    )
+    .unwrap();
+    let pump = fixture_ann("charge_pump_init");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "charge_pump_init",
+        "--ann",
+        &pump,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("charge_pump_init: REJECTED charge_pump_init+0x4 (0x40803366): [call] gp is gp0 at the call, the callee `efuse_hal_blk_version` needs 1082161924"),
+        "{all}"
+    );
+    // a wrong value in the function's own clause: the last word it reads is past `s_retention`
+    let inst = dir.path("instance.ann");
+    std::fs::write(
+        &inst,
+        std::fs::read_to_string(fixture_ann("instance"))
+            .unwrap()
+            .replacen("gp: int(__global_pointer$)", "gp: int(1082161928)", 1),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "instance",
+        "--ann",
+        &inst,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("instance: REJECTED instance+0x12 (0x420038d8): [load]"),
+        "{all}"
+    );
+}
+
 /// U15a: what a `global` line may not name, and the borrows at a fixed address that are not constant
 /// ranges, are refused as annotations (status 3) before any checking; a store to a global named
 /// `ro` is a `[store]` rejection.
