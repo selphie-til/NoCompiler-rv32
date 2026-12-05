@@ -28,7 +28,7 @@ use crate::syntax::{FnKind, Mode};
 use nocompiler_rv::rv32::{BrOp, Decoded, IOp, Instr, LdOp, ROp, ShOp, StOp, decode_at};
 use nocompiler_rv::rv32_elf::Code;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 2^32.
 pub const TWO32: i128 = 1 << 32;
@@ -135,6 +135,21 @@ pub fn io_blocks() -> impl Iterator<Item = (&'static str, i128, i128)> {
         .iter()
         .enumerate()
         .map(|(i, &(name, base, _))| (name, base, io_block_end(i)))
+}
+
+/// The blocks of the peripheral window a function reads and writes ([`Fn::io_blocks`]), each in
+/// the order of [`IO_BLOCKS`]. A report, not part of any verdict: the theorem does not say which
+/// blocks a function touches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IoBlocks {
+    pub reads: Vec<&'static str>,
+    pub writes: Vec<&'static str>,
+}
+
+impl IoBlocks {
+    pub fn is_empty(&self) -> bool {
+        self.reads.is_empty() && self.writes.is_empty()
+    }
 }
 
 pub type Subst = BTreeMap<Var, Lin>;
@@ -2184,6 +2199,63 @@ impl Fn {
 
     /// Check the instruction at point `k` of the image (`instr`): a parcel without a recorded
     /// type has nothing to check, and neither has a point whose type is dead (U11).
+    /// The blocks of the window that the loads and stores of an accepted function may touch,
+    /// for the report of `safe check` and `safe prove` (unit U14d; it decides nothing). An access
+    /// counts when its rule is the window's (`ioLoadOk`, `ioStoreOk`: not a borrowed range, not
+    /// the frame) at a point that is not dead. A constant address names its block; any other
+    /// address names every block the facts do not keep its four bytes apart from. The entailments
+    /// asked here are not counted in `queries`.
+    pub fn io_blocks(&self, code: &Code) -> IoBlocks {
+        let asked = self.queries.get();
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for (k, s) in &self.types {
+            let Some(d) = fetch(code, *k) else { continue };
+            let (rs1, off, w, store) = match effect(&d.instr) {
+                Effect::Load(op, _, rs1, off) => (rs1, off, op.width(), false),
+                Effect::Store(op, rs1, _, off) => (rs1, off, op.width(), true),
+                _ => continue,
+            };
+            if s.is_bottom() || self.dead(s) {
+                continue;
+            }
+            let Some(e) = s.reg(rs1).and_then(|a| a.add_const(i128::from(off))) else {
+                continue;
+            };
+            let io = if store {
+                self.store_ok(s, &e, w).is_err()
+                    && self.stack_ok(s, &e, w).is_err()
+                    && self.io_store_ok(s, &e, w).is_ok()
+            } else {
+                self.load_ok(s, &e, w).is_err()
+                    && self.stack_ok(s, &e, w).is_err()
+                    && self.io_load_ok(s, &e, w).is_ok()
+            };
+            if !io {
+                continue;
+            }
+            let into = if store { &mut writes } else { &mut reads };
+            match e.as_const() {
+                Some(c) => into.extend(io_blocks().position(|(_, b, end)| b <= c && c < end)),
+                None => into.extend(io_blocks().enumerate().filter_map(|(i, (_, b, end))| {
+                    let apart = e.add_const(4).and_then(|t| {
+                        Some(Formula::Or(vec![
+                            Formula::le(&t, &Lin::konst(b))?,
+                            Formula::le(&Lin::konst(end), &e)?,
+                        ]))
+                    });
+                    (!apart.is_some_and(|f| self.ent(s, &f))).then_some(i)
+                })),
+            }
+        }
+        self.queries.set(asked);
+        let names = |set: BTreeSet<usize>| set.into_iter().map(|i| IO_BLOCKS[i].0).collect();
+        IoBlocks {
+            reads: names(reads),
+            writes: names(writes),
+        }
+    }
+
     pub fn instr(&self, code: &Code, k: usize) -> R<()> {
         match self.ty_at(k) {
             None => Ok(()),

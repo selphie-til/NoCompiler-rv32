@@ -1515,3 +1515,50 @@ fn the_firmware_functions_that_write_the_window_are_checked() {
         "{msg}"
     );
 }
+
+// ---- the blocks of the window a function touches (unit U14d, a report) ----
+
+#[test]
+fn the_blocks_a_function_reads_and_writes_are_reported() {
+    let blocks = |c: &Checked| {
+        let asked = c.record.queries.get();
+        let b = c.io_blocks();
+        // the report asks entailments of its own, which `queries` does not count
+        assert_eq!(c.record.queries.get(), asked);
+        (b.reads, b.writes)
+    };
+    let none: Vec<&str> = vec![];
+    // a constant address names its block (BUS_MONITOR is denied to stores only)
+    let c = io_check("io_guard", &io::ann("io_guard"));
+    assert_eq!(blocks(&c), (vec!["BUS_MONITOR"], none.clone()));
+    let c = io_check("io_last", &io::ann("io_last"));
+    assert_eq!(blocks(&c), (vec!["CACHE"], none.clone()));
+    // a parameter anywhere in the window may be any block; one inside HP_SYSTEM only that one
+    let c = io_check("io_param", &io::ann("io_param"));
+    assert_eq!(
+        blocks(&c).0.len(),
+        nocompiler_typed::rv32::check::IO_BLOCKS.len()
+    );
+    let c = io_check("ios_param", &io::ann("ios_param"));
+    assert_eq!(blocks(&c), (none.clone(), vec!["HP_SYSTEM"]));
+    // the slot of ra in the frame is not the window
+    let c = io_check("ios_frame", &io::ann("ios_frame"));
+    assert_eq!(blocks(&c), (none.clone(), vec!["HP_SYSTEM"]));
+    // firmware: several blocks, in address order; nothing at a dead point
+    let c = accepted("rtc_clk_32k_disable_external");
+    assert_eq!(
+        blocks(&c),
+        (
+            vec!["IO_MUX", "PMU", "LP_AON"],
+            vec!["IO_MUX", "PMU", "LP_AON"]
+        )
+    );
+    let c = accepted("esp_reset_reason_set_hint");
+    assert_eq!(blocks(&c), (none.clone(), vec!["LP_AON"]));
+    let c = accepted("nc_sum");
+    assert_eq!(blocks(&c), (none.clone(), none.clone()));
+    // a rejected function reports nothing
+    let c = io_check("io_straddle", &io::ann("io_straddle"));
+    assert!(!c.outcome.accepted());
+    assert_eq!(blocks(&c), (none.clone(), none));
+}

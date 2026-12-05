@@ -9,6 +9,9 @@
 //! nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] the 4-byte access at ...
 //! ```
 //!
+//! A function that reads or writes the peripheral window gets `; peripheral reads EFUSE0` and
+//! `; peripheral writes ...` inside the parentheses ([`io_note`]): a report, not a verdict.
+//!
 //! Exit status 0 when accepted, 1 when rejected, 3 on invalid input (an unreadable file, no such
 //! function, a `.ann` that does not parse or cannot make a record), 2 on usage.
 //! `checked` is this crate's checker; the proof is the module `--export-lean` writes.
@@ -175,6 +178,19 @@ pub fn assumes_note(assumed: &[super::Assumed]) -> String {
     format!("; assumes {}", list.join("; "))
 }
 
+/// `; peripheral reads B, ...; peripheral writes B, ...` for the blocks of the peripheral window a
+/// function reads and writes (the parts that are empty are left out), or nothing. It is a report
+/// of the Rust checker's view, not part of `checked` or `proved`.
+pub fn io_note(b: &check::IoBlocks) -> String {
+    let mut out = String::new();
+    for (verb, list) in [("reads", &b.reads), ("writes", &b.writes)] {
+        if !list.is_empty() {
+            out.push_str(&format!("; peripheral {verb} {}", list.join(", ")));
+        }
+    }
+    out
+}
+
 /// Print the rejections of a checked function, one line each.
 pub fn print_rejects(function: &str, checked: &super::Checked) {
     for r in &checked.outcome.rejects {
@@ -202,9 +218,10 @@ pub fn run(req: &Request) -> ExitCode {
         };
         if m.outcome.accepted() {
             println!(
-                "{name}: checked ({} queries, {micros} µs{})",
+                "{name}: checked ({} queries, {micros} µs{}{})",
                 m.record.queries.get(),
-                assumes_note(&set.assumed)
+                assumes_note(&set.assumed),
+                io_note(&m.io_blocks())
             );
         } else {
             ok = false;

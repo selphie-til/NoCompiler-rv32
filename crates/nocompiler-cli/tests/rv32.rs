@@ -1578,7 +1578,7 @@ fn safe_prove_assumes_a_callee_that_reads_the_peripheral_window() {
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
     assert!(
-        text.starts_with("get_act_hp_dbias: proved_assuming (assumes efuse_hal_blk_version@0x408006ba: fn efuse_hal_blk_version [] out a0: int(r) where 0 ≤ r ∧ r ≤ 307 stack 0; ")
+        text.starts_with("get_act_hp_dbias: proved_assuming (assumes efuse_hal_blk_version@0x408006ba: fn efuse_hal_blk_version [] out a0: int(r) where 0 ≤ r ∧ r ≤ 307 stack 0; peripheral reads EFUSE0; ")
             && text.contains("theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; "),
         "{text}"
     );
@@ -1590,6 +1590,35 @@ fn safe_prove_assumes_a_callee_that_reads_the_peripheral_window() {
         f["evidence"]["callees_assumed"][0]["name"],
         "efuse_hal_blk_version"
     );
+    // the blocks the caller reads, a report (unit U14d)
+    assert_eq!(
+        f["peripherals"],
+        serde_json::json!({ "reads": ["EFUSE0"], "writes": [] })
+    );
+    // `safe check` reports the blocks too, for each function of the set
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "get_act_hp_dbias",
+        "--ann",
+        &hp,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for name in ["get_act_hp_dbias", "efuse_hal_blk_version"] {
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(&format!("{name}: checked ("))
+                    && l.ends_with(" µs; peripheral reads EFUSE0)")),
+            "{name}: {text}"
+        );
+    }
     // the closed set proves the callee's contract on the same bytes
     let out = nc(&[
         "safe",
@@ -1611,7 +1640,7 @@ fn safe_prove_assumes_a_callee_that_reads_the_peripheral_window() {
             text.lines()
                 .any(|l| l.starts_with(&format!(
                     "{name}: proved (closed set of 2: get_act_hp_dbias, efuse_hal_blk_version; "
-                )) && l.contains("axioms propext, Classical.choice, Quot.sound; ")),
+                )) && l.contains("; peripheral reads EFUSE0; theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; ")),
             "{name}: {text}"
         );
     }

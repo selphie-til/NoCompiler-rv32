@@ -48,7 +48,10 @@
 //!
 //! Output, one line: `nc_sum: proved (theorem ...; axioms ...; 7.9 s)`, or `nc_sum: REJECTED ...`
 //! lines as `safe check` prints them, or `nc_sum: NOT PROVED (result): first error line`. `--out`
-//! appends the JSON row `safe prove` writes for every function; `--ledger` writes the ledger.
+//! appends the JSON row `safe prove` writes for every function; `--ledger` writes the ledger. A
+//! function that reads or writes the peripheral window gets `peripheral reads B, ...; ` and
+//! `peripheral writes B, ...; ` before `theorem`, and `peripherals` (`reads`, `writes`) in its row
+//! and ledger entry (unit U14d): the Rust checker's report, which no theorem states.
 //! Exit 0 proved, 1 not proved, 2 usage, 3 invalid input.
 
 use super::{Args, Opts, ident, rel, run_job};
@@ -116,6 +119,8 @@ pub(super) fn run(a: &Args, o: &Opts) -> Option<ExitCode> {
 struct Entry<'a> {
     name: &'a str,
     callees: Vec<String>,
+    /// The blocks of the peripheral window it reads and writes (a report, unit U14d).
+    io: nocompiler_typed::rv32::check::IoBlocks,
 }
 
 fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
@@ -141,6 +146,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                 .filter(|c| !set.assumed.iter().any(|a| a.name == c.name))
                 .map(|c| c.name.clone())
                 .collect(),
+            io: m.io_blocks(),
         })
         .collect();
     let n = set.members.len();
@@ -256,6 +262,10 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                 ("theorem".into(), json!(theorem)),
                 ("set".into(), json!(a.function)),
                 ("callees".into(), json!(e.callees)),
+                (
+                    "peripherals".into(),
+                    json!({ "reads": e.io.reads, "writes": e.io.writes }),
+                ),
             ]);
             row.extend(result.clone());
             rows.push(("checked", row));
@@ -301,8 +311,12 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                         }
                     )
                 };
+                let io = cli::io_note(&e.io);
+                let io = io
+                    .strip_prefix("; ")
+                    .map_or(String::new(), |t| format!("{t}; "));
                 println!(
-                    "{}: {word} ({assumes}{closed}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
+                    "{}: {word} ({assumes}{closed}{io}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
                     e.name
                 );
             }
@@ -424,6 +438,9 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
             }
         }
         e.insert("kernel".into(), Value::Object(kernel));
+        if let Some(io) = row.get("peripherals") {
+            e.insert("peripherals".into(), io.clone());
+        }
         if proved {
             e.insert(
                 "evidence".into(),
@@ -450,7 +467,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;

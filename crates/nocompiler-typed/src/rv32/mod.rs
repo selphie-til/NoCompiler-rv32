@@ -34,6 +34,18 @@ pub struct Checked {
     pub outcome: check::Outcome,
 }
 
+impl Checked {
+    /// The blocks of the peripheral window the function reads and writes, if it is accepted
+    /// (none otherwise): a report for the output, not part of the verdict ([`check::Fn::io_blocks`]).
+    pub fn io_blocks(&self) -> check::IoBlocks {
+        if self.outcome.accepted() {
+            self.record.io_blocks(&self.code)
+        } else {
+            check::IoBlocks::default()
+        }
+    }
+}
+
 /// Why no verdict was reached: the input is not usable (bad ELF, no such function, a `.ann` that
 /// does not make a record). The rejections are in the `Checked` of the `Ok` case.
 #[derive(Debug)]
