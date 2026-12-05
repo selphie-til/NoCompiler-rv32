@@ -26,6 +26,9 @@
 //! replaces it with `borrow ADDR ↦ bytes[SIZE] ro|rw`, the address and size of the symbol, before the
 //! signature is read. A borrow with numbers for its base and length is a constant range, whose bytes
 //! other agents may write at any moment (`Cap.constRange`, docs/isa/trust.md).
+//!
+//! (unit U15c) The header may write the linker symbol `__global_pointer$` ([`GP_SYM`]) for gp's value,
+//! `in gp: int(__global_pointer$)`: [`expand_gp`] replaces it with the symbol's address.
 
 /// A problem with the file, at a 1-based line.
 #[derive(Debug, PartialEq, Eq)]
@@ -251,6 +254,36 @@ pub fn expand_globals(
     Ok(())
 }
 
+/// (unit U15c) The linker symbol whose address ESP-IDF keeps in gp: a signature writes
+/// `in gp: int(__global_pointer$)`.
+pub const GP_SYM: &str = "__global_pointer$";
+
+/// Replace [`GP_SYM`] in the header with its address, from `lookup`, written as a number. Refused:
+/// the symbol outside the header (where no kept register can be annotated), and a symbol `lookup`
+/// refuses.
+pub fn expand_gp(ann: &mut Ann, lookup: impl Fn() -> Result<u32, String>) -> Result<(), AnnError> {
+    for b in &ann.blocks {
+        for a in &b.annots {
+            if a.text.contains(GP_SYM) {
+                return Err(AnnError {
+                    line: a.line,
+                    msg: format!("`{GP_SYM}` belongs in the header (the signature's `in gp`)"),
+                });
+            }
+        }
+    }
+    for h in &mut ann.header {
+        if h.text.contains(GP_SYM) {
+            let v = lookup().map_err(|m| AnnError {
+                line: h.line,
+                msg: format!("`{GP_SYM}`: {m}"),
+            })?;
+            h.text = h.text.replace(GP_SYM, &v.to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +344,28 @@ mod tests {
         assert!(expand_globals(&mut a, |_| Ok(obj(true))).is_err());
         let mut a = parse("#: fn f []\n[at .Lf_4]\n#: inv [] global x ro\n", "f").unwrap();
         assert!(expand_globals(&mut a, |_| Ok(obj(true))).is_err());
+    }
+
+    #[test]
+    fn the_global_pointer_expands_in_the_header() {
+        let t = "#: fn f []\n#:   in gp: int(__global_pointer$)\n#:   out a0: int\n";
+        let mut a = parse(t, "f").unwrap();
+        expand_gp(&mut a, || Ok(0x40807B04)).unwrap();
+        assert_eq!(
+            a.header[0].text,
+            "fn f [] in gp: int(1082161924) out a0: int"
+        );
+        let mut a = parse(t, "f").unwrap();
+        let e = expand_gp(&mut a, || Err("no ELF".into())).unwrap_err();
+        assert!(e.msg.contains("no ELF"), "{}", e.msg);
+        let mut a = parse(
+            "#: fn f []\n[at .Lf_4]\n#: join [] a0: int(__global_pointer$)\n",
+            "f",
+        )
+        .unwrap();
+        assert!(expand_gp(&mut a, || Ok(4)).is_err());
+        let mut a = parse("#: fn f []\n#:   out a0: int\n", "f").unwrap();
+        expand_gp(&mut a, || panic!("no lookup without the symbol")).unwrap();
     }
 
     #[test]

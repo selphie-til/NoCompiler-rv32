@@ -438,9 +438,13 @@ pub fn check_set_assuming(
 }
 
 /// Read the `.ann` text of the function `sym`, with its `global SYM ro|rw` lines expanded from the
-/// data objects of the ELF32 image `elf` (unit U15a, [`ann::expand_globals`]).
+/// data objects of the ELF32 image `elf` (unit U15a, [`ann::expand_globals`]) and `__global_pointer$`
+/// replaced with its address (unit U15c, [`ann::expand_gp`]).
 fn parse_ann(elf: &[u8], text: &str, sym: &str) -> Result<ann::Ann, ann::AnnError> {
     let mut a = ann::parse(text, sym)?;
+    ann::expand_gp(&mut a, || {
+        nocompiler_rv::rv32_elf::symbol_addr(elf, ann::GP_SYM)
+    })?;
     ann::expand_globals(&mut a, |name| {
         let o = nocompiler_rv::rv32_elf::object(elf, name)?;
         Ok(ann::GlobalObj {
@@ -458,6 +462,10 @@ fn parse_ann(elf: &[u8], text: &str, sym: &str) -> Result<ann::Ann, ann::AnnErro
 /// hand-written parcel sequences (`lean/TypedTests/RV32Frame.lean`).
 pub fn check_code(code: Code, name: &str, ann_text: &str) -> Result<Checked, Failure> {
     let mut ann = ann::parse(ann_text, name).map_err(Failure::Ann)?;
+    ann::expand_gp(&mut ann, || {
+        Err("no ELF image to look the symbol up in; write its address as a number".into())
+    })
+    .map_err(Failure::Ann)?;
     ann::expand_globals(&mut ann, |_| {
         Err("no ELF image to look the symbol up in; write `borrow ADDR ↦ bytes[N] ro|rw`".into())
     })

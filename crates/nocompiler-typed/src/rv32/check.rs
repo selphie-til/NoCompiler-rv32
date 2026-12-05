@@ -362,6 +362,21 @@ impl Ty {
 }
 
 /// `a == b (mod 2^32)`.
+/// (Unit U15c) What a refused `in` register of a callee says when it is a kept one (gp, say): a
+/// kept register keeps its entry value, about which only this function's own `in` clause says
+/// anything.
+fn kept_in_hint(r: u8) -> String {
+    if KEPT[1..].contains(&r) {
+        format!(
+            "; {} keeps its entry value here, and only this function's own `in {}: int(..)` says what it is (for gp, `in gp: int(__global_pointer$)`)",
+            reg_name(r),
+            reg_name(r)
+        )
+    } else {
+        String::new()
+    }
+}
+
 pub fn eq_mod32(a: &Lin, b: &Lin) -> Option<Formula> {
     Some(Formula::Dvd(TWO32, a.sub(b)?))
 }
@@ -840,9 +855,31 @@ impl Fn {
         v
     }
 
-    /// The facts that hold at every point: the entry constraint and the borrowed capabilities'
-    /// ranges (`globFacts`).
+    /// The facts that hold at every point (`globFacts`): the signature's ([`Fn::sig_facts`]) and
+    /// (unit U15c) the `in` clauses of the kept registers ([`Fn::kept_in_facts`]).
     pub fn glob_facts(&self) -> Vec<Formula> {
+        let mut v = self.sig_facts();
+        v.extend(self.kept_in_facts());
+        v
+    }
+
+    /// (Unit U15c) What the `in` clause of a kept register says (`in gp: int(c)`), as facts about
+    /// the variable of the register's entry value: a word, equal to the clause's expression modulo
+    /// 2^32 (`keptInFacts`). The register's type stays that variable ([`Fn::init_ty`]).
+    pub fn kept_in_facts(&self) -> Vec<Formula> {
+        let mut v = Vec::new();
+        for (r, e) in &self.sig.ins {
+            if let Some((_, x)) = self.reg_var.iter().find(|(q, _)| *q == r.0) {
+                v.extend(eq_mod32(&Lin::var(*x), e));
+                v.extend(word_facts(*x));
+            }
+        }
+        v
+    }
+
+    /// The facts of the signature alone: the entry constraint and the borrowed capabilities'
+    /// ranges. They mention parameters only (what a witness values, `witness.rs`).
+    pub fn sig_facts(&self) -> Vec<Formula> {
         let mut v: Vec<Formula> = self.sig.pre.clone();
         for b in &self.sig.borrow {
             if let CapKind::Bytes { base, len, .. } = &b.kind {
@@ -1906,11 +1943,12 @@ impl Fn {
                 Some(v) if self.ent_eq(s, &v, &want) => {}
                 Some(v) => {
                     return Err(bad(format!(
-                        "{} is {} at the call, the callee `{}` needs {} (mod 2^32)",
+                        "{} is {} at the call, the callee `{}` needs {} (mod 2^32){}",
                         reg_name(r.0),
                         self.show_lin(&v),
                         c.name,
-                        self.show_lin(&want)
+                        self.show_lin(&want),
+                        kept_in_hint(r.0)
                     )));
                 }
                 None => {
@@ -2262,11 +2300,12 @@ impl Fn {
                 Some(v) if self.ent_eq(s, &v, &want) => {}
                 Some(v) => {
                     return Err(bad(format!(
-                        "{} is {} at the jump, the callee `{}` needs {} (mod 2^32)",
+                        "{} is {} at the jump, the callee `{}` needs {} (mod 2^32){}",
                         reg_name(r.0),
                         self.show_lin(&v),
                         c.name,
-                        self.show_lin(&want)
+                        self.show_lin(&want),
+                        kept_in_hint(r.0)
                     )));
                 }
                 None => {
@@ -2615,9 +2654,17 @@ impl Fn {
         ))
     }
 
-    /// The initial type, from the signature (`initTy`).
+    /// The initial type, from the signature (`initTy`): the `in` registers other than the kept
+    /// ones, and each kept register its entry value's variable (its `in` clause, if any, is a fact,
+    /// [`Fn::kept_in_facts`]).
     pub fn init_ty(&self) -> Ty {
-        let mut regs: Vec<(u8, Lin)> = self.sig.ins.iter().map(|(r, e)| (r.0, e.clone())).collect();
+        let mut regs: Vec<(u8, Lin)> = self
+            .sig
+            .ins
+            .iter()
+            .filter(|(r, _)| !self.reg_var.iter().any(|(q, _)| *q == r.0))
+            .map(|(r, e)| (r.0, e.clone()))
+            .collect();
         regs.extend(self.reg_var.iter().map(|(r, x)| (*r, Lin::var(*x))));
         Ty {
             regs,

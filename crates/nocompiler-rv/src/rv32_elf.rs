@@ -267,6 +267,34 @@ pub fn object(elf_bytes: &[u8], name: &str) -> Result<Object, String> {
     })
 }
 
+/// The address of the symbol `name` of an `ET_EXEC` RV32 image, whatever its type and size: exactly
+/// one symbol of that name, defined (in a section or absolute). For a linker symbol such as
+/// `__global_pointer$` (unit U15c), which marks an address and has no size. Nothing about the bytes
+/// is read.
+pub fn symbol_addr(elf_bytes: &[u8], name: &str) -> Result<u32, String> {
+    let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
+    if elf.class != Class::Elf32 || elf.machine != EM_RISCV {
+        return Err("not an ELFCLASS32 RISC-V file".into());
+    }
+    if elf.e_type != ET_EXEC {
+        return Err(format!(
+            "e_type {} is not ET_EXEC ({ET_EXEC}); a symbol's value is an address only in a linked image",
+            elf.e_type
+        ));
+    }
+    let named: Vec<_> = elf
+        .symbols
+        .iter()
+        .filter(|s| s.name == name && s.shndx != 0)
+        .collect();
+    match named.as_slice() {
+        [s] => u32::try_from(s.value)
+            .map_err(|_| format!("the symbol {name} is outside the 32-bit address space")),
+        [] => Err(format!("no defined symbol named {name}")),
+        many => Err(format!("{} symbols are named {name}", many.len())),
+    }
+}
+
 /// The `e_flags` rules of the module documentation.
 fn check_flags(flags: u32) -> Result<(), String> {
     match flags & EF_RISCV_FLOAT_ABI {

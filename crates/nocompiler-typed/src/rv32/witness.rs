@@ -10,8 +10,10 @@
 //!
 //! The witness is a valuation of the parameters, an sp and an ra.
 //!
-//! * The valuation satisfies [`Fn::glob_facts`] (the entry constraint and the borrowed ranges
-//!   lying in the address space). The Presburger procedure answers satisfiability but gives no
+//! * The valuation satisfies [`Fn::sig_facts`] (the entry constraint and the borrowed ranges
+//!   lying in the address space). The facts of `Fn::glob_facts` about the entry values of the kept
+//!   registers (unit U15c, `in gp: int(c)`) are not among them: the witness state gives each `in`
+//!   register its expression's value, which makes them hold. The Presburger procedure answers satisfiability but gives no
 //!   model, so the variables are fixed one at a time: a short list of small values, then, for a
 //!   variable that none of them fits, the least (or greatest) value the procedure allows, by
 //!   bisection. Each choice keeps the rest satisfiable, so the last one is a model.
@@ -392,7 +394,7 @@ pub fn find(f: &Fn, code: &Code) -> Result<Witness, String> {
 /// the region of the function and its callees.
 pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
     let none = |why: &str| format!("{NONE_FOUND} ({why})");
-    let mut facts = f.glob_facts();
+    let mut facts = f.sig_facts();
     if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
         return Err(none(
             "the entry constraint and the borrowed ranges contradict each other",
