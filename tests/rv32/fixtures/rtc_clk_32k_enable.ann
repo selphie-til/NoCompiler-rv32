@@ -1,0 +1,11 @@
+# rtc_clk_32k_enable from esp32c61.elf (0x40803694, 26 bytes, IRAM): turns the external 32 kHz
+# crystal on (a tail call to rtc_clk_32k_enable.part.0) or off.
+#
+#   rtc_clk_32k_enable(enable):  if enable == 0 goto L;  goto rtc_clk_32k_enable.part.0  -- `c.j`
+#   L: *(uint32 *)0x600b00ac := *(uint32 *)0x600b00ac & 0xefffffff;  ret
+#
+# Safety only. A closed set with rtc_clk_32k_enable.part.0 (unit U12, the tail call). The `sw`
+# writes a word of PMU (unit U14c). Measured after U14c; not run by CI.
+#: fn rtc_clk_32k_enable [p]
+#:   in     a0: int(p)
+#:   stack  0
