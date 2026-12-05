@@ -1014,6 +1014,11 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             "regdma_link_update_branch_continuous_next_wrapper",
             "systimer_ticks_to_us",
             "spi_flash_chip_winbond_probe",
+            // U13: a call to `__assert_func` behind a `bgeu` (`assert(x <= N)`); the other five
+            // `pmu_*_param_default` have the same shape (docs/rv32/u13-branch-facts.md)
+            "esp_mspi_get_io",
+            "pmu_hp_system_power_param_default",
+            "pmu_hp_system_clock_param_default",
         ],
         &[
             "__esp_sys_init_fn_init_libc_stdio",
@@ -1137,6 +1142,50 @@ fn safe_check_refuses_a_tail_call_outside_the_set() {
 /// Without the bounds of the word in the entry constraint the path may be taken, and the call is
 /// refused without Lean; an entry constraint that contradicts itself (every path dead) is refused
 /// by the witness search (`pre_sat`), so a dead path does not make a vacuous `proved`.
+/// U13: `esp_mspi_get_io`'s `assert(io <= 5)` is a `bgeu`, whose fact holds only of an operand in
+/// `[0, 2^32)`. Without `0 ≤ x` (x = -1 is the word 0xffffffff, which the `bgeu` does not take) or
+/// with a signed range, the call to `__assert_func` may be made: `[call]`, and Lean is not run.
+#[test]
+fn safe_prove_refuses_an_assert_whose_comparison_gives_no_fact() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-cmp");
+    let good = std::fs::read_to_string(fixture_ann("esp_mspi_get_io")).unwrap();
+    let pre = "where  t = 1107369612 ∧ 0 ≤ x ∧ x ≤ 5";
+    assert!(good.contains(pre));
+    for (what, to) in [
+        ("x ≤ 5 alone", "where  t = 1107369612 ∧ x ≤ 5"),
+        ("a signed range", "where  t = 1107369612 ∧ -3 ≤ x ∧ x ≤ 5"),
+    ] {
+        let ann = dir.path("cmp.ann");
+        std::fs::write(&ann, good.replacen(pre, to, 1)).unwrap();
+        for cmd in ["check", "prove"] {
+            let out = nc(&[
+                "safe",
+                cmd,
+                &elf,
+                "--function",
+                "esp_mspi_get_io",
+                "--ann",
+                &ann,
+            ]);
+            let all = format!("{}{}", stdout(&out), stderr(&out));
+            assert_eq!(out.status.code(), Some(1), "{what}, {cmd}: {all}");
+            assert!(
+                all.contains("esp_mspi_get_io: REJECTED esp_mspi_get_io+0x16 (0x42000c0c): [call] the call goes to `__assert_func`"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                all.contains("tells only of operands inside its window"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                !all.contains(": proved") && !all.contains(": checked"),
+                "{what}, {cmd}: {all}"
+            );
+        }
+    }
+}
+
 #[test]
 fn safe_prove_refuses_a_call_to_a_noreturn_function_that_may_be_made() {
     let elf = fixture_elf();

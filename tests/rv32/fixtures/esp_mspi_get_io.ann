@@ -1,0 +1,19 @@
+# esp_mspi_get_io from esp32c61.elf (0x42000bf6, 42 bytes, flash): the default GPIO of an MSPI
+# pin, read from a 6-byte table in flash, after `assert(io <= 5)`.
+#
+#   esp_mspi_get_io(io):  if 5 >= io (unsigned) goto L; sp -= 16;
+#       a3 := a2 := a1 := a0 := 0; save ra; __assert_func(...)   -- `auipc ra` + `jalr ra`, does not return
+#   L: a0 := *(uint8 *)(0x42011e8c + io); ret
+#
+# Safety only. The fall-through of the `bgeu` (unit U13, docs/rv32/u13-branch-facts.md) adds
+# `¬(0 ≤ x ∧ x < 2^32) ∨ 5 < x`, which `0 ≤ x ∧ x ≤ 5` contradicts, so the path to `__assert_func`
+# is dead (unit U11). The table is not passed in a register: the parameter `t` stands for its
+# address (`t = 0x42011e8c`), and the signature borrows its 6 bytes read-only, so the caller must
+# be allowed to read them. With `x ≤ 5` the `lbu` at `t + x` is in the range.
+# Found by `scripts/rv32/coverage.py` after U11 (`--n1-branches all`).
+#: fn esp_mspi_get_io [x, t]
+#:   in     a0: int(x)
+#:   borrow t ↦ bytes[6] ro
+#:   where  t = 1107369612 ∧ 0 ≤ x ∧ x ≤ 5
+#:   out    a0: int
+#:   stack  0

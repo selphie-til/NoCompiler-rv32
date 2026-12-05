@@ -1,0 +1,16 @@
+# pmu_lp_system_power_param_default from esp32c61.elf (0x42003714, 44 bytes,
+# flash): the address of entry `x` of a table of 12-byte LP parameters, after `assert(x <= 1)`.
+#
+#   pmu_lp_system_power_param_default(x):  if 1 >= x (unsigned) goto L; sp -= 16;
+#       a3 := a2 := a1 := a0 := 0; save ra; __assert_func(...)   -- `auipc ra` + `jalr ra`, does not return
+#   L: li a5, 12; a0 := a0 * a5; a0 := a0 + 0x42012360; ret
+#
+# As in `pmu_hp_system_power_param_default.ann`: the fall-through of the `bgeu` (unit U13) contradicts
+# `0 ≤ x ∧ x ≤ 1`, so the path to `__assert_func` is dead, and the result is a linear form.
+# Found by `scripts/rv32/coverage.py` after U12 (`--n1-branches all`).
+#: fn pmu_lp_system_power_param_default [x]
+#:   in     a0: int(x)
+#:   where  0 ≤ x ∧ x ≤ 1
+#:   out    a0: int(r)
+#:   where  r = 1107370848 + 12x
+#:   stack  0
