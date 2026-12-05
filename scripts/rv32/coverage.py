@@ -1496,7 +1496,11 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   "spi_flash_cache_enabled", "cache_hal_is_cache_enabled", "s_get_cache_state",
                   # U15c: gp-relative globals (`in gp: int(__global_pointer$)`)
                   "modem_clock_device_context", "instance", "esp_register_shutdown_handler",
-                  "esp_flash_app_enable_os_functions", "MODEM_CLOCK_instance", "modem_clock_domain_icg_config"]
+                  "esp_flash_app_enable_os_functions", "MODEM_CLOCK_instance", "modem_clock_domain_icg_config",
+                  # U15d: candidates the recount added (globals, gp, an address plus an index)
+                  "mmu_hal_ctx_init", "spi_flash_brownout_need_reset", "vTaskInternalSetTimeOutState",
+                  "xTaskGetCurrentTaskHandleForCore", "xTaskGetSchedulerState", "intr_handler_get",
+                  "intr_handler_set", "esp_app_format_init_elf_sha256.part.0"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
