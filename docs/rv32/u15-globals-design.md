@@ -597,7 +597,7 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 
 - `Fn.keptInFacts`：保存するレジスタ（`ra`、`sp`、`gp`、`tp`、`s0`〜`s11`）の `in` の句 `(r, e)` ごとに、`r` の入口の値の変数 `x`（`regVar`）について `eqMod32 (.var x) e` と `wordFacts x`（`0 ≤ x < 2^32`）。
 - `globFacts` を `pre :: (capFactsOf ... ++ keptInFacts)` にした。どの点でも成り立つ事実なので、`join` や `inv` が運ぶ必要はない。
-- `initTy` は、保存するレジスタの `in` の句をレジスタの型にせず、入口の値の変数だけを与える。`gp` の型は今までどおり `gp0` で、`keptOk` は戻るときと末尾呼び出しのときに `gp0` を求める。関数は `gp` を変えてもよいが、戻す必要がある。
+- `initTy` は、保存するレジスタの `in` の句をレジスタの型にせず、入口の値の変数だけを与える。`gp` の型は今までどおり `gp0` で、`keptOk` は戻るときと末尾呼び出しのときに `gp0` を求める。関数は `gp` を変えてもよいが、戻す必要がある。（2026-12-05 に覆した。`gp` を書く命令はすべて拒否する。下の「`gp` を書く命令の拒否」）
 - `0 ≤ gp0 < 2^32` と `gp0 ≡ 1082161924 (mod 2^32)` から整数の `gp0 = 1082161924` が出るので、`addi a0, gp, -580` の番地は数になり、`loadOk` と `storeOk` は `global` の範囲と数で比べる。`eqMod32` だけでは `gp0` が `2^32` ずれた値を除けず、範囲の検査（整数の `≤`）が通らない。
 - 呼び出しの規則は変えていない。callee の `in gp` は他の `in` のレジスタと同じく `callAfter` と `tailOk` が確かめる（`--assume` の callee も同じ）。呼び出し元の `gp` の型は `gp0` なので、呼び出し元の `in gp` が `gp0` の値を事実にしない限り拒否される。
 
@@ -633,8 +633,8 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 ### テスト
 
 - `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_functions_with_gp_relative_globals`（上の 5 つの集合と `proved_assuming`）、`safe_check_refuses_a_call_without_the_callees_gp`。後者は、`in gp` を足した `vTaskSuspendAll` への末尾呼び出しで、呼び出し元に `in gp` がない、`--assume` で同じ、別の値（`1082161928`）を `[call]` で拒否し、同じ句を持つ呼び出し元を `checked` にする。普通の呼び出し（`jal ra`）では、`in gp` を足した `efuse_hal_blk_version` を呼ぶ `charge_pump_init` を `[call]` で拒否する。自分の句の値が違う `instance` は、最後の語が `s_retention` の外になり `[load]`。
-- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals` に、Rust が受理する 2 つ（`MODEM_CLOCK_instance` の閉じた集合、どちらも `in gp` を持つ末尾呼び出し）を Lean が証明し、Rust が拒否する 5 つ（末尾呼び出しで `in gp` がない、別の値、普通の呼び出しで `in gp` がない、句の値が違う葉、`--assume` で `in gp` がない）を Lean の `Prog.ok` / `Prog.okA` も拒否することを足した。`lean_decides_what_rust_decides` に、手書きの命令列 `gp_restore`（`addi gp, gp, 4`、`addi gp, gp, -4`、`ret`、受理）と `gp_write`（`addi gp, gp, 4`、`ret`、拒否）を足した（`tests/frames/mod.rs`）。
-- `crates/nocompiler-typed/tests/rv32_check.rs`：`gp_with_an_in_clause_is_still_kept`（`gp_restore` が `checked`）。`gp_write` は `frames::REFUSED` に入り、`the_frame_refusals` が `[ret] gp is gp0 + 4 at the return, not its entry value` を確かめる。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals` に、Rust が受理する 2 つ（`MODEM_CLOCK_instance` の閉じた集合、どちらも `in gp` を持つ末尾呼び出し）を Lean が証明し、Rust が拒否する 5 つ（末尾呼び出しで `in gp` がない、別の値、普通の呼び出しで `in gp` がない、句の値が違う葉、`--assume` で `in gp` がない）を Lean の `Prog.ok` / `Prog.okA` も拒否することを足した。`lean_decides_what_rust_decides` に、手書きの命令列 `gp_restore`（`addi gp, gp, 4`、`addi gp, gp, -4`、`ret`、受理）と `gp_write`（`addi gp, gp, 4`、`ret`、拒否）を足した（`tests/frames/mod.rs`）。（2026-12-05 に `gp_restore` は拒否に変えた。下の「`gp` を書く命令の拒否」）
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`gp_with_an_in_clause_is_still_kept`（`gp_restore` が `checked`）。`gp_write` は `frames::REFUSED` に入り、`the_frame_refusals` が `[ret] gp is gp0 + 4 at the return, not its entry value` を確かめる。（2026-12-05 に変えた。下の「`gp` を書く命令の拒否」）
 - `ann.rs` の単体テスト `the_global_pointer_expands_in_the_header`。
 
 ### 検査（手元、macOS arm64）
@@ -653,7 +653,20 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 - `gp` だけでなく、保存するレジスタのどれの `in` の句も同じ規則で事実にする。`gp` を特別に扱うより短い。
 - `__global_pointer$` だけを置き換える。ほかのシンボルを `int(..)` に書く形は作っていない。
 - 設計の U15c の対象の 4 件（`modem_clock_device_context`、`instance`、`esp_register_shutdown_handler`、`MODEM_CLOCK_instance`）に加え、設計の 5 関数の 1 つ `esp_flash_app_enable_os_functions` も証明した。
-- `gp` を書く関数の拒否は、`gp` を書くこと自体ではなく、戻すときに入口の値でないこと（`keptOk`）で行う。書いて戻す関数は受理する（今までの保存するレジスタと同じ）。
+- `gp` を書く関数の拒否は、`gp` を書くこと自体ではなく、戻すときに入口の値でないこと（`keptOk`）で行う。書いて戻す関数は受理する（今までの保存するレジスタと同じ）。（2026-12-05 に覆した。下の「`gp` を書く命令の拒否」）
+
+### `gp` を書く命令の拒否（2026-12-05、人間の決定）
+
+最初のコミット群は、`gp` を書いて戻す関数を受理し、`trust.md` の環境の仮定に「`gp` を変えている間に割り込みは起きない」に当たる項目を足していた。人間は、この仮定を置かず、`gp` を書く命令をすべて拒否すると決めた。理由は、ESP-IDF の割り込みの入口が `gp` を設定し直さず、ハンドラが `gp` から大域の番地を作るため。関数が `gp` を一時的に変えている間に割り込みが入ると、ハンドラは違う番地に書く。
+
+- 規則（`RV32/Check.lean`）：`Effect.writesGp`（`write`、`load`、`auipc` で `rd = gp`）が真の命令は、`Fn.succs` が `none` を返す。圧縮形も同じ `Instr` になるので含まれる。`jal`/`jalr` で `rd = gp` は以前から `reject`（`[profile]`）。`keptOk` と、保存するレジスタの表は変えていない（`gp` については自明に成り立つ）。死んだ点（U11）の命令は今までどおり検査しない。
+- 健全性：拒否を増やすだけ。`succs_sound`（`Sound/Rules.lean`）は `split at hs` の 1 段、`succs_call`（`Sound/Main.lean`）は `Effect.writesGp` を簡約する 1 行を足した。
+- Rust（`check.rs`）：`Effect::writes_gp`、`Rule::Gp`（タグ `gp`）、`succs` の最初の検査。文は `` `addi gp, gp, 4` writes gp; gp is never written (interrupt handlers address global variables from it) ``。記録を作る側（`side` が偽）は検査せず記録を作り、Lean がそれを拒否する。
+- 信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `Typed/`、生成するモジュールの文面は変えていない。
+- `trust.md` の環境の仮定から U15c の項目を除き、「What this says」の U15c の項目に拒否を書いた。`--assume` の callee は検査しないので、それが `gp` を書かないことは示されない（`Meets` は戻るときの `gp` だけを言い、バイト列の検査も `gp` への書き込みを探さない）。これも `trust.md` に書いた。
+- テスト：`tests/frames/mod.rs` の `gp_write`、`gp_restore` に、`gp_load`（`c.lwsp gp, 0(sp)`）と `gp_auipc`（`auipc gp, 0`）を足した（符号は `llvm-mc` で確かめた）。4 つとも `frames::REFUSED` に入り、`the_frame_refusals` が命令 0 の `[gp]` を確かめる。`rv32_lean.rs` の `lean_decides_what_rust_decides` は 4 つとも Lean も拒否することを確かめる（`gp_restore` は受理から拒否に変わった）。`rv32_check.rs` の `gp_with_an_in_clause_is_still_kept` は削除した。
+- 検査（手元、macOS arm64）：`lake build` は 672 ジョブで成功し、禁止語の数は 4 のまま。`scripts/rv32/{Dump,Sim,DumpTerm}.lean` も通る。`cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast` は 146 件成功（削除した 1 件の分だけ減った）、ignored 1。AArch64 の 12 件は今までどおり未実行。`NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32` は 31 件成功。フィクスチャの `.ann` を `safe prove` で確かめた結果は前と同じ（単独で 60 関数、閉じた集合で 21 が `proved`、`nc_sum_contradiction` は `[sig]`）。どのフィクスチャも `gp` を書かない。`cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings` は問題なし。
+- 残ること：`--assume` の callee のバイト列の検査（`rv32/assume.rs`）に「`gp` を書く命令がない」を足すかどうか。今の決定は検査器の規則についてで、仮定する callee には及んでいない。
 
 ### 残ること
 

@@ -531,9 +531,15 @@ What this says.
   in `Sig.Pre`), read in `fn.sig`; `Entry`, `Spec`, `Sem` and the rest of the trusted base are unchanged.
   The checker reads the `in` clause of a kept register (`ra`, `sp`, `gp`, `tp`, `s0` to `s11`) as facts
   about the variable of its entry value (`Fn.keptInFacts`, part of `Fn.globFacts`, `RV32/Check.lean`:
-  `x ≡ e (mod 2^32)` and `0 ≤ x < 2^32`), and gives the register that variable (`initTy`). So `gp` is
-  still a kept register: the function must give it back unchanged (`keptOk`, at a return and at a tail
-  call), and a gp-relative address is a known number. `init_holds` (`RV32/Sound/Entry.lean`) shows the
+  `x ≡ e (mod 2^32)` and `0 ≤ x < 2^32`), and gives the register that variable (`initTy`). No
+  instruction of a checked function writes `gp` (decided 2026-12-05): a register write, a load or an
+  `auipc` into `gp` is refused with `[gp]` and status 1 (`Effect.writesGp`, refused by `Fn.succs`), even
+  one that puts the value back before the return, and `jal`/`jalr` into `gp` is `[profile]` as before.
+  So `gp` holds its entry value at every instruction, not only at the return, and a gp-relative address
+  is a known number. The reason is ESP-IDF's interrupt entry: it does not set `gp`, and a handler
+  addresses globals from it, so an interrupt while a function had changed `gp` would run its handler
+  with wrong addresses. A dead point (U11) is never reached and its instruction is not checked, as for
+  every rule. `init_holds` (`RV32/Sound/Entry.lean`) shows the
   facts at the entry from `RegsHave`. A callee's `in gp` is an `in` register like any other: at a call,
   a tail call and a call to an assumed callee, the caller's `gp` must have that value, which only the
   caller's own `in gp` says (its `gp` is otherwise its unknown entry value). Refused with `[call]` and
@@ -543,7 +549,9 @@ What this says.
   (`call_start_cpu0`), gives every task's first frame the same value (`port.c`), and its interrupt entry
   and exit do not change it (`vectors.S`); the only instructions of the fixture ELF that write `gp` are
   those, and the restores of a saved `gp` after a panic and after sleep (docs/rv32/u15-globals-design.md,
-  "`gp` と `tp`").
+  "`gp` と `tp`"). An assumed callee (`--assume`) is not checked, so that it does not write `gp` is not
+  shown: its `Meets` gives back `gp` at the return and says nothing of the instructions between, and the
+  screen of its bytes does not look for writes to `gp`.
 - `HwStep` is unchanged and deterministic. `HwEnvStep.toStep` says every result of `HwEnvStep P.sh` is a
   `Step` under `P`, and `Exec.hwenv_safe`, `hwenv_final`, `hwenv_terminates` and `VerifiedImg.hwenv`
   state the adequacy theorems for the machine with its peripherals and the other agents.
@@ -574,11 +582,6 @@ is part of a theorem:
   borrowed ranges over parameters; the constant ranges (globals, unit U15a) are not covered by this
   assumption, since the theorem lets anything write them.
 - Nothing writable holds the code, and the code is not changed while it runs.
-- (Unit U15c) `gp` holds `__global_pointer$` at every instruction, not only at entry and return: ESP-IDF's
-  interrupt entry does not set `gp`, and a handler addresses globals from it. The checker accepts a
-  function that changes `gp` and puts it back before it returns (`keptOk`, as for every kept register);
-  an interrupt between the two would run its handler with another `gp`. No function of the fixtures
-  writes `gp`; refusing every write to `gp` would be a change of the checker, not made.
 - What a peripheral access may do: IO-1 to IO-3 ("The peripheral window" above). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
 - ECALL, atomics, CSR instructions and fences are not in the model.
 
