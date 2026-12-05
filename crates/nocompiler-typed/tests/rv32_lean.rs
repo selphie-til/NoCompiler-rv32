@@ -31,6 +31,8 @@ mod cmp;
 mod common;
 #[path = "frames/mod.rs"]
 mod frames;
+#[path = "io/mod.rs"]
+mod io;
 #[path = "noreturn/mod.rs"]
 mod noreturn;
 
@@ -354,6 +356,42 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             false,
         ));
     }
+    // loads from the peripheral window (unit U14b): two firmware leaves, the hand-written programs,
+    // and the claims and loads the rule refuses (a bound with no mask, two reads claimed equal, an
+    // address off by one condition, a read value used as an address)
+    let minor = fixture("efuse_hal_get_minor_chip_version");
+    v.push((
+        "esp_hw_stack_guard_get_pc",
+        "peripheral load",
+        fixture("esp_hw_stack_guard_get_pc"),
+        true,
+    ));
+    v.push((
+        "efuse_hal_get_minor_chip_version",
+        "peripheral load",
+        minor.clone(),
+        true,
+    ));
+    v.push((
+        "efuse_hal_get_minor_chip_version",
+        "claims more than the mask gives",
+        mutate(&minor, "r < 16", "r < 8"),
+        false,
+    ));
+    for name in io::NAMES {
+        v.push((name, "peripheral load", io::ann(name), true));
+    }
+    for (name, from, to, _, _) in io::REFUSED {
+        v.push((
+            name,
+            "the read gives no such fact",
+            mutate(&io::ann(name), from, to),
+            false,
+        ));
+    }
+    for (name, _) in io::REFUSED_CODE {
+        v.push((name, "not a word of the window", io::ann(name), false));
+    }
     v
 }
 
@@ -363,6 +401,7 @@ fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::C
         .or_else(|| arith::code(name))
         .or_else(|| noreturn::code(name))
         .or_else(|| cmp::code(name))
+        .or_else(|| io::code(name))
     {
         Some(code) => check_code(code, name, ann),
         None => check_function(elf, name, ann),
@@ -630,10 +669,22 @@ fn lean_decides_what_rust_decides() {
     // (check_lock_nonzero and the dead-path programs of U11 included)
     assert_eq!(
         accepted,
-        13 + arith::NAMES.len() + 1 + noreturn::NAMES.len() + cmp::NAMES.len()
+        13 + arith::NAMES.len()
+            + 1
+            + noreturn::NAMES.len()
+            + cmp::NAMES.len()
+            + 2
+            + io::NAMES.len()
     );
     assert!(
-        rejected >= 27 + arith::REFUSED.len() + noreturn::REFUSED.len() + cmp::REFUSED.len(),
+        rejected
+            >= 27
+                + arith::REFUSED.len()
+                + noreturn::REFUSED.len()
+                + cmp::REFUSED.len()
+                + 1
+                + io::REFUSED.len()
+                + io::REFUSED_CODE.len(),
         "{rejected}"
     );
 }

@@ -13,7 +13,7 @@
 //!
 //! [`Fn::check`] is `Fn.check` of the Lean file, conjunct by conjunct and in the same order:
 //! `struct_ok` (`structOk`), `points_ok` (`pointsOk`), the entry `edge`, then `instr` at every
-//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `storeOk`). A rejection names the
+//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `ioLoadOk`, `storeOk`). A rejection names the
 //! parcel offset and the rule. The Lean checker proves a record sound; this one decides the
 //! same record in Rust, with the quantifier-free Presburger procedure (`presburger::prove`) where
 //! Lean runs `STy.ent`. Where the two could differ (completeness of the entailment procedure and
@@ -39,6 +39,10 @@ pub const KEPT: [u8; 16] = [1, 2, 3, 4, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26
 
 /// The register sp.
 pub const SP: u8 = 2;
+
+/// The peripheral window `[IO_LO, IO_HI)` (`ioWindow` of `RV32/Step.lean`, unit U14a).
+pub const IO_LO: i128 = 0x6000_0000;
+pub const IO_HI: i128 = 0x600D_0000;
 
 pub type Subst = BTreeMap<Var, Lin>;
 
@@ -66,7 +70,8 @@ pub enum Rule {
     /// A call that the call rule refuses (`callAfter`): a target outside the closed set, a callee
     /// whose entry conditions do not follow, a stack that does not fit.
     Call,
-    /// A load outside the borrowed ranges and the stack frame, or not aligned (`loadOk`, `stackOk`).
+    /// A load outside the borrowed ranges, the stack frame and the peripheral window, or not
+    /// aligned (`loadOk`, `stackOk`, `ioLoadOk`).
     Load,
     /// A store outside the borrowed read-write ranges and the stack frame, or not aligned
     /// (`storeOk`, `stackOk`).
@@ -1227,6 +1232,39 @@ impl Fn {
         Ok(())
     }
 
+    /// A load of `w` bytes at `e` is a word of the peripheral window (`ioLoadOk`, unit U14b): `w`
+    /// is 4, the four bytes lie in `[0x60000000, 0x600D0000)` and `e` is 4-aligned. The
+    /// conjuncts are Lean's; only the order differs, which changes the message, not the verdict.
+    /// Err is `None` when the address is not known to be at or above the window's start (the
+    /// access was not meant for the window), and otherwise names what failed.
+    fn io_load_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), Option<String>> {
+        if !Formula::le(&Lin::konst(IO_LO), e).is_some_and(|f| self.ent(s, &f)) {
+            return Err(None);
+        }
+        if w != 4 {
+            return Err(Some(format!(
+                "a {w}-byte load from the peripheral window (only `lw`, a 4-byte word, may read it)"
+            )));
+        }
+        if !e
+            .add_const(4)
+            .and_then(|t| Formula::le(&t, &Lin::konst(IO_HI)))
+            .is_some_and(|f| self.ent(s, &f))
+        {
+            return Err(Some(format!(
+                "the 4-byte access at {} is not known to end inside the peripheral window [0x60000000, 0x600d0000)",
+                self.show_lin(e)
+            )));
+        }
+        if !self.ent(s, &Formula::Dvd(4, e.clone())) {
+            return Err(Some(format!(
+                "the address {} in the peripheral window is not known to be a multiple of 4",
+                self.show_lin(e)
+            )));
+        }
+        Ok(())
+    }
+
     // ---- the stack frame (U8) ----
 
     /// The variable of the entry sp (`spVar`).
@@ -1715,15 +1753,25 @@ impl Fn {
                         "sp is loaded, so it is not the entry sp plus an offset",
                     ));
                 }
+                // `loadOk`, then `stackOk`, then `ioLoadOk` (U14b), in Lean's order
                 let heap = self.load_ok(s, &e, op.width());
                 if heap.is_ok() {
                     return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
                 }
-                match self.stack_ok(s, &e, op.width()) {
-                    Ok(()) => Ok(vec![(next, self.load_ty(s, op, rd, &e))]),
-                    Err(why) => {
+                let why = match self.stack_ok(s, &e, op.width()) {
+                    Ok(()) => return Ok(vec![(next, self.load_ty(s, op, rd, &e))]),
+                    Err(why) => why,
+                };
+                match self.io_load_ok(s, &e, op.width()) {
+                    Ok(()) => Ok(vec![(next, self.write_ty(s, rd, Form::Any))]),
+                    Err(io) => {
                         if side {
-                            Err(Reject::at(Rule::Load, k, self.access_msg(heap, why)))
+                            let mut msg = self.access_msg(heap, why);
+                            if let Some(io) = io {
+                                msg.push_str("; and it is not a word of the peripheral window: ");
+                                msg.push_str(&io);
+                            }
+                            Err(Reject::at(Rule::Load, k, msg))
                         } else {
                             Ok(vec![(next, self.write_ty(s, rd, Form::Any))])
                         }

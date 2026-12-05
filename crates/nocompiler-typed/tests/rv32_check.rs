@@ -17,6 +17,8 @@ mod arith;
 mod cmp;
 #[path = "frames/mod.rs"]
 mod frames;
+#[path = "io/mod.rs"]
+mod io;
 #[path = "noreturn/mod.rs"]
 mod noreturn;
 
@@ -1338,5 +1340,77 @@ fn a_comparison_that_does_not_rule_the_path_out_is_refused() {
             r.msg
         );
         assert!(dead_points(&c).is_empty(), "{name}: {to}");
+    }
+}
+
+// ---- loads from the peripheral window (unit U14b) ----
+
+fn io_check(name: &str, ann_text: &str) -> Checked {
+    check_code(io::code(name).unwrap(), name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn a_word_of_the_peripheral_window_may_be_read() {
+    for name in io::NAMES {
+        let c = io_check(name, &io::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_read_of_the_window_gives_nothing_more_than_a_fresh_word() {
+    for (name, from, to, rule, at) in io::REFUSED {
+        let c = io_check(name, &mutate(&io::ann(name), from, to));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule.as_str(), r.offset),
+            (*rule, Some(*at)),
+            "{name}: {to}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn a_load_that_is_not_a_word_of_the_window_is_refused() {
+    for (name, at) in io::REFUSED_CODE {
+        let c = io_check(name, &io::ann(name));
+        assert!(!c.outcome.accepted(), "{name} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Load, Some(*at)),
+            "{name}: {}",
+            r.msg
+        );
+        // an address known to be at or above the window's start says why it is not a word of the
+        // window; one below it (io_below) or not known to be there (io_deref, the word read) does not
+        assert_eq!(
+            r.msg.contains("peripheral window"),
+            !matches!(*name, "io_deref" | "io_below"),
+            "{name}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn the_firmware_functions_that_read_the_window_are_checked() {
+    for name in [
+        "esp_hw_stack_guard_get_pc",
+        "efuse_hal_get_minor_chip_version",
+    ] {
+        accepted(name);
+    }
+    let set = set_of(&named(&["get_act_lp_dbias", "efuse_hal_blk_version"]))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    for m in &set.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
     }
 }
