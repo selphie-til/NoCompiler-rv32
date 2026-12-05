@@ -1023,8 +1023,10 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             "esp_ptr_byte_accessible",
             "__log10Pow2",
             "s_compare_reserved_regions",
-            // U11: `jal __assert_func` on a path the entry constraint rules out
+            // U11: a call to `__assert_func` on a path the entry constraint rules out
             "check_lock_nonzero",
+            "regdma_link_get_config_mode",
+            "esp_partition_get",
         ],
     ];
     for names in sets {
