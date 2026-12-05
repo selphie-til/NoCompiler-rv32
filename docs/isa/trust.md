@@ -216,7 +216,7 @@ inductive Step (c : Code) (P : Perm) : State → State → Prop
 
 What this says (U8-5; U8-6 below makes the havoc symmetric): when an instruction takes sp from `sp` to `sp'`, every byte `x` of the stack region
 with `sp ≤ x < sp'` (as numbers, the order `stackAt` uses) may hold any value in the next state. An
-instruction that does not raise sp loses nothing (`Perm.Havoc.eq_of_sp`: the result is `exec`'s), and
+instruction that does not raise sp loses nothing (the result was `exec`'s, `Perm.Havoc.eq_of_sp`; since unit U14a every byte of the peripheral window is havoced at every step too, so the result is `exec`'s outside the window, `Perm.Havoc.mem_of_sp`, "The peripheral window" below), and
 an sp that wraps around raises nothing in this order, as in `stackAt`. Why this covers the
 interrupts: a byte below sp cannot be accessed (U8-1), so what an interrupt writes to it while it is
 below sp is seen only after sp has been lowered past it again, and at that moment the byte may hold
@@ -309,7 +309,9 @@ rule gives `sp0 + c` with `c ≤ 0` and drops the slots below the new sp), not e
 
 What the havoc does not cover, and what is assumed:
 
-- It covers bytes of the stack region only, `[sp0 - stack, sp0)`. Bytes outside it are tied to sp by
+- Of the memory a function holds, it covers bytes of the stack region only, `[sp0 - stack, sp0)` (since
+  unit U14a the havoc also covers every byte of the peripheral window, which no capability and no stack
+  byte meets; "The peripheral window" below). Bytes outside it are tied to sp by
   nothing in the model. The signature's writable and readable regions are assumed not to be below the sp
   of the code (the callers' buffers are above the callee's frame), as interrupts are assumed to write only
   below sp. (Since U8-6 an sp above `sp0` is excluded by `Step`, so a function cannot put caller memory
