@@ -1331,7 +1331,12 @@ fn a_comparison_that_does_not_rule_the_path_out_is_refused() {
         assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
         let r = &c.outcome.rejects[0];
         // the `lw` of `cmp_*` and the `lbu` of `bounds_*` are both at byte 6
-        assert_eq!((r.rule, r.offset), (Rule::Load, Some(6)), "{name}: {to}: {}", r.msg);
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Load, Some(6)),
+            "{name}: {to}: {}",
+            r.msg
+        );
         assert!(dead_points(&c).is_empty(), "{name}: {to}");
     }
 }

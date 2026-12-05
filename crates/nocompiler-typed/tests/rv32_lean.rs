@@ -25,14 +25,14 @@
 
 #[path = "arith/mod.rs"]
 mod arith;
+#[path = "cmp/mod.rs"]
+mod cmp;
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
 mod common;
 #[path = "frames/mod.rs"]
 mod frames;
 #[path = "noreturn/mod.rs"]
 mod noreturn;
-#[path = "cmp/mod.rs"]
-mod cmp;
 
 use nocompiler_typed::rv32::{check_code, check_function, lean, witness};
 use std::path::Path;

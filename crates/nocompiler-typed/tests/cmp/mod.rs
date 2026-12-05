@@ -27,9 +27,13 @@ pub fn code(name: &str) -> Option<Code> {
         // 0xfffff000: `assert(p < -4096)`)
         "cmp_wrap" => &[0x77fd, 0x4363, 0x00f5, 0x4188, 0x8082],
         // bgeu a2, a1, 1f; add a0, a0, a2; lbu a0, 0(a0); ret; 1: li a0, 0; ret
-        "bounds_u" => &[0x7663, 0x00b6, 0x9532, 0x4503, 0x0005, 0x8082, 0x4501, 0x8082],
+        "bounds_u" => &[
+            0x7663, 0x00b6, 0x9532, 0x4503, 0x0005, 0x8082, 0x4501, 0x8082,
+        ],
         // bge a2, a1, 1f; add a0, a0, a2; lbu a0, 0(a0); ret; 1: li a0, 0; ret
-        "bounds_s" => &[0x5663, 0x00b6, 0x9532, 0x4503, 0x0005, 0x8082, 0x4501, 0x8082],
+        "bounds_s" => &[
+            0x5663, 0x00b6, 0x9532, 0x4503, 0x0005, 0x8082, 0x4501, 0x8082,
+        ],
         _ => return None,
     };
     Some(Code {
