@@ -18,10 +18,15 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     SELECT    `--function NAME` cannot select the symbol (size 0, name used twice)
     RULE      an instruction the rule table `Instr.effect` has no rule for (lui, andi, sub, ...)
     PERIPH    an access to the peripheral window 0x60000000..0x600cffff (TRM v1.0, table 5.3-1) through a
-              constant base that the checker refuses: a store (`PERIPH:store`, U14c), or a load that is not a
-              4-aligned word inside the window or whose address has an index (`PERIPH:load`). A `lw` of a
-              word of the window at a constant address is not a blocker (U14b, `ioLoadOk`), and neither is a
-              `lui` or `auipc` that builds a window constant (the checker types it as a constant)
+              constant base that the checker refuses: a store that is not a 4-aligned word inside the window
+              or whose address has an index (`PERIPH:store`), a `sw` of such a word in a block of `ioDeny`
+              (`PERIPH:store-deny`; `PERIPH:store-deny-modem` for MODEM_SYSCON and MODEM_LPCON,
+              0x600a9c00..0x600affff, and `PERIPH:store-deny-gap` for 0x6009b000..0x600a9bff, the two parts
+              of the CPU_APM block past its first 0x1000 bytes), or a load that is not a 4-aligned word inside
+              the window or whose address has an index (`PERIPH:load`). A `lw` of a word of the window at a
+              constant address is not a blocker (U14b, `ioLoadOk`), nor is a `sw` of one outside `ioDeny`
+              (U14c, `ioStoreOk`), nor a `lui` or `auipc` that builds a window constant (the checker types it
+              as a constant)
     GLOBAL    a load or store whose base is a constant address or gp (the checker has no global capability)
     MEM       a load or store whose base is a pointer read from memory, or of unknown origin
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
@@ -39,6 +44,7 @@ The blockers a function can have (each is a string `FAMILY:detail`):
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -53,6 +59,39 @@ S_REGS = [8, 9] + list(range(18, 28))
 TEMP_REGS = [5, 6, 7] + list(range(28, 32))
 
 PERIPH = (0x6000_0000, 0x600D_0000)
+
+
+def read_io_deny():
+    """The blocks no store may write, `(name, base, size)`: `ioDeny` of `lean/NoCompiler/RV32/Step.lean`,
+    read from the source so that the model cannot drift from the table the theorem states."""
+    with open(os.path.join(ROOT, "lean/NoCompiler/RV32/Step.lean"), encoding="utf-8") as fh:
+        text = fh.read()
+    body = text[text.index("def ioDeny : List Region :="):]
+    body = body[:body.index("\n\n")]
+    blocks = [(m.group(3), int(m.group(1), 16), int(m.group(2), 16))
+              for m in re.finditer(r"⟨(0x[0-9A-Fa-f]+), (0x[0-9A-Fa-f]+)⟩\s*\]?\s*-- (\w+)", body)]
+    assert len(blocks) == 15, blocks
+    return blocks
+
+
+IO_DENY = read_io_deny()
+# Parts of the CPU_APM block of `ioDeny` (0x6009a000..0x600affff, to PMU's base), counted apart: the ELF
+# names MODEM_SYSCON (0x600a9c00) and MODEM_LPCON (0x600af000), which `reg_base.h` does not have; the
+# addresses between CPU_APM's first 0x1000 bytes (the size of TEE and HP_APM) and MODEM_SYSCON have no name.
+DENY_MODEM = (0x600A_9C00, 0x600B_0000)
+DENY_GAP = (0x6009_B000, 0x600A_9C00)
+
+
+def deny_of(ea):
+    """The blocker of a `sw` of the window word at `ea`: None if `ioStoreOk` allows it."""
+    for name, b, n in IO_DENY:
+        if not (ea + 4 <= b or b + n <= ea):
+            if rng(ea, DENY_MODEM):
+                return "PERIPH:store-deny-modem", name
+            if rng(ea, DENY_GAP):
+                return "PERIPH:store-deny-gap", name
+            return "PERIPH:store-deny", name
+    return None
 # The window `rv32::assume::screen` refuses a constant in (`assume.rs`, `PERIPHERAL`): still the wide one
 # until U14d changes the screen.
 SCREEN_PERIPH = (0x6000_0000, 0x8000_0000)
@@ -80,7 +119,9 @@ RULE_ROP = {"add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"
 # The groups of blockers that one new rule would remove, for the ranking. Patterns are fnmatch.
 GROUPS = [
     ("peripheral loads the checker refuses (indexed, not a word)", ["PERIPH:load"]),
-    ("peripheral stores (U14c)", ["PERIPH:store"]),
+    ("peripheral stores the checker refuses (indexed, not a word)", ["PERIPH:store"]),
+    ("peripheral stores to MODEM_SYSCON and MODEM_LPCON (in CPU_APM's ioDeny block)", ["PERIPH:store-deny-modem"]),
+    ("peripheral stores to ioDeny, all", ["PERIPH:store-deny*"]),
     ("peripheral registers, all", ["PERIPH:*"]),
     ("globals, read-only flash tables", ["GLOBAL:flash-load"]),
     ("globals, SRAM / gp / other (read and write)", ["GLOBAL:sram-load", "GLOBAL:sram-store", "GLOBAL:gp", "GLOBAL:other", "GLOBAL:rom"]),
@@ -1086,6 +1127,12 @@ def classify(world, u, noreturn_addrs):
                     u.mem["periph_load"] += 1  # U14b: `ioLoadOk`
                 elif kd == "ld":
                     u.block("PERIPH:load", pc, f"{w}-byte load at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
+                elif t == "CONST" and w == 4 and ea % 4 == 0 and PERIPH[0] <= ea and ea + 4 <= PERIPH[1]:
+                    deny = deny_of(ea)
+                    if deny is None:
+                        u.mem["periph_store"] += 1  # U14c: `ioStoreOk`
+                    else:
+                        u.block(deny[0], pc, f"4-byte store at {ea:#x} ({deny[1]})")
                 else:
                     u.block("PERIPH:store", pc, f"{w}-byte store at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
             elif cls == "flash" and kd == "ld":
@@ -1309,14 +1356,18 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   "esp_cache_err_has_active_err", "esp_reset_reason_get_hint", "rtc_clk_slow_src_get",
                   "spimem_flash_ll_get_source_freq_mhz", "mmu_ll_check_valid_paddr_region.isra.0",
                   "esp_hw_stack_guard_get_bounds", "esp_cache_err_get_panic_info", "efuse_hal_chip_revision",
-                  "rtc_clk_slow_freq_get_hz", "get_act_hp_dbias", "panic_soc_check_pseudo_cause"]
+                  "rtc_clk_slow_freq_get_hz", "get_act_hp_dbias", "panic_soc_check_pseudo_cause",
+                  # U14c: a `sw` of a word of the peripheral window outside `ioDeny`
+                  "spi_flash_encryption_hal_disable", "esp_reset_reason_set_hint", "rtc_clk_32k_enable.part.0",
+                  "rtc_clk_32k_enable", "rtc_clk_32k_disable_external", "rtc_time_get",
+                  "esp_crypto_dpa_protection_startup", "__esp_sys_init_fn_esp_security_init"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
     "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get may call `__assert_func`
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
-    "rtc_time_get": "PERIPH:store",  # sets a bit of LP_TIMER before it reads the counter
+    "esp_cache_err_clear_active_err": "PERIPH:store-deny",  # writes CACHE, a block of `ioDeny` (U14c)
 }
 
 
