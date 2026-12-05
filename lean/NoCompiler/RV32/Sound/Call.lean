@@ -6,6 +6,16 @@ Calls (unit U9b): what the rule of `Fn.callAfter` gives the proof. The callee's 
 shape `calleeSigOk` says, the parameters are instantiated by registers' types, the entry conditions
 of the callee hold of the state the call instruction makes, and the type after the call describes
 the state the callee returns in.
+
+(Unit U15b) A callee may borrow global variables (`globCap`) that the caller covers (`Fn.coverOk`).
+Each of the callee's ranges then lies inside a constant-range capability of the caller of the same or
+a stronger mode (`callee_cover`), so the callee's permission nests in the caller's, shared regions
+included (`nest_glob`). Every range of the callee is one of its shared regions (`callee_range_sh`),
+so the bytes `VerifiedImg.call_widen` newly frees are none the callee may read, and every byte the
+callee may write besides its stack is a byte the caller already treats as shared, so the slots
+survive the call as before. The callee's precondition holds: its ranges are valid and separated by
+their numbers (`globSep`, `callee_sep`) and, being caller's shared bytes, miss both stack regions and
+the window.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -65,7 +75,10 @@ theorem lookup_rename {ys : List Var} (hnd : ys.Nodup) (x : Nat) : ∀ (n : Nat)
 
 /-- What `calleeSigOk` says of a callee's signature. -/
 structure CalleeSpec (g : Typed.Sig) : Prop where
-  borrow : g.borrow = []
+  /-- (unit U15b) Every borrow is a global variable. -/
+  borrow : ∀ b ∈ g.borrow, ∃ x, globCap b = some x
+  /-- (unit U15b) The global variables may be lent together. -/
+  sep : g.borrow.Pairwise fun b b' => globApart b b' = true
   take : g.take = []
   give : g.give = []
   inRegs : ∀ p ∈ g.inRegs, p.1 ≠ Reg.ra
@@ -76,14 +89,170 @@ structure CalleeSpec (g : Typed.Sig) : Prop where
   outNodup : g.outVars.Nodup
   outApart : ∀ y ∈ g.outVars, y ∉ g.params
 
+theorem globSep_pairwise : ∀ {bs : List Typed.Borrow}, globSep bs = true →
+    bs.Pairwise fun b b' => globApart b b' = true
+  | [], _ => List.Pairwise.nil
+  | b :: bs, h => by
+    simp only [globSep, Bool.and_eq_true, List.all_eq_true] at h
+    exact List.Pairwise.cons h.1 (globSep_pairwise h.2)
+
 theorem calleeSigOk_spec {g : Typed.Sig} (h : calleeSigOk g = true) : CalleeSpec g := by
   unfold calleeSigOk at h
   simp only [Bool.and_eq_true, List.isEmpty_iff, Bool.not_eq_true', List.all_eq_true,
     List.contains_iff_mem, Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, and_assoc] at h
-  obtain ⟨hb, ht, hg, -, hin, hpre, hout, hpost, hnd, -, hap⟩ := h
-  refine ⟨hb, ht, hg, fun p hp => (hin p hp).1, fun p hp y hy => (hin p hp).2 y hy, hpre,
+  obtain ⟨hb, hsep, ht, hg, -, hin, hpre, hout, hpost, hnd, -, hap⟩ := h
+  refine ⟨fun b hm => Option.isSome_iff_exists.1 (hb b hm), globSep_pairwise hsep, ht, hg,
+    fun p hp => (hin p hp).1, fun p hp y hy => (hin p hp).2 y hy, hpre,
     fun p hp y hy => hout p hp y hy, fun y hy => hpost y hy, hnd, fun y hy => ?_⟩
   simpa using hap y hy
+
+/-! ### Global variables of a callee (unit U15b) -/
+
+/-- What `globCap` says of a borrow: an unguarded byte range of numbers, without fields, not on the
+    heap, at least one byte long and inside the address space; a constant-range capability. -/
+theorem globCap_spec {b : Typed.Borrow} {x : Typed.BytesCap} (h : globCap b = some x) :
+    b.cap.guard = .tt ∧ b.cap.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] ∧
+      x.base.terms = [] ∧ x.len.terms = [] ∧ 0 ≤ x.base.const ∧ 0 < x.len.const ∧
+      x.base.const + x.len.const ≤ 2 ^ 32 ∧ Cap.constRange b.cap = true := by
+  unfold globCap at h
+  split at h
+  case isFalse => cases h
+  rename_i hc
+  simp only [Bool.and_eq_true] at hc
+  obtain ⟨hcr, -⟩ := hc
+  have hcr' := hcr
+  unfold Cap.constRange at hcr'
+  simp only [Bool.and_eq_true, beq_iff_eq] at hcr'
+  obtain ⟨hg, hk⟩ := hcr'
+  split at h
+  case h_2 => cases h
+  rename_i y hy
+  rw [hy] at hk
+  simp only [Bool.and_eq_true, List.isEmpty_iff] at hk
+  split at h
+  case isFalse => cases h
+  rename_i hc2
+  simp only [Option.some.injEq] at h
+  subst h
+  simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff, decide_eq_true_eq] at hc2
+  obtain ⟨⟨⟨⟨hh, hf⟩, h0⟩, h1⟩, h2⟩ := hc2
+  exact ⟨hg, hy, hh, hf, hk.1, hk.2, h0, h1, h2, hcr⟩
+
+/-- The region of a range whose base and length are numbers does not depend on the valuation. -/
+theorem region_const {x : Typed.BytesCap} (hb : x.base.terms = []) (hl : x.len.terms = []) (ι : Val) :
+    BytesCap.region ι x = ⟨BitVec.ofInt 32 x.base.const, x.len.const.toNat⟩ := by
+  simp [BytesCap.region, IExpr.eval, hb, hl]
+
+/-- A byte is in a global range exactly when its address is between the range's numbers. -/
+theorem globCap_mem {b : Typed.Borrow} {x : Typed.BytesCap} (h : globCap b = some x) (ι : Val)
+    {y : Word} : (BytesCap.region ι x).mem y ↔
+      x.base.const ≤ y.toNat ∧ (y.toNat : Int) < x.base.const + x.len.const := by
+  obtain ⟨-, -, -, -, hb, hl, h0, h1, h2, -⟩ := globCap_spec h
+  rw [region_const hb hl, Region.mem_iff (by
+    show (BitVec.ofInt 32 x.base.const).toNat + x.len.const.toNat ≤ 2 ^ 32
+    rw [BitVec.toNat_ofInt]; omega)]
+  show (BitVec.ofInt 32 x.base.const).toNat ≤ y.toNat ∧
+    y.toNat < (BitVec.ofInt 32 x.base.const).toNat + x.len.const.toNat ↔ _
+  rw [BitVec.toNat_ofInt]
+  omega
+
+/-- The regions of a global variable's capability: its range. -/
+theorem globCap_regions {b : Typed.Borrow} {x : Typed.BytesCap} (h : globCap b = some x) (ι : Val)
+    (F : TokFp) : Cap.regions ι F b.cap = [BytesCap.region ι x] := by
+  obtain ⟨hg, hk, -⟩ := globCap_spec h
+  simp [Cap.regions, hg, hk, Typed.Constr.eval]
+
+/-- A covered range lies inside the covering one, which is read-write if the covered one is. -/
+theorem coversCap_spec {b' b : Typed.Borrow} (h : coversCap b' b = true) :
+    ∃ x' x, globCap b' = some x' ∧ globCap b = some x ∧ (x.mode = .rw → x'.mode = .rw) ∧
+      ∀ ι ι', (BytesCap.region ι x).within (BytesCap.region ι' x') := by
+  unfold coversCap at h
+  split at h
+  case h_2 => cases h
+  rename_i x' x h1 h2
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨hm, hlo⟩, hhi⟩ := h
+  refine ⟨x', x, h1, h2, fun hr => ?_, fun ι ι' => ?_⟩
+  · rcases hm with hm | hm
+    · exact hm
+    · rw [hr] at hm; cases hm
+  obtain ⟨-, -, -, -, hb, hl, a0, a1, a2, -⟩ := globCap_spec h2
+  obtain ⟨-, -, -, -, hb', hl', b0, b1, b2, -⟩ := globCap_spec h1
+  rw [region_const hb hl, region_const hb' hl']
+  unfold Region.within
+  simp only
+  rw [BitVec.toNat_sub, BitVec.toNat_ofInt, BitVec.toNat_ofInt]
+  omega
+
+/-- The capabilities of a callee's signature are those of its borrows, each a global variable. -/
+theorem callee_cap {g : Typed.Sig} (hok : CalleeSpec g) {c : Typed.Cap} (hc : c ∈ g.entryCaps) :
+    ∃ b ∈ g.borrow, ∃ x, globCap b = some x ∧ c = b.cap := by
+  simp only [Typed.Sig.entryCaps, hok.take, List.append_nil, List.mem_map] at hc
+  obtain ⟨b, hb, rfl⟩ := hc
+  obtain ⟨x, hx⟩ := hok.borrow b hb
+  exact ⟨b, hb, x, hx, rfl⟩
+
+/-- Every byte of a capability of a callee is one of its shared bytes (unit U15b): each of its
+    capabilities is a global variable. -/
+theorem callee_fp_sh {g : Typed.Sig} (hok : CalleeSpec g) {T : TokEnv} {ιc : Val} {F : TokFp}
+    {s1 : State} {c : Typed.Cap} (hc : c ∈ g.entryCaps) {y : Word} (hy : Cap.fp ιc F c y) :
+    ((Sig.spec g T).perm (ιc, F) s1).shMem y := by
+  obtain ⟨r, hr, hm⟩ := hy
+  obtain ⟨b, -, x, hx, rfl⟩ := callee_cap hok hc
+  exact ⟨r, List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2 ⟨hc, (globCap_spec hx).2.2.2.2.2.2.2.2.2⟩,
+    hr⟩, hm⟩
+
+/-- The ranges of a callee's permission are among its shared regions. -/
+theorem callee_range_sh {g : Typed.Sig} (hok : CalleeSpec g) {T : TokEnv} {ιc : Val} {F : TokFp}
+    {s1 : State} {y : Word}
+    (hy : ∃ r ∈ ((Sig.spec g T).perm (ιc, F) s1).rd ++ ((Sig.spec g T).perm (ιc, F) s1).wr, r.mem y) :
+    ((Sig.spec g T).perm (ιc, F) s1).shMem y := by
+  obtain ⟨r, hr, hm⟩ := hy
+  have hr' : r ∈ Sig.readRegions g ιc F ++ Sig.writeRegions g ιc F := hr
+  simp only [Sig.readRegions, Sig.writeRegions, List.mem_append, List.mem_flatMap,
+    List.mem_filter] at hr'
+  rcases hr' with ⟨c, ⟨hc, -⟩, hrc⟩ | ⟨c, ⟨hc, -⟩, hrc⟩ <;> exact callee_fp_sh hok hc ⟨r, hrc, hm⟩
+
+/-- The callee's capabilities may be lent together (`Separated`): `globSep` decided it on their
+    numbers. -/
+theorem callee_sep {g : Typed.Sig} (hok : CalleeSpec g) (ιc : Val) (F : TokFp) :
+    Separated ιc F g.entryCaps := by
+  have he : g.entryCaps = g.borrow.map (·.cap) := by simp [Typed.Sig.entryCaps, hok.take]
+  intro i j hi hj hij hex y hyi hyj
+  have hi' : i < g.borrow.length := by rw [he] at hi; simpa using hi
+  have hj' : j < g.borrow.length := by rw [he] at hj; simpa using hj
+  have ei : g.entryCaps[i] = g.borrow[i].cap := by simp [he]
+  have ej : g.entryCaps[j] = g.borrow[j].cap := by simp [he]
+  rw [ei] at hex hyi
+  rw [ej] at hyj
+  have hpw := List.pairwise_iff_getElem.1 hok.sep
+  have hap : globApart g.borrow[i] g.borrow[j] = true ∨ globApart g.borrow[j] g.borrow[i] = true := by
+    rcases Nat.lt_or_gt_of_ne hij with h | h
+    · exact .inl (hpw i j hi' hj' h)
+    · exact .inr (hpw j i hj' hi' h)
+  obtain ⟨xi, hxi⟩ := hok.borrow _ (List.getElem_mem hi')
+  obtain ⟨xj, hxj⟩ := hok.borrow _ (List.getElem_mem hj')
+  obtain ⟨-, hki, -⟩ := globCap_spec hxi
+  have hrw : xi.mode = .rw := by
+    simp only [Typed.Cap.exclusive, hki, beq_iff_eq] at hex
+    exact hex
+  obtain ⟨r1, hr1, hm1⟩ := hyi
+  obtain ⟨r2, hr2, hm2⟩ := hyj
+  rw [globCap_regions hxi, List.mem_singleton] at hr1
+  rw [globCap_regions hxj, List.mem_singleton] at hr2
+  subst hr1 hr2
+  have m1 := (globCap_mem hxi ιc).1 hm1
+  have m2 := (globCap_mem hxj ιc).1 hm2
+  unfold globApart at hap
+  rw [hxi, hxj] at hap
+  simp only [hrw, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hap
+  rcases hap with ((⟨h, -⟩ | h) | h) | ((⟨-, h⟩ | h) | h)
+  · cases h
+  · omega
+  · omega
+  · cases h
+  · omega
+  · omega
 
 theorem Ty.reg_maxVar {S : Ty} {r : Reg} {e : IExpr} (h : S.reg r = some e) : e.maxVar ≤ S.maxVar := by
   unfold Ty.reg at h
@@ -332,18 +501,93 @@ theorem callStack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} 
 
 /-! ### The callee is entered, and the caller's permission holds its run -/
 
-theorem spec_perm_eq {g : Typed.Sig} (hok : CalleeSpec g) (T : TokEnv) (a : Val × TokFp) (s : State) :
-    (Sig.spec g T).perm a s = { rd := [], wr := [], stk := Spec.stackRegion s g.stack } := by
-  simp [Spec.perm, Sig.spec, Sig.readRegions, Sig.writeRegions, Sig.sharedRegions, Typed.Sig.entryCaps,
-    hok.borrow, hok.take]
-
+/-- The callee's precondition at the call: its `in` registers and entry constraint as the rule
+    checked, its stack below sp, and its capabilities, global variables (unit U15b), valid and
+    separated by their numbers and clear of its stack region and of the window, since they are
+    shared bytes (`hsh`). -/
 theorem callee_pre {g : Typed.Sig} (hok : CalleeSpec g) {T : TokEnv} {ιc : Val} {F : TokFp} {s1 : State}
     (hin : Sig.RegsHave ιc s1 g.inRegs) (hpre : g.pre.holds ιc)
     (hn : g.stack ≤ (s1.reg Reg.sp).toNat)
-    (hio : ∀ x, (Spec.stackRegion s1 g.stack).mem x → ¬ ioMem x) : (Sig.spec g T).pre (ιc, F) s1 := by
+    (hio : ∀ x, (Spec.stackRegion s1 g.stack).mem x → ¬ ioMem x)
+    (hsh : ∀ x, ((Sig.spec g T).perm (ιc, F) s1).shMem x →
+      ¬ (Spec.stackRegion s1 g.stack).mem x ∧ ¬ ioMem x) : (Sig.spec g T).pre (ιc, F) s1 := by
   show Sig.Pre g T ιc F s1
-  have hc : g.entryCaps = [] := by simp [Typed.Sig.entryCaps, hok.borrow, hok.take]
-  refine ⟨hin, hpre, ?_, ?_, ?_, hn, ?_, hio⟩ <;> simp [hc, Separated]
+  refine ⟨hin, hpre, fun c hc => ?_, callee_sep hok ιc F,
+    fun c hc x hx => (hsh x (callee_fp_sh hok hc hx)).1, hn,
+    fun c hc x hx => (hsh x (callee_fp_sh hok hc hx)).2, hio⟩
+  obtain ⟨b, -, x, hx, rfl⟩ := callee_cap hok hc
+  obtain ⟨hg, hk, hh, hf, hb, hl, h0, h1, h2, -⟩ := globCap_spec hx
+  rw [cap_valid_iff hg hk hf hh]
+  simp only [IExpr.eval, hb, hl, List.map_nil, List.sum_nil, Int.add_zero]
+  omega
+
+/-- The permission of a caller's signature has the region of each global variable it borrows: a
+    range (writable when read-write) and a shared region. -/
+theorem perm_globs {f : Fn} (hs : f.sigOk = true) (T : TokEnv) (ιp : Val) (F : TokFp) (s0 : State) :
+    ∀ b ∈ f.sig.borrow, ∀ x, globCap b = some x →
+      BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).rd ++
+        ((Sig.spec f.sig T).perm (ιp, F) s0).wr ∧
+      (x.mode = .rw → BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).wr) ∧
+      BytesCap.region ιp x ∈ ((Sig.spec f.sig T).perm (ιp, F) s0).sh := by
+  intro b hb x hx
+  obtain ⟨-, hk, -, -, -, -, -, -, -, hcr⟩ := globCap_spec hx
+  obtain ⟨h1, h2⟩ := perm_caps hs T ιp F s0 b hb x hk
+  refine ⟨h1, h2, ?_⟩
+  show _ ∈ Sig.sharedRegions f.sig ιp F
+  exact List.mem_flatMap.2 ⟨b.cap, List.mem_filter.2
+    ⟨by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hb, rfl⟩, hcr⟩,
+    by rw [globCap_regions hx]; exact List.mem_singleton_self _⟩
+
+/-- A region of a callee's capability lies inside a region of the caller's permission that covers it
+    (`coverOk`): a range, writable when the capability is exclusive, and shared. -/
+theorem callee_cover {f : Fn} {g : Typed.Sig} (hok : CalleeSpec g) (hcov : f.coverOk g = true)
+    {P : Perm} {ιp : Val}
+    (hP : ∀ b ∈ f.sig.borrow, ∀ x, globCap b = some x →
+      BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr) ∧
+      BytesCap.region ιp x ∈ P.sh)
+    {ιc : Val} {F : TokFp} {c : Typed.Cap} (hc : c ∈ g.entryCaps) {r : Region}
+    (hr : r ∈ Cap.regions ιc F c) :
+    ∃ r' ∈ P.rd ++ P.wr, r.within r' ∧ (c.exclusive = true → r' ∈ P.wr) ∧ r' ∈ P.sh := by
+  obtain ⟨b, hb, x, hx, rfl⟩ := callee_cap hok hc
+  rw [globCap_regions hx, List.mem_singleton] at hr
+  subst hr
+  unfold Fn.coverOk at hcov
+  simp only [List.all_eq_true, List.any_eq_true] at hcov
+  obtain ⟨b', hb', hcv⟩ := hcov b hb
+  obtain ⟨x', x2, hx', hx2, hm, hw⟩ := coversCap_spec hcv
+  rw [hx] at hx2
+  cases hx2
+  obtain ⟨h1, h2, h3⟩ := hP b' hb' x' hx'
+  refine ⟨_, h1, hw ιc ιp, fun he => h2 (hm ?_), h3⟩
+  obtain ⟨-, hk, -⟩ := globCap_spec hx
+  simp only [Typed.Cap.exclusive, hk, beq_iff_eq] at he
+  exact he
+
+/-- **The callee's permission nests in the caller's** (unit U15b): its stack region lies inside the
+    caller's (`hstk`, from `nest_call`), each of its ranges inside a global variable of the caller
+    that covers it, and its shared bytes are the caller's. -/
+theorem nest_glob {f : Fn} {g : Typed.Sig} (hok : CalleeSpec g) (hcov : f.coverOk g = true)
+    {P : Perm} {ιp : Val}
+    (hP : ∀ b ∈ f.sig.borrow, ∀ x, globCap b = some x →
+      BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr) ∧
+      BytesCap.region ιp x ∈ P.sh)
+    {T : TokEnv} {ιc : Val} {F : TokFp} {s1 : State}
+    (hstk : Perm.Nest { rd := [], wr := [], stk := Spec.stackRegion s1 g.stack } P) :
+    ((Sig.spec g T).perm (ιc, F) s1).Nest P := by
+  refine ⟨fun r hr => ?_, fun r hr => ?_, hstk.gStk, hstk.pStk, hstk.lo, hstk.hi, fun y hy => ?_⟩
+  · have hr' : r ∈ Sig.readRegions g ιc F := hr
+    obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
+    obtain ⟨r', h1, h2, -⟩ := callee_cover hok hcov hP (List.mem_filter.1 hc).1 hrc
+    exact ⟨r', h1, h2⟩
+  · have hr' : r ∈ Sig.writeRegions g ιc F := hr
+    obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
+    obtain ⟨r', -, h2, h3, -⟩ := callee_cover hok hcov hP (List.mem_filter.1 hc).1 hrc
+    exact ⟨r', h3 (List.mem_filter.1 hc).2, h2⟩
+  · obtain ⟨r, hr, hm⟩ := hy
+    have hr' : r ∈ Sig.sharedRegions g ιc F := hr
+    obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
+    obtain ⟨r', -, h2, -, h4⟩ := callee_cover hok hcov hP (List.mem_filter.1 hc).1 hrc
+    exact ⟨r', h4, Region.mem_of_within hm h2⟩
 
 /-- The callee's stack region misses the peripheral window when the caller's does: it lies inside
     it (`Perm.Nest`). -/
@@ -392,7 +636,10 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hal : aligned (s0.reg Reg.sp) 16) (hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
     (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x)
     (hstksh : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ P.shMem x)
-    (hshio : ∀ x, P.shMem x → ¬ ioMem x)
+    (hshio : ∀ x, P.shMem x → ¬ ioMem x) {ιp : Val}
+    (hglob : ∀ b ∈ f.sig.borrow, ∀ x, globCap b = some x →
+      BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr) ∧
+      BytesCap.region ιp x ∈ P.sh)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
     (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size)
@@ -420,7 +667,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   simp only [Option.some.injEq] at hs
   subst hs
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcond
-  obtain ⟨⟨⟨⟨⟨hsig, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
+  obtain ⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
   have hok := calleeSigOk_spec hsig
   obtain ⟨hθ1, hθ2⟩ := callInst_spec hI
   obtain ⟨hmeets, hsub⟩ := hcalls t g Dg hL
@@ -477,32 +724,33 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   have hentry : Entry Dg t s1' :=
     ⟨hpc1, by rw [hra1]; exact hnd, by rw [hra1]; exact Fn.pcOf_aligned hev _,
       by rw [hsp1]; unfold aligned; exact cs3⟩
-  have hN : ((Sig.spec g T).perm (ιc, F) s1').Nest P := by
-    rw [spec_perm_eq hok]
-    exact nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2)
-  have hgio : ∀ x, (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x := by
-    have := callee_io hN hstkP hstkio
-    rw [spec_perm_eq hok] at this
-    exact this
+  have hN : ((Sig.spec g T).perm (ιc, F) s1').Nest P :=
+    nest_glob hok hcov hglob
+      (nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2))
+  have hgio : ∀ x, (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x := callee_io hN hstkP hstkio
+  -- the callee's shared bytes (its global variables) are the caller's, so off the caller's stack
+  -- region, which holds the callee's, and off the window
+  have hgsh : ∀ x, ((Sig.spec g T).perm (ιc, F) s1').shMem x →
+      ¬ (Spec.stackRegion s1' g.stack).mem x ∧ ¬ ioMem x := fun x hx =>
+    ⟨fun hm => hstksh x (hstkP ▸ hN.stk_mem hm) (hN.sh x hx), hshio x (hN.sh x hx)⟩
   -- the caller's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
-  -- callee reads no byte of them, since it has no range and its stack region is in the caller's
-  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
-    (fun x hx => ⟨?_, fun hm => hstksh x (hstkP ▸ hN.stk_mem hm) hx.1, hshio x hx.1⟩)
+  -- callee reads no byte of them it does not share, since its ranges are shared bytes (its global
+  -- variables) and its stack region is in the caller's
+  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh) hn
+    hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
+      fun hm => hstksh x (hstkP ▸ hN.stk_mem hm) hx.1, hshio x hx.1⟩)
     (fun s2 ⟨u, hagu, hd, hm⟩ => .done ?_)
-  · rw [spec_perm_eq hok]
-    simp
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hd
   have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
   have hm2 : ∀ x, ¬ (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x → ¬ P.shMem x →
       s2.mem x = s.mem x := fun x hx hxi hxs => by
     rw [← hagu.mem x (fun hn => hxs hn.1), ← hmem1 x hxi hxs]
     refine hm x (fun hw => ?_)
-    rw [spec_perm_eq hok] at hw
-    rcases hw with ⟨r, hr, -⟩ | hw | hw | ⟨r, hr, -⟩
-    · exact absurd hr List.not_mem_nil
+    rcases hw with ⟨r, hr, hmr⟩ | hw | hw | hw
+    · exact hxs (hN.sh x (callee_range_sh hok ⟨r, List.mem_append_right _ hr, hmr⟩))
     · exact hx hw
     · exact hxi hw
-    · exact absurd hr List.not_mem_nil
+    · exact hxs (hN.sh x hw)
   refine ⟨(k + d.len / 2, f.afterCall S g θ), List.mem_singleton_self _, ?_,
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [← hagu.pc, hpc2, hra1]

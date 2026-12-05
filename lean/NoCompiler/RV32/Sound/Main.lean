@@ -175,7 +175,8 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
           have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
           exact Core.Reach.mono (fun s2 hl => .inr (land_sound hst hk hgv hi0 hl))
             (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
-              (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) hspv hpf hgv hev hsz hk h hpc hf' hlen hk'
+              (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) (perm_globs hs T ιp F s0) hspv
+              hpf hgv hev hsz hk h hpc hf' hlen hk'
               hDf hcalls hcl hca)
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
           succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp

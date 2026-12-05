@@ -62,7 +62,10 @@ for (a parameter is the type of the register that carries it), its entry constra
 returns, sp, gp, tp and s0 to s11 keep their types and the slots stay; the `out` registers have the
 callee's types and the exit constraint is a fact; every other register is an unknown word. `auipc rd`
 gives `rd` a constant. Calls through a register of unknown value are refused, and so is a callee with
-a capability or a partial signature.
+a partial signature or a capability other than a borrowed global variable. (Unit U15b) A callee may
+borrow global variables (constant-range capabilities, `globCap`) when this function borrows each of
+them in a constant-range capability of the same or a stronger mode (`coverOk`): the callee then
+touches only bytes this function already treats as shared.
 
 Tail calls (U12, docs/rv32/u12-tail.md): `jal x0` (`c.j`) or `jalr x0` through a known constant to a
 callee of the same table (`tailOk`). The function hands its return to the callee, so at the jump ra,
@@ -611,11 +614,49 @@ def Dom.apart (D E : Dom) : Bool :=
     decide (r.1.toNat + r.2 ≤ 2 ^ 32) && decide (q.1.toNat + q.2 ≤ 2 ^ 32) &&
       (decide (r.1.toNat + r.2 ≤ q.1.toNat) || decide (q.1.toNat + q.2 ≤ r.1.toNat))
 
-/-- The shape of a callee's signature that a call can use: no capabilities, not partial, `in`
+/-- (unit U15b) A borrow of a global variable, as a callee may have one: a constant-range capability
+    (`Cap.constRange`: unguarded, base and length numbers) of bytes without fields on entry or exit,
+    not on the heap, at least one byte long and inside the address space. The result is its byte
+    range. -/
+def globCap (b : Borrow) : Option BytesCap :=
+  if Cap.constRange b.cap && b.outFields.isEmpty then
+    match b.cap.kind with
+    | .bytes x =>
+      if !x.heap && x.fields.isEmpty && decide (0 ≤ x.base.const) && decide (0 < x.len.const) &&
+          decide (x.base.const + x.len.const ≤ 2 ^ 32) then some x else none
+    | .token _ => none
+  else none
+
+/-- Two global variables of a callee's signature may be lent together (its `Separated`): both
+    read-only, or apart. -/
+def globApart (b b' : Borrow) : Bool :=
+  match globCap b, globCap b' with
+  | some x, some y =>
+    (x.mode == .ro && y.mode == .ro) || decide (x.base.const + x.len.const ≤ y.base.const) ||
+      decide (y.base.const + y.len.const ≤ x.base.const)
+  | _, _ => false
+
+/-- Every two borrows of the list may be lent together (`globApart`). -/
+def globSep : List Borrow → Bool
+  | [] => true
+  | b :: bs => bs.all (globApart b) && globSep bs
+
+/-- (unit U15b) The caller's borrow `b'` covers the callee's `b`: both are global variables
+    (`globCap`), `b'` is read-write if `b` is, and `b`'s range lies inside `b'`'s. -/
+def coversCap (b' b : Borrow) : Bool :=
+  match globCap b', globCap b with
+  | some x', some x =>
+    (x'.mode == .rw || x.mode == .ro) && decide (x'.base.const ≤ x.base.const) &&
+      decide (x.base.const + x.len.const ≤ x'.base.const + x'.len.const)
+  | _, _ => false
+
+/-- The shape of a callee's signature that a call can use: its only capabilities are borrowed global
+    variables (`globCap`, unit U15b), which may be lent together (`globSep`), not partial, `in`
     registers other than ra (which the call overwrites) over its parameters, and every variable of
     the entry and exit constraints and of the `out` registers in scope. -/
 def calleeSigOk (g : Sig) : Bool :=
-  g.borrow.isEmpty && g.take.isEmpty && g.give.isEmpty && !g.isPartial &&
+  g.borrow.all (fun b => (globCap b).isSome) && globSep g.borrow &&
+  g.take.isEmpty && g.give.isEmpty && !g.isPartial &&
   (g.inRegs.all fun p => p.1 != Reg.ra && p.2.vars.all g.params.contains) &&
   g.pre.vars.all g.params.contains &&
   (g.outRegs.all fun p => p.2.vars.all fun y => g.params.contains y || g.outVars.contains y) &&
@@ -642,6 +683,10 @@ def callInst (S : Ty) (g : Sig) : Option Subst := instOf S g g.params
 
 namespace Fn
 variable (f : Fn)
+
+/-- (unit U15b) Each global variable the callee `g` borrows is covered by one this function borrows
+    (`coversCap`): a call lends the callee only bytes the caller already treats as shared. -/
+def coverOk (g : Sig) : Bool := g.borrow.all fun b => f.sig.borrow.any fun b' => coversCap b' b
 
 /-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
     `jal`'s, or `jalr`'s when the register is a known constant. -/
@@ -676,8 +721,9 @@ def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
 
 /-- The type after the call instruction `i` at point `k` of type `S`, if the call is allowed: the
     target is a callee of the table, at an even address, in a region apart from this function's,
-    the callee's signature has the shape of `calleeSigOk`, its `in` registers have the types it
-    asks for, its entry constraint follows, and the stack fits (`callStackOk`). -/
+    the callee's signature has the shape of `calleeSigOk` and this function covers its global
+    variables (`coverOk`), its `in` registers have the types it asks for, its entry constraint
+    follows, and the stack fits (`callStackOk`). -/
 def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
   match f.callTarget k S i with
   | none => none
@@ -688,7 +734,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
       match callInst S g with
       | none => none
       | some θ =>
-        if calleeSigOk g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
+        if calleeSigOk g && f.coverOk g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
@@ -776,8 +822,8 @@ def retOk (S : Ty) : Bool := f.keptOk S && f.exitOk S
 /-- A tail call (unit U12, docs/rv32/u12-tail.md): `jal x0` or `jalr x0` to a callee of the table,
     which returns to this function's caller. At the jump the kept registers hold their entry values
     (`keptOk`: the frame is torn down, ra and the callee-saved registers are restored, sp is `sp₀`),
-    the callee's `in` registers and entry constraint hold as at a call, its stack fits in this
-    function's, and this function's exit follows from the callee's: `exitOk` of the type after the
+    the callee's `in` registers and entry constraint hold and its global variables are covered
+    (`coverOk`) as at a call, its stack fits in this function's, and this function's exit follows from the callee's: `exitOk` of the type after the
     callee returns (`afterCall`; no slots, since the stack below `sp₀` is the callee's). -/
 def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
   (match i with
@@ -793,7 +839,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
       match callInst S g with
       | none => false
       | some θ =>
-        calleeSigOk g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
+        calleeSigOk g && f.coverOk g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
           (g.inRegs.all fun p => match S.reg p.1 with
             | some e => f.entEq S e (p.2.subst θ)
             | none => false) &&

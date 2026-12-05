@@ -7,7 +7,8 @@ or `jalr x0`) links nothing, so the callee is entered with this function's entry
 sp, gp, tp and s0 to s11 back at their entry values too. The callee returns to this function's
 caller with the callee-saved registers as they were at the jump, so as at this function's entry, and
 with its exit conditions, from which `exitOk` derives this function's: the callee's return is this
-function's (`Spec.Done`).
+function's (`Spec.Done`). (Unit U15b) The callee's global variables are covered as at a call
+(`Fn.coverOk`, `nest_glob`).
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -101,7 +102,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   rw [hI] at htl
   dsimp only at htl
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at htl
-  obtain ⟨⟨⟨⟨⟨⟨hsig, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩ := htl
+  obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩ := htl
   have hok := calleeSigOk_spec hsig
   obtain ⟨hmeets, hsub⟩ := hcalls t g Dg hL
   have hk0 := kept_eq hst h hkept
@@ -143,21 +144,24 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   have hentry : Entry Dg t s' :=
     ⟨hpc', by rw [hr', hra]; exact fun hm => he.ret (hsub _ hm),
       by rw [hr', hra]; exact he.retAligned, by rw [hr', hsp0]; exact he.sp⟩
-  have hN : ((Sig.spec g T).perm (ιc, F) s').Nest ((Sig.spec f.sig T).perm (ιp, F) s0) := by
-    rw [spec_perm_eq hok]
-    exact nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
-      (by rw [hr', hsp0]; exact Nat.le_refl _)
-  have hgio : ∀ x, (Spec.stackRegion s' g.stack).mem x → ¬ ioMem x := by
-    have := callee_io hN rfl hpre.2.2.2.2.2.2.2
-    rw [spec_perm_eq hok] at this
-    exact this
+  have hN : ((Sig.spec g T).perm (ιc, F) s').Nest ((Sig.spec f.sig T).perm (ιp, F) s0) :=
+    nest_glob hok hcov (perm_globs (structOk_spec hst).1 T ιp F s0)
+      (nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
+        (by rw [hr', hsp0]; exact Nat.le_refl _))
+  have hgio : ∀ x, (Spec.stackRegion s' g.stack).mem x → ¬ ioMem x :=
+    callee_io hN rfl hpre.2.2.2.2.2.2.2
+  -- the callee's shared bytes (its global variables) are this function's, so off its stack region,
+  -- which holds the callee's, and off the window
+  have hgsh : ∀ x, ((Sig.spec g T).perm (ιc, F) s').shMem x →
+      ¬ (Spec.stackRegion s' g.stack).mem x ∧ ¬ ioMem x := fun x hx =>
+    ⟨fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 (hN.sh x hx), sh_clear_io hpre x (hN.sh x hx)⟩
   -- this function's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
-  -- callee reads no byte of them, since it has no range and its stack region is in this function's
-  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio) hn hsub hN
-    (fun x hx => ⟨?_, fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 hx.1, sh_clear_io hpre x hx.1⟩)
+  -- callee reads no byte of them it does not share, since its ranges are shared bytes (its global
+  -- variables) and its stack region is in this function's
+  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh) hn
+    hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
+      fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 hx.1, sh_clear_io hpre x hx.1⟩)
     (fun s2 ⟨u, hagu, hdone, _⟩ => .done ?_)
-  · rw [spec_perm_eq hok]
-    simp
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hdone
   have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
   replace hpres : ∀ r ∈ preservedRegs, s2.reg r = s'.reg r := fun r hr => (hr2 r).trans (hpres r hr)
