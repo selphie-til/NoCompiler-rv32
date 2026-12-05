@@ -1001,7 +1001,7 @@ fn a_call_the_rule_refuses_names_why() {
     let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, pre)]);
     assert_eq!(rule, Rule::Call);
     assert!(msg.contains("entry constraint"), "{msg}");
-    // a callee with a capability
+    // a callee with a capability that is not a global variable (unit U15b): a buffer over a parameter
     let cap = mutate(
         &callee,
         "#: fn esp_system_get_time_resolution []\n",
@@ -1009,7 +1009,7 @@ fn a_call_the_rule_refuses_names_why() {
     );
     let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller), (CALLEE, cap)]);
     assert_eq!(rule, Rule::Call);
-    assert!(msg.contains("capability"), "{msg}");
+    assert!(msg.contains("not a global variable"), "{msg}");
 }
 
 #[test]
