@@ -1121,10 +1121,12 @@ fn lean_decides_tail_calls() {
 }
 
 /// Callees that borrow global variables (unit U15b): the closed sets Rust accepts (a tail call to a
-/// callee that writes a global, and three tail calls deep to one that reads one) are proved by
-/// Lean, and the callers Rust refuses (the callee's global not held, held read-only for a
-/// read-write one, held only in part, and the same caller with the callee assumed) are refused by
-/// Lean's `Prog.ok` / `Prog.okA` too. One Lean file.
+/// callee that writes a global, three tail calls deep to one that reads one, and an ordinary call
+/// from inside a frame to a callee that names the caller's global) are proved by Lean, and the
+/// callers Rust refuses (at a tail call: the callee's global not held, held read-only for a
+/// read-write one, held only in part; at an ordinary call: held read-only for a read-write one, not
+/// held; with the callee assumed: not held, and an assumed callee whose globals overlap while one is
+/// read-write) are refused by Lean's `Prog.ok` / `Prog.okA` too. One Lean file.
 #[test]
 fn lean_decides_callee_globals() {
     use nocompiler_typed::rv32::{SetChecked, check_set_assuming};
@@ -1146,30 +1148,14 @@ fn lean_decides_callee_globals() {
         return;
     }
     let elf = std::fs::read(common::root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap();
-    let set_of = |names: &[&str], assumed: &[&str], first: &str| -> SetChecked {
-        let anns: Vec<String> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                if i == 0 {
-                    first.to_string()
-                } else {
-                    fixture(n)
-                }
-            })
-            .collect();
-        let pairs: Vec<(&str, &str)> = names
-            .iter()
-            .copied()
-            .zip(anns.iter().map(String::as_str))
-            .collect();
-        let aanns: Vec<String> = assumed.iter().map(|n| fixture(n)).collect();
-        let apairs: Vec<(&str, &str)> = assumed
-            .iter()
-            .copied()
-            .zip(aanns.iter().map(String::as_str))
-            .collect();
+    // the functions with their `.ann` texts, and the assumed callees with theirs
+    let set_of = |fns: &[(&str, String)], assumed: &[(&str, String)]| -> SetChecked {
+        let pairs: Vec<(&str, &str)> = fns.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let apairs: Vec<(&str, &str)> = assumed.iter().map(|(n, t)| (*n, t.as_str())).collect();
         check_set_assuming(&elf, &pairs, &apairs).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    let named = |names: &[&'static str]| -> Vec<(&'static str, String)> {
+        names.iter().map(|n| (*n, fixture(n))).collect()
     };
     let module = |set: &SetChecked, id: &str| -> String {
         let ws: Vec<witness::Witness> = set
@@ -1190,53 +1176,95 @@ fn lean_decides_callee_globals() {
     };
     // (module, Rust accepted every member, the theorem Lean must refuse)
     let mut mods: Vec<(String, bool, &str)> = Vec::new();
-    for (i, names) in [
-        &["spi_flash_op_lock", "vTaskSuspendAll"][..],
-        &["main_flash_op_status", "spi_flash_set_erasing_flag"][..],
-        &[
+    // an ordinary call (`jal ra`, from inside a frame whose slot holds ra): charge_pump_init holds
+    // `pvt_pump_enable_flag` read-only, and the callee is given a line that names it
+    let blk = fixture("efuse_hal_blk_version");
+    let with_global = |g: &str| {
+        mutate(
+            &blk,
+            "#: fn efuse_hal_blk_version []\n",
+            &format!("#: fn efuse_hal_blk_version []\n#:   global {g}\n"),
+        )
+    };
+    let pump = |g: &str| {
+        vec![
+            ("charge_pump_init", fixture("charge_pump_init")),
+            ("efuse_hal_blk_version", with_global(g)),
+        ]
+    };
+    let ok_sets = [
+        named(&["spi_flash_op_lock", "vTaskSuspendAll"]),
+        named(&["main_flash_op_status", "spi_flash_set_erasing_flag"]),
+        named(&[
             "spi_flash_cache_enabled",
             "cache_hal_is_cache_enabled",
             "s_get_cache_state",
-        ][..],
-    ]
-    .iter()
-    .enumerate()
-    {
-        let set = set_of(names, &[], &fixture(names[0]));
-        assert!(
-            set.members.iter().all(|m| m.outcome.accepted()),
-            "{names:?}"
-        );
+        ]),
+        pump("pvt_pump_enable_flag ro"),
+    ];
+    for (i, fns) in ok_sets.iter().enumerate() {
+        let set = set_of(fns, &[]);
+        assert!(set.members.iter().all(|m| m.outcome.accepted()), "{i}");
         mods.push((module(&set, &format!("GlobOk{i}")), true, ""));
     }
     let lock = fixture("spi_flash_op_lock");
     let line = "#:   global uxSchedulerSuspended rw";
-    for (id, edit) in [
-        ("GlobNotHeld", mutate(&lock, &format!("{line}\n"), "")),
+    let susp = || ("vTaskSuspendAll", fixture("vTaskSuspendAll"));
+    for (id, fns) in [
+        (
+            "GlobNotHeld",
+            vec![
+                ("spi_flash_op_lock", mutate(&lock, &format!("{line}\n"), "")),
+                susp(),
+            ],
+        ),
         (
             "GlobReadOnly",
-            mutate(&lock, line, "#:   global uxSchedulerSuspended ro"),
+            vec![
+                (
+                    "spi_flash_op_lock",
+                    mutate(&lock, line, "#:   global uxSchedulerSuspended ro"),
+                ),
+                susp(),
+            ],
         ),
         (
             "GlobPart",
-            mutate(&lock, line, "#:   borrow 1082167296 ↦ bytes[2] rw"),
+            vec![
+                (
+                    "spi_flash_op_lock",
+                    mutate(&lock, line, "#:   borrow 1082167296 ↦ bytes[2] rw"),
+                ),
+                susp(),
+            ],
         ),
+        ("GlobCallReadOnly", pump("pvt_pump_enable_flag rw")),
+        ("GlobCallNotHeld", pump("xTickCount ro")),
     ] {
-        let set = set_of(&["spi_flash_op_lock", "vTaskSuspendAll"], &[], &edit);
+        let set = set_of(&fns, &[]);
         assert!(!set.members[0].outcome.accepted(), "{id}");
         mods.push((module(&set, id), false, "Prog.ok code prog = true"));
     }
-    let set = set_of(
-        &["spi_flash_op_lock"],
-        &["vTaskSuspendAll"],
-        &mutate(&lock, &format!("{line}\n"), ""),
-    );
-    assert!(!set.members[0].outcome.accepted());
-    mods.push((
-        module(&set, "GlobAssumedNotHeld"),
-        false,
-        "Prog.okA code assumed prog = true",
-    ));
+    let overlap = "#: fn vTaskSuspendAll []\n#:   borrow 1082167296 ↦ bytes[4] rw\n#:   borrow 1082167298 ↦ bytes[4] ro\n#:   stack  0\n";
+    for (id, caller, callee) in [
+        (
+            "GlobAssumedNotHeld",
+            mutate(&lock, &format!("{line}\n"), ""),
+            fixture("vTaskSuspendAll"),
+        ),
+        (
+            "GlobAssumedOverlap",
+            mutate(&lock, line, "#:   borrow 1082167296 ↦ bytes[8] rw"),
+            overlap.to_string(),
+        ),
+    ] {
+        let set = set_of(
+            &[("spi_flash_op_lock", caller)],
+            &[("vTaskSuspendAll", callee)],
+        );
+        assert!(!set.members[0].outcome.accepted(), "{id}");
+        mods.push((module(&set, id), false, "Prog.okA code assumed prog = true"));
+    }
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );

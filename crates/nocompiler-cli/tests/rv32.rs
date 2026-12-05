@@ -1265,9 +1265,10 @@ fn safe_prove_proves_callers_of_callees_that_name_globals() {
 }
 
 /// U15b: a caller that does not cover its callee's global variable is a `[call]` rejection of the
-/// Rust checker: the global not held, held read-only for a read-write one, held only in part, the
-/// same with the callee assumed, and an assumed callee whose two global variables overlap while one
-/// is read-write.
+/// Rust checker. At a tail call: the global not held, held read-only for a read-write one, held only
+/// in part, the same with the callee assumed, and an assumed callee whose two global variables
+/// overlap while one is read-write. At an ordinary call (`jal ra`): held read-only for a read-write
+/// one, and not held.
 #[test]
 fn safe_check_refuses_uncovered_callee_globals() {
     let elf = fixture_elf();
@@ -1341,6 +1342,51 @@ fn safe_check_refuses_uncovered_callee_globals() {
                 "spi_flash_op_lock: REJECTED spi_flash_op_lock+0x0 (0x420007c4): [call] a tail call"
             ) && all.contains(msg),
             "{what}: {all}"
+        );
+    }
+    // an ordinary call (`jal ra`): charge_pump_init holds `pvt_pump_enable_flag` read-only
+    let blk = std::fs::read_to_string(fixture_ann("efuse_hal_blk_version")).unwrap();
+    let pump = fixture_ann("charge_pump_init");
+    for (g, msg) in [
+        (
+            "pvt_pump_enable_flag rw",
+            "this function borrows it read-only only",
+        ),
+        (
+            "xTickCount ro",
+            "this function borrows no global variable that holds it",
+        ),
+    ] {
+        let ann = dir.path("callee.ann");
+        std::fs::write(
+            &ann,
+            blk.replacen(
+                "#: fn efuse_hal_blk_version []\n",
+                &format!("#: fn efuse_hal_blk_version []\n#:   global {g}\n"),
+                1,
+            ),
+        )
+        .unwrap();
+        let out = nc(&[
+            "safe",
+            "check",
+            &elf,
+            "--function",
+            "charge_pump_init",
+            "--ann",
+            &pump,
+            "--function",
+            "efuse_hal_blk_version",
+            "--ann",
+            &ann,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{g}: {all}");
+        assert!(
+            all.contains("charge_pump_init: REJECTED charge_pump_init+0x4 (0x40803366): [call] the callee `efuse_hal_blk_version` touches a global variable")
+                && all.contains(msg)
+                && !all.contains("a tail call"),
+            "{g}: {all}"
         );
     }
 }
