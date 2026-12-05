@@ -371,9 +371,55 @@ pub fn target_of(entry: u32, size: usize, k: usize, off: i32) -> Option<usize> {
     (entry.wrapping_add((2 * j) as u32) == t && j < size).then_some(j)
 }
 
+/// How a comparison with the window from `lo` reads a register of type `e` (`cmpRead`, unit U13): a
+/// constant as its representative in `[lo, lo + 2^32)`, with no condition; any other type as itself,
+/// on condition that it lies in the window (`inWindow`). `None` on overflow.
+fn cmp_read(lo: i128, e: &Lin) -> Option<(Lin, Option<Formula>)> {
+    match e.as_const() {
+        Some(c) => Some((Lin::konst(lo + c.checked_sub(lo)?.rem_euclid(TWO32)), None)),
+        None => {
+            let window = Formula::And(vec![
+                Formula::le(&Lin::konst(lo), e)?,
+                Formula::lt(e, &Lin::konst(lo + TWO32))?,
+            ]);
+            Some((e.clone(), Some(window)))
+        }
+    }
+}
+
+/// What `a < b` in the window from `lo` tells the two arms (`ltFacts`): `a < b` and `b ≤ a` of what the
+/// words read as, each as `¬g ∨ …` on condition `g` that the operands that are not constants lie in
+/// the window. The same formulas as the Lean checker's, so both add the same facts.
+fn lt_facts(lo: i128, a: &Lin, b: &Lin) -> Option<(Formula, Formula)> {
+    let (a, ga) = cmp_read(lo, a)?;
+    let (b, gb) = cmp_read(lo, b)?;
+    let g = match (ga, gb) {
+        (None, h) => h,
+        (Some(g), None) => Some(g),
+        (Some(g), Some(h)) => Some(Formula::And(vec![g, h])),
+    };
+    let only_if = |p: Formula| match &g {
+        None => p,
+        Some(g) => Formula::Or(vec![Formula::Not(Box::new(g.clone())), p]),
+    };
+    Some((only_if(Formula::lt(&a, &b)?), only_if(Formula::le(&b, &a)?)))
+}
+
+/// The signed window `[-2^31, 2^31)`; the unsigned one starts at 0.
+const SIGNED_LO: i128 = -(1 << 31);
+
 /// What a branch tells the two successors (`brFacts`).
 fn br_facts(s: &Ty, op: BrOp, rs1: u8, rs2: u8) -> (Vec<Formula>, Vec<Formula>) {
+    let lt = |lo: i128, a: &Lin, b: &Lin, taken_lt: bool| match lt_facts(lo, a, b) {
+        Some((lt, ge)) if taken_lt => (vec![lt], vec![ge]),
+        Some((lt, ge)) => (vec![ge], vec![lt]),
+        None => (vec![], vec![]),
+    };
     match (op, s.reg(rs1), s.reg(rs2)) {
+        (BrOp::Bltu, Some(a), Some(b)) => lt(0, &a, &b, true),
+        (BrOp::Bgeu, Some(a), Some(b)) => lt(0, &a, &b, false),
+        (BrOp::Blt, Some(a), Some(b)) => lt(SIGNED_LO, &a, &b, true),
+        (BrOp::Bge, Some(a), Some(b)) => lt(SIGNED_LO, &a, &b, false),
         (BrOp::Beq, Some(a), Some(b)) => match eq_mod32(&a, &b) {
             Some(f) => (vec![f.clone()], vec![Formula::negate(f)]),
             None => (vec![], vec![]),
