@@ -29,6 +29,8 @@ mod arith;
 mod common;
 #[path = "frames/mod.rs"]
 mod frames;
+#[path = "noreturn/mod.rs"]
+mod noreturn;
 
 use nocompiler_typed::rv32::{check_code, check_function, lean, witness};
 use std::path::Path;
@@ -318,12 +320,34 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             false,
         ));
     }
+    // dead types (unit U11): the paths the entry constraint rules out, and the same with a
+    // constraint that does not
+    v.push((
+        "check_lock_nonzero",
+        "accepted",
+        fixture("check_lock_nonzero"),
+        true,
+    ));
+    for name in noreturn::NAMES {
+        v.push((name, "dead path", noreturn::ann(name), true));
+    }
+    for (name, from, to) in noreturn::REFUSED {
+        v.push((
+            name,
+            "the path may be taken",
+            mutate(&noreturn::ann(name), from, to),
+            false,
+        ));
+    }
     v
 }
 
 /// The record of the function: from the hand-written parcels (`frames`) or from the ELF.
 fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::Checked, String> {
-    match frames::code(name).or_else(|| arith::code(name)) {
+    match frames::code(name)
+        .or_else(|| arith::code(name))
+        .or_else(|| noreturn::code(name))
+    {
         Some(code) => check_code(code, name, ann),
         None => check_function(elf, name, ann),
     }
@@ -587,8 +611,15 @@ fn lean_decides_what_rust_decides() {
         failures.join("\n\n")
     );
     // not vacuous: the functions and the variants were all run
-    assert_eq!(accepted, 13 + arith::NAMES.len());
-    assert!(rejected >= 27 + arith::REFUSED.len(), "{rejected}");
+    // (check_lock_nonzero and the dead-path programs of U11 included)
+    assert_eq!(
+        accepted,
+        13 + arith::NAMES.len() + 1 + noreturn::NAMES.len()
+    );
+    assert!(
+        rejected >= 27 + arith::REFUSED.len() + noreturn::REFUSED.len(),
+        "{rejected}"
+    );
 }
 
 /// A closed set of functions (U9b): `realtime_getres` and the IRAM function it calls. Lean decides

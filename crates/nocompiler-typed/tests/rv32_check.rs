@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 mod arith;
 #[path = "frames/mod.rs"]
 mod frames;
+#[path = "noreturn/mod.rs"]
+mod noreturn;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -1005,5 +1007,108 @@ fn a_claim_the_arithmetic_rules_do_not_give_is_refused_at_the_return() {
             rule,
             c.outcome.rejects[0].msg
         );
+    }
+}
+
+// ---- dead types (unit U11): a path the entry constraint rules out ----
+
+fn noreturn_check(name: &str, ann_text: &str) -> Result<Checked, Failure> {
+    check_code(noreturn::code(name).unwrap(), name, ann_text)
+}
+
+/// The points of the record that have the type of a dead point.
+fn dead_points(c: &Checked) -> Vec<usize> {
+    c.record
+        .types
+        .iter()
+        .filter(|(_, t)| t.is_bottom())
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+#[test]
+fn a_path_the_entry_constraint_rules_out_is_not_checked() {
+    for (name, dead) in [
+        ("dead_load", vec![1]),
+        ("dead_join", vec![]),
+        ("dead_call", vec![1, 2, 3]),
+        ("dead_tail", vec![2, 3, 4]),
+    ] {
+        let c =
+            noreturn_check(name, &noreturn::ann(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+        assert_eq!(dead_points(&c), dead, "{name}");
+        // nothing is asked of the callee: no table
+        assert!(c.record.callees.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_path_that_may_be_taken_is_checked() {
+    for (name, from, to) in noreturn::REFUSED {
+        let text = mutate(&noreturn::ann(name), from, to);
+        let c = noreturn_check(name, &text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(!c.outcome.accepted(), "{name}: {from} -> {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        let want = if *name == "dead_load" {
+            Rule::Load
+        } else {
+            Rule::Ret
+        };
+        assert_eq!(r.rule, want, "{name}: {}", r.msg);
+    }
+    // a live join without an annotation, and a live call to no function of a table: no record
+    for (name, rule) in [("dead_join", Rule::Annotation), ("dead_call", Rule::Call)] {
+        let text = mutate(
+            &noreturn::ann(name),
+            noreturn::NONZERO,
+            "where  0 ≤ p ∧ p < 2^32",
+        );
+        match noreturn_check(name, &text) {
+            Err(Failure::Record { rejects, .. }) => {
+                assert_eq!(rejects[0].rule, rule, "{name}: {}", rejects[0].msg)
+            }
+            Err(e) => panic!("{name}: {e:?}"),
+            Ok(c) => panic!("{name}: a record was made: {:?}", c.outcome.rejects),
+        }
+    }
+}
+
+#[test]
+fn a_record_that_calls_a_live_point_dead_is_refused() {
+    use nocompiler_typed::rv32::check::Ty;
+    let c = noreturn_check("dead_load", &noreturn::ann("dead_load")).unwrap();
+    let mut f = c.record;
+    // the return (point 2) is reached by the taken edge, whose facts are satisfiable
+    for (k, t) in f.types.iter_mut() {
+        if *k == 2 {
+            *t = Ty::bottom();
+        }
+    }
+    let out = f.check(&c.code);
+    assert_eq!(out.first, Some(First::Instr(0)), "{:?}", out.rejects);
+    assert_eq!(out.rejects[0].rule, Rule::Edge, "{}", out.rejects[0].msg);
+}
+
+#[test]
+fn check_lock_nonzero_calls_assert_func_only_on_a_dead_path() {
+    let c = run("check_lock_nonzero", &ann("check_lock_nonzero")).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    // after the `bne` (point 0): the path to `jal __assert_func` (points 1 to 6); the `ret` (8) is live
+    assert_eq!(dead_points(&c), vec![1, 2, 3, 4, 5, 6]);
+    assert!(c.record.callees.is_empty());
+    // `p ≠ 0` allows p = 2^32: the call is made, and `__assert_func` is not in the set
+    let ne = mutate(
+        &ann("check_lock_nonzero"),
+        "where  0 < p ∧ p < 2^32",
+        "where  p ≠ 0",
+    );
+    match run("check_lock_nonzero", &ne) {
+        Err(Failure::Record { rejects, .. }) => {
+            assert_eq!(rejects[0].rule, Rule::Call, "{}", rejects[0].msg);
+            assert_eq!(rejects[0].offset, Some(0xc));
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
     }
 }
