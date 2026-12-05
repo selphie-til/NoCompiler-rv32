@@ -361,7 +361,6 @@ impl Ty {
     }
 }
 
-/// `a == b (mod 2^32)`.
 /// (Unit U15c) What a refused `in` register of a callee says when it is a kept one (gp, say): a
 /// kept register keeps its entry value, about which only this function's own `in` clause says
 /// anything.
@@ -377,6 +376,7 @@ fn kept_in_hint(r: u8) -> String {
     }
 }
 
+/// `a == b (mod 2^32)`.
 pub fn eq_mod32(a: &Lin, b: &Lin) -> Option<Formula> {
     Some(Formula::Dvd(TWO32, a.sub(b)?))
 }
