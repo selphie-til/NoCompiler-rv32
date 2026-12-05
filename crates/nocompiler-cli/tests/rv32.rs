@@ -983,8 +983,8 @@ fn safe_prove_proves_a_closed_set_of_firmware_functions() {
 /// leaves given as one closed set (a set need not be connected, and one Lean run costs far less than
 /// four), `__esp_sys_init_fn_init_libc_stdio` with its callee, and three leaves that need the U10
 /// arithmetic rules (`lui` and `sltu` with the exit fact `0 <= r <= 1`, `mul` by a constant and `srli`
-/// with `0 <= r < 2^14`, `sub`). Every line `proved`, status 0, no assumed callee. Needs Lean (see the
-/// tests above).
+/// with `0 <= r < 2^14`, `sub`), the U11 functions, and the U12 tail calls with their targets. Every
+/// line `proved`, status 0, no assumed callee. Needs Lean (see the tests above).
 #[test]
 fn safe_prove_proves_the_surveyed_firmware_functions() {
     const TEST: &str = "safe_prove_proves_the_surveyed_firmware_functions";
@@ -1018,6 +1018,10 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
         &[
             "__esp_sys_init_fn_init_libc_stdio",
             "esp_libc_init_global_stdio",
+            // U12: a call, then a tail call (`jal x0`) after the frame is torn down
+            "flash_init_state",
+            "spi_flash_init_chip_state",
+            "mspi_timing_flash_tuning",
         ],
         &[
             "esp_ptr_byte_accessible",
@@ -1027,6 +1031,12 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             "check_lock_nonzero",
             "regdma_link_get_config_mode",
             "esp_partition_get",
+            // U12: tail calls by `c.j` and by `auipc t1` + `jalr x0` (into esp_ptr_byte_accessible)
+            "xPortCheckValidTCBMem",
+            "xPortcheckValidStackMem",
+            "xPortCheckValidListMem",
+            "esp_efuse_check_errors",
+            "esp_efuse_utility_check_errors",
         ],
     ];
     for names in sets {
@@ -1066,6 +1076,61 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
             assert_eq!(f["evidence"]["callees_assumed"], serde_json::json!([]));
         }
     }
+}
+
+/// A tail call (U12) to a function that is not in the closed set is refused by the Rust checker,
+/// before Lean, and names the function to add; with it added the set is `checked`.
+#[test]
+fn safe_check_refuses_a_tail_call_outside_the_set() {
+    let elf = fixture_elf();
+    let tcb = fixture_ann("xPortCheckValidTCBMem");
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "xPortCheckValidTCBMem",
+            "--ann",
+            &tcb,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("xPortCheckValidTCBMem: REJECTED xPortCheckValidTCBMem+0x0 (0x420057bc): [call] a tail call (a jump without link out of the function): the call goes to `xPortCheckValidListMem` (0x420057a2), which is not in the closed set: add `--function xPortCheckValidListMem --ann FILE.ann`"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+    }
+    let list = fixture_ann("xPortCheckValidListMem");
+    let acc = fixture_ann("esp_ptr_byte_accessible");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "xPortCheckValidTCBMem",
+        "--ann",
+        &tcb,
+        "--function",
+        "xPortCheckValidListMem",
+        "--ann",
+        &list,
+        "--function",
+        "esp_ptr_byte_accessible",
+        "--ann",
+        &acc,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert_eq!(
+        text.lines().filter(|l| l.contains(": checked (")).count(),
+        3,
+        "{text}"
+    );
 }
 
 /// A call that is never made (U11): `check_lock_nonzero` calls `__assert_func` only when a0 is 0.

@@ -1,0 +1,9 @@
+# esp_efuse_check_errors from esp32c61.elf (0x420002ba, 2 bytes, flash): the public wrapper.
+#
+#   esp_efuse_check_errors():  tail esp_efuse_utility_check_errors()   -- `c.j`
+#
+# A tail call to the next function (unit U12, docs/rv32/u12-tail.md); its `out a0` (0) is this
+# function's.
+#: fn esp_efuse_check_errors []
+#:   out  a0: int(0)
+#:   stack 0

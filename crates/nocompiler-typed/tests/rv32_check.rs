@@ -1112,3 +1112,189 @@ fn check_lock_nonzero_calls_assert_func_only_on_a_dead_path() {
         Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
     }
 }
+
+// ---- tail calls (unit U12, docs/rv32/u12-tail.md) ----
+
+/// The closed sets of real functions with tail calls: `c.j` to the next function, `c.j` and then
+/// `auipc t1` + `jalr x0` (a chain of two), and a call followed by `jal x0` after the frame is torn
+/// down.
+const TAIL_SETS: &[&[&str]] = &[
+    &["esp_efuse_check_errors", "esp_efuse_utility_check_errors"],
+    &[
+        "xPortCheckValidTCBMem",
+        "xPortcheckValidStackMem",
+        "xPortCheckValidListMem",
+        "esp_ptr_byte_accessible",
+    ],
+    &[
+        "flash_init_state",
+        "spi_flash_init_chip_state",
+        "mspi_timing_flash_tuning",
+    ],
+];
+
+#[test]
+fn a_tail_call_into_the_set_is_accepted_and_its_target_is_in_the_table() {
+    for names in TAIL_SETS {
+        let set = set_of(&named(names)).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+        for m in &set.members {
+            assert!(
+                m.outcome.accepted(),
+                "{}: {:?}",
+                m.record.name,
+                m.outcome.rejects
+            );
+        }
+        let table = |name: &str| -> Vec<String> {
+            let m = set.members.iter().find(|m| m.record.name == name).unwrap();
+            m.record.callees.iter().map(|c| c.name.clone()).collect()
+        };
+        match names[0] {
+            "esp_efuse_check_errors" => {
+                assert_eq!(table(names[0]), ["esp_efuse_utility_check_errors"])
+            }
+            "xPortCheckValidTCBMem" => {
+                assert_eq!(table(names[0]), ["xPortCheckValidListMem"]);
+                assert_eq!(table(names[1]), ["xPortCheckValidListMem"]);
+                assert_eq!(table(names[2]), ["esp_ptr_byte_accessible"]);
+            }
+            _ => {
+                let mut t = table(names[0]);
+                t.sort();
+                assert_eq!(t, ["mspi_timing_flash_tuning", "spi_flash_init_chip_state"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tail_call_outside_the_set_is_refused_and_says_which_function() {
+    // alone, the tail call's target is not in the table, so the function never has `callees = []`
+    // with an accepted tail call
+    let (name, rule, off, msg) = set_refused(&named(&["xPortCheckValidTCBMem"]));
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidTCBMem", Rule::Call, Some(0))
+    );
+    assert!(
+        msg.contains("a tail call")
+            && msg.contains("`xPortCheckValidListMem`")
+            && msg.contains("--function"),
+        "{msg}"
+    );
+    let (name, rule, off, msg) =
+        set_refused(&named(&["xPortCheckValidTCBMem", "xPortCheckValidListMem"]));
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidListMem", Rule::Call, Some(0x12))
+    );
+    assert!(msg.contains("`esp_ptr_byte_accessible`"), "{msg}");
+}
+
+#[test]
+fn a_tail_call_whose_callee_does_not_give_this_functions_exit_is_refused() {
+    // the callee's result is 0 or 1; this function claims it is 0
+    let mut fns = named(TAIL_SETS[1]);
+    fns[0].1 = mutate(&fns[0].1, "where 0 ≤ r ≤ 1", "where r = 0");
+    let (name, rule, off, msg) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidTCBMem", Rule::Call, Some(0))
+    );
+    assert!(
+        msg.contains("exit constraint") && msg.contains("must follow from the callee's"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_tail_call_whose_callee_needs_more_stack_is_refused() {
+    let mut fns = named(&[
+        "xPortCheckValidTCBMem",
+        "xPortCheckValidListMem",
+        "esp_ptr_byte_accessible",
+    ]);
+    fns[1].1 = mutate(&fns[1].1, "#:   stack 0", "#:   stack 16");
+    let (name, rule, off, msg) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidTCBMem", Rule::Call, Some(0))
+    );
+    assert!(
+        msg.contains("`stack 16`") && msg.contains("`stack 0`"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_tail_call_into_the_rom_is_refused() {
+    // multi_heap_aligned_alloc_offs: `auipc t1` + `jalr x0` to 0x40000498, a ROM function
+    let text = "#: fn multi_heap_aligned_alloc_offs [p]\n#:   in a0: int(p)\n#:   stack 0\n";
+    let rejects = match run("multi_heap_aligned_alloc_offs", text) {
+        Ok(c) => c.outcome.rejects,
+        Err(Failure::Record { rejects, .. }) => rejects,
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!((rejects[0].rule, rejects[0].offset), (Rule::Call, Some(4)));
+    assert!(
+        rejects[0].msg.contains("a tail call") && rejects[0].msg.contains("ROM region"),
+        "{}",
+        rejects[0].msg
+    );
+}
+
+/// `flash_init_state`'s parcels with `patch` applied at parcel `at`, checked with its two callees
+/// in its table (the record builder's table, as `check_set` makes it).
+fn flash_variant(at: usize, patch: &[u16]) -> Vec<nocompiler_typed::rv32::check::Reject> {
+    use nocompiler_typed::rv32::{ann as ann_, check::Callee, infer};
+    let elf = elf();
+    let mut code = nocompiler_rv::rv32_elf::function(&elf, "flash_init_state").unwrap();
+    code.halves[at..at + patch.len()].copy_from_slice(patch);
+    let callees: Vec<Callee> = ["spi_flash_init_chip_state", "mspi_timing_flash_tuning"]
+        .iter()
+        .map(|n| {
+            let c = nocompiler_rv::rv32_elf::function(&elf, n).unwrap();
+            let a = ann_::parse(&ann(n), n).unwrap();
+            Callee {
+                name: n.to_string(),
+                entry: c.base,
+                sig: infer::signature(n, &a).unwrap(),
+                dom: vec![(c.base, 2 * c.halves.len() as u64)],
+            }
+        })
+        .collect();
+    let a = ann_::parse(&ann("flash_init_state"), "flash_init_state").unwrap();
+    match infer::build_in(&code, "flash_init_state", &a, callees, vec![]) {
+        Ok(f) => f.check(&code).rejects,
+        Err(rejects) => rejects,
+    }
+}
+
+#[test]
+fn a_tail_call_before_the_frame_is_torn_down_is_refused() {
+    assert!(flash_variant(0, &[0x1141]).is_empty(), "the original");
+    // `addi sp, sp, 16` replaced by `c.nop`: sp is still `sp0 - 16` at the jump
+    let r = flash_variant(4, &[0x0001]);
+    assert_eq!((r[0].rule, r[0].offset), (Rule::Call, Some(0xa)), "{r:?}");
+    assert!(
+        r[0].msg.contains("sp is") && r[0].msg.contains("frame must be torn down"),
+        "{}",
+        r[0].msg
+    );
+    // `lw ra, 12(sp)` replaced by `c.nop`: ra is what the call left
+    let r = flash_variant(3, &[0x0001]);
+    assert_eq!((r[0].rule, r[0].offset), (Rule::Call, Some(0xa)), "{r:?}");
+    assert!(r[0].msg.contains("ra has no type"), "{}", r[0].msg);
+}
+
+#[test]
+fn a_tail_call_through_a_register_of_unknown_value_is_refused() {
+    // `jal x0, mspi_timing_flash_tuning` replaced by `jalr x0, 0(a1)`
+    let r = flash_variant(5, &[0x8067, 0x0005]);
+    assert_eq!((r[0].rule, r[0].offset), (Rule::Call, Some(0xa)), "{r:?}");
+    assert!(
+        r[0].msg.contains("a tail call") && r[0].msg.contains("has no type"),
+        "{}",
+        r[0].msg
+    );
+}

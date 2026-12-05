@@ -800,3 +800,183 @@ fn lean_decides_a_closed_set() {
         errors(6)
     );
 }
+
+/// Tail calls (unit U12): the closed sets with tail calls that Rust accepts are proved by Lean, and
+/// the variants Rust refuses (an exit the callee does not give, a callee needing more stack, a jump
+/// before the frame is torn down or ra restored, a jump through a register of unknown value) are
+/// refused by Lean's `Prog.ok` too. One Lean file.
+#[test]
+fn lean_decides_tail_calls() {
+    use nocompiler_typed::rv32::{SetChecked, ann, check_set, infer};
+    let Some(lake) = common::lake_or_skip("lean_decides_tail_calls") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let p = lean_check(&lake, &probe);
+    if !p.ok {
+        common::rv32_missing(
+            "lean_decides_tail_calls",
+            &format!(
+                "the built Lean project (cd lean && lake build NoCompiler): {}",
+                p.output.trim()
+            ),
+        );
+        return;
+    }
+    let elf = std::fs::read(common::root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap();
+    let set_of = |names: &[&str], edit: &dyn Fn(usize, String) -> String| -> SetChecked {
+        let anns: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| edit(i, fixture(n)))
+            .collect();
+        let pairs: Vec<(&str, &str)> = names
+            .iter()
+            .copied()
+            .zip(anns.iter().map(String::as_str))
+            .collect();
+        check_set(&elf, &pairs).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    let module = |set: &SetChecked, id: &str| -> String {
+        let ws: Vec<witness::Witness> = set
+            .members
+            .iter()
+            .map(|m| witness::find_in(&m.record, &set.image).unwrap())
+            .collect();
+        let parts: Vec<lean::Member> = set
+            .members
+            .iter()
+            .zip(&ws)
+            .map(|(m, w)| lean::Member {
+                f: &m.record,
+                witness: w,
+            })
+            .collect();
+        lean::set_module(&parts, &[], &set.image, id)
+    };
+    let keep = |_: usize, t: String| t;
+    let xport = [
+        "xPortCheckValidTCBMem",
+        "xPortCheckValidListMem",
+        "esp_ptr_byte_accessible",
+    ];
+    let flash = [
+        "flash_init_state",
+        "spi_flash_init_chip_state",
+        "mspi_timing_flash_tuning",
+    ];
+    // (module, Rust accepted every member)
+    let mut mods: Vec<(String, bool)> = Vec::new();
+    for (i, names) in [
+        &["esp_efuse_check_errors", "esp_efuse_utility_check_errors"][..],
+        &xport[..],
+        &flash[..],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let set = set_of(names, &keep);
+        assert!(
+            set.members.iter().all(|m| m.outcome.accepted()),
+            "{names:?}"
+        );
+        mods.push((module(&set, &format!("TailOk{i}")), true));
+    }
+    // the exit: the caller claims 0, the callee gives 0 or 1
+    let set = set_of(&xport, &|i, t| {
+        if i == 0 {
+            mutate(&t, "where 0 ≤ r ≤ 1", "where r = 0")
+        } else {
+            t
+        }
+    });
+    assert!(!set.members[0].outcome.accepted());
+    mods.push((module(&set, "TailExit"), false));
+    // the callee needs 16 bytes of stack, the caller has none
+    let set = set_of(&xport, &|i, t| {
+        if i == 1 {
+            mutate(&t, "#:   stack 0", "#:   stack 16")
+        } else {
+            t
+        }
+    });
+    assert!(!set.members[0].outcome.accepted());
+    mods.push((module(&set, "TailStack"), false));
+    // flash_init_state's parcels patched: `c.nop` for `addi sp, sp, 16` (the frame is still there),
+    // `c.nop` for `lw ra, 12(sp)` (ra is not restored), `jalr x0, 0(a1)` for the `jal x0`
+    for (id, at, patch) in [
+        ("TailFrame", 4, &[0x0001u16][..]),
+        ("TailRa", 3, &[0x0001][..]),
+        ("TailReg", 5, &[0x8067, 0x0005][..]),
+    ] {
+        let mut set = set_of(&flash, &keep);
+        set.image.segs[0].halves[at..at + patch.len()].copy_from_slice(patch);
+        let code = set.image.segs[0].clone();
+        let m = &mut set.members[0];
+        assert_eq!(m.record.name, "flash_init_state");
+        let a = ann::parse(&fixture("flash_init_state"), "flash_init_state").unwrap();
+        let record = infer::build_in(
+            &code,
+            "flash_init_state",
+            &a,
+            m.record.callees.clone(),
+            vec![],
+        )
+        .unwrap();
+        m.outcome = record.check(&code);
+        assert!(!m.outcome.accepted(), "{id}");
+        m.record = record;
+        m.code = code;
+        mods.push((module(&set, id), false));
+    }
+    let mut text = String::from(
+        "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
+    );
+    let mut ranges = Vec::new();
+    for (m, _) in &mods {
+        let body: String = m
+            .lines()
+            .filter(|l| !l.starts_with("import "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let start = text.lines().count() + 1;
+        text.push_str(&body);
+        ranges.push(start..text.lines().count() + 1);
+    }
+    let file = dir.path().join("Tail.lean");
+    std::fs::write(&file, &text).unwrap();
+    let run = lean_check(&lake, &file);
+    let msgs = messages(&run.output);
+    for (i, (m, rust_ok)) in mods.iter().enumerate() {
+        let id = m
+            .lines()
+            .find_map(|l| l.strip_prefix("namespace "))
+            .unwrap()
+            .to_string();
+        let errors: Vec<&str> = msgs
+            .iter()
+            .filter(|(n, m)| ranges[i].contains(n) && m.contains(": error"))
+            .map(|(_, m)| m.as_str())
+            .collect();
+        if *rust_ok {
+            assert!(errors.is_empty(), "{id}: {errors:?}");
+            assert!(
+                run.output.contains(&format!(
+                    "'{id}.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"
+                )),
+                "{id}: {}",
+                run.output
+            );
+        } else {
+            assert!(
+                errors
+                    .iter()
+                    .any(|m| m.contains("Prog.ok code prog = true")),
+                "{id}: Rust refuses, Lean must too: {errors:?}"
+            );
+        }
+    }
+    assert_eq!(mods.iter().filter(|(_, ok)| !ok).count(), 5);
+}
