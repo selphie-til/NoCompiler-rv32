@@ -38,7 +38,7 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     CTRL      a branch out of the symbol, or control that falls off its end
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
     CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities (reads or writes
-              memory other than its own stack), or a call cycle
+              memory other than its own stack and the window words the model has a step for), or a call cycle
 """
 
 import argparse
@@ -92,9 +92,6 @@ def deny_of(ea):
                 return "PERIPH:store-deny-gap", name
             return "PERIPH:store-deny", name
     return None
-# The window `rv32::assume::screen` refuses a constant in (`assume.rs`, `PERIPHERAL`): still the wide one
-# until U14d changes the screen.
-SCREEN_PERIPH = (0x6000_0000, 0x8000_0000)
 ROM = (0x4000_0000, 0x4080_0000)
 SRAM = (0x4080_0000, 0x4200_0000)
 FLASH = (0x4200_0000, 0x4400_0000)
@@ -536,7 +533,9 @@ class Unit:
         self.addr_escape = False
         self.screen = None
         self.callee_units = []  # in-ELF direct callees (units), excluding noreturn ones
-        self.nonstack = False  # touches memory other than its own stack
+        self.nonstack = False  # touches memory other than its own stack and the window words it may
+        self.io_reads = []  # the pcs of the `lw` of a window word at a constant address (U14b)
+        self.io_bad = False  # an access at a constant address in the window that the model gets stuck at
         self.has_call = False
 
     @property
@@ -978,6 +977,7 @@ def classify(world, u, noreturn_addrs):
     u.calls, u.tails, u.mem = [], [], Counter()
     u.callee_units = []
     u.nonstack = False
+    u.io_reads, u.io_bad = [], False
     u.addr_taken = u.addr_escape = False
     u.has_call = False
     # selection
@@ -1119,22 +1119,29 @@ def classify(world, u, noreturn_addrs):
         elif t in ("CONST", "CONSTX"):
             v = b[1]
             cls = addr_class(v) if addr_like(v) else "other"
-            u.nonstack = True
             u.mem["global_" + cls] += 1
+            ea = (v + off) & M32
+            word = t == "CONST" and w == 4 and ea % 4 == 0 and PERIPH[0] <= ea and ea + 4 <= PERIPH[1]
+            # a word of the window the model has a step for needs no capability (U14b, U14c)
+            if not (cls == "periph" and word and (kd == "ld" or deny_of(ea) is None)):
+                u.nonstack = True
             if cls == "periph":
-                ea = (v + off) & M32
-                if kd == "ld" and t == "CONST" and w == 4 and ea % 4 == 0 and PERIPH[0] <= ea and ea + 4 <= PERIPH[1]:
+                if kd == "ld" and word:
                     u.mem["periph_load"] += 1  # U14b: `ioLoadOk`
+                    u.io_reads.append(pc)
                 elif kd == "ld":
                     u.block("PERIPH:load", pc, f"{w}-byte load at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
-                elif t == "CONST" and w == 4 and ea % 4 == 0 and PERIPH[0] <= ea and ea + 4 <= PERIPH[1]:
+                    u.io_bad |= t == "CONST"
+                elif word:
                     deny = deny_of(ea)
                     if deny is None:
                         u.mem["periph_store"] += 1  # U14c: `ioStoreOk`
                     else:
                         u.block(deny[0], pc, f"4-byte store at {ea:#x} ({deny[1]})")
+                        u.io_bad = True
                 else:
                     u.block("PERIPH:store", pc, f"{w}-byte store at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
+                    u.io_bad |= t == "CONST"
             elif cls == "flash" and kd == "ld":
                 u.block("GLOBAL:flash-load", pc, f"{v:#x}")
             elif cls == "sram":
@@ -1180,19 +1187,19 @@ def classify(world, u, noreturn_addrs):
         u.frame_shape = "inconsistent"
     else:
         u.frame_shape = "none"
-    # the screen (rv32::assume::screen): decodes, no peripheral, no call, no jump out, a ret reachable
-    # from the entry and from every reachable instruction
+    # the screen (rv32::assume::screen): decodes, no call, no jump out, a ret reachable from the entry
+    # and from every reachable instruction, no window access the model gets stuck at, no window read
+    # in a loop (U14d)
     u.screen = screen_ok(u, ev, in_state, reach)
 
 
 def screen_ok(u, ev, in_state, reach):
     if u.xs or not u.insns:
         return False
+    # U14d: an access at a constant address in the window that the model gets stuck at
+    if u.io_bad:
+        return False
     for i in u.insns:
-        if i.kind == "lui" and rng((i.imm << 12) & M32, SCREEN_PERIPH):
-            return False
-        if i.kind == "auipc" and rng((i.pc + (i.imm << 12)) & M32, SCREEN_PERIPH):
-            return False
         if i.kind == "jal" and i.rd != 0:
             return False
         if i.kind == "jalr" and not is_ret(i):
@@ -1235,7 +1242,11 @@ def screen_ok(u, ev, in_state, reach):
         if not back[k]:
             back[k] = True
             st.extend(pred[k])
-    return any(seen[r] for r in rets) and all(back[k] for k in range(n) if seen[k])
+    if not (any(seen[r] for r in rets) and all(back[k] for k in range(n) if seen[k])):
+        return False
+    # U14d: no read of a window word inside a loop (between a backward edge and its target)
+    reads = [idx[pc] for pc in u.io_reads if pc in idx]
+    return not any(t <= m <= k for k in range(n) if seen[k] for t in succ[k] if t <= k for m in reads)
 
 
 # ---------------------------------------------------------------- the closure
@@ -1276,7 +1287,7 @@ def closure(world, removed):
 
 def closure_assuming(world, removed=()):
     """The same, where a callee may also be assumed (`--assume`): it passes the screen and
-    touches no memory but its stack."""
+    touches no memory but its stack and the window words the model has a step for (U14d)."""
     ok, _, own_r = closure(world, removed)
     ok2 = set(ok)
     changed = True
