@@ -17,7 +17,11 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     PROFILE   an instruction outside RV32IMC (A, Zicsr, fence, ecall, Zcmp, Zb, ...)
     SELECT    `--function NAME` cannot select the symbol (size 0, name used twice)
     RULE      an instruction the rule table `Instr.effect` has no rule for (lui, andi, sub, ...)
-    PERIPH    an address in 0x60000000..0x7fffffff is built or used
+    PERIPH    an access to the peripheral window 0x60000000..0x600cffff (TRM v1.0, table 5.3-1) through a
+              constant base that the checker refuses: a store (`PERIPH:store`, U14c), or a load that is not a
+              4-aligned word inside the window or whose address has an index (`PERIPH:load`). A `lw` of a
+              word of the window at a constant address is not a blocker (U14b, `ioLoadOk`), and neither is a
+              `lui` or `auipc` that builds a window constant (the checker types it as a constant)
     GLOBAL    a load or store whose base is a constant address or gp (the checker has no global capability)
     MEM       a load or store whose base is a pointer read from memory, or of unknown origin
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
@@ -48,7 +52,10 @@ ARG_REGS = range(10, 18)
 S_REGS = [8, 9] + list(range(18, 28))
 TEMP_REGS = [5, 6, 7] + list(range(28, 32))
 
-PERIPH = (0x6000_0000, 0x8000_0000)
+PERIPH = (0x6000_0000, 0x600D_0000)
+# The window `rv32::assume::screen` refuses a constant in (`assume.rs`, `PERIPHERAL`): still the wide one
+# until U14d changes the screen.
+SCREEN_PERIPH = (0x6000_0000, 0x8000_0000)
 ROM = (0x4000_0000, 0x4080_0000)
 SRAM = (0x4080_0000, 0x4200_0000)
 FLASH = (0x4200_0000, 0x4400_0000)
@@ -72,7 +79,9 @@ RULE_ROP = {"add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"
 
 # The groups of blockers that one new rule would remove, for the ranking. Patterns are fnmatch.
 GROUPS = [
-    ("peripheral registers (a model)", ["PERIPH"]),
+    ("peripheral loads the checker refuses (indexed, not a word)", ["PERIPH:load"]),
+    ("peripheral stores (U14c)", ["PERIPH:store"]),
+    ("peripheral registers, all", ["PERIPH:*"]),
     ("globals, read-only flash tables", ["GLOBAL:flash-load"]),
     ("globals, SRAM / gp / other (read and write)", ["GLOBAL:sram-load", "GLOBAL:sram-store", "GLOBAL:gp", "GLOBAL:other", "GLOBAL:rom"]),
     ("globals, all (a global capability)", ["GLOBAL:*"]),
@@ -93,7 +102,7 @@ GROUPS = [
 # The order of the "first blocker". The checker meets the rule table early (`RULE`), but a missing
 # arithmetic rule is the cheapest thing to add, so the second order puts it last to show what is left.
 GREEDY = {
-    "peripheral registers (a model)",
+    "peripheral registers, all",
     "globals, all (a global capability)", "ROM callee contracts",
     "register calls and jump tables", "noreturn callees on a live path (n2 or n3)", "stack address escaping (Frame.addr)",
     "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
@@ -245,6 +254,11 @@ UNK = ("UNK", None)
 LOADED = ("LOADED", None)
 RETV = ("RET", None)
 TY = ("TY", None)  # a number the type system knows: a linear form of typed values
+# A fresh bounded word that `Form.tyx` relates to no operand: `slt*`, a mask other than the low bits,
+# and a mask of the low bits or `remu` of a word the type system does not know (a word read from
+# memory, the peripheral window included). It is typed (it has a variable), but its facts do not
+# mention the entry's variables, so a branch on it does not rule a path out (`FACT_KINDS`).
+TYF = ("TYF", None)
 
 # How the instructions are modelled (`--rules`).
 #   strict   what `Form.tyx` (RV32/Check.lean) does since U10: `lui` a constant, `sub`, `xori -1`, `sll`
@@ -276,15 +290,17 @@ def strict_iop(i, a):
     """The kind `Form.tyx` gives `rd` for an immediate instruction other than `addi`."""
     if i.op == "andi":
         m = i.imm & M32
-        if low_mask(m) or 0 <= i.imm:
-            return TY
+        if low_mask(m):
+            return TY if typed(a) else TYF
+        if 0 <= i.imm:
+            return TYF
         if high_mask(m) and typed(a):
             return xver(a) if pointerish(a) else TY
         return UNK
     if i.op == "xori" and i.imm == -1 and typed(a):
         return const(~a[1]) if is_const(a) else TY
     if i.op in ("slti", "sltiu"):
-        return TY
+        return TYF
     return UNK
 
 
@@ -296,7 +312,7 @@ def strict_rop(i, a, b):
             return const(a[1] << (b[1] & 31)) if is_const(a) else TY
         return UNK
     if op in ("slt", "sltu"):
-        return TY
+        return TYF
     if op == "mul":
         if is_const(a) and is_const(b):
             return const(a[1] * b[1])
@@ -307,13 +323,13 @@ def strict_rop(i, a, b):
         for x, m in ((a, b), (b, a)):
             if is_const(m):
                 if low_mask(m[1]):
-                    return TY
+                    return TY if typed(x) else TYF
                 if high_mask(m[1]) and typed(x):
                     return xver(x) if pointerish(x) else TY
                 return UNK
         return UNK
     if op == "remu" and is_const(b) and b[1] != 0:
-        return TY
+        return TY if low_mask(b[1] - 1) and typed(a) else TYF
     return UNK
 
 
@@ -340,7 +356,7 @@ def xver(k):
 
 
 def typed(k):
-    return k[0] in ("ARG", "ARGX", "CONST", "CONSTX", "SPA", "SPX", "GP", "GPX", "TY")
+    return k[0] in ("ARG", "ARGX", "CONST", "CONSTX", "SPA", "SPX", "GP", "GPX", "TY", "TYF")
 
 
 def fresh_of(a, b):
@@ -355,7 +371,7 @@ def fresh_of(a, b):
 
 
 def scalar_like(k):
-    return k[0] == "TY" or (k[0] == "CONST" and not addr_like(k[1]))
+    return k[0] in ("TY", "TYF") or (k[0] == "CONST" and not addr_like(k[1]))
 
 
 def pointerish(k):
@@ -378,6 +394,8 @@ def join_kind(a, b):
         return ("GPX", None)
     if ta in ("CONST", "CONSTX") and tb in ("CONST", "CONSTX") and addr_like(a[1]) and addr_like(b[1]):
         return ("CONSTX", a[1])
+    if STRICT and a == TYF and b == TYF:
+        return TYF
     if STRICT and scalar_like(a) and scalar_like(b):
         return TY  # a loop counter: an annotation types it
     return UNK
@@ -391,7 +409,7 @@ def add_kinds(a, b):
     # now `a` is not a constant
     if is_const(b):
         # a plus a constant
-        if a[0] in ("ARG", "ARGX", "GP", "GPX", "CONSTX", "LOADED", "RET", "SPX", "TY"):
+        if a[0] in ("ARG", "ARGX", "GP", "GPX", "CONSTX", "LOADED", "RET", "SPX", "TY", "TYF"):
             return a
         if a[0] == "SPA":
             return ("SPA", a[1] + sgn(b[1]))
@@ -939,7 +957,8 @@ def classify(world, u, noreturn_addrs):
         return
     ev, in_state, reach = analyse(world, u, noreturn_addrs)
     insns = u.insns
-    # the rule table and peripheral constants
+    # the rule table (a `lui` or `auipc` of a peripheral constant is no blocker: the checker types it as a
+    # constant, and refuses only an access it cannot place, below)
     for i in insns:
         if i.pc in u.dead_pcs:
             continue
@@ -950,10 +969,6 @@ def classify(world, u, noreturn_addrs):
                 u.block("RULE:jal-link", i.pc, f"jal x{i.rd}")
             else:
                 u.block("RULE:" + i.op, i.pc, asm(i))
-        if i.kind == "lui" and rng((i.imm << 12) & M32, PERIPH):
-            u.block("PERIPH", i.pc, f"lui builds {(i.imm << 12) & M32:#x}")
-        if i.kind == "auipc" and rng((i.pc + (i.imm << 12)) & M32, PERIPH):
-            u.block("PERIPH", i.pc, f"auipc builds {(i.pc + (i.imm << 12)) & M32:#x}")
     # control
     for pc, why in ev["ctrl"]:
         u.block("CTRL:out", pc, why)
@@ -1066,7 +1081,13 @@ def classify(world, u, noreturn_addrs):
             u.nonstack = True
             u.mem["global_" + cls] += 1
             if cls == "periph":
-                u.block("PERIPH", pc, f"access near {v:#x}")
+                ea = (v + off) & M32
+                if kd == "ld" and t == "CONST" and w == 4 and ea % 4 == 0 and PERIPH[0] <= ea and ea + 4 <= PERIPH[1]:
+                    u.mem["periph_load"] += 1  # U14b: `ioLoadOk`
+                elif kd == "ld":
+                    u.block("PERIPH:load", pc, f"{w}-byte load at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
+                else:
+                    u.block("PERIPH:store", pc, f"{w}-byte store at {ea:#x}" + (" + index" if t == "CONSTX" else ""))
             elif cls == "flash" and kd == "ld":
                 u.block("GLOBAL:flash-load", pc, f"{v:#x}")
             elif cls == "sram":
@@ -1079,7 +1100,7 @@ def classify(world, u, noreturn_addrs):
             u.mem["loaded_ptr"] += 1
             u.nonstack = True
             u.block("MEM:loaded-ptr", pc)
-        elif t == "TY":
+        elif t in ("TY", "TYF"):
             u.mem["unknown_base"] += 1
             u.nonstack = True
             u.block("MEM:unknown-base", pc, "a computed number used as an address")
@@ -1120,13 +1141,10 @@ def classify(world, u, noreturn_addrs):
 def screen_ok(u, ev, in_state, reach):
     if u.xs or not u.insns:
         return False
-    if any(b.startswith("PERIPH") for b in u.own if b == "PERIPH"):
-        # only lui/auipc matter to the screen, but a periph base implies one of them
-        pass
     for i in u.insns:
-        if i.kind == "lui" and rng((i.imm << 12) & M32, PERIPH):
+        if i.kind == "lui" and rng((i.imm << 12) & M32, SCREEN_PERIPH):
             return False
-        if i.kind == "auipc" and rng((i.pc + (i.imm << 12)) & M32, PERIPH):
+        if i.kind == "auipc" and rng((i.pc + (i.imm << 12)) & M32, SCREEN_PERIPH):
             return False
         if i.kind == "jal" and i.rd != 0:
             return False
@@ -1283,13 +1301,22 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   "esp_mspi_get_io", "pmu_hp_system_power_param_default",
                   "pmu_hp_system_clock_param_default", "pmu_hp_system_digital_param_default",
                   "pmu_hp_system_analog_param_default", "pmu_hp_system_retention_param_default",
-                  "pmu_lp_system_power_param_default", "pmu_lp_system_analog_param_default"]
+                  "pmu_lp_system_power_param_default", "pmu_lp_system_analog_param_default",
+                  # U14b: a `lw` of a word of the peripheral window
+                  "esp_hw_stack_guard_get_pc", "efuse_hal_get_minor_chip_version", "get_act_lp_dbias",
+                  "efuse_hal_blk_version", "rv_utils_dbgr_is_attached", "efuse_hal_get_major_chip_version",
+                  "efuse_hal_get_disable_wafer_version_major", "esp_hw_stack_guard_get_fired_cpu",
+                  "esp_cache_err_has_active_err", "esp_reset_reason_get_hint", "rtc_clk_slow_src_get",
+                  "spimem_flash_ll_get_source_freq_mhz", "mmu_ll_check_valid_paddr_region.isra.0",
+                  "esp_hw_stack_guard_get_bounds", "esp_cache_err_get_panic_info", "efuse_hal_chip_revision",
+                  "rtc_clk_slow_freq_get_hz", "get_act_hp_dbias", "panic_soc_check_pseudo_cause"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
-    "rtc_clk_xtal_freq_get": "PERIPH",
-    "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get reads a peripheral register
+    # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
+    "rtc_clk_xtal_freq_get": "CALL:noreturn",
+    "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get may call `__assert_func`
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
-    "rtc_time_get": "PERIPH",
+    "rtc_time_get": "PERIPH:store",  # sets a bit of LP_TIMER before it reads the counter
 }
 
 
