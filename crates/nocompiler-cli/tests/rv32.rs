@@ -1767,6 +1767,64 @@ fn safe_prove_riscv32_refuses_an_unsatisfiable_precondition() {
     );
 }
 
+/// A peripheral register given as a borrowed range (unit U14a, docs/rv32/u14-periph-design.md,
+/// "抜け道"): `efuse_hal_get_minor_chip_version` reads `0x600B484C` (EFUSE0), and an `.ann` that
+/// borrows 80 bytes at `0x600B4800` read-only passes the Rust checker (`checked`), but `Sig.Pre`
+/// keeps every capability off the peripheral window, so no entry state exists and `safe prove`
+/// says `[sig]` without running Lean. Needs no Lean.
+#[test]
+fn safe_prove_riscv32_refuses_a_borrow_in_the_peripheral_window() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-io-borrow");
+    let ann = dir.path("efuse_minor_borrow.ann");
+    std::fs::write(
+        &ann,
+        "#: fn efuse_hal_get_minor_chip_version [t]\n\
+         #:   borrow t ↦ bytes[80] ro\n\
+         #:   where  t = 1611352064\n\
+         #:   out    a0: int\n\
+         #:   stack  0\n",
+    )
+    .unwrap();
+    let check = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "efuse_hal_get_minor_chip_version",
+        "--ann",
+        &ann,
+    ]);
+    assert_eq!(check.status.code(), Some(0), "{}", stdout(&check));
+    assert!(
+        stdout(&check).starts_with("efuse_hal_get_minor_chip_version: checked ("),
+        "{}",
+        stdout(&check)
+    );
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "efuse_hal_get_minor_chip_version",
+        "--ann",
+        &ann,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(
+            "efuse_hal_get_minor_chip_version: REJECTED [sig] the precondition has no satisfying assignment found"
+        ),
+        "{all}"
+    );
+    assert!(all.contains("peripheral window"), "{all}");
+    assert!(
+        !all.contains(": proved") && !all.contains("NOT PROVED"),
+        "{all}"
+    );
+}
+
 /// Nothing is proved that the checker rejects (a wrong `.ann`: status 1, the rejection, no
 /// `proved`, no Lean), and the arguments `safe prove` does not take for riscv32 are errors.
 #[test]

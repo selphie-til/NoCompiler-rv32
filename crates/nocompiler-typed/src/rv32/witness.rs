@@ -21,9 +21,16 @@
 //!   its code). Both are disjunctions of integer intervals, added to the facts the valuation is
 //!   chosen under, so that a signature whose borrowed address is free gets a place away from the
 //!   code and the other ranges.
+//! * Every range keeps clear of the peripheral window (unit U14a: `Sig.Pre` says no capability
+//!   meets it), another disjunction of intervals added to the facts. A signature that fixes a range
+//!   inside the window has no witness: that is how `safe prove` refuses a peripheral register given
+//!   as a borrowed range.
 //! * ra is `entry + 2 * size`: outside the code and 2-aligned.
 //! * sp is 16-aligned, at least `stack`, the stack region below it meets no borrowed range and is
-//!   clear of the image; the first of a few candidates that does.
+//!   clear of the image and of the window; the first of a few candidates that does.
+//!
+//! An image with a segment in the window has no witness either (`Protected`: the window's bytes may
+//! change, so they count as writable).
 //!
 //! [`check`] is `Fn.satOk` in Rust, so a witness that Lean would refuse is found here first.
 
@@ -38,6 +45,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// What `safe prove` says when no witness exists (the rule is `[sig]`).
 pub const NONE_FOUND: &str = "the precondition has no satisfying assignment found";
+
+/// The peripheral window, `[IO_LO, IO_HI)`: `ioWindow` of `lean/NoCompiler/RV32/Step.lean`.
+const IO_LO: i128 = 0x6000_0000;
+const IO_HI: i128 = 0x600D_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Witness {
@@ -258,7 +269,13 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
         if !clear {
             return Err("a borrowed range meets the stack region".into());
         }
+        if !(n == 0 || b + n <= IO_LO || IO_HI <= b) {
+            return Err("a borrowed range meets the peripheral window".into());
+        }
         ranges.push((b, n, *mode == Mode::Rw));
+    }
+    if !(stack == 0 || sp as i128 <= IO_LO || IO_HI + stack <= sp as i128) {
+        return Err("the stack region meets the peripheral window".into());
     }
     // `Separated`: a read-write range meets no other capability's range
     for (i, &(b, n, rw)) in ranges.iter().enumerate() {
@@ -281,6 +298,9 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
         if !(stack == 0 || sp as i128 <= cb || cb + cn + stack <= sp as i128) {
             return Err("the stack region meets the function's code".into());
         }
+        if !(cb + cn <= IO_LO || IO_HI <= cb) {
+            return Err("the image meets the peripheral window".into());
+        }
     }
     if sp % 16 != 0 || ra % 2 != 0 {
         return Err("sp or ra misaligned".into());
@@ -293,8 +313,9 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
     Ok(())
 }
 
-/// The facts that keep the read-write ranges apart from the other ranges and from every segment, as
-/// disjunctions of integer intervals (`Separated` and `Protected`).
+/// The facts that keep the read-write ranges apart from the other ranges and from every segment, and
+/// every range off the peripheral window, as disjunctions of integer intervals (`Separated`,
+/// `Protected` and the window conjunct of `Sig.Pre`).
 fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
     let segs = segments(image);
     let ranges: Vec<(&Lin, &Lin, bool)> = f
@@ -310,6 +331,13 @@ fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
         })
         .collect();
     let mut out = Vec::new();
+    for &(b, n, _) in &ranges {
+        out.push(Formula::or(vec![
+            Formula::Eq(n.clone()),
+            Formula::le(&b.add(n)?, &Lin::konst(IO_LO))?,
+            Formula::le(&Lin::konst(IO_HI), b)?,
+        ]));
+    }
     for (i, &(b, n, rw)) in ranges.iter().enumerate() {
         if !rw {
             continue;
@@ -357,7 +385,7 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
     facts.extend(apart);
     if presburger::prove(&facts, &Formula::False) == Verdict::Proved {
         return Err(none(
-            "no assignment keeps the read-write ranges apart from each other and from the code",
+            "no assignment keeps the read-write ranges apart from each other and from the code, and every range off the peripheral window",
         ));
     }
     let mut vars: BTreeSet<Var> = f.sig.params.iter().copied().collect();
