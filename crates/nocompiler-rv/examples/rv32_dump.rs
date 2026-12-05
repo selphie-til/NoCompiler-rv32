@@ -23,9 +23,11 @@
 //!   (2, 4, or 2 for a longer encoding, which the decoder cannot size); `lo` and `hi` are the
 //!   first and second parcel in hex (`hi` is `-` for a 2-byte guess). The walk goes on after it.
 //! - `R name addr size`: an absolute symbol in the ROM range `0x40000000..0x407fffff`.
-//! - `O name addr size kind`: a symbol that is not a function (data), for naming addresses.
+//! - `O name addr size kind w`: a symbol that is not a function (data), for naming addresses; `w`
+//!   is 1 when its section has `SHF_WRITE` (what `rv32_elf::object` reports as `writable`, which
+//!   decides whether `global NAME rw` is allowed), 0 otherwise.
 
-use nocompiler_rv::elf::{Elf, SHF_ALLOC, SHF_EXECINSTR, SHT_PROGBITS, STT_FUNC};
+use nocompiler_rv::elf::{Elf, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_PROGBITS, STT_FUNC};
 use nocompiler_rv::rv32::{Decoded, Instr, decode_at};
 use nocompiler_rv::rv32_elf;
 
@@ -189,7 +191,18 @@ fn main() {
         if s.shndx == SHN_ABS && (0x4000_0000..0x4080_0000).contains(&s.value) {
             println!("R\t{}\t{:#x}\t{}", s.name, s.value, s.size);
         } else if s.kind != STT_FUNC && s.shndx != 0 && s.shndx < SHN_LORESERVE {
-            println!("O\t{}\t{:#x}\t{}\t{}", s.name, s.value, s.size, s.kind);
+            let w = elf
+                .sections
+                .get(usize::from(s.shndx))
+                .is_some_and(|x| x.flags & SHF_WRITE != 0);
+            println!(
+                "O\t{}\t{:#x}\t{}\t{}\t{}",
+                s.name,
+                s.value,
+                s.size,
+                s.kind,
+                u8::from(w)
+            );
         }
     }
 }
