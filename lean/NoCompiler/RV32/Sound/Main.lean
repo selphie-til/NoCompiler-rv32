@@ -8,7 +8,8 @@ image it was checked against (`RV32.Meets`, total: it terminates, never gets stu
 what the signature allows, and returns to the entry ra with sp, gp, tp and s0 to s11 as on entry).
 
 The run is by `Core.Reach.wf` on the rank of `Core.Rank` (loops as intervals of the points, nested
-or apart, each with a measure): every point steps to the return or to a point of smaller rank.
+or apart, each with a measure), after where the point is with respect to each tail (unit U16,
+`Fn.tailRk`): every point steps to the return or to a point of smaller rank.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -17,9 +18,49 @@ open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 def At (f : Fn) (ι0 : Val) (a : Nat × Val) (s : State) : Prop :=
   a.1 < f.size ∧ s.pc = f.pcOf a.1 ∧ ∃ S, f.tyAt a.1 = some S ∧ Holds f ι0 S s a.2
 
-/-- The rank of a point with its valuation (`Core.rank`; the points are in the order of their
-    indices). -/
-def Fn.rk (f : Fn) (a : Nat × Val) : List Nat := Core.rank f.spans f.size a.1 a.2
+/-- (unit U16) Where a point is with respect to each tail: 0 inside it, 1 outside. -/
+def Fn.tailRk (f : Fn) (k : Nat) : List Nat := f.tails.map fun T => if T.contains k then 0 else 1
+
+/-- The rank of a point with its valuation: where it is with respect to the tails (U16), then
+    `Core.rank` (the points are in the order of their indices). -/
+def Fn.rk (f : Fn) (a : Nat × Val) : List Nat := f.tailRk a.1 ++ Core.rank f.spans f.size a.1 a.2
+
+/-- An edge that leaves no tail and enters one lowers the tails' part of the rank: no entry goes
+    up, the entered tail's goes from 1 to 0. -/
+theorem tailRk_lex {f : Fn} {k k' : Nat}
+    (hc : ∀ T ∈ f.tails, T.contains k = true → T.contains k' = true)
+    (he : f.entersTail k k' = true) : List.Lex (· < ·) (f.tailRk k') (f.tailRk k) := by
+  unfold Fn.entersTail at he
+  unfold Fn.tailRk
+  generalize f.tails = ts at hc he
+  induction ts with
+  | nil => cases he
+  | cons T ts ih =>
+    simp only [List.map_cons]
+    have hT := hc T (List.mem_cons_self ..)
+    by_cases h1 : T.contains k' = true ∧ T.contains k = false
+    · simp only [h1.1, h1.2, ↓reduceIte, Bool.false_eq_true]
+      exact .rel (by decide)
+    · have e : (if T.contains k' then 0 else 1) = (if T.contains k then 0 else 1) := by
+        cases hk : T.contains k <;> cases hk' : T.contains k' <;> simp_all
+      rw [e]
+      refine .cons (ih (fun T' hT' => hc T' (List.mem_cons_of_mem _ hT')) ?_)
+      simp only [List.any_cons, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at he
+      rcases he with he | he
+      · exact absurd he h1
+      · exact he
+
+/-- An edge that leaves no tail and enters none keeps the tails' part of the rank. -/
+theorem tailRk_eq {f : Fn} {k k' : Nat}
+    (hc : ∀ T ∈ f.tails, T.contains k = true → T.contains k' = true)
+    (he : f.entersTail k k' = false) : f.tailRk k' = f.tailRk k := by
+  unfold Fn.entersTail at he
+  unfold Fn.tailRk
+  apply List.map_congr_left
+  intro T hT
+  have h1 := hc T hT
+  have h2 := List.any_eq_false.1 he T hT
+  cases hk : T.contains k <;> cases hk' : T.contains k' <;> simp_all
 
 theorem spans_before {f : Fn} (hst : f.structOk = true) : f.spans.Pairwise Core.Span.Before := by
   obtain ⟨-, -, -, -, -, -, hpw, -⟩ := structOk_spec hst
@@ -42,17 +83,34 @@ theorem land_sound {f : Fn} (hst : f.structOk = true) {ι0 : Val} {k : Nat} (hk 
     ∃ a', At f ι0 a' s' ∧ Core.RankLt (f.rk a') (f.rk (k, ι)) := by
   obtain ⟨p, hp, hpc', ι', h', hlow⟩ := hl
   obtain ⟨S'', θ, hS'', hok'⟩ := edge_sound (hi0 p hp)
-  obtain ⟨hk', h'', hfwd, hback⟩ := edgeOk_sound hgv h' hok'
+  obtain ⟨hk', h'', hcl, hfwd, hback⟩ := edgeOk_sound hgv h' hok'
   have hm := spans_meas hst hlow
   refine ⟨(p.1, IExpr.upd ι' θ), ⟨hk', hpc', S'', hS'', h''⟩, ?_⟩
-  apply Core.rank_lt (spans_before hst) hk hk'
-  · intro K hK hin hin' hlt
-    rw [hfwd k rfl K hK hin hin' hlt, hm K hK]
-  · intro hle
-    obtain ⟨K, hK, hh, hin, h0, hlt⟩ := hback k rfl hle
-    have hmK := hm K hK
-    exact ⟨K, hK, hh, hin, show 0 ≤ K.meas ι by omega,
-      show K.meas (IExpr.upd ι' θ) < K.meas ι by omega⟩
+  have hc : ∀ T ∈ f.tails, T.contains k = true → T.contains p.1 = true := by
+    have := hcl k rfl
+    unfold Fn.tailsClosed at this
+    simp only [List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at this
+    intro T hT h1
+    rcases this T hT with h | h
+    · rw [h1] at h; cases h
+    · exact h
+  unfold Fn.rk
+  refine ⟨by simp [Fn.tailRk, Core.rank_length], ?_⟩
+  cases hen : f.entersTail k p.1
+  · -- no tail entered: the tails' part stays, `Core.rank` goes down
+    rw [tailRk_eq hc hen]
+    apply Core.lex_prefix
+    refine (Core.rank_lt (spans_before hst) hk hk' ?_ ?_).2
+    · intro K hK hin hin' hlt
+      rw [hfwd k rfl K hK hin hin' hlt, hm K hK]
+    · intro hle
+      rcases hback k rfl hle with h | ⟨K, hK, hh, hin, h0, hlt⟩
+      · rw [hen] at h; cases h
+      have hmK := hm K hK
+      exact ⟨K, hK, hh, hin, show 0 ≤ K.meas ι by omega,
+        show K.meas (IExpr.upd ι' θ) < K.meas ι by omega⟩
+  · -- a tail entered (U16): the tails' part goes down
+    exact Core.lex_append (tailRk_lex hc hen) (by simp [Fn.tailRk])
 
 /-- The target of an accepted edge is a point of the function. -/
 theorem edge_lt {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat} (he : f.edge k S k' = true) :
@@ -63,7 +121,7 @@ theorem edge_lt {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat} (he : f.edge k S k
   rcases hok with hok | hok
   · unfold Fn.edgeOk0 at hok
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-    exact hok.1.1.1
+    exact hok.1.1.1.1
   · exact hok.1
 
 /-- A call instruction's only successor is the next instruction, typed by the type after the call. -/

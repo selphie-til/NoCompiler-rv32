@@ -289,17 +289,18 @@ theorem loopAt_some {f : Fn} {k : Nat} {L : Typed.Loop} (h : f.loopAt k = some L
   exact ⟨List.mem_of_find?_eq_some h, by simpa using this⟩
 
 /-- An edge carries the invariant to its target's recorded type, and gives what the rank needs:
-    a forward edge keeps the measure of every loop holding both ends (other than at the head, from
-    below), a backward edge goes to the head of a loop holding its source and lowers that loop's
-    (non-negative) measure. -/
+    it leaves no tail (U16), a forward edge keeps the measure of every loop holding both ends (other
+    than at the head, from below), a backward edge enters a tail (U16) or goes to the head of a loop
+    holding its source and lowers that loop's (non-negative) measure. -/
 theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f ι0 S s ι) {k : Option Nat} {k' : Nat} {θ : Subst}
     (he : f.edgeOk k S S' k' θ = true) :
     k' < f.size ∧ Holds f ι0 S' s (IExpr.upd ι θ) ∧
+    (∀ k₀, k = some k₀ → f.tailsClosed k₀ k' = true) ∧
     (∀ k₀, k = some k₀ → ∀ K ∈ f.spans, K.Inside k₀ → K.Inside k' →
       (k₀ < k' ∨ K.head ≠ k') → K.meas (IExpr.upd ι θ) = K.meas ι) ∧
-    (∀ k₀, k = some k₀ → k' ≤ k₀ → ∃ K ∈ f.spans,
+    (∀ k₀, k = some k₀ → k' ≤ k₀ → f.entersTail k₀ k' = true ∨ ∃ K ∈ f.spans,
       K.head = k' ∧ K.Inside k₀ ∧ 0 ≤ K.meas ι ∧ K.meas (IExpr.upd ι θ) < K.meas ι) := by
   unfold Fn.edgeOk at he
   simp only [Bool.or_eq_true] at he
@@ -310,13 +311,13 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     exact (h.not_dead he.2).elim
   unfold Fn.edgeOk0 at he
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at he
-  obtain ⟨⟨⟨hk', hθ⟩, hsub⟩, hback⟩ := he
+  obtain ⟨⟨⟨⟨hk', hθ⟩, hsub⟩, hcl⟩, hback⟩ := he
   have hθp : ∀ p ∈ θ, p.1 ∉ f.protectedVars := fun p hp => by
     have := hθ p hp
     simp only [Bool.not_eq_true'] at this
     simpa using this.1
-  refine ⟨hk', sub_sound h hθp hgv hsub, fun k₀ hk₀ K hK hin hin' hlt => ?_,
-    fun k₀ hk₀ hle => ?_⟩
+  refine ⟨hk', sub_sound h hθp hgv hsub, fun k₀ hk₀ => by subst hk₀; exact hcl,
+    fun k₀ hk₀ K hK hin hin' hlt => ?_, fun k₀ hk₀ hle => ?_⟩
   · subst hk₀
     obtain ⟨L, hL, rfl⟩ := List.mem_map.1 hK
     simp only [Core.Span.Inside] at hin hin'
@@ -337,7 +338,10 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     rw [h2] at hc; cases hc
   · subst hk₀
     have hb : decide (k' ≤ k₀) = true := by simpa using hle
-    simp only [hb, ↓reduceIte] at hback
+    simp only [hb, ↓reduceIte, Bool.or_eq_true] at hback
+    rcases hback with hback | hback
+    · exact .inl hback
+    right
     split at hback
     · rename_i L k₁ hL hk₁
       cases hk₁

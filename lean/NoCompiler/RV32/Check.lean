@@ -43,7 +43,8 @@ outside every block of `ioDeny` (`ioStoreOk`, U14c: `sw` only, nothing recorded)
 no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
 `a < b` of the words read unsigned or signed, U13); `jal x0`;
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
-its source and lowers the loop's measure. A signature that borrows byte ranges
+its source and lowers the loop's measure, or (unit U16, docs/rv32/u16-back-tail.md) backward into a
+tail (`Fn.tails`, a set of points no edge leaves) that does not hold its source. A signature that borrows byte ranges
 (read-only or read-write, without fields) and takes and gives nothing.
 
 The frame (U8): sp is only ever written with a value `sp₀ + d`, `-stack ≤ d ≤ 0` (`succs`). A load or
@@ -388,6 +389,9 @@ structure Fn where
   /-- The callees a call may go to: the entry address, the signature, and the code region (the
       callee's own and those of its callees, which the callee is verified in). -/
   callees : List (Word × Sig × Dom) := []
+  /-- (unit U16, docs/rv32/u16-back-tail.md) The tails: sets of points that no edge leaves. A
+      backward edge into a tail that does not hold its source needs no loop. -/
+  tails : List (List Nat) := []
   deriving Repr
 
 /-- Point `k` lies in the loop's interval. -/
@@ -471,10 +475,17 @@ def loopAt (k : Nat) : Option Loop := f.loops.find? (·.head == k)
     goal, and `ff` has none.) The type `{facts := [.ff]}` that the record gives a dead point is one. -/
 def dead (S : Ty) : Bool := S.facts.any fun p => f.ent S (.not p)
 
+/-- (unit U16) The edge from `k` to `k'` enters a tail: `k'` is in one that `k` is not in. -/
+def entersTail (k k' : Nat) : Bool := f.tails.any fun T => T.contains k' && !T.contains k
+
+/-- (unit U16) The edge from `k` to `k'` leaves no tail: every tail holding `k` holds `k'`. -/
+def tailsClosed (k k' : Nat) : Bool := f.tails.all fun T => !T.contains k || T.contains k'
+
 /-- `edgeOk` along a path that may be taken: to a point of the function, binding no protected
     variable and, along an edge inside a loop (other than a backward one to its head), no variable
-    of its measure; a backward edge (to an earlier or the same point) goes to the head of a loop
-    holding its source and lowers the loop's non-negative measure. -/
+    of its measure, leaving no tail (U16); a backward edge (to an earlier or the same point) enters
+    a tail (U16), or goes to the head of a loop holding its source and lowers the loop's
+    non-negative measure. -/
 def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
   let back := match k with | some k => decide (k' ≤ k) | none => false
   decide (k' < f.size) &&
@@ -484,7 +495,9 @@ def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
        | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
        | none => true) || !K.meas.vars.contains p.1) &&
   f.sub S θ S' &&
+  (match k with | some k => f.tailsClosed k k' | none => true) &&
   (if back then
+    (match k with | some k => f.entersTail k k' | none => false) ||
     match f.loopAt k', k with
     | some L, some k => inLoop L k && f.ent S (.le (.lit 0) L.meas) &&
         f.ent S (.lt (L.meas.subst θ) L.meas)
