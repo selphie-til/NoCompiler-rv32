@@ -59,7 +59,7 @@ Rust と Lean の手続きは同じではない。Rust の `relevant` は推移�
 ## テスト
 
 - `lean/TypedTests/RV32Noreturn.lean`（新規、`lake env lean` で 2.3 s）：`check_lock_nonzero` の実際の parcel に手書きの記録を与え、`dead` の判定 4 つ（落ちる側は死ぬ、`p ≠ 0` だけでは死なない、`bottom` は死ぬ、入口の型は死なない）、`check = true` と `Meets`（`check_sound`、公理は標準の 3 つ）、拒否 3 つ（`where p ≠ 0`、入口の制約なし、生きている `ret` を `bottom` と主張する記録）。
-- `crates/nocompiler-typed/tests/noreturn/mod.rs`（`rv32_check.rs` と `rv32_lean.rs` が共有）：手書きの 4 関数。`dead_load`（死んだ経路に範囲外のロード）、`dead_join`（死んだ腕が生きた合流点に入る）、`dead_call`（`check_lock_nonzero` と同じ形）、`dead_tail`（呼び出しが最後の命令）。拒否の変種 3 つ。
+- `crates/nocompiler-typed/tests/noreturn/mod.rs`（`rv32_check.rs` と `rv32_lean.rs` が共有）：手書きの 4 関数。`dead_load`（死んだ経路に範囲外のロード）、`dead_join`（死んだ腕が生きた合流点に入る）、`dead_call`（`check_lock_nonzero` と同じ形）、`dead_tail`（呼び出しが最後の命令）。拒否の変種 3 つ（`dead_load` の `where p ≠ 0` と `where 0 ≤ p ∧ p < 2^32`、`dead_join` で `p = 0` を許し合流点に `join a1: int` を置いたもの）。
 - `rv32_check`：4 件追加（40 件）。受理と、記録の死んだ点の位置、`callees` が空であること。経路が生きていれば `[load]`、`[ret]`、記録が作れない（`[annotation]`、`[call]`）。Rust の検査器が、生きた点を `bottom` と主張する記録を `[edge]` で拒否すること。`check_lock_nonzero` の `where p ≠ 0` が `+0xc` の `[call]` になること。
 - `rv32_lean`：一致検査に 8 件（受理 5、拒否 3）を足した。すべて Rust と Lean の判定が一致し、受理する側の公理は標準の 3 つ。
 - `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_the_surveyed_firmware_functions` の 3 関数の集合に `check_lock_nonzero`、`regdma_link_get_config_mode`、`esp_partition_get` を足した（6 関数で手元 3.2 s、前は 2.1 s）。`safe_prove_refuses_a_call_to_a_noreturn_function_that_may_be_made`（新規）：`where p ≠ 0` と `where true` は `safe check` と `safe prove` の両方で `+0xc` の `[call]`（終了コード 1、Lean は走らない）、`where 0 < p ∧ p < 0` は `REJECTED [sig]`。
