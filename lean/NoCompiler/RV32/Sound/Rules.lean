@@ -451,6 +451,8 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
   have hsp0 : ∀ x, f.spVar = some x → ι0 x = (s0.reg Reg.sp).toNat := fun x hx =>
     (h.prot x (spVar_protected hx)).symm.trans (hsp x hx)
   unfold Fn.succs at hs
+  split at hs
+  · cases hs
   cases he : d.instr.effect with
   | write rd form =>
     rw [he] at hs

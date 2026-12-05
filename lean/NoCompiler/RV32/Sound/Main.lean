@@ -72,7 +72,7 @@ theorem succs_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat �
     ∃ S', f.callAfter k S d.instr = some S' ∧ outs = [(k + d.len / 2, S')] := by
   unfold Fn.succs at h
   rw [hc] at h
-  dsimp only at h
+  simp only [Effect.writesGp, Bool.false_eq_true, ↓reduceIte] at h
   cases hca : f.callAfter k S d.instr with
   | none => rw [hca] at h; cases h
   | some S' => rw [hca] at h; cases h; exact ⟨S', rfl, rfl⟩

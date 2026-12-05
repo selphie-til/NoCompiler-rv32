@@ -69,8 +69,10 @@ touches only bytes this function already treats as shared.
 
 The `in` clause of a kept register (unit U15c, `in gp: int(c)`, where `c` is `__global_pointer$`) is a
 fact about the variable of the register's entry value (`keptInFacts`, part of `globFacts`), not the
-register's type: the register keeps its entry value's variable, so `keptOk` still asks the function to
-give it back unchanged, and a global variable addressed from gp is a known constant. A callee with such
+register's type: the register keeps its entry value's variable, and a global variable addressed from
+gp is a known constant. No instruction writes gp (`Effect.writesGp`, refused by `succs`), so gp holds
+its entry value at every instruction: an interrupt handler, which addresses globals from gp, never
+runs with another value. A callee with such
 a clause is called like any other: its `in` registers must have the types it asks for, so the caller
 needs the same fact (its own `in gp`).
 
@@ -221,6 +223,12 @@ def Instr.effect : Instr → Effect
   | .auipc rd imm => .auipc rd imm
   | .load op rd rs1 off => .load op rd rs1 off
   | .store op rs1 rs2 off => .store op rs1 rs2 off
+
+/-- The instruction writes gp (2026-12-05): a register write, a load or an `auipc` into gp. `jal` and
+    `jalr` into gp are `reject` already. -/
+def Effect.writesGp : Effect → Bool
+  | .write rd _ | .load _ rd _ _ | .auipc rd _ => decide (rd = Reg.gp)
+  | _ => false
 
 /-- The constant a type says a register has: no variable in it. -/
 def litOf (e : Option IExpr) : Option Int :=
@@ -409,8 +417,8 @@ def capFactsOf (b : Borrow) : List Constr :=
 
 /-- (unit U15c) What the `in` clause of a kept register says (`in gp: int(c)`), as facts about the
     variable of the register's entry value: a word, equal to the clause's expression modulo 2^32. The
-    entry type gives the register that variable, not the clause's expression (`initTy`), so `keptOk`
-    still asks for the entry value at the return and at a tail call. -/
+    entry type gives the register that variable, not the clause's expression (`initTy`); `succs`
+    refuses every write to gp, so gp keeps that variable at every point. -/
 def keptInFacts : List Constr :=
   f.sig.inRegs.flatMap fun p => match f.regVar.lookup p.1 with
     | some x => eqMod32 (.var x) p.2 :: wordFacts x
@@ -768,8 +776,11 @@ namespace Fn
 variable (f : Fn)
 
 /-- The successors of the instruction `d` at point `k` (type `S`) with the types after it; `none`
-    rejects it. The next instruction is `d.len / 2` parcels on. -/
+    rejects it. The next instruction is `d.len / 2` parcels on. No instruction writes gp
+    (`Effect.writesGp`): ESP-IDF's interrupt entry does not set gp and its handlers address global
+    variables from it, so gp holds its entry value at every instruction, not only at the return. -/
 def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
+  if d.instr.effect.writesGp then none else
   match d.instr.effect with
   | .write rd form =>
     if rd = Reg.sp then
