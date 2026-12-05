@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "arith/mod.rs"]
 mod arith;
+#[path = "cmp/mod.rs"]
+mod cmp;
 #[path = "frames/mod.rs"]
 mod frames;
 #[path = "noreturn/mod.rs"]
@@ -1297,4 +1299,39 @@ fn a_tail_call_through_a_register_of_unknown_value_is_refused() {
         "{}",
         r[0].msg
     );
+}
+
+// ---- comparison branches (unit U13): the facts of `bltu`, `bgeu`, `blt`, `bge` ----
+
+fn cmp_check(name: &str, ann_text: &str) -> Result<Checked, Failure> {
+    check_code(cmp::code(name).unwrap(), name, ann_text)
+}
+
+#[test]
+fn comparison_branches_give_the_facts_their_paths_rely_on() {
+    for name in cmp::NAMES {
+        let c = cmp_check(name, &cmp::ann(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+        // the `lw` (parcel 3) of a `cmp_*` program is on the path the comparison rules out; the
+        // `bounds_*` programs have no dead point, their load is in range
+        let dead = if name.starts_with("cmp_") {
+            vec![3]
+        } else {
+            vec![]
+        };
+        assert_eq!(dead_points(&c), dead, "{name}");
+    }
+}
+
+#[test]
+fn a_comparison_that_does_not_rule_the_path_out_is_refused() {
+    for (name, to) in cmp::REFUSED {
+        let text = mutate(&cmp::ann(name), cmp::pre(name), to);
+        let c = cmp_check(name, &text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        // the `lw` of `cmp_*` and the `lbu` of `bounds_*` are both at byte 6
+        assert_eq!((r.rule, r.offset), (Rule::Load, Some(6)), "{name}: {to}: {}", r.msg);
+        assert!(dead_points(&c).is_empty(), "{name}: {to}");
+    }
 }

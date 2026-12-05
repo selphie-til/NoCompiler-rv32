@@ -31,6 +31,8 @@ mod common;
 mod frames;
 #[path = "noreturn/mod.rs"]
 mod noreturn;
+#[path = "cmp/mod.rs"]
+mod cmp;
 
 use nocompiler_typed::rv32::{check_code, check_function, lean, witness};
 use std::path::Path;
@@ -339,6 +341,19 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             false,
         ));
     }
+    // comparison branches (unit U13): the facts a path relies on, and the entry constraints under
+    // which the comparison does not give them (out of the window, signed for unsigned, wrap-around)
+    for name in cmp::NAMES {
+        v.push((name, "comparison facts", cmp::ann(name), true));
+    }
+    for (name, to) in cmp::REFUSED {
+        v.push((
+            name,
+            "the comparison gives no such fact",
+            mutate(&cmp::ann(name), cmp::pre(name), to),
+            false,
+        ));
+    }
     v
 }
 
@@ -347,6 +362,7 @@ fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::C
     match frames::code(name)
         .or_else(|| arith::code(name))
         .or_else(|| noreturn::code(name))
+        .or_else(|| cmp::code(name))
     {
         Some(code) => check_code(code, name, ann),
         None => check_function(elf, name, ann),
@@ -614,10 +630,10 @@ fn lean_decides_what_rust_decides() {
     // (check_lock_nonzero and the dead-path programs of U11 included)
     assert_eq!(
         accepted,
-        13 + arith::NAMES.len() + 1 + noreturn::NAMES.len()
+        13 + arith::NAMES.len() + 1 + noreturn::NAMES.len() + cmp::NAMES.len()
     );
     assert!(
-        rejected >= 27 + arith::REFUSED.len() + noreturn::REFUSED.len(),
+        rejected >= 27 + arith::REFUSED.len() + noreturn::REFUSED.len() + cmp::REFUSED.len(),
         "{rejected}"
     );
 }
