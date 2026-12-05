@@ -656,3 +656,129 @@ CPU_APM のブロックは `reg_base.h` の次の基底（PMU）まで取った�
 - 発見法と `--assume` の例（U14d）。`rv32::assume::screen` は今も `0x60000000..0x7fffffff` の定数を作る callee を拒否するので、窓を読み書きする callee は `--assume` では仮定できない（閉じた集合なら通る）。
 - CPU_APM のブロックが MODEM_SYSCON と MODEM_LPCON を含むままでよいか（人間が決めること）。今の ELF では、狭めても受理されうる関数は増えない（上の表）。
 - 引数で周辺レジスタの構造体を受け取る HAL の関数、読んだ値で決まる終わらない経路、ポーリングのループ（質問 7）は、U14b の後と同じく扱わない。
+
+## U14d の完了
+
+2026-12-05。U14d（発見法、`--assume` の例、計測）と、推奨の 5 番目（Rust が関数の触れたブロックを出力と台帳に出す）を入れた。信頼の根拠（`RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`）、共有の `lean/NoCompiler/Typed/`、`ioDeny`、RV64、AArch64 は変えていない。定理の文面と、`lean::audit` が固定する文面も変えていない。CI は走らせていない（push していない）。
+
+### 発見法の変更
+
+`rv32::assume::screen`（`crates/nocompiler-typed/src/rv32/assume.rs`）は、`lui` / `auipc` が `0x60000000..0x7fffffff` の定数を作る callee をすべて拒否するのをやめた。代わりに、番地が定数と分かるロードとストアのそれぞれを、モデルに 1 歩があるかで調べる。
+
+- 定数の追跡：`lui`、`auipc`、既知の定数への `addi` と `add` が定数を作り、ほかの書き込みは忘れる。入口から辿れる経路に沿って求め、経路が合流する点では一致する定数だけを残す（`consts`）。x0 は 0。
+- 窓 `0x60000000..0x600CFFFF` に 1 バイトでも触れるアクセスは、4 バイト境界の `lw` で 4 バイトが窓に入るもの、または同じ形の `sw` で `ioDeny` のどのブロックとも交わらないものでなければ拒否する（`InstrOk` の窓の場合と、境界のずれたアクセスに結果を返さない `exec`）。拒否の文面はアクセス、番地、理由（幅、窓の終わり、境界、ブロックの名前）を書く。
+- 窓の語を読む `lw` がループの中（後ろ向きの分岐かジャンプと、その行き先の間）にあれば拒否する。窓の読み出しはモデルでは毎回任意の語なので、状態ビットを待つループは終わらないことがあり、戻ることを主張する契約が成り立たない。ループの前に 1 回だけ読んだ値は見ない。
+- 窓の定数を作るだけの callee、窓の外の定数（`strcmp` のマスク `0x7f7f8000`）を作る callee は拒否しない。
+
+ブロックの表は Rust に 1 つだけ置いた。`check::IO_BLOCKS` が `reg_base.h` の窓の中の 51 個の基底（名前はこの文書の表のとおり）と、書き込みを拒むかの印を持つ。ブロックは基底から次の基底まで（CACHE は窓の終わりまで）で、`check::io_deny()` は印の付いたブロックを `(名前, 基底, 大きさ)` として返す。U14c の `IO_DENY` はこれに置き換えた。`rv32_lean.rs` の `lean_io_deny_is_the_rust_table` が、`io_deny()` と Lean の `ioDeny` が等しいことを `rfl` で確かめる（今回も通った）。`witness.rs` の窓の定数も `check::IO_LO`、`IO_HI` を使うようにした。
+
+### 健全性
+
+発見法は定理に入らない。`proved_assuming` の意味（「並べた callee が、それぞれ自分のバイト列の上で並べた署名を満たすなら」）も、Lean が検査する文面も変わらない。発見法がするのは拒否だけなので、どう変えても、出る `proved_assuming` の定理が偽になることはない。変わるのは、仮定が成り立ちえない callee をどこまで先に拒否するかである。
+
+U14a の後、窓の語の `lw` と、`ioDeny` の外の語の `sw` は `Step` の 1 歩である。こうした callee の契約は、もはやモデルの都合で偽にならない（P5 の解消）。U14d の前の発見法は、この callee も拒否していたので、P5 は定理の側でだけ解けていた。今はツールの挙動も変わり、窓を読む callee を `--assume` で仮定できる。
+
+拒否する形は、仮定が必ず偽になるものである。
+
+| 形 | 仮定が偽になる理由 |
+| --- | --- |
+| `ioDeny` のブロックへの `sw`、1 バイトと 2 バイトのアクセス、窓の終わりをまたぐ語 | `InstrOk` が成り立たず、`Step` に後続がない。そのアクセスに着く実行は詰まる |
+| 境界のずれた語 | `exec` が結果を返さず、`Step` に後続がない |
+| ループの中の窓の読み出し | 読むたびに任意の値なので、ループを出ない実行がモデルにある（終わることを示せない。必ず偽とは限らないが、状態ビットを待つループはこの形） |
+
+発見法が見ないもの（仮定は偽でありうる）：引数や読み出したポインタを通した窓のアクセス、合流で定数が一致しない経路のアクセス、ループの前に読んだ値で決まる終わらないループ、署名が述べないレジスタを通したアクセス。`docs/isa/trust.md` と `docs/typed/cli.md` に書いた。
+
+### 設計案からの違い
+
+- 設計案は「窓の定数を作るだけの callee を許し、書き込みを拒むブロックの定数を作る callee を拒否する」とした。`lui` が作る定数で判断すると、両方向に外れる。`lui 0x60004`（I2C）に `-2048` を足した `0x60003800` は MSPI1 で、拒否すべきストアを通す。`esp_hw_stack_guard_get_pc` は BUS_MONITOR（`ioDeny` のブロック）を読むだけで、定理はこれを覆うのに拒否する。設計案の P5 の節は「ロードは許し、書き込みを拒むブロックへの定数は拒否する、など」と意図を書いている。そこで、定数の番地のアクセスごとに `InstrOk` と同じ条件を調べる形にした。
+- ループの中の窓の読み出しの拒否は、設計案になかった。U14d の前は、窓を読む callee は発見法の 2 番目の項目で拒否され、ループの項目（ループに出口があれば通す）まで届かなかった。窓を読む callee を許すと、ポーリングのループを持つ callee が通るので足した。
+- 設計案の「`coverage.py` の `PERIPH` を、ロード、許すストア、拒むストアに分ける」は U14b と U14c で済んでいた。U14d では `coverage.py` の発見法の模型（`screen_ok`）を新しい発見法に合わせた（「計測」）。
+- 設計案の `--assume` の例は `get_act_hp_dbias` で、そのまま使った。
+
+### `--assume` の例
+
+`get_act_hp_dbias`（`0x4200376C`、フラッシュ）は、16 バイトのフレームを作り、`auipc ra` + `jalr ra` で `efuse_hal_blk_version`（`0x408006BA`、IRAM。EFUSE0 の `0x600B484C` を 2 回読む）を呼び、EFUSE0 の 2 つの語を読む。`.ann` は `tests/rv32/fixtures/` の既存のもの（U14b で書いた）を使った。
+
+```text
+$ nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function get_act_hp_dbias --ann get_act_hp_dbias.ann \
+    --assume efuse_hal_blk_version=efuse_hal_blk_version.ann
+get_act_hp_dbias: proved_assuming (assumes efuse_hal_blk_version@0x408006ba: fn efuse_hal_blk_version [] out a0: int(r) where 0 ≤ r ∧ r ≤ 307 stack 0; peripheral reads EFUSE0; theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; 2.9 s)
+
+$ nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function get_act_hp_dbias --ann get_act_hp_dbias.ann \
+    --function efuse_hal_blk_version --ann efuse_hal_blk_version.ann
+get_act_hp_dbias: proved (closed set of 2: get_act_hp_dbias, efuse_hal_blk_version; calls efuse_hal_blk_version; peripheral reads EFUSE0; theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; 4.3 s)
+efuse_hal_blk_version: proved (closed set of 2: get_act_hp_dbias, efuse_hal_blk_version; peripheral reads EFUSE0; theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; 4.3 s)
+```
+
+手元（macOS arm64）、温まった状態。`proved_assuming` は冷えた状態では 10.5〜12.7 s だった。U14d の前は、1 つ目のコマンドが `efuse_hal_blk_version: REJECTED [assume] \`lui\` at 0x408006ba (+0x0) builds 0x600b5000, in the peripheral registers' window ...` になった（2026-12-05、同じ手元で実行）。
+
+- CLI のテスト `safe_prove_assumes_a_callee_that_reads_the_peripheral_window`（`crates/nocompiler-cli/tests/rv32.rs`、Lean が要る）が、2 つのコマンドの結果、台帳の `callees_assumed` と `peripherals`、`safe check` の報告を確かめる。
+- `lean/TypedTests/RV32IoAssume.lean`（新規）：`--export-lean` が閉じた集合について書く `code` と記録から、`Prog.okA` で callee を仮定した `hp_assuming` と、閉じた集合の `Prog.sound` が同じバイト列について示す `blk_meets` で仮定を外す `hp_discharged` を証明する（`RV32Call.lean` の `getres_discharged` と同じ形）。仮定のない場合と callee の領域を短くした場合は `Prog.okA = false`。公理は標準の 3 つ。
+- 否定の例：`safe_prove_refuses_an_assumed_callee_it_cannot_screen` の最初の例を `rtc_clk_xtal_freq_get`（窓を読むので以前は拒否、今は `__assert_func` への `jal` で拒否）から `esp_cache_err_clear_active_err`（CACHE へのストア）に替えた。文面は `the 4-byte store at 0x420012a8 (+0xa) writes 0x600c816c, in the peripheral window, but CACHE [0x600c8000, 0x600d0000) is a block no store may write (ioDeny)`。
+- 発見法の単体テスト（`assume.rs`）：PCR と BUS_MONITOR の語の読み出しは通る。`strcmp` のマスクは通る。CACHE へのストア、`lui 0x60004` + `-2048` の MSPI1 へのストア、`lbu` は拒否。ポーリングのループは拒否し、ループの前に 1 回読むものと、定数でない番地のループは通す。
+
+### 触れたブロックの報告
+
+`check::Fn::io_blocks` が、受理された関数のロードとストアのうち、規則が窓のもの（`ioLoadOk`、`ioStoreOk`。借用とフレームのアクセスは数えない）を、死んでいない点で集める。番地が定数ならそのブロック、そうでなければ、事実が 4 バイトを離せないブロックをすべて数える（引数の番地が窓のどこでもありうるなら 51 ブロックすべて、HP_SYSTEM の中と分かれば HP_SYSTEM だけ）。報告のための含意の問い合わせは `queries` に数えない。判定には使わない。
+
+| 出力 | 形 |
+| --- | --- |
+| `safe check` | `rtc_time_get: checked (185 queries, 1445 µs; peripheral reads LP_TIMER; peripheral writes LP_TIMER)` |
+| `safe prove` | `rtc_clk_32k_disable_external: proved (peripheral reads IO_MUX, PMU, LP_AON; peripheral writes IO_MUX, PMU, LP_AON; theorem ...; axioms ...; 2.8 s)` |
+| `--out` の行 | `"peripherals":{"reads":["IO_MUX","PMU","LP_AON"],"writes":["IO_MUX","PMU","LP_AON"]}`（Lean に送った関数の行。空でも欄はある） |
+| `--ledger` | 各関数の項目に `peripherals`。`meaning` に「定理が述べない報告」と書いた |
+
+窓に触れない関数の出力は変わらない。ブロックは表の番地順に並ぶ。CPU_APM は MODEM_SYSCON と MODEM_LPCON を含むので、その番地へのアクセスは CPU_APM と出る。仮定した callee のバイト列は検査しないので、その callee のブロックは出ない。テストは `rv32_check.rs` の `the_blocks_a_function_reads_and_writes_are_reported`（手書きの 5 つ、ファームウェアの 3 つ、拒否される 1 つ、`queries` が変わらないこと）と、上の CLI のテスト。
+
+### 計測
+
+`coverage.py` の `screen_ok` を新しい発見法に合わせた。定数の番地で窓に触れるアクセスのうちモデルが詰まるもの（`PERIPH:load`、`PERIPH:store`、`PERIPH:store-deny*` で、添字のないもの）を持つ関数と、窓の語の読み出しがループの中にある関数を落とす。`--assume` の callee の条件（スタック以外のメモリに触れない）では、モデルに 1 歩がある窓の語のアクセスをスタック以外のメモリに数えない。詳細は [`coverage.md`](coverage.md) の「U14 の後」。
+
+| 項目 | U14c の後 | U14d の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 158 | 158 |
+| `--assume` の callee も許したとき | 158 | 158 |
+| 発見法を通る関数 | 171 | 196 |
+
+定数の番地で窓に触れる 100 関数のうち、モデルが詰まるアクセスを持つのは 33、発見法を通るのは 22、そのうちスタックと窓の語のほかにメモリに触れない（仮定できる）のは 18 で、18 はすべて閉じた集合ですでに候補である。この ELF では、窓に触れる callee を仮定できるようになっても、受理されうる関数は増えない。`--assume` は、callee の `.ann` を書かずに呼び出し元を証明する道、ROM の callee のように閉じた集合に入れられない callee のための道で、件数を増やすための道ではない。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `(cd lean && lake build)`：671 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：142 件成功、失敗 0、ignored 1。`rv32_check`（58 件）と `rv32_lean`（Lean を走らせる。表の一致を含む 4 件）は実行された。`--nocapture` で数えた `SKIPPED` の行は 12 で、すべて AArch64 のテスト（`a64_decode`、`a64_dotprod`、`a64_exec`、`a64_lean`）である。`ld.lld` と `qemu-aarch64-static` が手元にないので何も測らずに通った（未実行で、合格に数えない。U14d はそれらに触れない）。RV64 の `exec` は 64 関数を実行した（`skipped 0`）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：25 件成功（追加 1 件）。CLI のテスト全体は 38.8 s（U14c の後は 33.6 s）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+- `python3 -I scripts/rv32/coverage.py`：自己検査が通る。
+
+## U14 のまとめ
+
+2026-12-05。U14a〜U14d で、周辺レジスタ（メモリマップされた I/O）を RV32 のモデル、検査器、発見法、計測に入れた。人間の決定は質問 1〜8 のすべてで推奨の答え（(a) 大域の窓、(h) ハボック、(iii) 15 ブロックの拒否の表、(i) `Sig.Pre` で抜け道を塞ぐ、(a) 4 バイトの語だけ、(a) TRM の窓、(a) 終わらない経路とポーリングは扱わない、(a) `HwIoStep`）。
+
+### 証明されること
+
+`proved` は、U14 の前の主張に次を加える。
+
+- 関数は、周辺レジスタの窓 `0x60000000..0x600CFFFF` の中では、4 バイト境界の語を `lw` で読み、`ioDeny`（MSPI0、MSPI1、INTMTX、AHB_DMA、SPI2、MEM_MONITOR、TEE、HP_APM、CPU_APM、LP_WDT、LP_TEE、LP_APM、BUS_MONITOR、INTPRI、CACHE）の外の語を `sw` で書くだけである。それ以外の窓のアクセスに着く実行はない。
+- 窓のバイトは各ステップの後に任意の値になる（`Perm.Havoc`）。同じレジスタを 2 回読んでも、主張は 2 つの値の関係に頼らない。フレームの定理は窓が変わりうると述べる。
+- 前提 `Sig.Pre` は、借用の範囲とスタック領域が窓と交わらないことを含む。周辺レジスタを借用として書いた `.ann` は `REJECTED [sig]` になる（抜け道の封鎖）。
+- 機械の上の主張は、命令の間に窓のバイトが任意に変わる機械 `HwIoStep` についても成り立つ（`Exec.hwio_safe`、`hwio_final`、`hwio_terminates`、`VerifiedImg.hwio`）。
+- `proved_assuming` の callee が窓を読み書きしても、モデルに 1 歩があるアクセスなら、仮定はモデルの都合で偽にならない（P5 の解消）。発見法もそれに合わせた（U14d）。
+
+証明した実際の関数は、U14b の 19（CI に入れたのは 4）、U14c の 8（CI に 2）、U14d の `get_act_hp_dbias` の `proved_assuming` と閉じた集合（CI に 1）である。`coverage.py` の受理されうる関数は、U13 の後の 123 から U14b で 150、U14c で 158 になり、U14d では変わらない。
+
+### 仮定（`docs/isa/trust.md` の「The peripheral window」）
+
+- IO-1（記憶への効果）：関数が窓に対して行うアクセスは、呼び出しの間、窓の外のメモリを変えない（DMA を始めない、命令を取る経路を変えない、関数が権限を持つメモリを変えない）。`ioDeny` は、成り立たないと分かっているブロックを定理から除くためにあり、残りのブロックについては仮定である。
+- IO-2（故障しない）：定理が許す窓のアクセスは、バスエラーも例外も起こさない（番地が実装されている、APM が許す、4 バイトのアクセスを受け付ける）。
+- IO-3（止まらない）：関数の書き込みは、呼び出しの間、チップをリセットせず、CPU を止めず、スリープさせない。
+- 定理は関数がどのブロックに触れるかを言わない。IO-1〜IO-3 が成り立つかは、Rust の報告（U14d、信頼の外）かコードを見て判断する。
+
+### 残ること
+
+- 読んだ値で決まる終わらない経路とポーリングのループ（質問 7）。`rtc_clk_xtal_freq_get` のように窓から読んだ値で `__assert_func` への経路が決まる関数は、入口の事実でその経路を消せない（(n2) が要る）。状態ビットを待つループは、読むたびに任意の値というモデルでは停止を示せない（(n3) か「ハードウェアはいずれビットを立てる」という仮定が要る）。発見法は、ループの中で窓を読む callee を拒否する（U14d）。
+- CPU_APM のブロックの範囲。`reg_base.h` の次の基底（PMU）まで取ったので、MODEM_SYSCON と MODEM_LPCON を含む。狭めても、今の ELF では受理されうる関数は増えない（U14c で数えた）。実際の大きさは TRM で確かめていない。
+- 引数か構造体のフィールドで周辺レジスタの構造体を受け取る HAL の関数。引数なら入口の制約で書けるが、ESP-IDF の多くはポインタを構造体のフィールドから読む（`MEM:loaded-ptr`、[`phase4-design.md`](phase4-design.md) の質問 8）。
+- 拒否の表が十分か（SHA、ECC_MULT、ECDSA、I2S などが DMA を使うか、PMU や LP_AON のどの書き込みがリセットやスリープを起こすか）、ブロックの間の空き番地へのアクセス、APM の既定の設定。TRM のレジスタの記述を読んでいない。IO-1〜IO-3 の中身である。
+- 発見法が見ない窓のアクセス（ポインタ越し、合流で定数が一致しない経路）と、ループの前に読んだ値で決まる終わらないループ。`proved_assuming` の仮定が偽になりうる形として、`trust.md` と `cli.md` に書いた。
+- `ioDeny` のブロックへのストアだけが自分の阻害要因の関数が 14 ある（U14c）。表を外すと +10 だが、表の目的（IO-1 と IO-3 が成り立たないと分かっているブロックを除く）に反する。
