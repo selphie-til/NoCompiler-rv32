@@ -666,10 +666,131 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 - `trust.md` の環境の仮定から U15c の項目を除き、「What this says」の U15c の項目に拒否を書いた。`--assume` の callee は検査しないので、それが `gp` を書かないことは示されない（`Meets` は戻るときの `gp` だけを言い、バイト列の検査も `gp` への書き込みを探さない）。これも `trust.md` に書いた。`gp` が書かれないことは検査器の性質で、`Effect.writesGp` と `Fn.succs` を読むことと、カーネルが `Fn.check` の受理を確かめることに依る。定理は述べない（`Meets` が `gp` について言うのは戻るときだけ）。このことも `trust.md` に書いた。
 - テスト：`tests/frames/mod.rs` の `gp_write`、`gp_restore` に、`gp_load`（`c.lwsp gp, 0(sp)`）と `gp_auipc`（`auipc gp, 0`）を足した（符号は `llvm-mc` で確かめた）。4 つとも `frames::REFUSED` に入り、`the_frame_refusals` が命令 0 の `[gp]` を確かめる。`rv32_lean.rs` の `lean_decides_what_rust_decides` は 4 つとも Lean も拒否することを確かめる（`gp_restore` は受理から拒否に変わった）。`rv32_check.rs` の `gp_with_an_in_clause_is_still_kept` は削除した。
 - 検査（手元、macOS arm64）：`lake build` は 672 ジョブで成功し、禁止語の数は 4 のまま。`scripts/rv32/{Dump,Sim,DumpTerm}.lean` も通る。`cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast` は 146 件成功（削除した 1 件の分だけ減った）、ignored 1。AArch64 の 12 件は今までどおり未実行。`NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32` は 31 件成功。フィクスチャの `.ann` を `safe prove` で確かめた結果は前と同じ（単独で 60 関数、閉じた集合で 21 が `proved`、`nc_sum_contradiction` は `[sig]`）。どのフィクスチャも `gp` を書かない。`cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings` は問題なし。
-- 残ること：`--assume` の callee のバイト列の検査（`rv32/assume.rs`）に「`gp` を書く命令がない」を足すかどうか。今の決定は検査器の規則についてで、仮定する callee には及んでいない。
+- 残ること：`--assume` の callee のバイト列の検査（`rv32/assume.rs`）に「`gp` を書く命令がない」を足すかどうか。今の決定は検査器の規則についてで、仮定する callee には及んでいない。（U15d で足した。下の「U15d の完了」）
 
 ### 残ること
 
-- U15d（発見法、計測、報告）。`coverage.py` の模型は `gp` を追わないので、`gp` 相対の大域を持つ関数の数え方は U15d で変える。
+- U15d（発見法、計測、報告）。`coverage.py` の模型は `gp` を追わないので、`gp` 相対の大域を持つ関数の数え方は U15d で変える。（完了。下の「U15d の完了」）
 - 大域の値に依る関数（`fix_cache_generation_overflow`）。
 - `tp` 相対のスレッド局所の変数（質問 6 の (a) で対象外）。
+
+## U15d の完了
+
+2026-12-05。U15d（発見法、計測、報告）を実装した。コミットは `rust(rv32/U15d)` が 4 つ（`--assume` の発見法、大域の報告、`rv32_dump` の書き込み可能の印、フィクスチャ）、`scripts(rv32/U15d)` が 1 つ（`coverage.py`）、`docs(rv32/U15d)`（この記録を含む）。Lean は変えていない。信頼の根拠、共有の `Typed/`、RV64、AArch64、生成するモジュールの文面、`lean::audit` が固定する文面も変わらない。CI は走らせていない（push していない）。
+
+### `--assume` の発見法（`rv32/assume.rs`）
+
+仮定する callee のバイト列に、拒否を 3 つ足した。
+
+1. 窓の外の定数の番地へのロードとストアは、バイトごとに署名の定数の範囲の借用（`global` の行、または基底と長さが数の `borrow`）に入り、ストアは `rw` の借用に入り、幅にそろっていなければならない。文は `the 4-byte load at 0x4200c0a0 (+0x4) reads 0x40809000, but the byte at 0x40809000 is in no global variable of the signature ...` など。定数の追跡は U14d と同じ（`lui`、`auipc`、既知の定数の `addi`/`add`、合流では一致する定数だけを残す）。`gp` は、署名に `in gp: int(N)` があれば定数 `N` から始める。句がなければ `gp` からのオフセットとして追い、それを番地にするアクセスを拒否する。
+2. ループの中の定数の番地のロード（後ろ向きの分岐かジャンプとその行き先の間）を、窓に加えて大域についても拒否する。U14d のこの検査は、実装は窓に限らず定数の番地のロードすべてを見ていたが、文書は窓だけを書いていた。大域の読み出しも各ステップの後に任意の語になる（U15a）ので、大域を待つループはモデルで終わらないことがある。
+3. 到達できる命令が `gp` を書けば拒否する（`Effect::writes_gp`、検査器の `[gp]` と同じ判定）。文は `the instruction at ... writes gp; gp is never written (interrupt handlers address global variables from it), in an assumed callee as in a checked function`。
+
+健全性：発見法は拒否を増やすだけで、`proved_assuming` の定理（仮定 `hA` と結論）は変わらない。発見法は定理の一部ではなく、通った callee の契約が偽のこともある。1 と 2 が拒否する callee は、契約が偽になる形である。署名にないバイトに触れれば `Meets` は偽で（触れてよいのは借用の範囲、スタック、窓だけ）、`ro` の範囲へのストアも偽になる。大域を待つループは、モデルで終わらない実行があれば偽になる。偽の契約の下の `proved_assuming` は、真だが空虚である。3 は方針による拒否で、`gp` を書いても `Meets` は偽にならない（`Meets` が `gp` について言うのは戻るときだけ）。U15c の人間の決定（`gp` を書く命令はすべて拒否する）を、仮定する callee に広げた。
+
+前と後（手元、`safe prove`）：
+
+| 呼び出し | U15d の前 | U15d の後 |
+| --- | --- | --- |
+| `spi_flash_op_lock`、`--assume vTaskSuspendAll=`（`global uxSchedulerSuspended rw` を除いた `.ann`） | `proved_assuming`（12.5 秒）。callee は契約にない大域を書くので、結果は空虚 | `REJECTED [assume]`、終了コード 1。Lean は走らない |
+| `spi_flash_op_lock`、`--assume vTaskSuspendAll=`（フィクスチャの `.ann`） | `proved_assuming` | `proved_assuming` |
+| `MODEM_CLOCK_instance`、`--assume modem_clock_device_context=`（`in gp` と `global dev.1 rw`） | `proved_assuming` | `proved_assuming`（6.4 秒）。`gp` からの番地が数として署名の大域に入る |
+
+### 大域の報告
+
+`safe check` と `safe prove` の行、`--out` の行、台帳に、関数が読み書きする大域を出す。U14d の周辺レジスタのブロックの報告と同じ形で、何も判定せず、定理も述べない。
+
+- `check.rs` の `Fn::globals`：署名の定数の範囲の借用を順に見て、生きた点のロードとストアごとに、事実からそのバイトが入ると言える借用を数える（ストアは `rw` の借用だけ）。名前は `global` の行のシンボル、数で書いた借用は範囲（`[0x40809024, 0x40809028)`）。問い合わせの数（`queries`）には数えない。callee のアクセスは callee の行に出て、呼び出し元の行には出ない。
+- 出力の例：
+
+  ```
+  vTaskSuspendAll: checked (19 queries, 39393 µs; global reads uxSchedulerSuspended; global writes uxSchedulerSuspended)
+  esp_app_format_init_elf_sha256.part.0: proved (global reads esp_app_desc; global writes app_elf_sha256_str; theorem RV32Prove.fn_esp_app_format_init_elf_sha256_part_0.proved; axioms propext, Classical.choice, Quot.sound; 3.1 s)
+  rtc_clk_bbpll_disable: proved (global writes s_cur_pll_freq; peripheral reads PMU; peripheral writes PMU; theorem ...)
+  psa_free_key_slot: checked (223 queries, 12486 µs; global reads [0x40808eb0, 0x40808f68); global writes [0x40808eb0, 0x40808f68))
+  ```
+
+- `--out` の行と台帳の項目に `"globals": {"reads": [...], "writes": [...]}`（`peripherals` の前）。台帳の `meaning` に、`globals` の意味と、`proved_assuming` の仮定が偽になる例「署名が名指さないメモリ（`global` の行のない大域など）に触れる」を足した。
+- `Fn::instr` のドキュメントコメントが U14d で `io_blocks` の上に移っていたのを戻した。
+
+### 計測（[`coverage.md`](coverage.md) の「U15 の後」）
+
+`coverage.py` の模型を U15a〜c と U15d の発見法に合わせた。受理されうる関数は 146 から 181 になった（35 増。比べるため、U15 の前の模型にも下の `CTRL:back-tail` を足して数えた。足さなければ 158 から 195）。`GLOBAL` の阻害要因を持つ関数は 209 から 22（`GLOBAL:outside` 17、`GLOBAL:value` 5）、`GP:write` は 2。増えた 35 関数すべてに `.ann` を書き、34 を `proved` にした。残る `psa_free_key_slot` は `checked` で、Lean のカーネルの検査が 1200 秒で終わらなかった（下の表）。U15d で 8 関数をフィクスチャに置き、U15a の作業用の 11 を HEAD のチェッカーで証明し直した。
+
+| 関数（`psa_free_key_slot` のほかは U15d でフィクスチャに置いたもの） | `.ann` | 時間 |
+| --- | --- | --- |
+| `mmu_hal_ctx_init` | `global s_ctx rw`、引数の 1 バイトの `borrow` | 12.1 秒（初回） |
+| `spi_flash_brownout_need_reset` | 2 つの `global ... ro`、`join a0: int` | 1.8 秒 |
+| `vTaskInternalSetTimeOutState` | 2 つの `global ... ro`、引数の 8 バイトの `borrow rw` | 1.8 秒 |
+| `xTaskGetCurrentTaskHandleForCore` | `global pxCurrentTCBs ro`、`where n = 0`（`__assert_func` の呼び出しは死んだ点） | 1.8 秒 |
+| `xTaskGetSchedulerState` | 2 つの `global ... ro`、`join a0: int` | 2.0 秒 |
+| `intr_handler_get`、`intr_handler_set` | `global s_intr_handlers ro`／`rw`、`where 0 ≤ n ∧ n ≤ 31` | 2.0 秒、2.0 秒 |
+| `esp_app_format_init_elf_sha256.part.0` | `in gp`、`global esp_app_desc ro`、`global app_elf_sha256_str rw`、ループの `inv` と `join` 2 つ | 3.1 秒 |
+| `psa_free_key_slot` | 数の借用 `borrow 1082166960 ↦ bytes[184] rw`（`global_data` は同名のオブジェクトが 2 つ）、引数の 36 バイトの `borrow rw`、`join` 4 つ | `checked`（223 の問い合わせ）。`safe prove` は `NOT PROVED (timeout)`：1 回目は 3600 秒（Time Machine のバックアップで入出力が詰まっていた）、2 回目は 1200 秒（Lean が CPU を使い切っていた）。フィクスチャには置いていない |
+
+公理はすべて `propext`、`Classical.choice`、`Quot.sound`。
+
+### テスト
+
+- `crates/nocompiler-typed/src/rv32/assume.rs` の単体テスト：`an_access_at_a_constant_address_needs_a_global_of_the_signature`、`a_loop_that_reads_a_global_is_refused`、`gp_is_the_constant_of_the_in_clause`、`a_write_to_gp_is_refused`（命令の符号は `llvm-mc` で確かめた）。
+- `crates/nocompiler-typed/src/rv32/ann.rs`：`global` の行の展開が名前、番地、大きさを残すこと。
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`the_globals_a_function_reads_and_writes_are_reported`（`xTaskGetTickCount`、`vTaskSuspendAll`、`vPortYieldFromISR`、`modem_clock_device_context`、`instance`、`esp_flash_app_enable_os_functions`、数の借用、`spi_flash_op_lock` の集合の呼び出し元は何も出さないこと、`nc_sum` と拒否された関数も何も出さないこと）。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_refuses_an_assumed_callee_it_cannot_screen` に、`global` の行を除いた `vTaskSuspendAll` を仮定する `spi_flash_op_lock` の `[assume]`（`check` と `prove`）を足した。`safe_prove_proves_functions_that_name_globals` は、関数ごとの報告、`--out` の `globals`、台帳の `globals` と `meaning` を確かめる。
+- U15d で置いた 8 つのフィクスチャは CLI のテストに結びつけていない（CI の時間を増やさないため）。下のフィクスチャの全数の確認が通す。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- Lean は変えていないので `lake build` は走らせていない。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：151 件成功、失敗 0、ignored 1。AArch64 の 12 件は、`ld.lld` と `qemu-aarch64-static` が手元にないので U15a からと同じく未実行と見なす。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：31 件成功。
+- `tests/rv32/fixtures/` のすべての `.ann` を `safe prove` で確かめた：単独で 68 関数（U15d で 8 増）、閉じた集合で 21 が `proved`。`nc_sum_contradiction`（関数は `nc_sum`）は期待どおり `[sig]`。
+- `python3 -I scripts/rv32/coverage.py`：自己検査が通る。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 設計案からの違い
+
+- `GLOBAL:*` を「覆える」「区画の外」「値に依る」の 3 つに分けるとした。覆えるものは阻害要因にせず、残りを `GLOBAL:outside`、`GLOBAL:value` と、この ELF では 0 の `GLOBAL:ro-store`、`GLOBAL:misaligned` に分けた。`GLOBAL:value` は発見的な判定（添字付きの大域のアクセスが、メモリから読んだ値か呼び出しの戻り値を、添字か添字に使う引数と比べる分岐を含むループの中にある）で、5 関数を拾う。`esp_register_shutdown_handler`（読んだ値を引数 `h` と比べるが、`h` は添字ではなく、ループは定数 5 で抜ける）は拾わない。
+- `coverage.py` の 2 つの修正は U15 の設計にない。(1) 番地の定数に数を足した値を添字付きの大域（`CONSTX`）にした。前は出所不明のポインタに落ち、4 関数を取りこぼしていた。(2) `CTRL:back-tail`（下の「残ること」）。
+- 発見法の 2（ループ）は、実装を変えず文書を実装に合わせた。
+- `gp` からの番地は、署名に `in gp` がなければ拒否する。検査器も同じアクセスを拒否する（`gp` の型は `gp0` で、番地が数にならない）。
+- `psa_free_key_slot` は、同名の 2 つのオブジェクトのため `global` の行で書けず、数の借用で書いた。`global` の行は同名のシンボルを拒否する（U15a）。カーネルの検査が終わらなかったので、フィクスチャにしていない。
+
+### 残ること
+
+- `CTRL:back-tail`：前に置かれた共有の末尾へ後ろ向きに飛び込む関数（`-Os` が戻りの命令列を共有するとき）は、チェッカーが後ろ向きの辺をすべてループの辺と見なすので、どの `.ann` でも `[rank]` で拒否される。U15 で候補になると予測した `charge_pump_enable` と `s_update_cache_state` がこれで拒否された（`backward edge to offset 0x2e, which is not the head of a loop`。行き先に `inv` を書くと `the measure ... is not known to be non-negative`）。180 関数が持ち、1 つ足すと 14 増える。規則（`Fn.edgeOk`）の変更で、信頼の根拠には触れない見込み。設計していない。
+- `psa_free_key_slot` の `safe prove` が 1200 秒で終わらない。Rust は 12 ミリ秒で `checked` にする。どこが重いかは調べていない（`mul` が 2 つあり、添字 `n` で `16 << n` を作る。推定）。
+- 大域の値に依る関数（`GLOBAL:value` の 5、`fix_cache_generation_overflow` など）。
+- 区画の外の番地（`GLOBAL:outside` の 17）。数の借用なら書けるが、名前のない番地を `.ann` にどう書くかは決めていない。
+- 同名のオブジェクト（`global_data`、`TAG` など）を `global` の行で書く方法。今は数の借用で書く。
+
+## U15 のまとめ
+
+U15a〜d で、ESP-IDF のファームウェアの関数が大域変数に触れる形を、信頼の根拠を一度だけ変えて扱えるようにした。
+
+### 証明されること
+
+- `global SYM ro|rw` の行は、ELF のその名前のオブジェクトの番地と大きさの、定数の範囲の借用になる。定理（`Meets`）は、その範囲のバイトを共有の領域とし、各ステップの後に任意の値になりうるとする（`Perm.sh`、`Perm.Havoc`、U15a）。だから、ほかのタスク、割り込みハンドラ、DMA が大域にいつ書いても、関数は詰まらず、署名の範囲の外に触れず、終わる。読み出した値は何も制御できない値で、2 回の読み出しは違いうる（`Twice.twice_not_meets` が、この違いを使って一致を仮定した関数が署名を満たさないことを示す）。
+- 大域を持つ callee は、呼び出し元がその大域を同じかより強いモードで持つとき呼べる（`Perm.Nest` の `sh`、`Reach.widen`、`VerifiedImg.call_widen`、U15b）。`--assume` の callee も同じ規則に従う。
+- `gp` 相対の大域は、署名の `in gp: int(__global_pointer$)` が `gp` の値を前提にし、`gp` を書く命令をすべて拒否することで、番地が数になる（U15c）。
+- 実機に合わせた機械の定理（`HwEnvStep`、`Exec.hwenv_*`、`VerifiedImg.hwenv`）が、周辺レジスタとほかの書き手のある機械について、`Meets` から安全、終了、戻りの状態を導く。
+
+### 仮定
+
+- 大域でない借用（引数で渡されたバッファなど）とスタックは、関数の実行中にほかの書き手が書かない（排他性。U15 の前と同じ）。
+- `gp` が `__global_pointer$` であることは前提（`Sig.Pre`）で、ESP-IDF がそれを満たすことはソースと ELF を読んで確かめたことで、証明ではない（`call_start_cpu0`、`port.c`、`vectors.S`）。
+- `global` の行の番地と大きさは Rust が ELF のシンボル表から読む。生成するモジュールの署名には数として出るので、読む人はその数を確かめる。
+- `--assume` の callee の契約は確かめない。U15d の発見法は、見える形の偽の契約（署名にない大域、大域を待つループ、`gp` への書き込み）を拒否するだけである。
+- 大域の報告（`global reads`、`global writes`）は Rust の報告で、定理ではない。定理が言うのは署名の範囲までである。
+
+### 数
+
+受理されうる関数は 146 から 181（`CTRL:back-tail` を数えない模型では 158 から 195）。増えた 35 のうち 34 が `proved`、1 つ（`psa_free_key_slot`）は `checked` でカーネルの検査が時間切れ。フィクスチャの全数の確認では、U15a の後に単独で 53 関数と閉じた集合 14、U15c の後に 60 と 21、U15d の後に 68 と 21。
+
+### 開いている問い
+
+- 大域の値についての不変条件（`fix_cache_generation_overflow` など 5 関数）。今の定理は大域の値を毎ステップ任意にするので、値で抜けるループの停止や、値で決まる添字の範囲は示せない。不変条件を入れるには、ほかの書き手がその不変条件を保つことの仮定が要る。
+- 大域のフィールド（質問 8）。読み出したポインタ（+33）の前提で、大域のフィールドは各ステップで任意になるので、フィールドとして運べるのは排他性を仮定した大域だけになる。どの大域を排他的とみなすか（ロックで守られる、割り込みが書かない）の書き方が要る。
+- 決定 6 (a) は `global` の行だけを制限する。数の借用は今も受け付けるので、区画の外の番地（ROM が使う SRAM の語など）は書けるが、それを許す方針かは決めていない。
+- `tp` 相対のスレッド局所の変数（質問 6 の (a) で対象外）。
+- 同名のオブジェクトを `global` の行で名指す方法（`TAG` など）。

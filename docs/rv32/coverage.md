@@ -296,6 +296,78 @@ U14c の後に 1 つ足すと増える数（受理されうる 158 から）：�
 
 U14 の後に 1 つ足すと増える数は、U14c の後と同じである（大域の能力 +34、読み出したポインタ +32、ROM の callee の契約 +27、生きた経路の終わらない callee +13、`ioDeny` へのストア +10 など）。
 
+## U15 の後
+
+2026-12-05。U15a〜c（大域、[`u15-globals-design.md`](u15-globals-design.md)）と U15d の発見法に合わせて、`coverage.py` の模型を変えた（U15d の `scripts(rv32/U15d)` のコミット）。
+
+- 窓の外の定数の番地へのロードとストアは、ELF のデータのオブジェクト（`STT_OBJECT`、大きさが 0 でない）がそのバイトを含めば阻害要因にしない（`global` の行で書ける）。ストアは書き込み可能な区画のオブジェクトに限る（`rv32_dump` が `O` 行に `SHF_WRITE` を出すようにした）。
+- 残る `GLOBAL:*` を 4 つに分けた。`GLOBAL:outside`（どのオブジェクトにも入らない番地。ROM が使う SRAM の語、ROM、名前のないバイト）、`GLOBAL:ro-store`、`GLOBAL:misaligned`、`GLOBAL:value`（添字付きの大域のアクセスが、メモリから読んだ値と比べて抜けるループの中にある。大域の値についての不変条件が要る形）。U15 の前の `GLOBAL:sram-load`、`sram-store`、`gp`、`flash-load`、`rom` はなくなった。
+- `gp` は `__global_pointer$` の定数（`in gp`）。`gp` を書く命令は `GP:write`。
+- 大域だけを能力に持つ callee は `CALLEE` の阻害要因にしない（U15b）。
+- 番地の定数に数（引数か型付きの数、添字）を足したものは、添字付きの大域（`CONSTX`）として扱う。U15 の前は出所不明のポインタ（`MEM:unknown-base`）に落ちていた。
+- 発見法の模型 `screen_ok` は、大域に入らない定数の番地、ループの中の定数の番地のロード（窓と大域）、`gp` への書き込みで落とす（U15d の `rv32::assume::screen`）。
+- `CTRL:back-tail` を足した。U15d で `.ann` を書いて分かった模型の穴で、U15 とは関係ない。後ろ向きの分岐かジャンプのうち、行き先から元の命令に戻れないもの（前に置かれた共有の末尾への飛び込み）は、ループではない。チェッカーは後ろ向きの辺をすべてループの辺と見なし、行き先に `inv .. decreases ..` を求め、辺が測度を下げることを確かめる（`[rank]`）。ループの外から来た辺では測度の変数が束縛されていないので、どの `.ann` でも通らない。`charge_pump_enable` と `s_update_cache_state`（U15 で候補になると予測した 2 つ）で確かめた。比べるために、U15 の前の模型にも同じ規則を足して数え直した。
+
+| 項目 | U15 の前（U14 の後の模型に `CTRL:back-tail` を足したもの） | U15 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 146 | 181 |
+| `--assume` の callee も許したとき | 146 | 181 |
+| 発見法を通る関数 | 196 | 194 |
+| 自己検査 | 通る | 通る |
+
+`CTRL:back-tail` がないときの数は、U15 の前が 158、後が 195 だった。
+
+増えた 35 関数のうち、31 は U15 の前の模型で大域だけに止められていた関数とその呼び出し元で、4 は `CONSTX` の修正で増えた（`esp_app_format_init_elf_sha256.part.0`、`intr_handler_get`、`intr_handler_set`、`psa_free_key_slot`）。U15 の前の「大域の能力（全部）」の増分は 32 で、そのうち `fix_cache_generation_overflow` は `GLOBAL:value` で候補にならない。減った関数はない。発見法を通る関数が 2 減ったのは、大域を読むループを持つ `prvResetNextTaskUnblockTime` と、ROM が使う SRAM の語（`0x4084ffec`）を読む `spi_flash_needs_reset_check` で、どちらも仮定する callee の候補ではない。発見法を通り、スタックのほかは窓の語と署名の大域にしか触れない（仮定できる）関数は 94 から 116 になった。それでも `--assume` を許して増える関数はない。
+
+### 実測：増えた 35 関数
+
+35 関数すべてに `.ann` を書き、34 を `safe prove` で `proved` にした（手元、macOS arm64。公理はすべて `propext`、`Classical.choice`、`Quot.sound`）。残る `psa_free_key_slot` は `safe check` で `checked` になるが、`safe prove` は Lean のカーネルの検査が 1200 秒で終わらず `NOT PROVED (timeout)` だった（どこが重いかは調べていない）。
+
+- 23 はフィクスチャにある。U15a〜c で置いた 15 と、U15d で置いた 8（`mmu_hal_ctx_init`、`spi_flash_brownout_need_reset`、`vTaskInternalSetTimeOutState`、`xTaskGetCurrentTaskHandleForCore`、`xTaskGetSchedulerState`、`intr_handler_get`、`intr_handler_set`、`esp_app_format_init_elf_sha256.part.0`）。
+- 11 は U15a の測定の作業用の `.ann` を `global` の行に書き換えたもので、U15d で HEAD のチェッカーで証明し直した（フィクスチャには置いていない）：`esp_log_util_set_cache_enabled_cb`、`esp_reset_reason`、`rtc_clk_bbpll_disable`、`rtos_current_tcb`、`s_cache_hal_init_ctx`、`soc_get_available_memory_region_max_count`、`uxTaskGetNumberOfTasks`、`vTaskMissedYield`、`xPortInIsrContext`、`xTaskGetCurrentTaskHandle`、`xTaskGetTickCountFromISR`（1.7〜3.3 秒）。
+
+`.ann` に要ったもの：合流点の `join` が 4 関数（`spi_flash_brownout_need_reset`、`xTaskGetSchedulerState` は `join a0: int`、`psa_free_key_slot` は 4 つ）、ループの `inv` が 1 関数（`esp_app_format_init_elf_sha256.part.0`、`inv [i] ... decreases 5 − i` と、ループの中の 2 つの `join` に `where 0 ≤ i ∧ i ≤ 4`）、`psa_free_key_slot` は大域 `global_data` が同名の 2 つのオブジェクト（12 バイトと 184 バイト）なので `global` の行が使えず、数の借用 `borrow 1082166960 ↦ bytes[184] rw` で書いた。
+
+模型が候補と予測して実際に拒否されたのは、`CTRL:back-tail` の 2 関数だけで、それを模型に入れた後は、予測した 35 関数がすべて `checked` になり、34 が `proved` になった。
+
+### 阻害要因（U15 の後）
+
+| 阻害要因 | 最初 | いずれか |
+| --- | --- | --- |
+| `GLOBAL:outside` | 4 | 17 |
+| `GLOBAL:value` | 2 | 5 |
+| `GP:write` | 0 | 2 |
+| `GLOBAL:ro-store`、`GLOBAL:misaligned` | 0 | 0 |
+
+U15 の前の `GLOBAL` は 64 / 209（最初 / いずれか）だった。後は 6 / 22。窓の外の定数の番地にアクセスする 222 関数のうち、200 はすべてのアクセスがデータのオブジェクトに入る。
+
+- `GLOBAL:outside` の 17：ROM が使う SRAM の語（`0x4084ffec` などを読む `spi_flash_check_and_flush_cache`、`esp_flash_init_main` など 8 関数）、ROM の語（`0x4003fffc`、2 関数）、名前のない SRAM（`rv_core_critical_regs_save` と `restore`、`esp_cpu_intr_get_desc`）、フラッシュの名前のない定数（`div10`、`__dtoa_engine` の `0x42012b10`、`__libc_init_array` の初期化の表、`system_early_init.isra.0`）。どれも数の借用（`borrow N ↦ bytes[K] ro`）なら書ける。決定 6 (a) は `global` の行だけを制限するので、道具が拒否するわけではないが、名前を持たない番地をどう書くかは決めていない。
+- `GLOBAL:value` の 5：`fix_cache_generation_overflow`、`esp_mmu_paddr_find_caps`、`esp_log_cache_get_level`、`retention_entries_join`、`esp_mmu_map_virt`。大域の値についての不変条件が要る。
+- `GP:write` の 2：`call_start_cpu0`（`gp` を設定する）と `rv_core_critical_regs_restore`（退避した `gp` を戻す）。人間の決定（2026-12-05）でどちらも対象外。
+
+`PERIPH:load` と `PERIPH:store` が 1 から 8 に増えたのは、`gp` と添字付きの番地が数になり、窓の中の添字付きのアクセスが見えるようになったためである。
+
+### 次に 1 つ足すと増える数（U15 の後、181 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| 読み出したポインタ（フィールド、Q8） | 33 | 34 | 146 |
+| ROM の callee の契約 | 25 | 35 | 163 |
+| 前に置かれた共有の末尾への後ろ向きの飛び込み（`CTRL:back-tail`） | 14 | 30 | 180 |
+| 生きた経路の終わらない callee（n2 か n3） | 13 | 22 | 116 |
+| レジスタ越しの呼び出し、ジャンプ表 | 13 | 11 | 86 |
+| Zicsr、`fence`、`ecall` | 12 | 10 | 28 |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 10 | 15 | 41、33 |
+| 出所不明のポインタの推論 | 4 | 8 | 40 |
+| 呼び出しが返したポインタ | 3 | 1 | 47 |
+| 大域の残り（全部） | 2 | 2 | 22 |
+| 区画の外の大域、値に依る大域 | 1、1 | 1、1 | 17、5 |
+| callee に能力を渡す、スタックの番地を渡す | 1 | 50、80 | 205、262 |
+
+貪欲な順序では、読み出したポインタ（+33、累計 214）、ROM の callee の契約（+26、240）、`CTRL:back-tail`（+35、275）、レジスタ越しの呼び出し（+35、310）、生きた経路の終わらない callee（+34、344）、Zicsr など（+56、400）と続く。
+
+`CTRL:back-tail` は、阻害要因を持つ関数が 180 と多く、そのうち 166 で最初の阻害要因である。チェッカーの規則（`Fn.edgeOk` の後ろ向きの辺）だけの問題で、信頼の根拠には触れない見込み（設計していない）。コンパイラ（`-Os`）が戻りの命令列を共有して前に置くたびに現れる。単独の増分 14 は「読み出したポインタ」と「ROM の callee の契約」に次ぐ。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
