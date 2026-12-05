@@ -506,7 +506,8 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 
 - `cargo build --locked --release -p nocompiler-cli`：成功。
 - `(cd lean && lake build)`：672 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
-- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：失敗 0（`rv32_lean` の修正後に再実行して 4 件成功）。`rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：144 件成功、失敗 0、ignored 1。`rv32_check` と `rv32_lean`（Lean を走らせる）は実行された。AArch64 の 12 件（`a64_decoders_agree_on_the_corpus`、`a64_decoders_agree_on_field_variants`、`a64_dotprod_semantics_match_qemu`、`a64_dotprod_decoder_matches_llvm`、`a64_dotprod_mutants_are_caught`、`a64_tester_catches_broken_rules`、`a64_accepted_functions_do_not_get_stuck`、`a64_extern_bodies_meet_their_declarations`、`a64_tester_finds_the_known_holes`、`a64_corpus_proves`、`a64_corpus_certs`、`a64_generated_agree`）は、`ld.lld` と `qemu-aarch64-static` が手元にないので `SKIPPED` を出して通った（未実行。U15a はそれらに触れない）。
+- `lake build` の既定の対象の外で RV32 を import する `scripts/rv32/{Dump,Sim,DumpTerm}.lean` も、`lake env lean` で通ることを確かめた。
 - `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：27 件成功（追加 2 件）。Lean を使う `safe prove` のテストはすべて `proved` のまま。
 - `tests/rv32/fixtures/` のすべての `.ann` を `safe prove` で確かめた：単独で 53 関数、呼び出しを持つ 14 の関数は閉じた集合で `proved`（`nc_sum_contradiction` は期待どおり `[sig]`、CLI のテストが確かめる）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
