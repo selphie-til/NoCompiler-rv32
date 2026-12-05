@@ -2236,8 +2236,9 @@ fn safe_prove_assumes_a_callee_that_reads_the_peripheral_window() {
 }
 
 /// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a store
-/// into a block of ioDeny, a call), no bytes in the image (a ROM function), nothing in the set calling
-/// it, a name that is also a function of the set, and a value that is not `SYM=FILE.ann`.
+/// into a block of ioDeny, a call, a global variable its signature does not name), no bytes in the
+/// image (a ROM function), nothing in the set calling it, a name that is also a function of the set,
+/// and a value that is not `SYM=FILE.ann`.
 #[test]
 fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
     let elf = fixture_elf();
@@ -2307,6 +2308,30 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
                 && all.contains("it is a call"),
             "{cmd}: {all}"
         );
+        // reads and writes `uxSchedulerSuspended` at a constant address, but its signature names no
+        // global variable (unit U15d): the contract could not hold. Before U15d this was
+        // `proved_assuming`, on a hypothesis no run meets
+        let op_lock = fixture_ann("spi_flash_op_lock");
+        let bare = dir.path("vTaskSuspendAll.ann");
+        std::fs::write(&bare, "#: fn vTaskSuspendAll []\n#:   stack 0\n").unwrap();
+        let a = format!("vTaskSuspendAll={bare}");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "spi_flash_op_lock",
+                "--ann",
+                &op_lock,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("vTaskSuspendAll: REJECTED [assume] the 4-byte load at 0x4200c0a0 (+0x4) reads 0x40809000, but the byte at 0x40809000 is in no global variable of the signature"),
+            "{cmd}: {all}"
+        );
+        assert!(!all.contains("proved"), "{cmd}: {all}");
         // a ROM function: no bytes in the image
         let a = ann_for("esp_rom_printf");
         let (code, all) = run(

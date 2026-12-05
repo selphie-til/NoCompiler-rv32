@@ -261,8 +261,6 @@ pub fn check_set_assuming(
                 "its bytes cannot be read from the image ({e}); an assumed callee needs its own bytes in the ELF, which a ROM function does not have"
             ))
         })?;
-        assume::screen(&c)
-            .map_err(|m| refuse(format!("{m}. What the screen checks: {}", assume::WHAT)))?;
         let a = parse_ann(elf, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
         let sig = infer::signature(n, &a).map_err(|rejects| {
             (
@@ -273,6 +271,8 @@ pub fn check_set_assuming(
                 },
             )
         })?;
+        assume::screen(&c, &sig)
+            .map_err(|m| refuse(format!("{m}. What the screen checks: {}", assume::WHAT)))?;
         let sig_text = a
             .header
             .iter()

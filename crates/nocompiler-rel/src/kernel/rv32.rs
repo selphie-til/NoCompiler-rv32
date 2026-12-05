@@ -10,9 +10,10 @@
 //! the signature is the `.ann`'s, `rv32::assume::screen` refuses it if its disassembly visibly
 //! calls out, has no return path, accesses the peripheral window in a way the model has no step
 //! for (a store into a block of `ioDeny`, a byte or half-word) or reads it in a loop (unit U14d),
-//! and the module (`Prog.okA`,
-//! `Prog.soundA`) states `meets_i`, `proved_i` and `proved` under the hypothesis `hA : ∀ p ∈
-//! assumed, Meets code p.2.2 p.1 T p.2.1`. The result is `proved_assuming (assumes SYM@ADDR: SIG;
+//! writes gp, or accesses a constant address outside the window that no global variable of its
+//! signature holds (unit U15d), and the module (`Prog.okA`, `Prog.soundA`) states `meets_i`,
+//! `proved_i` and `proved` under the hypothesis `hA : ∀ p ∈ assumed, Meets code p.2.2 p.1 T
+//! p.2.1`. The result is `proved_assuming (assumes SYM@ADDR: SIG;
 //! ...)`, the row's `result` is `proved_assuming` and the ledger lists `callees_assumed`; nothing
 //! checks the hypothesis. What follows is the one-function case.
 //!

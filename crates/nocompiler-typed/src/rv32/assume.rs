@@ -1,4 +1,5 @@
-//! The screen an assumed callee's bytes pass before its contract may be assumed (units U9c, U14d).
+//! The screen an assumed callee's bytes pass before its contract may be assumed (units U9c, U14d,
+//! U15d).
 //!
 //! `safe prove ... --assume SYM=FILE.ann` makes the theorem say: if `SYM`, run on its own bytes,
 //! meets the signature in `FILE.ann`, then the proved functions meet theirs. Nothing here checks
@@ -26,29 +27,50 @@
 //!    `ioDeny` ([`check::io_deny`]). Any other access (a byte or half-word, a word that runs past
 //!    the window's end, a store into a denied block) gets the run stuck in the model, so the
 //!    contract could not hold (P5 of docs/rv32/phase5-widening-design.md);
-//! 6. no read of the window by item 5 is inside a loop (between a backward branch or jump and its
-//!    target): every read of the window is an arbitrary word in the model, so a loop that waits
-//!    for a status bit may never end, and the contract, which says the callee returns, could not
-//!    hold. A value read once before a loop is not looked at.
+//! 6. no load at a constant address (in the window, item 5, or in a global variable, item 8) is
+//!    inside a loop (between a backward branch or jump and its target): every read of the window,
+//!    and since unit U15a of a global variable, is an arbitrary word in the model, so a loop that
+//!    waits for a status bit or a flag may never end, and the contract, which says the callee
+//!    returns, could not hold. A value read once before a loop is not looked at;
+//! 7. (unit U15d) no instruction reachable from the entry writes gp (`Effect::writes_gp`). This is
+//!    the checker's rule `[gp]` applied to the callee's bytes: ESP-IDF's interrupt entry does not
+//!    set gp and its handlers address global variables from it. A callee that writes gp and puts it
+//!    back may still meet its contract, so this item is a policy, not a sign that the contract is
+//!    false;
+//! 8. (unit U15d) every load or store whose address is a known constant and that misses the window
+//!    lies, every byte, inside the signature's global variables (its borrows whose base and length
+//!    are numbers, `Cap.constRange`; the ranges `global SYM ro|rw` expands to), inside read-write
+//!    ones for a store, and is aligned to its width. Any other such access is outside every range
+//!    the contract lets the callee touch (the window is item 5; a constant is no stack address and,
+//!    as far as the screen looks, in no buffer a parameter names), or gets the run stuck
+//!    (misaligned), so the contract could not hold. gp counts as the constant of the signature's
+//!    `in gp: int(N)` (unit U15c), which item 7 keeps for the whole run; without that clause gp is
+//!    any word, and a load or store at gp plus a constant is refused (its address is outside the
+//!    signature's ranges for some gp).
 //!
 //! Item 4 is a graph property of the instructions. A loop with an exit passes it whether or not
-//! it terminates, so "always returns" is not established. Item 5 sees only constant addresses: a
-//! window access through a pointer the callee is given or loads is not seen.
+//! it terminates, so "always returns" is not established. Items 5 and 8 see only constant
+//! addresses (gp included): an access through a pointer the callee is given or loads, or through
+//! an index, is not seen. Item 8 does not read the entry constraint, so it refuses a constant that a
+//! parameter's buffer would hold.
 
-use super::check::{self, Dom, Effect, Form, IO_HI, IO_LO, effect, fetch, target_of};
+use super::check::{self, Dom, Effect, Form, GP, IO_HI, IO_LO, effect, fetch, target_of};
+use crate::sig::{CapKind, Sig};
+use crate::syntax::Mode;
 use nocompiler_rv::rv32::Instr;
 use nocompiler_rv::rv32_elf::Code;
 
 /// What the screen checks, for the message of a refusal and the documentation.
-pub const WHAT: &str = "every parcel decodes; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no such `lw` is inside a loop. It is a heuristic over the disassembly, not a proof";
+pub const WHAT: &str = "every parcel decodes; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
 
 /// The region the assumed contract is about: the symbol's own bytes.
 pub fn dom(code: &Code) -> Dom {
     vec![(code.base, 2 * code.halves.len() as u64)]
 }
 
-/// `Ok` when the callee passes the screen; `Err` says which instruction fails which item.
-pub fn screen(code: &Code) -> Result<(), String> {
+/// `Ok` when the callee, with the signature of its `.ann`, passes the screen; `Err` says which
+/// instruction fails which item.
+pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
     let size = code.halves.len();
     let entry = code.base;
     let at = |k: usize| format!("{:#010x} (+{:#x})", entry.wrapping_add(2 * k as u32), 2 * k);
@@ -156,8 +178,28 @@ pub fn screen(code: &Code) -> Result<(), String> {
             at(insns[n].0)
         ));
     }
-    // the accesses to the peripheral window at a constant address
-    let known = consts(entry, &insns, &succs);
+    // gp is never written (item 7)
+    if let Some((k, _)) = insns
+        .iter()
+        .enumerate()
+        .find(|(n, (_, d))| reach[*n] && effect(&d.instr).writes_gp())
+        .map(|(_, x)| x)
+    {
+        return Err(format!(
+            "the instruction at {} writes gp; gp is never written (interrupt handlers address global variables from it), in an assumed callee as in a checked function",
+            at(*k)
+        ));
+    }
+    // the accesses at a constant address: the peripheral window (item 5), the signature's global
+    // variables (item 8)
+    let gp = sig
+        .ins
+        .iter()
+        .find(|(r, _)| r.0 == GP)
+        .and_then(|(_, e)| e.as_const())
+        .map_or(Val::Gp(0), |c| Val::K(c.rem_euclid(1 << 32) as u32));
+    let globals = globals_of(sig);
+    let known = consts(entry, gp, &insns, &succs);
     let mut reads = Vec::new();
     for (n, (k, d)) in insns.iter().enumerate() {
         let Some(regs) = &known[n] else { continue };
@@ -166,16 +208,37 @@ pub fn screen(code: &Code) -> Result<(), String> {
             Effect::Store(op, rs1, _, off) => (rs1, off, op.width(), true),
             _ => continue,
         };
-        let Some(c) = regs[usize::from(base)] else {
-            continue;
+        let what = || {
+            format!(
+                "the {w}-byte {} at {}",
+                if store { "store" } else { "load" },
+                at(*k)
+            )
+        };
+        let verb = if store { "writes" } else { "reads" };
+        let c = match regs[usize::from(base)] {
+            None => continue,
+            Some(Val::Gp(_)) => {
+                return Err(format!(
+                    "{} addresses memory from gp, but the signature has no `in gp: int(N)` (in ESP-IDF, `in gp: int(__global_pointer$)`): the contract is about every value of gp, and for some of them the address is outside every range the signature names, so the contract could not hold",
+                    what()
+                ));
+            }
+            Some(Val::K(c)) => c,
         };
         let a = i128::from(c.wrapping_add(off as u32));
         if let Some(why) = io_refusal(a, w, store) {
             return Err(format!(
-                "the {w}-byte {} at {} {} {a:#010x}, in the peripheral window, but {why}: the model has no step for it, so the contract could not hold",
-                if store { "store" } else { "load" },
-                at(*k),
-                if store { "writes" } else { "reads" },
+                "{} {verb} {a:#010x}, in the peripheral window, but {why}: the model has no step for it, so the contract could not hold",
+                what()
+            ));
+        }
+        if (a + i128::from(w) <= IO_LO || IO_HI <= a)
+            && let Some(why) = global_refusal(&globals, a, w, store)
+        {
+            return Err(format!(
+                "{} {verb} {a:#010x}, but {why}, so the contract could not hold",
+                what()
             ));
         }
         if !store {
@@ -187,8 +250,13 @@ pub fn screen(code: &Code) -> Result<(), String> {
     for (n, ss) in succs.iter().enumerate().filter(|(n, _)| reach[*n]) {
         for &t in ss.iter().filter(|t| **t <= n) {
             if let Some((m, a)) = reads.iter().find(|(m, _)| t <= *m && *m <= n) {
+                let place = if (IO_LO..IO_HI).contains(a) {
+                    "the peripheral window"
+                } else {
+                    "a global variable"
+                };
                 return Err(format!(
-                    "the load at {} reads the peripheral window ({a:#010x}) inside the loop that the branch or jump at {} closes: every read of the window is an arbitrary word in the model, so a loop that waits on one may never end and the contract (which says the callee returns) could not hold",
+                    "the load at {} reads {place} ({a:#010x}) inside the loop that the branch or jump at {} closes: every read of the window or of a global variable is an arbitrary word in the model, so a loop that waits on one may never end and the contract (which says the callee returns) could not hold",
                     at(insns[*m].0),
                     at(insns[n].0)
                 ));
@@ -229,38 +297,101 @@ fn io_refusal(a: i128, w: u32, store: bool) -> Option<String> {
     None
 }
 
-/// The registers that hold a known constant before each instruction (indices into `insns`), for
-/// the instructions reachable from the entry (`None` for the others): `lui`, `auipc`, and `addi`
-/// or `add` of known constants make one, any other write forgets it, and where paths meet only
-/// the constants they agree on are kept. x0 is 0.
+/// The byte ranges `[base, base + len)` of the signature's global variables (its borrows whose base
+/// and length are numbers, [`witness::const_range`](super::witness::const_range)) and whether each
+/// is read-write.
+fn globals_of(sig: &Sig) -> Vec<(i128, i128, bool)> {
+    sig.borrow
+        .iter()
+        .filter(|b| super::witness::const_range(b))
+        .filter_map(|b| match &b.kind {
+            CapKind::Bytes {
+                base, len, mode, ..
+            } => Some((base.konst, base.konst + len.konst, *mode == Mode::Rw)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Why an access of `w` bytes at `a`, outside the window, is one the contract cannot allow (item 8),
+/// or `None`: every byte lies in a global variable of the signature (a read-write one for a store)
+/// and the address is aligned to the width.
+fn global_refusal(globals: &[(i128, i128, bool)], a: i128, w: u32, store: bool) -> Option<String> {
+    let w = i128::from(w);
+    if let Some(x) = (a..a + w).find(|x| {
+        !globals
+            .iter()
+            .any(|(lo, hi, rw)| (*rw || !store) && lo <= x && x < hi)
+    }) {
+        let ro = store && globals.iter().any(|(lo, hi, _)| *lo <= x && x < *hi);
+        return Some(if ro {
+            format!(
+                "the byte at {x:#010x} is in a read-only global variable of the signature (a store needs `global SYM rw`)"
+            )
+        } else {
+            format!(
+                "the byte at {x:#010x} is in no global variable of the signature (`global SYM ro|rw`, or a borrow whose base and length are numbers)"
+            )
+        });
+    }
+    (a % w != 0).then(|| {
+        format!("the address is not a multiple of {w} (a misaligned access gets the run stuck)")
+    })
+}
+
+/// What the screen knows of a register: a constant, or (when the signature does not say gp's value)
+/// the entry gp plus a constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Val {
+    K(u32),
+    Gp(u32),
+}
+
+impl Val {
+    fn add(self, x: Val) -> Option<Val> {
+        match (self, x) {
+            (Val::K(a), Val::K(b)) => Some(Val::K(a.wrapping_add(b))),
+            (Val::K(a), Val::Gp(b)) | (Val::Gp(b), Val::K(a)) => Some(Val::Gp(a.wrapping_add(b))),
+            (Val::Gp(_), Val::Gp(_)) => None,
+        }
+    }
+}
+
+/// The registers that hold a known value before each instruction (indices into `insns`), for the
+/// instructions reachable from the entry (`None` for the others): x0 is 0 and gp is `gp` at the
+/// entry (item 7 keeps it); `lui`, `auipc`, and `addi` or `add` of known values make one, any other
+/// write forgets it, and where paths meet only the values they agree on are kept.
 fn consts(
     entry: u32,
+    gp: Val,
     insns: &[(usize, nocompiler_rv::rv32::Decoded)],
     succs: &[Vec<usize>],
-) -> Vec<Option<[Option<u32>; 32]>> {
+) -> Vec<Option<[Option<Val>; 32]>> {
     let mut zero = [None; 32];
-    zero[0] = Some(0);
-    let mut state: Vec<Option<[Option<u32>; 32]>> = vec![None; insns.len()];
+    zero[0] = Some(Val::K(0));
+    zero[usize::from(GP)] = Some(gp);
+    let mut state: Vec<Option<[Option<Val>; 32]>> = vec![None; insns.len()];
     state[0] = Some(zero);
     let mut changed = true;
     while changed {
         changed = false;
         for (n, (k, d)) in insns.iter().enumerate() {
             let Some(mut r) = state[n] else { continue };
-            let get = |r: &[Option<u32>; 32], x: u8| r[usize::from(x)];
+            let get = |r: &[Option<Val>; 32], x: u8| r[usize::from(x)];
             let (rd, v) = match effect(&d.instr) {
-                Effect::Write(rd, Form::Const(c)) => (rd, Some(c)),
+                Effect::Write(rd, Form::Const(c)) => (rd, Some(Val::K(c))),
                 Effect::Write(rd, Form::Addi(rs, imm)) => {
-                    (rd, get(&r, rs).map(|c| c.wrapping_add(imm as u32)))
+                    (rd, get(&r, rs).and_then(|c| c.add(Val::K(imm as u32))))
                 }
-                Effect::Write(rd, Form::Add(a, b)) => (
-                    rd,
-                    get(&r, a).zip(get(&r, b)).map(|(x, y)| x.wrapping_add(y)),
-                ),
+                Effect::Write(rd, Form::Add(a, b)) => {
+                    (rd, get(&r, a).zip(get(&r, b)).and_then(|(x, y)| x.add(y)))
+                }
                 Effect::Write(rd, _) | Effect::Load(_, rd, _, _) => (rd, None),
                 Effect::Auipc(rd, imm) => (
                     rd,
-                    Some(entry.wrapping_add(2 * *k as u32).wrapping_add(imm << 12)),
+                    Some(Val::K(
+                        entry.wrapping_add(2 * *k as u32).wrapping_add(imm << 12),
+                    )),
                 ),
                 _ => (0, None),
             };
@@ -293,6 +424,18 @@ mod tests {
         }
     }
 
+    /// The signature of the header lines `lines` (after `#: fn f []`, before `#: stack 0`).
+    fn sig(lines: &str) -> Sig {
+        let text = format!("#: fn f []\n{lines}#:   stack 0\n");
+        let a = super::super::ann::parse(&text, "f").unwrap();
+        super::super::infer::signature("f", &a).unwrap()
+    }
+
+    /// The screen with a signature that names no global variable and says nothing of gp.
+    fn screen_bare(c: &Code) -> Result<(), String> {
+        screen(c, &sig(""))
+    }
+
     const RET: u16 = 0x8082;
     const LI_A0_1: u16 = 0x4505;
     const BEQZ_A0_4: u16 = 0xc111;
@@ -300,9 +443,9 @@ mod tests {
 
     #[test]
     fn a_leaf_with_a_return_on_every_path_passes() {
-        assert_eq!(screen(&code(&[LI_A0_1, RET])), Ok(()));
+        assert_eq!(screen_bare(&code(&[LI_A0_1, RET])), Ok(()));
         // a branch over one instruction, both ways reach the `ret`
-        assert_eq!(screen(&code(&[BEQZ_A0_4, LI_A0_1, RET])), Ok(()));
+        assert_eq!(screen_bare(&code(&[BEQZ_A0_4, LI_A0_1, RET])), Ok(()));
     }
 
     // lui a5, 0x60096 (PCR); lui a5, 0x600c2 (BUS_MONITOR, a block of ioDeny)
@@ -317,14 +460,14 @@ mod tests {
     fn a_word_read_of_the_window_passes_and_a_stuck_access_is_refused() {
         // a word of PCR, or of BUS_MONITOR (a block of ioDeny only limits stores): the model reads it
         let pcr = [&LUI_PCR[..], &[C_LW_A0, RET]].concat();
-        assert_eq!(screen(&code(&pcr)), Ok(()));
+        assert_eq!(screen_bare(&code(&pcr)), Ok(()));
         let bus = [&LUI_BUS_MONITOR[..], &[C_LW_A0, RET]].concat();
-        assert_eq!(screen(&code(&bus)), Ok(()));
+        assert_eq!(screen_bare(&code(&bus)), Ok(()));
         // a constant outside the window is no peripheral (strcmp's mask: lui a5, 0x7f7f8)
-        assert_eq!(screen(&code(&[0x87b7, 0x7f7f, RET])), Ok(()));
+        assert_eq!(screen_bare(&code(&[0x87b7, 0x7f7f, RET])), Ok(()));
         // esp_cache_err_clear_active_err: lui a5, 0x600c8; addi a5, a5, 0; li a4, 31;
         // sw a4, 364(a5) (CACHE, denied)
-        let e = screen(&code(&[
+        let e = screen_bare(&code(&[
             0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa623, 0x16e7, RET,
         ]))
         .unwrap_err();
@@ -333,10 +476,10 @@ mod tests {
             "{e}"
         );
         // lui a5, 0x60004 (I2C); sw zero, -2048(a5): the address is in MSPI1, a denied block
-        let e = screen(&code(&[0x47b7, 0x6000, 0xa023, 0x8007, RET])).unwrap_err();
+        let e = screen_bare(&code(&[0x47b7, 0x6000, 0xa023, 0x8007, RET])).unwrap_err();
         assert!(e.contains("0x60003800") && e.contains("MSPI1"), "{e}");
         // lbu a0, 0(a5): a byte of the window
-        let e = screen(&code(&[&LUI_PCR[..], &[0xc503, 0x0007, RET]].concat())).unwrap_err();
+        let e = screen_bare(&code(&[&LUI_PCR[..], &[0xc503, 0x0007, RET]].concat())).unwrap_err();
         assert!(
             e.contains("1-byte load") && e.contains("only a 4-byte `lw`"),
             "{e}"
@@ -347,7 +490,7 @@ mod tests {
     fn a_loop_that_reads_the_window_is_refused() {
         // lui a5, 0x60096; L: c.lw a4, 0(a5); c.beqz a4, L; ret: polls a status word
         let poll = [&LUI_PCR[..], &[C_LW_A4, BEQZ_A4_BACK, RET]].concat();
-        let e = screen(&code(&poll)).unwrap_err();
+        let e = screen_bare(&code(&poll)).unwrap_err();
         assert!(
             e.contains("may never end") && e.contains("0x60096000"),
             "{e}"
@@ -355,39 +498,125 @@ mod tests {
         // a word read once before a loop: lui a5, 0x60096; c.lw a4, 0(a5); L: c.beqz a4, L; ret
         // (the screen does not follow the value)
         let once = [&LUI_PCR[..], &[C_LW_A4, 0xc301, RET]].concat();
-        assert_eq!(screen(&code(&once)), Ok(()));
+        assert_eq!(screen_bare(&code(&once)), Ok(()));
         // the same loop on a register that is not a known constant reads no window the screen sees
         let ram = [LI_A0_1, C_LW_A4, BEQZ_A4_BACK, RET];
-        assert_eq!(screen(&code(&ram)), Ok(()));
+        assert_eq!(screen_bare(&code(&ram)), Ok(()));
+    }
+
+    // vTaskSuspendAll: lui a4, 0x40809; c.lw a5, 0(a4); c.addi a5, 1; c.sw a5, 0(a4); ret
+    const SUSPEND: [u16; 6] = [0x9737, 0x4080, 0x431c, 0x0785, 0xc31c, RET];
+    // uxSchedulerSuspended, 0x40809000, 4 bytes
+    const SUSPENDED_RW: &str = "#:   borrow 1082167296 ↦ bytes[4] rw\n";
+
+    #[test]
+    fn an_access_at_a_constant_address_needs_a_global_of_the_signature() {
+        let c = code(&SUSPEND);
+        assert_eq!(screen(&c, &sig(SUSPENDED_RW)), Ok(()));
+        // no global variable: the load at 0x40809000 is outside every range of the contract
+        let e = screen_bare(&c).unwrap_err();
+        assert!(
+            e.contains("4-byte load at 0x40800004 (+0x4) reads 0x40809000")
+                && e.contains("in no global variable of the signature"),
+            "{e}"
+        );
+        // read-only: the store is refused
+        let e = screen(&c, &sig("#:   borrow 1082167296 ↦ bytes[4] ro\n")).unwrap_err();
+        assert!(
+            e.contains("store at 0x40800008 (+0x8)") && e.contains("read-only global variable"),
+            "{e}"
+        );
+        // a global elsewhere (xTickCount) does not hold it
+        let e = screen(&c, &sig("#:   borrow 1082167332 ↦ bytes[4] rw\n")).unwrap_err();
+        assert!(e.contains("in no global variable"), "{e}");
+        // two bytes of the word in one global and two in the next: every byte is held
+        let split = "#:   borrow 1082167296 ↦ bytes[2] rw\n#:   borrow 1082167298 ↦ bytes[2] rw\n";
+        assert_eq!(screen(&c, &sig(split)), Ok(()));
+        // lui a4, 0x40809; lw a5, 2(a4); ret: inside an 8-byte global, but not 4-aligned
+        let e = screen(
+            &code(&[0x9737, 0x4080, 0x2783, 0x0027, RET]),
+            &sig("#:   borrow 1082167296 ↦ bytes[8] ro\n"),
+        )
+        .unwrap_err();
+        assert!(e.contains("not a multiple of 4"), "{e}");
+    }
+
+    // lui a5, 0x40809; L: c.lw a4, 0(a5); c.beqz a4, L; ret: waits for a global flag
+    const LUI_A5_GLOBAL: [u16; 2] = [0x97b7, 0x4080];
+
+    #[test]
+    fn a_loop_that_reads_a_global_is_refused() {
+        let poll = [&LUI_A5_GLOBAL[..], &[C_LW_A4, BEQZ_A4_BACK, RET]].concat();
+        let e = screen(&code(&poll), &sig(SUSPENDED_RW)).unwrap_err();
+        assert!(
+            e.contains("reads a global variable (0x40809000)") && e.contains("may never end"),
+            "{e}"
+        );
+    }
+
+    // modem_clock_device_context: addi a0, gp, -580; lhu a5, 14(a0); ret
+    const DEV_FROM_GP: [u16; 5] = [0x8513, 0xdbc1, 0x5783, 0x00e5, RET];
+    // dev.1, 0x408078c0, 60 bytes
+    const DEV_RW: &str = "#:   borrow 1082161344 ↦ bytes[60] rw\n";
+    // __global_pointer$ of the fixture, 0x40807b04
+    const IN_GP: &str = "#:   in gp: int(1082161924)\n";
+
+    #[test]
+    fn gp_is_the_constant_of_the_in_clause() {
+        let c = code(&DEV_FROM_GP);
+        assert_eq!(screen(&c, &sig(&format!("{IN_GP}{DEV_RW}"))), Ok(()));
+        // gp of another value: the half-word is outside dev.1
+        let e = screen(&c, &sig(&format!("#:   in gp: int(1082162924)\n{DEV_RW}"))).unwrap_err();
+        assert!(e.contains("in no global variable"), "{e}");
+        // no `in gp`: gp is any word
+        let e = screen(&c, &sig(DEV_RW)).unwrap_err();
+        assert!(
+            e.contains("addresses memory from gp") && e.contains("in gp"),
+            "{e}"
+        );
+        // modem_clock_domain_icg_config: addi a0, gp, -592; ret: gp is read, no memory is touched
+        assert_eq!(screen_bare(&code(&[0x8513, 0xdb01, RET])), Ok(()));
+    }
+
+    #[test]
+    fn a_write_to_gp_is_refused() {
+        // c.addi gp, 4; c.addi gp, -4; ret: gp is put back, still refused
+        let e = screen_bare(&code(&[0x0191, 0x11f1, RET])).unwrap_err();
+        assert!(
+            e.contains("instruction at 0x40800000 (+0x0) writes gp"),
+            "{e}"
+        );
+        // past a `ret` nothing is reachable: ret; c.addi gp, 4; ret
+        assert_eq!(screen_bare(&code(&[RET, 0x0191, RET])), Ok(()));
     }
 
     #[test]
     fn no_return_path_is_refused() {
-        let e = screen(&code(&[J_SELF])).unwrap_err();
+        let e = screen_bare(&code(&[J_SELF])).unwrap_err();
         assert!(e.contains("no `ret`"), "{e}");
         // a branch whose fall-through is a loop with no exit
-        let e = screen(&code(&[BEQZ_A0_4, J_SELF, RET])).unwrap_err();
+        let e = screen_bare(&code(&[BEQZ_A0_4, J_SELF, RET])).unwrap_err();
         assert!(e.contains("may never return"), "{e}");
     }
 
     #[test]
     fn a_call_or_a_jump_out_or_running_off_the_end_is_refused() {
         // jal ra, 0 (a call to itself); ret
-        let e = screen(&code(&[0x00ef, 0x0000, RET])).unwrap_err();
+        let e = screen_bare(&code(&[0x00ef, 0x0000, RET])).unwrap_err();
         assert!(e.contains("it is a call"), "{e}");
         // c.j +8, out of a 2-parcel symbol
-        let e = screen(&code(&[0xa021, RET])).unwrap_err();
+        let e = screen_bare(&code(&[0xa021, RET])).unwrap_err();
         assert!(e.contains("outside the symbol"), "{e}");
-        let e = screen(&code(&[LI_A0_1])).unwrap_err();
+        let e = screen_bare(&code(&[LI_A0_1])).unwrap_err();
         assert!(e.contains("runs off the end"), "{e}");
         // jalr x0, 0(a5): a jump through a register
-        let e = screen(&code(&[0x8782, RET])).unwrap_err();
+        let e = screen_bare(&code(&[0x8782, RET])).unwrap_err();
         assert!(e.contains("through a register"), "{e}");
     }
 
     #[test]
     fn undecodable_bytes_are_refused() {
-        let e = screen(&code(&[0x0000, RET])).unwrap_err();
+        let e = screen_bare(&code(&[0x0000, RET])).unwrap_err();
         assert!(e.contains("do not decode"), "{e}");
     }
 }
