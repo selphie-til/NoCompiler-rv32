@@ -9,7 +9,8 @@
 #
 # Safety only: the `or` makes a5 any word, so `a5 + 19` may wrap and the `bgeu` gives no bound. Two
 # `lw` read the peripheral window (unit U14b). A closed set with `efuse_hal_blk_version`. Three edges
-# reach L (offset 0x34). Measured after U14b; not run by CI.
+# reach L (offset 0x34). Measured after U14b. Run by CI with the callee assumed (`proved_assuming`)
+# and as the closed set (`safe_prove_assumes_a_callee_that_reads_the_peripheral_window`, unit U14d).
 #: fn get_act_hp_dbias []
 #:   out    a0: int
 #:   stack  16

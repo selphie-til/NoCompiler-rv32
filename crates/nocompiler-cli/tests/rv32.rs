@@ -1529,6 +1529,94 @@ fn safe_prove_assuming_a_callee_says_proved_assuming() {
     );
 }
 
+/// A callee that reads the peripheral window can be assumed (unit U14d): `get_act_hp_dbias` with
+/// `efuse_hal_blk_version` (two `lw` of the EFUSE0 word 0x600b484c) named by `--assume` is
+/// `proved_assuming`; the model has a step for the reads (U14a), so the hypothesis can hold, and the
+/// closed set of the two proves it for the same bytes (`TypedTests/RV32IoAssume.lean` discharges it).
+/// Needs Lean.
+#[test]
+fn safe_prove_assumes_a_callee_that_reads_the_peripheral_window() {
+    const TEST: &str = "safe_prove_assumes_a_callee_that_reads_the_peripheral_window";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-assuming-io");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let (hp, blk) = (
+        fixture_ann("get_act_hp_dbias"),
+        fixture_ann("efuse_hal_blk_version"),
+    );
+    let ledger = dir.path("ledger.json");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "get_act_hp_dbias",
+        "--ann",
+        &hp,
+        "--assume",
+        &format!("efuse_hal_blk_version={blk}"),
+        "--ledger",
+        &ledger,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("get_act_hp_dbias: proved_assuming (assumes efuse_hal_blk_version@0x408006ba: fn efuse_hal_blk_version [] out a0: int(r) where 0 ≤ r ∧ r ≤ 307 stack 0; ")
+            && text.contains("theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let f = &led["files"][0]["functions"][0];
+    assert_eq!(f["status"], "proved_assuming", "{f}");
+    assert_eq!(
+        f["evidence"]["callees_assumed"][0]["name"],
+        "efuse_hal_blk_version"
+    );
+    // the closed set proves the callee's contract on the same bytes
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "get_act_hp_dbias",
+        "--ann",
+        &hp,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for name in ["get_act_hp_dbias", "efuse_hal_blk_version"] {
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(&format!(
+                    "{name}: proved (closed set of 2: get_act_hp_dbias, efuse_hal_blk_version; "
+                )) && l.contains("axioms propext, Classical.choice, Quot.sound; ")),
+            "{name}: {text}"
+        );
+    }
+}
+
 /// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a store
 /// into a block of ioDeny, a call), no bytes in the image (a ROM function), nothing in the set calling
 /// it, a name that is also a function of the set, and a value that is not `SYM=FILE.ann`.

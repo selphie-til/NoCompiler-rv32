@@ -8,7 +8,8 @@
 # The two `lw` read the same register (0x600b484c, EFUSE0 + 0x4c, unit U14b). Each read is a fresh
 # unknown word: the model does not say that the two agree, and nothing here needs them to. The result
 # is at most 3 * 100 + 7. Called by `get_act_lp_dbias` (a closed set); run by CI
-# (`safe_prove_proves_the_surveyed_firmware_functions`).
+# (`safe_prove_proves_the_surveyed_firmware_functions`). Also the assumed callee of `get_act_hp_dbias`
+# (`--assume`, unit U14d).
 #: fn efuse_hal_blk_version []
 #:   out    a0: int(r)
 #:   where  0 ≤ r ∧ r ≤ 307
