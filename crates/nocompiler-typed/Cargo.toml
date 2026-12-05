@@ -10,6 +10,8 @@ authors.workspace = true
 
 [dependencies]
 clap = { workspace = true }
+# the RV32 decoder and the ELF32 function reader (src/rv32/): no dependencies of its own
+nocompiler-rv = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
 

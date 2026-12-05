@@ -1,0 +1,11 @@
+# xTaskGetTickCount from esp32c61.elf (0x40804d86, 10 bytes, IRAM): FreeRTOS's tick count.
+#
+#   xTaskGetTickCount():  a5 := 0x40809000 (lui); a0 := *(uint32 *)(a5 + 36); ret
+#
+# Safety only. `xTickCount` (0x40809024, 4 bytes, `.dram0.bss`) is written by the tick interrupt
+# (`xTaskIncrementTick`) at any moment; the `global` line makes its bytes shared (unit U15a): the
+# theorem lets them take any value after every step, so it covers the runs the interrupt lands in.
+#: fn xTaskGetTickCount []
+#:   global xTickCount ro
+#:   out    a0: int
+#:   stack  0

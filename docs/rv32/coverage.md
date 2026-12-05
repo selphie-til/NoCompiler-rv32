@@ -1,0 +1,396 @@
+# RV32 検査器の到達範囲の計測
+
+2026-12-04 時点。対象は `tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）。計測は 2 回ある。最初は U9c の完了後（`da0975da`）のチェッカーで、規則表に穴がありチェッカーも Lean も変えていない。次に U10（算術の規則表、[`u10-arith.md`](u10-arith.md)）の後で、同じ ELF を `scripts/rv32/coverage.py` の更新した模型で数え直した。**U10 の後の数は「U10 の後」の節にあり、それより前の節の表は U10 の前の状態である**（2026-12-05 に U11 の後の数を「U11 の後」の節に足した）（`RULE` の行と「今の状態から 1 つ」の表。「規則表を完全にしたうえで」の表は U10 の後の状態に等しい）。AGENTS.md の「U9 の後の方向」（2026-12-04）の最初の段階にあたる。
+
+目的は、実際のファームウェアの関数のうち今のチェッカーが受理しうるものがどれだけあるか、残りを何が止めているか、次にどの規則を足すと関数が最も増えるかを、機械的に数えることである。
+
+`候補` は「このチェッカーが受理しうる形」であって、証明できるという意味ではない。`.ann` を書き、ループに不変条件を足し、チェッカーの型付けが通って初めて `proved` になる。
+
+## 方法と再実行
+
+```sh
+python3 -I scripts/rv32/coverage.py [ELF] [--no-build] [--dump FILE] [--json OUT] [--n1-branches eq|all]
+python3 -I scripts/rv32/coverage.py --list 'RULE:*' [--only 'RULE:*']   # 阻害要因で関数を引く
+python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関数の分類と理由
+```
+
+全体で約 3 秒（`--no-build` なら 1 秒）。出力は 2 つの模型で別に取れる（`--rules strict|lenient`）。標準出力が本書の表の元である。フィクスチャの ELF を渡したときは、末尾で自己検査（`proved` の 8 関数が候補になること、既知の拒否理由を持つ 6 関数が持つこと）を行い、食い違えば終了コード 1 を返す。
+
+- `crates/nocompiler-rv/examples/rv32_dump.rs`：ELF の関数シンボルごとに、チェッカーと Lean モデルが使うデコーダ（`nocompiler_rv::rv32::decode_at`）で命令を読み、タブ区切りで出す。逆アセンブラの文字列は使わない。デコードできない parcel は `X` 行で出る。
+- `scripts/rv32/coverage.py`：その出力を読み、関数ごとに阻害要因の集合を作る。`Instr.effect`（`crates/nocompiler-typed/src/rv32/check.rs`）の規則表、`rv32::assume::screen`、U9b/U9c の呼び出しの規則を、Python に書き写した「チェッカーの模型」である。値の流れ（引数のポインタ、定数、sp からのオフセット、メモリから読んだ値）は命令の前向きのデータフロー解析で追う。
+- 数える単位は、関数シンボルの別名をまとめた**入口の番地**である。
+- 命令の結果の型は、チェッカーの `Form.tyx`（U10）に従う（`--rules strict`、既定）。線形式（`lui`、`sub`、`xori -1`、定数との `sll`/`mul`）、有界の語（下位マスク、比較、定数での `remu`）、ポインタの切り下げ（上位マスク）以外は、オペランドと無関係な新しい変数として扱う。U10 の前は規則表にない命令を `Form.any` として扱い、`lui` と `sub` だけを仮定で線形式にしていた。`--rules lenient` は、どの演算もオペランドの出所を保ち、定数がどの命令でも畳み込まれる上限である。
+
+### 阻害要因
+
+| 族 | 内容 |
+| --- | --- |
+| `PROFILE` | RV32IMC にデコードできない parcel。Zicsr、`ecall`/`mret` など、`unimp`（`0x0000`）、A、Zcb/Zcmp、Zb、浮動小数点を分けて数える |
+| `SELECT` | `--function` で選べない（大きさ 0、同名のシンボルが複数） |
+| `RULE` | デコードできるが規則表 `Instr.effect` に規則がない命令（`lui`、`andi`、`or`、`sub` など。チェッカーの文面は `[profile]`） |
+| `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。`ioDeny` のブロックに書く `sw`（`PERIPH:store-deny`。CPU_APM のブロックのうち MODEM_SYSCON と MODEM_LPCON の部分は `PERIPH:store-deny-modem`、名前のない部分は `PERIPH:store-deny-gap`）、4 バイト境界の窓の中の語でないか添字のあるストア（`PERIPH:store`）とロード（`PERIPH:load`）。U14c より前は窓へのストアをすべて `PERIPH:store` とした（「U14c の後」）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
+| `GLOBAL` | 基底が定数番地か `gp` のロード・ストア（チェッカーに大域の能力がない）。フラッシュ、SRAM、ROM、`gp` に分ける |
+| `MEM` | 基底がメモリから読んだポインタ（`loaded-ptr`、フィールドが要る）、呼び出しが返したポインタ（`returned-ptr`）、出所不明（`unknown-base`） |
+| `CALL` | ROM（`0x40000000..0x407fffff`）、レジスタ越し、行き先不明、自分自身、終わらない関数への呼び出し |
+| `TAIL` | リンクせずに自分のシンボルの外へ飛ぶ（`jal x0`、定数に解けた `jalr x0`）。ELF の関数へ（`direct`）と ROM へ（`rom`） |
+| `JUMP` | `ret` でないレジスタ越しの `jalr x0`（ジャンプ表か、レジスタの末尾呼び出し） |
+| `CTRL` | シンボルの外への分岐、末尾から外へ落ちる制御 |
+| `FRAME` | スタックの番地が呼び出しに渡る・ストアされる（`addr-escape`）、sp を `addi sp, sp, imm` 以外で書く（`variable`）、sp が入口からの既知のオフセットでない、呼び出し元のフレームや現在の sp より下へのアクセス（`inconsistent`） |
+| `CALLEE`（導出） | 直接の callee が受理されない（`blocked`）、callee が引数のポインタを通して読み書きする（`cap`。`calleeSigOk` は能力のある署名を拒否する） |
+
+「候補」は、阻害要因が空で、直接の callee がすべて（再帰的に）候補で、callee に能力が要らない関数である。末尾呼び出し先と呼び出し先は同じ扱いで、閉じた集合に入れる。`--assume` で仮定する callee を許した場合の数も別に出す（下記）。
+
+「最初の阻害要因」は順序に依る。表には 2 つ出す。「チェッカーの順」は `PROFILE > SELECT > RULE > PERIPH > ...` で、デコード、規則表、領域の順に並べたものである（実際に先に拒否される層とは限らない）。「難しいものを先」は `RULE` を最後にして、算術規則を足したあとに残る壁を見せる。
+
+### 終わらない関数の見つけ方
+
+- 名前：`abort`、`__assert_func`、`__assert`、`esp_system_abort`、`panic_abort`、`_exit`、`exit`、`esp_restart`、`esp_restart_noos`、`esp_restart_noos_dig`、`__stack_chk_fail`、`xt_unhandled_exception`、`panic_restart`、`esp_panic_handler`、`panicHandler`、`_panic_handler`。`panic` や `abort` を部分一致で拾うと `panic_print_str` のように戻る関数まで入るので、完全一致だけにした。ROM のシンボルも同じ名前で見る。
+- 構造：入口から `ret` にも「戻りうる出口」（レジスタ越しのジャンプ、終わらない関数以外への末尾呼び出し、デコードできない parcel）にも着けない関数。終わらない関数を呼んだ点は後続を持たないものとして、不動点まで繰り返す。結果は 26 関数（名前 11、構造 15。`_vector_table` のようにシンボルがテーブルのものも含む）。
+
+## 結果
+
+### 件数
+
+| 項目 | 数 |
+| --- | --- |
+| 関数シンボル（`STT_FUNC`、セクションに定義） | 882 |
+| 入口の番地（別名をまとめる） | 851（別名 31） |
+| バイト列のある入口 | 848（大きさ 0 が 3） |
+| デコードした命令 | 29,398（デコードできない parcel 214、すべて 30 関数） |
+| ROM の絶対シンボル | 867 |
+
+phase5-widening-design.md の「現状」の 861 は、`llvm-objdump -d` の `<名前>:` の見出しの数に一致した（`STT_FUNC` でないラベルを含む）。以下は `STT_FUNC` の入口の番地 851 を分母にする。別名のあるものは、`--function` で選べる名前を先に出す。
+
+### 受理されうる関数
+
+| | 関数 |
+| --- | --- |
+| 候補（今のチェッカー、閉じた呼び出しの集合） | **77**（9%） |
+| うち、命令が 2 つ以下でメモリにも呼び出しにも触れない（`ret`、`li a0, N; ret`） | 60 |
+| 残り | **17** |
+| 規則表がすべての命令を持つとしたとき | 106 |
+| `--assume` の callee（検問を通る葉）も許したとき | 77（増えない） |
+
+すでに `proved` の 8 関数（`nc_sum`、`nc_qmul`、`nc_pixel_index`、`vListInitialise`、`vListInitialiseItem`、`realtime_getres`、`monotonic_getres`、`esp_system_get_time_resolution`）はすべて候補に入っている（自己検査）。`esp_system_get_time_resolution` は命令が 2 つなので 60 の側にあり、残りの 7 が 17 に入る。17 のうち新しい候補は 10 で、`regdma_link_{get_next,update_branch}_{continuous,addr_map,write_wait}_*wrapper` の 6、`systimer_{ticks_to_us,us_to_ticks}`、`spi_flash_chip_winbond_probe`、`__esp_sys_init_fn_init_libc_stdio`（`esp_libc_init_global_stdio` を呼ぶ）。引数のポインタを通すもの 11、呼び出しを持つもの 3、フレームを持つもの 3、ループを持つものは `nc_sum` だけである。
+
+最小の候補（ストア・ロードを含む上位）は次のとおり（全表は `coverage.py` の出力）。
+
+| 関数 | 番地 | バイト | メモリ | callee |
+| --- | --- | --- | --- | --- |
+| `regdma_link_get_next_{continuous,addr_map,write_wait}_wrapper` | `0x42004474` ほか | 4 | 引数のポインタ | |
+| `vListInitialiseItem` | `0x4200b28c` | 6 | 引数のポインタ | |
+| `systimer_ticks_to_us`、`systimer_us_to_ticks` | `0x40803fa8`、`0x40803fb4` | 12 | なし | |
+| `__esp_sys_init_fn_init_libc_stdio` | `0x42005818` | 16 | スタック | `esp_libc_init_global_stdio` |
+| `spi_flash_chip_winbond_probe` | `0x40806daa` | 18 | なし | |
+| `regdma_link_update_branch_{continuous,addr_map,write_wait}_next_wrapper` | `0x420044c8` ほか | 18 | 引数のポインタ | |
+
+### 阻害要因（関数の数）
+
+| 族 | 最初（チェッカーの順） | 最初（難しいものを先） | いずれか |
+| --- | --- | --- | --- |
+| PROFILE | 30 | 30 | 30 |
+| SELECT | 5 | 5 | 5 |
+| RULE | 524 | 29 | 551 |
+| PERIPH | 0 | 119 | 124 |
+| CTRL | 1 | 1 | 2 |
+| JUMP | 7 | 27 | 28 |
+| TAIL | 116 | 170 | 201 |
+| CALL | 38 | 186 | 312 |
+| FRAME | 13 | 43 | 139 |
+| GLOBAL | 6 | 62 | 209 |
+| MEM | 13 | 51 | 233 |
+| CALLEE（導出） | 21 | 51 | 495 |
+
+阻害要因なしが 77、あり 774。阻害要因の種類（`RULE:*` を 1 つと数える）が 1 つの関数は 80、2 つが 262、3 つが 156、4 つ以上が 276 で、1 つの壁だけを取り除いて増える関数は少ない。
+
+名前別の上位（いずれか）：`RULE:lui` 436、`RULE:andi` 241、`CALL:noreturn` 175、`TAIL:direct` 181、`CALL:rom` 148、`MEM:loaded-ptr` 146、`RULE:or` 132、`FRAME:addr-escape` 131、`PERIPH` 124、`GLOBAL:sram-load` 118、`RULE:and` 103、`RULE:sub` 88、`GLOBAL:gp` 85、`GLOBAL:sram-store` 75、`CALL:reg` 68、`MEM:unknown-base` 66、`MEM:returned-ptr` 47、`JUMP:reg` 28、`PROFILE:Zicsr` 25。`PROFILE` は Zicsr 25、`ecall`/`mret` など 5、`unimp` 3 で、A、Zcb/Zcmp/Zcmt、Zb、浮動小数点の命令を持つ関数はこの ELF にない。
+
+### 呼び出し、フレーム、メモリ
+
+- 呼び出しか末尾呼び出しを持つ関数 623（持たない関数 228）。直接の呼び出しだけを持つものが 260。呼び出しの箇所は、直接 1,548、ROM 312、レジスタ越し 186、行き先不明 2、自分自身 3。末尾呼び出しは ELF の関数へ 190 箇所（181 関数）、ROM へ 21 箇所。
+- フレーム：なし 319、標準（`addi sp, sp, ±n` だけ、sp が整合）521、不整合 8、sp の可変な更新 3。スタックの番地を非 sp のレジスタに取る関数は 139、そのうち呼び出しに渡す・ストアする（`addr-escape`）ものは 131。
+- メモリ：スタックのスロット 531 関数、引数のポインタ 298（索引つき 15）、メモリから読んだポインタ 146、SRAM の大域 140、周辺レジスタ 100、`gp` 85、返されたポインタ 47、出所不明 66、フラッシュの定数表 15。メモリに触れない関数が 157、引数のポインタとスタックだけの関数が 259。
+- ループ（同じかそれより前の番地への分岐）を持つ関数 350。中央値の大きさは 48 バイトで、16 バイト以下が 213、64 バイト以下が 498、256 バイト超が 66。
+
+## U10 の後
+
+`scripts/rv32/coverage.py` の模型を U10 の規則表に合わせた（`--rules strict`）：`lui` は定数、`sub`、`xori -1`、定数との `sll`/`mul` は線形式、下位マスクの `and`/`andi`、`slt` の族、定数での `remu` は有界の語、上位マスク `-2^k` の `and`/`andi` はポインタを保つ（同じポインタ、添字つき）、それ以外（`or`、`xor`、`srl*`、`sra*`、`div*`、`rem`、`mulh*`）は新しい変数。`RULE` の阻害要因と `rule_ok` の規則表の欠けはなくなった。
+
+| 項目 | U10 の前 | U10 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合、規則表の分も含む） | 77 | **106** |
+| `RULE` を阻害要因に持つ関数 | 551 | 0 |
+| `--rules lenient` での数 | 106 | 106 |
+| 自己検査（`proved` の 8 関数が候補、既知の拒否理由を持つ 6 関数がそれを持つ） | 通る | 通る |
+
+106 は、先に「規則表を完全にしたうえで」と予測した数と一致する。`strict` と `lenient`（演算がオペランドの出所をそのまま保つ上限）の数が同じなので、この ELF では、マスクが値の範囲を与える規則（U10）を入れても、模型の `strict` から増える関数はなかった。
+
+候補 106 のうち、2 命令以下で何にも触れない関数（`ret`、`li a0, N; ret`）が 60、残り 46 のうち引数のポインタに触れるものが 29、呼び出しを持つものが 3、ループを持つものが 11、フレームを持つものが 4。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 119、`CTRL` 1、`JUMP` 27、`TAIL` 170、`CALL` 186、`FRAME` 43、`GLOBAL` 62、`MEM` 50、`CALLEE` 52（合計 745。ほかに阻害要因なしが 106）。
+
+U10 の後に 1 つ足すと増える数（受理されうる 106 から）は、「規則表を完全にしたうえで」の表（下）と同じである。周辺レジスタの模型 +39、読み出したポインタ +31、大域の能力 +22、終わらない callee +18、ROM の callee の契約 +13、末尾呼び出し +6、Zicsr/`fence`/`ecall` +5、出所不明のポインタ +5。
+
+U10 が新しく通す関数のうち、実際に `.ann` を書いて `safe prove` で `proved` にしたもの：`esp_ptr_byte_accessible`、`__log10Pow2`、`s_compare_reserved_regions`、`systimer_us_to_ticks`、`spi_flash_chip_gd_get_caps`（[`u10-arith.md`](u10-arith.md) の「実際の関数」）。最初の 3 つは CI のテスト `safe_prove_proves_the_surveyed_firmware_functions` に入っている。
+
+## U11 の後
+
+2026-12-05。U11（到達しない点、n1、[`u11-noreturn.md`](u11-noreturn.md)）に合わせて、模型に `dead_points` を足した。出口に着けない点のうち、どの入り方も `beq`/`bne` の腕で、比べる 2 つのレジスタが引数、その線形式、定数、注釈された値のどれかであるものを、入口の制約しだいで死にうる点とし、その命令を阻害要因に数えない。模型は事実を知らないので上限であり、実際に受理されるのは `.ann` の入口の制約がその腕の事実と矛盾するときだけである。
+
+| 項目 | U10 の後 | U11 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 106 | **109** |
+| 死にうる経路を持つ関数（命令） | | 34（152） |
+| `CALL:noreturn` を持つ関数 | 175 | 144 |
+| `--n1-branches all`（比較の分岐も事実を与えるとした仮定）での受理されうる関数 | | 117 |
+| 自己検査（`proved` の 11 関数が候補、既知の拒否理由を持つ 6 関数がそれを持つ） | 通る | 通る |
+
+増えた 3 関数（`check_lock_nonzero`、`regdma_link_get_config_mode`、`esp_partition_get`）は、3 つとも `.ann` を書いて `safe prove` で `proved` にした（[`u11-noreturn.md`](u11-noreturn.md) の「実際の関数」）。先の表の「終わらない callee（n1）」の +18（規則表を完全にしたうえで 1 つ）は、`CALL:noreturn` をすべて取り除いた場合の上限で、n1 が実際に除けるのは `beq`/`bne` の腕の後ろだけなので +3 になった。`CALL:noreturn` が外れた 31 関数のうち 28 は、周辺レジスタ、ROM の呼び出し、大域の読み書き、callee の阻害要因などがほかに残る。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 119、`CTRL` 1、`JUMP` 27、`TAIL` 170、`CALL` 172、`FRAME` 43、`GLOBAL` 66、`MEM` 51、`CALLEE` 58（合計 742。ほかに阻害要因なしが 109）。
+
+U11 の後に 1 つ足すと増える数（受理されうる 109 から）：周辺レジスタの模型 +45、読み出したポインタ +31、大域の能力 +25、ROM の callee の契約 +16、生きた経路の終わらない callee（n2 か n3）+15、末尾呼び出し +6、Zicsr/`fence`/`ecall` +5、出所不明のポインタ +5。模型の群の名前「noreturn callees (n1)」は、U11 の後に残る `CALL:noreturn` を指すので「noreturn callees on a live path (n2 or n3)」に改めた。比較の分岐に事実を足す（`--n1-branches all`）と、さらに +8 になる。
+
+## U12 の後
+
+2026-12-05。U12（末尾呼び出し、[`u12-tail.md`](u12-tail.md)）に合わせて、ELF の関数への末尾呼び出し（`TAIL:direct`）を阻害要因から外し、飛び先を callee に加えた。末尾呼び出しの点で sp が入口の sp でなければ `FRAME:inconsistent` とする（`ret` と同じ）。`TAIL` に残るのは ROM（`TAIL:rom`）と、関数の先頭でない番地（`TAIL:unknown`）への末尾呼び出しである。
+
+| 項目 | U11 の後 | U12 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 109 | **115** |
+| `TAIL` を持つ関数（最初の阻害要因 / いずれか） | 170 / 201 | 12 / 20 |
+| 自分の阻害要因が `CALLEE` だけの関数 | 58 | 158 |
+| 自己検査 | 通る（`proved` の 11 関数が候補） | 通る（`proved` の 20 関数が候補） |
+
+増えた 6 関数のうち 5 つ（`esp_efuse_check_errors`、`xPortCheckValidTCBMem`、`xPortcheckValidStackMem`、`xPortCheckValidListMem`、`flash_init_state`）は、飛び先とあわせて `.ann` を書き、`safe prove` で `proved` にした（[`u12-tail.md`](u12-tail.md) の「実際の関数」）。U11 の後の「1 つ足すと増える数」の末尾呼び出し +6 のとおりである。残る `vTaskGetSnapshot` は、後ろ向きの `j` で共有のエピローグへ戻る形が今の注釈で書けず、証明できていない（模型の誤りの側）。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 119、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 202、`FRAME` 45、`GLOBAL` 83、`MEM` 54、`CALLEE` 158（合計 736。ほかに阻害要因なしが 115）。`TAIL` が最初だった関数の多くは、`CALL`、`GLOBAL`、`CALLEE` が最初の阻害要因になった。
+
+U12 の後に 1 つ足すと増える数（受理されうる 115 から）：周辺レジスタの模型 +50、読み出したポインタ +31、大域の能力 +29（SRAM、`gp` などの読み書きだけなら +27）、ROM の callee の契約 +19、生きた経路の終わらない callee（n2 か n3）+17、出所不明のポインタ +5、Zicsr/`fence`/`ecall` +5、呼び出しが返したポインタ +3。U11 の後より、周辺レジスタ（+45 → +50）、大域（+25 → +29）、ROM（+16 → +19）、終わらない callee（+15 → +17）が増えた。末尾呼び出しで飛び先が callee になり、その callee が受理されれば呼び出し元も受理されるようになったためである。模型の群から「tail calls (to a function of the ELF)」を外した。
+
+## U13 の後
+
+2026-12-05。U13（比較の分岐の事実、[`u13-branch-facts.md`](u13-branch-facts.md)）に合わせて、`dead_points` が死にうる点を探すときの分岐に `blt`、`bge`、`bltu`、`bgeu` を加えた（`--n1-branches all` を既定にし、`eq` を U13 より前の模型として残した）。比較の事実は、`.ann` がオペランドを窓（符号なしは `0 ≤ x < 2^32`、符号つきは `-2^31 ≤ x < 2^31`）に入れたときだけ成り立つが、模型はそれを見ない。上限であることは U11 と同じである。
+
+| 項目 | U12 の後 | U13 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 115 | **123** |
+| 死にうる経路を持つ関数（命令） | 34（152） | 71（336） |
+| `CALL:noreturn` を持つ関数（最初の阻害要因 / いずれか） | 109 / 144 | 81 / 108 |
+| 自己検査 | 通る（`proved` の 20 関数が候補） | 通る（`proved` の 28 関数が候補） |
+
+増えた 8 関数（`esp_mspi_get_io` と 7 つの `pmu_*_param_default`）は、すべて `.ann` を書いて `safe prove` で `proved` にした（[`u13-branch-facts.md`](u13-branch-facts.md) の「実際の関数」）。U11 の後に見積もった「比較の分岐に事実を足すと +8」のとおりである。`CALL:noreturn` が外れた 36 関数のうち 28 は、ほかの阻害要因が残る。
+
+添字を比べてから読む関数（範囲の検査）への効果は、模型の数には出ない。模型は範囲を見ず、引数のポインタに添字を足したアクセス（`arg_indexed`）を U13 より前から受理されうるものとして数えている（候補のうちそれを持つのは `nc_sum` だけ）。U13 で変わるのは、そうした関数の `.ann` を書いたときに検査器が範囲を示せるかどうかである。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 119、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 182、`FRAME` 46、`GLOBAL` 83、`MEM` 62、`CALLEE` 161（合計 728。ほかに阻害要因なしが 123）。
+
+U13 の後に 1 つ足すと増える数（受理されうる 123 から）：周辺レジスタの模型 +51、読み出したポインタ +32、大域の能力 +29（SRAM、`gp` などの読み書きだけなら +27）、ROM の callee の契約 +20、生きた経路の終わらない callee（n2 か n3）+9、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +5、呼び出しが返したポインタ +3。生きた経路の終わらない callee は +17 から +9 に減った。比較の分岐の後ろにあった呼び出しが、U13 で死にうる経路に入ったためである。
+
+## U14b の後
+
+2026-12-05。U14b（周辺レジスタの窓からのロード、[`u14-periph-design.md`](u14-periph-design.md) の「U14b の完了」）に合わせて、模型を 3 点変えた。
+
+- 窓を TRM の `0x60000000..0x600cffff` に狭めた（人間の決定、質問 6）。`--assume` の発見法の模型（`screen_ok`）は、`rv32::assume::screen` が変わる U14d まで、もとの `0x60000000..0x7fffffff` のままである。
+- 定数の番地で窓の中の 4 バイト境界の語を読む `lw` を、阻害要因に数えない（`ioLoadOk`）。`lui`/`auipc` が窓の定数を作ることも、阻害要因に数えない。検査器はそれを定数として型付けし、拒否するのはアクセスだけだからである（設計案が「模型の誤り」とした `spi_flash_hal_supports_direct_*` の 2 関数はこれで候補になる。`strcmp` のマスク `0x7f7f8000` は窓の外になった）。ストアは `PERIPH:store`、それ以外の窓のロードは `PERIPH:load` として残す。
+- 型の付く新しい変数のうち、事実が入口の変数に触れないもの（`slt*`、下位ビット以外のマスク、検査器が型を知らない語の下位マスクと `remu`）を `TYF` として分け、それを比べる分岐を `dead_points` の事実の出所に数えない。窓から読んだ値で `__assert_func` への経路が決まる関数（設計案の 6 関数。`rtc_clk_xtal_freq_get` など）を、模型が死にうる経路とみなしていたのを直すためである。U14b より前の模型にこれだけを入れると、候補は 123 のまま変わらず、死にうる経路を持つ関数が 71 から 63 に減る（減った 8 関数はほかの阻害要因を持っていた）。代わりに、マスクした新しい語をマスクの範囲の外の定数と比べる分岐（検査器では事実がマスクの上限と矛盾して死ぬ）を、模型は生きているとみなす。この形では模型が少なく数えうるので、模型は厳密には上限でなくなった（そうした関数がいくつあるかは数えていない）。
+
+| 項目 | U13 の後 | U14b の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 123 | **150** |
+| 死にうる経路を持つ関数（命令） | 71（336） | 63（291） |
+| `PERIPH` を持つ関数（最初の阻害要因 / いずれか） | 119 / 124 | 71 / 72（`PERIPH:store` 70 / 72、`PERIPH:load` 0 / 1） |
+| `CALL:noreturn` を持つ関数（最初の阻害要因 / いずれか） | 81 / 108 | 86 / 116 |
+| 自己検査 | 通る（`proved` の 28 関数が候補） | 通る（`proved` の 47 関数が候補。`rtc_clk_xtal_freq_get` は `CALL:noreturn`、`rtc_time_get` は `PERIPH:store` を持つ） |
+
+増えた 27 関数は、設計案の「ロードだけ」の上限 24 に、設計案が基準に入れた「模型の誤り」3 関数を足した数と一致する（`strcmp` は窓の幅の変更で、残る 2 関数は `lui` を数えなくなったことで候補になった）。27 関数のうち 19 関数を、`.ann` を書いて `safe prove` で `proved` にした（手元、macOS arm64）。
+
+| 関数 | 形 | 主張 | 時間 |
+| --- | --- | --- | --- |
+| `esp_hw_stack_guard_get_pc` | `lui`、`lw`（BUS_MONITOR） | 安全のみ | 1.7 s |
+| `efuse_hal_get_minor_chip_version` | `lui`、`addi`、`lw`、`andi 15` | `0 ≤ r < 16` | 1.8 s |
+| `get_act_lp_dbias` + `efuse_hal_blk_version` | 閉じた集合。callee は同じレジスタを 2 回読む | `20 ≤ r ≤ 31`、`0 ≤ r ≤ 307` | 4.6〜5.9 s |
+| `rv_utils_dbgr_is_attached` | `lw`、`srli`、`andi 1` | `0 ≤ r ≤ 1` | 12.3 s（冷えた状態） |
+| `efuse_hal_get_major_chip_version` | `lw`、`srli`、`andi 3` | `0 ≤ r < 4` | 1.7 s |
+| `efuse_hal_get_disable_wafer_version_major` | `lw`、`srli`、`andi 1` | `0 ≤ r ≤ 1` | 1.8 s |
+| `esp_hw_stack_guard_get_fired_cpu` | `lw`、`andi`、`sltiu`、`sub` | 安全のみ | 1.8 s |
+| `esp_cache_err_has_active_err` | `lw`（CACHE）、`andi 31`、`sltu` | `0 ≤ r ≤ 1` | 1.8 s |
+| `esp_reset_reason_get_hint` | `lw`、`and`、`bne`、`blt`、2 つの合流 | `0 ≤ r < 32768` | 2.1 s |
+| `rtc_clk_slow_src_get` | `lw`、`andi 3`、`beq` 2 つ、合流 | `0 ≤ r ≤ 4` | 2.1 s |
+| `spimem_flash_ll_get_source_freq_mhz` | `lw` 3 つ（同じレジスタを 2 回）、`div`、`andi 255` | `0 ≤ r ≤ 255` | 2.9 s |
+| `mmu_ll_check_valid_paddr_region.isra.0` | 同じ MSPI0 のレジスタを 3 回読み、そのたびに頁の大きさを選び直す | `0 ≤ r ≤ 1` | 5.1 s |
+| `esp_hw_stack_guard_get_bounds` | 2 つの出力ポインタへ `lw` の値をストア | 安全のみ（2 つの 4 バイトの `rw` 借用） | 10.8 s（冷えた状態） |
+| `esp_cache_err_get_panic_info` | 出力ポインタへストア | 安全のみ（4 バイトの `rw` 借用） | 8.8 s（冷えた状態） |
+| `efuse_hal_chip_revision` + major + minor | 閉じた集合（`jal ra` 2 つ） | `0 ≤ r ≤ 315` | 3.0 s |
+| `rtc_clk_slow_freq_get_hz` + `rtc_clk_slow_src_get` | 閉じた集合 | 安全のみ | 2.9 s |
+| `get_act_hp_dbias` + `efuse_hal_blk_version` | 閉じた集合。`or` が値を未知の語にする | 安全のみ | 4.3 s |
+| `panic_soc_check_pseudo_cause` + `esp_cache_err_has_active_err` | 閉じた集合。引数の構造体を読み書きする | 安全のみ（140 バイトの `rw` 借用） | 3.1 s |
+
+時間は `safe prove` が出す Lean の時間である。しばらく間を置いた後の最初の実行は 9〜12 s かかった（「冷えた状態」。OS のファイルキャッシュに Lean の `.olean` がないためと推定）。それ以外は温まった状態の値である。CI の `safe_prove_proves_the_surveyed_firmware_functions` には、設計案の対象の 4 関数だけを U12 の集合に足した。その集合の `safe prove` は、5 関数で 2.0〜2.7 s、9 関数で 6.0〜9.8 s だった（手元、ばらつきが大きい。1 回だけ 5 関数で 38.7 s の外れ値があった）。
+
+証明していない 8 関数：
+
+- `efuse_hal_flash_encryption_enabled`：`srli` でビットを数えるループ。`srli` の結果はオペランドと無関係な新しい語なので（U10 の「足さなかったもの」）、ループの測度が減ることを示せない（推定。`.ann` は書いていない）。これを末尾呼び出しで呼ぶ `esp_efuse_is_flash_encryption_enabled`、呼び出す `esp_mspi_get_alignment` と `is_partition_encrypted` も同じ理由で通らない見込み。
+- `panic_soc_fill_info`、`strcmp`：ループを持つ。試していない。
+- `spi_flash_hal_supports_direct_read`、`spi_flash_hal_supports_direct_write`：周辺レジスタに触れない。後者は U14a の前に `proved` を確かめた（設計案の「実際の関数」）。U14b とは関係がないので、`.ann` は置いていない。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 71、`CTRL` 1、`JUMP` 27、`TAIL` 12、`CALL` 203、`FRAME` 46、`GLOBAL` 87、`MEM` 62、`CALLEE` 157（合計 701。ほかに阻害要因なしが 150）。
+
+U14b の後に 1 つ足すと増える数（受理されうる 150 から）：読み出したポインタ +32、大域の能力 +31（SRAM、`gp` などの読み書きだけなら +29）、ROM の callee の契約 +20、周辺レジスタのストア（U14c）+18、生きた経路の終わらない callee（n2 か n3）+13、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +6、呼び出しが返したポインタ +3。周辺レジスタのストアの +18 は、設計案の「ストアも認める」42 から「ロードだけ」24 を引いた差と同じ大きさで、書き込みを拒むブロックの表（`ioDeny`）を模型が見ていないので上限である（設計案の見積もりでは表で 42 が 32 になる）。
+
+## U14c の後
+
+2026-12-05。U14c（周辺レジスタの窓へのストア、[`u14-periph-design.md`](u14-periph-design.md) の「U14c の完了」）に合わせて、模型を変えた。
+
+- 拒否の表は `lean/NoCompiler/RV32/Step.lean` の `def ioDeny` を読んで使う（定理が述べる表と同じ）。
+- 定数の番地で窓の中の 4 バイト境界の語を書く `sw` のうち、どのブロックとも交わらないものを阻害要因に数えない（`ioStoreOk`）。交わるものは `PERIPH:store-deny` とする。CPU_APM のブロック（`0x6009A000..0x600AFFFF`）のうち、MODEM_SYSCON と MODEM_LPCON（`0x600A9C00..0x600AFFFF`）は `PERIPH:store-deny-modem`、`0x6009B000..0x600A9BFF` は `PERIPH:store-deny-gap` として分ける。どちらも測るための分け方で、表そのものは変えていない。
+- 自己検査の拒否の例を `rtc_time_get`（`PERIPH:store`、今は候補）から `esp_cache_err_clear_active_err`（`PERIPH:store-deny`）に替え、U14c の後に `proved` にした 8 関数を候補の例に足した。
+
+| 項目 | U14b の後 | U14c の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 150 | **158** |
+| 死にうる経路を持つ関数（命令） | 63（291） | 63（291） |
+| `PERIPH` を持つ関数（最初の阻害要因 / いずれか） | 71 / 72 | 33 / 34（`PERIPH:store-deny` 24 / 25、`PERIPH:store-deny-modem` 8 / 8、`PERIPH:store-deny-gap` 0 / 0、`PERIPH:store` 0 / 1、`PERIPH:load` 1 / 1） |
+| 自己検査 | 通る（`proved` の 47 関数が候補） | 通る（`proved` の 55 関数が候補。`esp_cache_err_clear_active_err` は `PERIPH:store-deny` を持つ） |
+
+増えた 8 関数は、U14b の後の見積もり +18（`ioDeny` を見ない上限）より少なく、設計案の見積もり（拒否の表で 32、ロードだけで 24、差は 8）と一致する。8 関数すべてを、`.ann` を書いて `safe prove` で `proved` にした（手元、macOS arm64）。
+
+| 関数 | 書く番地 | 主張 | 時間 |
+| --- | --- | --- | --- |
+| `spi_flash_encryption_hal_disable` | HP_SYSTEM | 安全のみ | 1.8 s |
+| `esp_reset_reason_set_hint` | LP_AON（`assert` は `where 0 ≤ p ∧ p < 32768` で死ぬ） | 安全のみ | 2.2〜2.4 s |
+| `rtc_clk_32k_enable.part.0` | LP_CLKRST、PMU（ストア 5 つ） | 安全のみ | 3.9〜4.1 s |
+| `rtc_clk_32k_enable` + `rtc_clk_32k_enable.part.0` | 閉じた集合（末尾呼び出し）、PMU | 安全のみ | 4.7 s |
+| `rtc_clk_32k_disable_external` | IO_MUX、LP_AON、PMU | 安全のみ | 2.8 s |
+| `rtc_time_get` | LP_TIMER、16 バイトのフレーム | `0 ≤ h < 65536` | 2.9 s |
+| `esp_crypto_dpa_protection_startup` | HP_SYSTEM | 安全のみ | 2.2 s |
+| `__esp_sys_init_fn_esp_security_init` + `esp_crypto_dpa_protection_startup` | 閉じた集合（`jal ra`）、PCR | `a0 = 0` | 3.0 s |
+
+CI のテストには、設計案の対象の 2 関数だけを足した。
+
+`ioDeny` のブロックへのストアだけが自分の阻害要因の関数は 14 ある（`apm_hal_enable_ctrl_filter_all`、`bootloader_flash_reset_chip`、`esp_cache_err_clear_active_err`、`spi_flash_encryption_hal_*` の 4 つ、`spi_flash_hal_*_suspend*` の 3 つ、MODEM の部分の 4 つ）。拒否の表をすべて外すと +10 になる。MODEM_SYSCON と MODEM_LPCON の部分へのストアを持つ関数は 8、そのうち自分の阻害要因がそれだけの関数は 4 で、その部分への書き込みを許しても今は 1 つも増えない（callee が `gp` や SRAM の大域を読み書きするため）。名前のない部分へのストアを持つ関数はない。
+
+阻害要因（関数の数、「最初」はチェッカーの順）：`PROFILE` 30、`SELECT` 5、`RULE` 0、`PERIPH` 33、`CTRL` 1、`JUMP` 27、`TAIL` 20、`CALL` 216、`FRAME` 47、`GLOBAL` 91、`MEM` 62、`CALLEE` 161（合計 693。ほかに阻害要因なしが 158）。`PERIPH:store` が最初だった関数の多くは、`CALL`、`TAIL`、`GLOBAL`、`CALLEE` が最初の阻害要因になった。
+
+U14c の後に 1 つ足すと増える数（受理されうる 158 から）：大域の能力 +34（SRAM、`gp` などの読み書きだけなら +32）、読み出したポインタ +32、ROM の callee の契約 +27、生きた経路の終わらない callee（n2 か n3）+13、`ioDeny` へのストア（表を外す）+10、出所不明のポインタ +7、Zicsr/`fence`/`ecall` +6、呼び出しが返したポインタ +3。
+
+## U14 の後
+
+2026-12-05。U14d（`--assume` の発見法、[`u14-periph-design.md`](u14-periph-design.md) の「U14d の完了」）に合わせて、発見法の模型 `screen_ok` を変えた。
+
+- `lui` / `auipc` が `0x60000000..0x7fffffff` の定数を作ることで落とすのをやめた。
+- 定数の番地（添字なし）で窓に触れるアクセスのうち、モデルが詰まるもの（`PERIPH:load`、`PERIPH:store`、`PERIPH:store-deny*`）を持つ関数を落とす。
+- 窓の語を読む `lw` が、後ろ向きの分岐かジャンプとその行き先の間にある関数を落とす。
+- `--assume` の callee の条件「スタック以外のメモリに触れない」で、モデルに 1 歩がある窓の語のアクセス（`ioLoadOk`、`ioStoreOk` の形）をスタック以外のメモリに数えない。
+
+| 項目 | U14c の後 | U14 の後 |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 158 | 158 |
+| `--assume` の callee も許したとき | 158 | 158 |
+| 発見法を通る関数 | 171 | 196 |
+| 自己検査 | 通る | 通る |
+
+発見法を通る関数が 25 増えた（`efuse_hal_*`、`esp_hw_stack_guard_*`、`rtc_time_get` など、U14b と U14c で候補になった関数のほとんどと、`strcmp`、`spi_flash_hal_supports_direct_*`）。定数の番地で窓に触れる 100 関数のうち、モデルが詰まるアクセスを持つのは 33、発見法を通るのは 22、そのうちスタックと窓の語のほかにメモリに触れない（仮定できる）のは 18 で、18 はすべて閉じた集合ですでに候補である。だから `--assume` を許しても受理されうる関数は増えない。
+
+阻害要因の数は U14c の後と同じである（`PERIPH` 33 / 34 など）。U14 全体では、受理されうる関数は U13 の後の 123 から 158 になった（U14b で +27、U14c で +8）。設計案の見積もり（拒否の表で 32、模型の誤りの 3 を足して 35）と一致する。増えた 35 関数のうち 27 を `.ann` を書いて `proved` にした（U14b の 19、U14c の 8）。
+
+U14 の後に 1 つ足すと増える数は、U14c の後と同じである（大域の能力 +34、読み出したポインタ +32、ROM の callee の契約 +27、生きた経路の終わらない callee +13、`ioDeny` へのストア +10 など）。
+
+## 規則を 1 つ足すと何が増えるか
+
+「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
+
+### 今の状態から 1 つ
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| 規則表のすべての命令 | 29 | 57 | 551 |
+| 終わらない callee（n1） | 9 | 12 | 175 |
+| `andi`/`ori`/`xori`/`and`/`or`/`xor` | 8 | 20 | 321 |
+| ROM の callee の契約 | 6 | 7 | 163 |
+| 読み出したポインタ（フィールド、Q8） | 5 | 5 | 146 |
+| 大域の能力（全部） | 3 | 4 | 209 |
+| `lui` | 3 | 10 | 436 |
+| ELF の関数への末尾呼び出し | 2 | 67 | 181 |
+| 出所不明のポインタの推論 | 1 | 1 | 66 |
+| 呼び出しが返したポインタ | 1 | 3 | 47 |
+| 周辺レジスタの模型 | 0 | 0 | 124 |
+| スタックの番地を渡す（`Frame.addr`）、callee に借用を渡す | 0 | 2、5 | 131、207 |
+| レジスタ越しの呼び出し、ジャンプ表 | 0 | 0 | 86 |
+
+規則表の穴埋め全体（29）を除くと、1 つの規則で 9 を超えて増えるものはない。増分が小さいのは、規則表の欠けがほとんどの関数に重なっていて（551 関数が `RULE` を持つ）、ほかの壁と一緒に立っているからである。
+
+### 規則表を完全にしたうえで 1 つ（受理されうる 106 から）
+
+| 規則 | 増分 |
+| --- | --- |
+| 周辺レジスタの模型 | 39 |
+| 読み出したポインタ（フィールド、Q8） | 31 |
+| 大域の能力（全部。読み取りだけの定数表は 1、SRAM と `gp` は 20） | 22 |
+| 終わらない callee（n1） | 18 |
+| ROM の callee の契約 | 13 |
+| ELF の関数への末尾呼び出し | 6 |
+| Zicsr、`fence`、`ecall` | 5 |
+| 出所不明のポインタの推論 | 5 |
+| レジスタ越しの呼び出し、ジャンプ表 | 1 |
+| スタックの番地を渡す、callee に借用を渡す | 0 |
+
+### 貪欲な順序
+
+最も増える規則を選んで足し、その上でまた最も増える規則を選ぶ（累計は上限で、`.ann` と型付けが通るとは限らない）。
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| 規則表のすべての命令 | 29 | 106 |
+| 周辺レジスタの模型 | 39 | 145 |
+| 読み出したポインタ（フィールド、Q8） | 31 | 176 |
+| 大域の能力 | 33 | 209 |
+| 終わらない callee（n1） | 37 | 246 |
+| ROM の callee の契約 | 38 | 284 |
+| ELF の関数への末尾呼び出し | 39 | 323 |
+| Zicsr、`fence`、`ecall` | 47 | 370 |
+| レジスタ越しの呼び出し、ジャンプ表 | 46 | 416 |
+| 出所不明のポインタの推論 | 44 | 460 |
+| callee に能力を渡す | 45 | 505 |
+| スタックの番地を渡す | 114 | 619 |
+| 返されたポインタ | 28 | 647 |
+| sp の可変な更新 | 6 | 653 |
+
+`callee に能力を渡す`（+45）と `スタックの番地を渡す`（+114）は、単独でも、規則表のあとの 1 つとしても 0 である。ほかの壁がすべて取り除かれたあとの 11 段目と 12 段目で初めて合計 159 関数を動かす。実態は「呼び出しにバッファの借用を貸す」という 1 つの機能で（`calleeSigOk` の能力なし制限の解除と、スタックの範囲を貸す `Frame.addr` に当たる規則）、最も重く、効くのは最後である。
+
+## 所見
+
+1. 次の 1 つは**規則表の穴埋め**である。`lui`、`andi`、`or`、`and`、`sub`、`sltu`、`ori`、`srai` などを `srli` と同じ `Form.any`（結果はオペランドと無関係な新しい変数）で足す。`lui` は `auipc` と同じ定数、`sub` は `add` と同じ線形式を与える形を仮定した（前提を変えて数え直しても 106 の関数の集合は同じだった）。1 つの規則は小さい見込み（Lean の健全性の分岐は読んでいない）。これを済ませないと、ほかのどの規則も効かない。ただし単独の効果は 29 関数（受理されうる 77 が 106）にとどまり、`lui` だけでは 3 である。`andi`/`ori`/`xori`/`and`/`or`/`xor` の組が 8 を担う。
+2. そのあとの候補は、増分が同じくらいで、規則の重さが大きく違う。周辺レジスタの模型（+39）は信頼の根拠に新しい種類の仮定を入れる（U9 の (iii)）。読み出したポインタ（+31）は質問 8（語のフィールドの幅）が先で、`Typed` の共有部分に及ぶ。大域の能力（+22〜33）は SRAM の大域と `gp`（85 関数）を含み、書き込み可能な大域は排他性の仮定が要る。終わらない callee（n1、+18〜37。上限で、実際に受理されるのは `.ann` の前提が到達不能を示せる経路だけ）は設計がすでにあり、到達不能な経路を型の事実で受理する規則で、RV32 の `Spec` を変えない。ROM の callee の契約（+13〜38）は、ROM のバイトと大きさがないので契約の仮定だけになる。
+3. 末尾呼び出し（181 関数が持つ）は、単独の増分が 2 と小さい。その 181 のうち、唯一の阻害要因が末尾呼び出しなのは 67 ある。そのうち 65 は行き先の関数が受理されない。行き先（延べ）の最初の阻害要因は、さらに末尾呼び出しを重ねるもの（導出の `CALLEE`）18、終わらない callee 12、周辺レジスタ 9、Zicsr 7、ROM への末尾呼び出し 7、SRAM の読み出し 7、ROM の呼び出し 3、`gp` 3、レジスタ越しの呼び出し 3 などである。末尾呼び出しの規則は、これらの規則と一緒でなければ効かない。
+4. スタックの番地を渡す規則と、callee に借用を渡す規則は、単独では効かないが、132 と 210 関数が持つ。バッファを渡して呼ぶ関数は多く、最後に残る大きな塊だが、最も重い。
+
+## 検算：新しい候補の `.ann`
+
+分類の確からしさを確かめるため、新しい候補のうち 5 つに `.ann` を書いて `safe prove` を試した（手元、macOS arm64）。すべて `proved`（公理は `propext`、`Classical.choice`、`Quot.sound`）。callee を含めて 6 関数になる。
+
+| 関数 | 結果 | 時間 |
+| --- | --- | --- |
+| `regdma_link_get_next_continuous_wrapper` | `proved` | 1.6 s |
+| `regdma_link_update_branch_continuous_next_wrapper`（`rw` と `ro` の 2 つの借用） | `proved` | 2.2 s |
+| `systimer_ticks_to_us` | `proved` | 1.7 s |
+| `spi_flash_chip_winbond_probe`（`join a0: int` が 1 つ要った） | `proved` | 1.7 s |
+| `__esp_sys_init_fn_init_libc_stdio` と `esp_libc_init_global_stdio`（閉じた 2 関数） | `proved` | 13.0 s（初回） |
+
+`.ann` は `tests/rv32/fixtures/` に置いた。CI のテストには結びつけていない（CI の時間を増やさないため。`safe prove` は 1 関数 2 秒前後、閉じた集合は初回で 13 秒）。結びつけるなら `crates/nocompiler-cli/tests/rv32.rs` の `safe_prove_proves_firmware_functions` に足す。
+
+分類のうち逆向き（拒否されると予測した関数が実際に拒否されるか）も、1 つずつ確かめた：`module_runtime_attach`（`andi`）は `[profile]`、`instance`（`gp` 相対のロード）は `[load]`、`cache_disable.constprop.0`（末尾呼び出し）は `[target]`、`esp_restart_noos_inner`（ROM への呼び出し）は `[call]`、`spi_flash_hal_poll_cmd_done`（読み出したポインタ）は `[load]`、`__log10Pow2`（`lui`）は `REJECTED`（`lui` の後ろが到達できない点として拒否）。予測した理由とチェッカーの文面が合った。
+
+## 分からないこと、発見的な部分
+
+- 分類はチェッカーの模型であり、チェッカーそのものではない。`proved` の 8 関数が候補で、既知の拒否理由を持つ 6 関数がそれを持ち、新しい候補 5 つが `proved` になり、拒否と予測した 6 関数が拒否された。ただし 851 関数を `safe check` にかけた突き合わせはしていない（関数ごとに `.ann` が要るため）。
+- 候補は「型付けが通りうる形」である。ループの不変条件、`join`、事実（`where`）、借用の大きさは `.ann` で人が与える。ループを持つ候補は `nc_sum` だけで、複数のループや入れ子の関数が通るかは分からない。
+- 規則表にない命令の結果の型は、まだ決まっていない設計の仮定である。`Form.any`（新しい変数）なら、`andi a1, a1, 7` の結果で添字を付けた引数のポインタへのアクセスは範囲を示せず拒否される。マスクが値の範囲（`0 ≤ x ≤ 7`）を与える規則にすれば、その種のアクセスが通る。この ELF では、候補の集合（106）は 2 つの模型（`strict`、`lenient`）で変わらなかったが、マスクで範囲を作る関数が 1 つの族として増えるかは、その規則を入れてみないと分からない。
+- 引数のポインタの判定：`a0`〜`a7` から `addi`/`add` で作った値を「引数のポインタ」とし、メモリから読んだ値は「読み出したポインタ」とする。スタックのスロットに退避した値は、同じスロットから `lw` で戻したときに元の分類を戻す（スロットの追跡、`join` では一致しないものを捨てる）。追跡が外れた経路（分岐の合流、スロットの重なり、あとで上書き）で引数のポインタが `loaded-ptr` や `unknown-base` に落ちている可能性がある（141 と 62 は上限に近い）。
+- 周辺レジスタ：定数の番地でのアクセスと、`lui`/`auipc` が作る番地だけを数える。HAL の関数は引数のポインタを通して周辺レジスタの構造体に書くものが多く、それは `引数のポインタ` として数え、周辺レジスタとは数えない（番地が引数から来るので、道具からは見えない）。124 は下限である。
+- `CALLEE:cap` は、callee が引数のポインタを通してメモリに触れることを見る。callee の署名が借用を持つか（`calleeSigOk` が拒否するか）は、署名を作る前なので分からず、ポインタ引数の使い方からの推定である。
+- （U11 の前の記述）`CALL:noreturn` の増分は上限である。`n1` が実際に受理するのは、その呼び出しへの経路が型の事実で到達不能な関数だけで、`.ann` の前提次第である。構造による終わらない関数の判定は、間接ジャンプとデコードできない parcel を「戻りうる」と見るので、終わらない関数を取りこぼしこそすれ、戻る関数を終わらないと誤ることはない見込み（未確認）。
+- スタック：フレームの標準・不整合の判定は `addi sp, sp, imm` の追跡だけで、`stack N` の大きさの妥当性や、callee の `stack` が呼び出し元に収まることは見ない。`FRAME:inconsistent` の 10 関数のうち、確かめたのは 1 つ（`regdma_link_new_addr_map_default`）で、9 番目の引数をスタックから読む本物の拒否だった。
+- 末尾呼び出しの行き先、ジャンプ表、`auipc` と `jalr` の組の解決は、基本ブロック内の定数追跡で、`call_targets` と同じ程度の粗さである。未解決は `CALL:reg`（186 箇所）と `JUMP:reg` に数える。
+- ELF は 1 つで、ESP-IDF の小さなプロジェクトである（`tests/rv32/fixtures/esp32c61.txt`）。実機のファームウェアの分布とは異なりうる。
+- `ET_EXEC` の関数の境界を ELF の関数シンボルとしている。コンパイラが分けたコード（`.part.0`、`.constprop.0`、`.cold`）は別の関数として数え、それらへの分岐は末尾呼び出しになる。

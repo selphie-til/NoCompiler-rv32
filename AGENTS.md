@@ -1,0 +1,245 @@
+# AGENTS.md
+
+このフォークで作業する人と AI は、最初にこのファイル、次に [`skills/nocompiler/SKILL.md`](skills/nocompiler/SKILL.md) を読む。
+フォーク元の指示書は `instructions.md`（未追跡ファイル）。
+
+## プロジェクト概要
+
+NoCompiler はコンパイル後の機械語を対象にする検証ツールで、コマンドは `nocompiler` ひとつ。
+
+- `nocompiler safe`：型付きアセンブリ（`#:` コメントの注釈）によるメモリ安全性の検査。RV64 と AArch64。
+- `nocompiler equiv`：2 つの関数の機能等価性。`equiv prove` は RV64 と AArch64（[`docs/typed/relational.md`](docs/typed/relational.md) の AArch64 節）。`equiv check`、`infer` などは RV64 のみ。
+- `nocompiler verify`：安全性と置換の証明。RV64 のみ。
+
+指示書 §2 と SKILL.md は等価性検証を RISC-V のみとしているが、現行のソースと文書は AArch64 の `equiv prove` を含む。
+
+役割分担は次のとおり。Rust の検査器は速い診断用で、`prove` と `verify` が Lean モジュールを生成してカーネルに検査させた結果が最終判定になる。結果は `checked`（Rust のみ）、`proved`（Lean）、`proved_assuming`（外部 callee の契約を仮定）を区別して報告する。いずれも関数の入口契約が前提。信頼の根拠は [`docs/isa/trust.md`](docs/isa/trust.md) にある。
+
+解析ツールキット（`info`、`disasm`、`decompile` など）の出力は、保証の入力にならない。
+
+## このフォークの目的
+
+M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シングルコア）向けに、ESP-IDF の `riscv32-esp-elf` でコンパイルした関数を検査・証明できるようにする。
+
+- 対象：`--target riscv32` での ELF32 読み込み、型検査器によるメモリ安全性検査と Lean の健全性証明、Phase 6 の実証手順の文書化。
+- 命令：RV32IMC。C は可変長フェッチとしてモデル化する。A、Zicsr、Zifencei、`fence`、`ecall` は未対応として拒否する。Zb、Zcb、Zcmp、Zcmt は第一期の対象外で、ビルド側は `CONFIG_COMPILER_ENABLE_RISCV_ZCMP=n` を前提にする。
+- ABI：ILP32 の整数とポインタ。レジスタ対で渡る 64 ビット値の専用対応、浮動小数点、可変長引数は対象外。
+- 構成：RV64 に触れない RV32 サブツリー。
+- 証明の対象：ESP-IDF のファームウェア ELF から切り出した関数のバイト列。
+- 後回し：`equiv`（第一期の後。方式は Phase 4 の後に決める）。
+- 対象外（現時点）：実機ファームウェアへの組み込み（着手前に人間に相談する）。
+
+ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハードウェアは Zb と Zcb/Zcmp/Zcmt も持つ。第一期の対象は RV32IMC（Phase 1 で決定）。詳細は [`docs/rv32/phase0.md`](docs/rv32/phase0.md)。
+
+## ディレクトリ地図
+
+| パス | 内容 |
+| --- | --- |
+| `lean/NoCompiler/{Isa,Machine,Step,Env,Mem,Run}.lean` | RV64 の命令・機械状態・実行 |
+| `lean/NoCompiler/{Spec,Adequacy,Lemmas,Arith}.lean` | RV64 の仕様定義と妥当性定理 |
+| `lean/NoCompiler/Core/` | アーキテクチャ共通の定義（`Reach`、`Equiv`、`Rank`） |
+| `lean/NoCompiler/Typed/` | 型言語、型の意味、Presburger 判定、Lean 検査器と健全性（`Sound/`） |
+| `lean/NoCompiler/Rel/` | 関係検査器（等価性）。RV64 の本体と、`Gen/` のアーキテクチャ共通部分 |
+| `lean/NoCompiler/A64/` | AArch64 の並行サブツリー（`Machine`、`Sem`、`Check`、`Sound/`、`Rel/`、`Ext/`） |
+| `lean/NoCompiler/RV32/` | ESP32-C61 向け RV32IMC（`Isa`、`Compressed`、`Machine`、`Step`、`Spec`、`Adequacy`、テスト用の `Run`）と、型検査器（`Sem`、`Check`）と健全性（`Sound/`、`Fn.check_sound`）。RV64 の定義を import しない |
+| `lean/Arm64/` | 外部から取り込んだ AArch64 意味論（変更しない） |
+| `lean/TypedTests/`、`lean/RelTests/` | カーネル検査されるテスト |
+| `crates/nocompiler-typed` | 型検査器（Rust）。`src/target.rs` が対象 ISA の分岐、`src/a64/` が AArch64、`src/isa.rs` が RISC-V、`src/rv32/` が RV32（`.ann` の読み込み、検査器、Lean 記録の書き出し） |
+| `crates/nocompiler-rel` | 関係検査器と Lean ドライバ。`src/kernel.rs` が `safe prove` のカーネル検査（`src/kernel/rv32.rs` が RV32 の関数）、`src/a64.rs` と `a64_infer.rs` が AArch64 |
+| `crates/nocompiler-rv` | RV64IM + Zba + Zbb のデコーダと ELF 読み込み、Lean モデルとの差分テスト |
+| `crates/nocompiler-frontend` | `nocompiler compile`（C / C++ / Rust から RV64） |
+| `crates/nocompiler-cli` | `nocompiler` バイナリ |
+| `crates/nocompiler-{arch,asm,sleigh,sla,format,core,ir,analysis,decomp,diff,db,types,api}` | 解析ツールキット。`nocompiler-arch` は x86 / AArch64 / ARM の命令デコーダで、`typed` と `rel` も依存している |
+| `docs/rv32/`、`scripts/rv32/` | RV32 対応の調査と設計、デコーダと `llvm-mc` の照合、Lean の出力用ドライバ |
+| `crates/nocompiler-rv/src/{rv32,rv32_elf}.rs` | RV32IMC のデコーダ（Lean の写し）と、ELF32 から関数を Lean の `Code` として切り出す処理 |
+| `examples/rv32/esp-idf/`、`tests/rv32/fixtures/` | ESP-IDF v6.1.1 の小さなプロジェクトと、CI（`rv32-fixture.yaml`）でビルドしたファームウェア ELF |
+| `examples/` | `typed/`、`rel/`、`c-typed/`、`rust-typed/`、`musl/` など |
+| `tests/typed/corpus/` | 両検査器が共有する型付きプログラムと期待判定 |
+| `docs/typed/`、`docs/isa/` | 注釈構文・検査器・CLI の仕様と、機械モデル・信頼範囲 |
+
+指示書 §2 は AArch64 の Rust 側前例として `nocompiler-arch` を挙げているが、検査経路の分岐は `nocompiler-typed`（`target.rs`、`a64/`）と `nocompiler-rel`（`a64*.rs`）にある。
+
+## ビルド・テスト・証明チェック
+
+Cargo は常に `--release` を使う（dev プロファイルの `target/debug` はこのリポジトリで禁止）。開発機は RAM 8GB なので、Cargo と Lake を同時に走らせない。
+
+```sh
+cargo build --locked --release -p nocompiler-cli
+(cd lean && lake build)            # NoCompiler, TypedTests, RelTests
+```
+
+テスト（CI と同じ設定）：
+
+```sh
+export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+cargo test --locked --release --workspace --lib --bins --no-fail-fast   # CI の macos ジョブ相当
+cargo test --release -p nocompiler-rv -p nocompiler-typed --no-fail-fast  # 要 llvm-mc, ld.lld, qemu-riscv64, Sail
+crates/nocompiler-rel/tests/verify.sh                                    # RV64 の置換証明の回帰
+cargo fmt --all --check
+cargo clippy --release --workspace --all-targets -- -D warnings
+```
+
+オラクル（`llvm-mc`、`ld.lld`、`qemu-riscv64`、Sail）がないと一部のテストは何も測らずに通る。その結果は「未実行」と記録し、合格に数えない。CI の全体像は `.github/workflows/ci.yaml`、Linux での再現は `scripts/ci/local.sh`（systemd と Docker が前提）。
+
+証明のカーネル検査（指示書の `lean/scripts/kernelcheck.py` は Rust へ移植されて存在しない）：
+
+```sh
+target/release/nocompiler safe prove --mem 4G --timeout 600 FILE.s[:fn]
+```
+
+macOS では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。
+
+RV32（ESP32-C61）の関数は ELF から切り出して検査・証明する。`checked` は Rust の検査器だけ、`proved` は Lean のカーネルが `Meets` を検査し、公理の監査（`propext`、`Classical.choice`、`Quot.sound` だけ）を通ったときだけ：
+
+```sh
+target/release/nocompiler safe check tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann [--mem 4G] [--timeout SECS] [--log-dir DIR]
+NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32   # `safe prove` の 3 関数を含む。Lean（`lake build` 済みの `lean/`）が要る
+# 呼び出しを含む関数：閉じた集合を一度に証明する（`proved`）。呼び出し先を仮定するときは --assume（`proved_assuming`、終了コードは 0）
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function realtime_getres --ann tests/rv32/fixtures/realtime_getres.ann --function esp_system_get_time_resolution --ann tests/rv32/fixtures/esp_system_get_time_resolution.ann
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function realtime_getres --ann tests/rv32/fixtures/realtime_getres.ann --assume esp_system_get_time_resolution=tests/rv32/fixtures/esp_system_get_time_resolution.ann
+```
+
+仕様は [`docs/typed/cli.md`](docs/typed/cli.md)、仮定は [`docs/isa/trust.md`](docs/isa/trust.md) の RV32 の節。
+
+RV32 のデコーダの照合（`lake build NoCompiler` の後。`llvm-mc` が必要。CI の `core` でも実行）：
+
+```sh
+scripts/rv32/check-decode.py
+```
+
+## 証明の規律
+
+- `sorry`、`admit`、新しい `axiom`、`native_decide` を追加しない。許される公理は `propext`、`Classical.choice`、`Quot.sound`。
+- 混入確認は次のコマンドで行う。2026-12-03 の基準値は、コメント中の英単語 `admit` が 4 件、それ以外は 0 件。
+
+  ```sh
+  grep -rnwE "sorry|admit|axiom|native_decide" lean --include='*.lean' --exclude-dir=.lake
+  ```
+
+- 各フェーズのゲートは、既存の RV64 / AArch64 のビルドとテストが通ること。直せない破壊は報告して止まる。
+- 未対応の命令は明示的に失敗させる。意味を推測で与えない。
+- 証明が詰まったら、詰まった補題と試した方針を記録して人間に報告する。
+- ISA の事実は ESP32-C61 の公式文書、NoCompiler の仕様は `docs/` とソースで確認する。分からないことは分からないと書く。
+- 解釈、範囲の拡大、破壊的変更は、選択肢と推奨案を示して人間の決定を待つ。
+- コミットは小さく、1 コミットに 1 つの関心事。メッセージにフェーズを含める。`instructions.md` はコミットしない。
+
+## 移植計画と進捗
+
+作業ブランチは `feat/rv32-esp32c61`（`h5i-dev/NoCompiler` の `ac0df4d1` から分岐）。
+
+| remote | 先 | 用途 |
+| --- | --- | --- |
+| `origin` | `selphie-til/NoCompiler-rv32`（2026-12-05 から public） | 作業先。push と CI はここ |
+| `upstream` | `h5i-dev/NoCompiler` | 本家の取り込み（fetch のみ） |
+| `public-fork` | `selphie-til/NoCompiler`（公開フォーク） | 使わない（push を無効化） |
+
+`v*` タグを push すると `release.yaml` がリリースを作るので、タグは push しない。
+
+CI（`ci.yaml`）は PR と手動実行（`gh workflow run ci.yaml --ref BRANCH`）で動く。手動実行は macOS を含む全ジョブを走らせるため、実行前に人間に確認する（2026-12-04 までの private 期間は実行時間が課金枠を消費した）。
+
+| フェーズ | 内容 | 状態 |
+| --- | --- | --- |
+| 準備 | ブランチ、ベースライン、AGENTS.md | 完了（2026-12-03） |
+| 0 | RV64 依存箇所、A64 前例、ESP32-C61 の ISA を調査 | 完了（2026-12-03、[`docs/rv32/phase0.md`](docs/rv32/phase0.md)） |
+| 1 | 設計判断（人間の承認が必須） | 完了（2026-12-03、下の記録） |
+| 2 | RV32 の Lean 意味論とデコーダ（IMC、可変長フェッチ） | 完了（2026-12-03、CI run `47049951368` で全ジョブ成功、`typed-smoke` を含む） |
+| 3 | Rust 側（ELF32、`--target riscv32`） | 完了（2026-12-03、CI run `47061898051` で全ジョブ成功。qemu-riscv32 との照合を含む） |
+| 4 | 型検査器と健全性証明 | 完了（2026-12-03、U1〜U6。ローカルで `safe prove` が 3 関数を `proved`。CI run `47098316002` で全ジョブ成功し、`core` で 3 関数の `safe prove` が実行された（`core` は約 27 分、上限 40 分）。[`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md) の「U6 の完了」） |
+| 5 | 関係検査器 | 第一期の対象外（Phase 1） |
+| 6 | ESP-IDF 製の関数で end-to-end 実証 | 前半完了（2026-12-04 記録、CI run `47098316002`）：CI でビルドしたファームウェアの `nc_qmul`、`nc_pixel_index`、`nc_sum` を `safe prove` で `proved`。後半（Core Matrix 実機のファームウェア、AI による最適化の実験）は未着手 |
+
+### ベースライン（2026-12-03、macOS arm64、無改造）
+
+Rust 1.96.1、Lean 4.35.0。
+
+| 項目 | 結果 |
+| --- | --- |
+| `cargo build --locked --release -p nocompiler-cli` | 成功 |
+| `lake build`（既定ターゲット、576 jobs） | 成功。deprecation などの警告あり。既存の `lean/.lake` キャッシュがある状態で実行 |
+| `cargo test --workspace --lib --bins` | 22 スイートで 542 件成功、1 件失敗（下記） |
+| `nocompiler safe check examples/typed/sum.s` | 3 関数とも `checked` |
+| `nocompiler safe prove examples/typed/sum.s` | `link failed`。`ld.lld` がないため |
+| `cargo test -p nocompiler-rv -p nocompiler-typed`（CI `core` の一部） | 16 スイートで 53 件成功、1 件失敗、1 件 ignored。成功のうち一部はオラクル不足で `SKIPPED` を出力しただけ |
+| `verify.sh`、`safety_oracles_`、`a64-rust-infer.sh`、他クレートの結合テスト、fmt、clippy | 未実行 |
+
+- 単体テストの失敗は `nocompiler-db` の `work::tests`（解析ツールキット側）で、失敗するテストは実行ごとに変わる。原因は推定で、テストが時刻とプロセス ID から一時ディレクトリ名を作り、macOS の時刻がマイクロ秒精度（失敗時の名前の末尾が `000`）なので並列テストが衝突する。`--test-threads=1` では 10 回すべて 49 件成功。
+- 結合テストの失敗は `nocompiler-rv` の `decoder_agrees_with_llvm_mc`。原因は推定で、手元の LLVM 23.1.7 は無効な命令語を 2 バイト単位で読み飛ばすため、テストの 1 語 1 行の対応がずれる。CI は Ubuntu 24.04 の LLVM を使う。
+- オラクル：`llvm-mc`、`clang`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`z3`、`jq` はある。`ld.lld`、`qemu-riscv64`、Sail エミュレータ、Docker はない。
+- ESP-IDF と `riscv32-esp-elf` は未導入。
+- したがって、RV64 / AArch64 の Lean 証明経路を CI の `core` ジョブと同じ範囲で確認できていない。Lean を変更する Phase 2 より前にオラクルを揃える必要がある。
+
+### CI のベースライン（2026-12-03、`32db3ea2`、draft PR #1、コード変更なし）
+
+`check`、`core`（約 21 分）、`test`、`macos`、`determinism`、`recall`、`installer`、`typed-plan`、`rust-typed` が成功。`typed-smoke` と全回帰の 3 シャードは差分が文書だけのためスキップ。ローカルで失敗した 2 件は CI では成功した。
+
+- `core` の `nocompiler-rv` では、qemu と Sail の意味論照合が `SKIPPED` を出力して `ok` になる。必要なツールは導入されているので、原因は推定で、elan が `--default-toolchain none` のため、`lean-toolchain` のないクレートのディレクトリで `lake --version` が失敗する。RV64 の意味論は CI で照合されていない前提で扱う。
+- RV32 の意味論照合は、ツール不足を失敗として扱う形で Phase 3 に追加し、Phase 4 に入る前のゲートにする。
+  - 実装済み：`core` では `NOCOMPILER_REQUIRE_RV32_ORACLES=1` により、lake、clang、ld.lld、qemu-riscv32 が欠けると RV32 のテストが失敗する。この変数のない環境（`test` ジョブや手元）では `SKIPPED rv32 ...` を出して通る。
+
+### Phase 3 で分かったこと
+
+- 手元の Rust は 2026-12-03 に 1.100.1 へ更新した（CI と同じ版）。1.96.1 で出ていたワークスペースの clippy エラー 8 件は、1.100.1 では出ない。
+- `.gitignore` に `*.elf` があるので、ELF のテスト用ファイルは `git add -f` で追加する。
+- CI の LLVM は 18.1.3。`check-decode.py` は、古い llvm-mc が仕様と違って逆アセンブルする符号（RV32 のシフト量 32 以上、`c.lui` の予約と HINT）を、版とクラスを限って受け入れ、件数を表示する。
+- `rv32-fixture.yaml` は、そのファイルか `examples/rv32/esp-idf/` を変えたコミットを push したときだけ走る（ESP-IDF のコンテナは約 4GB）。
+- Phase 3 までは `safe check` / `prove` / `verify` / `equiv` は riscv32 を終了コード 3 で拒否し、読み出し専用の `nocompiler safe disasm FILE --function SYM [--lean]` だけが動いた。Phase 4 で `safe check` と `safe prove` が ELF32 の関数について動く。他のコマンドは今も拒否する。
+
+## 本家の記述と実態の食い違い
+
+このフォークでは修正していない。
+
+- `docs/isa/trust.md` と `lean/NoCompiler/Isa.lean` は `decode_encode` を証明済みの定理として挙げるが、`lean/` にその定理の宣言はない（2026-12-03、全 `.lean` を検索）。RV32 のデコーダの根拠は `llvm-mc` との照合で、この定理に依存しない。
+- `trust.md` は RV64 の意味論を qemu と Sail で照合すると述べるが、このフォークの CI では上記のとおり `SKIPPED` になる。
+
+## 判断ポイントの記録
+
+人間が下した判断と理由を追記する。覆す場合は元の行を残し、経緯を書き足す。
+
+| 日付 | 論点 | 決定 | 理由 |
+| --- | --- | --- | --- |
+| 2026-12-03 | AGENTS.md の初版 | 承認し Phase 0 へ進む | |
+| 2026-12-03 | リポジトリの公開範囲 | private ミラー `selphie-til/NoCompiler-rv32` に移す | 公開フォークは private にできない |
+| 2026-12-03 | 検証環境 | GitHub Actions を使う。`lld`、Linux VM、ESP-IDF はローカルに導入しない（必要になれば改めて相談） | |
+| 2026-12-03 | CLAUDE.md | `@AGENTS.md` だけの CLAUDE.md を置く | 後続セッションが AGENTS.md から始めるため |
+| 2026-12-03 | 語長 | RV64 に触れない RV32 サブツリーを新設 | AArch64 の前例。64 ビット上への埋め込みは RV64 の信頼の根拠への変更が必要 |
+| 2026-12-03 | C 拡張 | C 命令もモデル化する（推奨案「対象は C なし」は不採用） | コンパイラの既定出力をそのまま検査するため |
+| 2026-12-03 | 対象範囲と対象バイナリ | `safe` を先行し、実ファームウェア ELF の関数を証明する | 実機で動くバイト列についての定理にする |
+| 2026-12-03 | 環境モデル | 割り込み、他タスク、DMA の仮定を `trust.md` に明記。`ecall` と周辺レジスタは未対応 | 健全性証明の範囲を保つ |
+| 2026-12-03 | A 拡張、ABI | 推奨の既定（A は未対応、ILP32 の整数とポインタ）で進め、異議なし | |
+| 2026-12-03 | ESP-IDF の ELF の用意 | CI（`rv32-fixture.yaml`、`espressif/idf:v6.1.1`）でビルドし、テスト用ファイルとしてコミットする | 手元に ESP-IDF を入れない方針のまま、実物の ELF で試すため |
+| 2026-12-03 | `ci.yaml` への RV32 の検査 | `core` に追加する（`check-decode.py`、qemu-riscv32 との照合、ツール不足は失敗） | 本家のファイルを変えるが、照合が黙ってスキップされるのを防ぐため |
+| 2026-12-03 | RV64 の照合が CI で `SKIPPED` になる件 | 記録だけにして直さない | このフォークの目的の外 |
+| 2026-12-03 | `safe disasm` の新設 | 承認 | RV32 の関数を CLI から読み出す唯一の手段（Phase 3） |
+| 2026-12-03 | riscv32 を拒否するときの終了コード | 3（既存の target 不一致と同じ） | |
+| 2026-12-03 | Phase 4 の進め方 | 設計案（選択肢と推奨案）を先に出し、承認後に着手する | 最も重いフェーズのため |
+| 2026-12-03 | Phase 4 の方式 | (c) RV32 専用の狭い検査器と健全性証明を作り、段階的に広げる。語長に依存しない共有部分（Typed の構文、Presburger、Core）は AArch64 と同じく import する。RV32 の機械モデルは RV64 を import しない | [`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md)。(a) は RV64 の信頼の根拠を変え、(b) は約 14,800 行の複製になる |
+| 2026-12-03 | 注釈の渡し方 | 関数ごとの `.ann` ファイル（`safe annotate` の形式、`.L<sym>_<オフセット>` のラベル）。命令列は ELF から直接読む | ファームウェアの関数にはアセンブリのソースがない |
+| 2026-12-03 | ILP32 の入口と保存レジスタ | ra は 2 バイト境界、sp は 16 バイト境界。sp、gp、tp、s0–s11 を保存する | RV64 の Spec にそろえる。ESP-IDF が gp/tp を書き換えるかは未確認 |
+| 2026-12-03 | Phase 4 の範囲 | U1〜U6 で葉関数（`nc_*` の 3 関数）を `proved` にするまで。署名は安全性のみ。生成する定理に `Meets` を明示する。ストア、スタックフレーム、関数呼び出しは 1 つずつ別に判断する | 呼び出し先の契約が空虚になる問題を先に解く必要がある |
+| 2026-12-04 | Phase 4 の後の方向 | 検査器を広げる。ストア（U7）、スタックフレーム（U8）、関数呼び出し（U9）を 1 つずつ設計し、判断を仰ぐ | 実機の関数のほとんどはフレームか呼び出しを持つ |
+| 2026-12-04 | Phase 6 前半 | `nc_*` の 3 関数の `proved` で完了と記録する | |
+| 2026-12-04 | 前提が矛盾した署名 | 前提を満たす入口状態が存在することの証拠を、生成するモジュールに定理として加える。次の作業の最初に行う（完了 2026-12-04、`pre_sat`。[`docs/rv32/phase4-design.md`](docs/rv32/phase4-design.md) の「pre_sat の完了」） | 矛盾した `.ann` でも `proved` になり、結果が空虚になるため |
+| 2026-12-04 | U7〜U9 の順序 | 完了（2026-12-04、U9c の CI run `47309542681`）。U7（ストア）→ U8（フレーム）→ U9（呼び出し）。各単位で CI を通してから次へ | [`docs/rv32/phase5-widening-design.md`](docs/rv32/phase5-widening-design.md) |
+| 2026-12-04 | U7 のフィールドと Q8 | 完了（2026-12-04、U7）。書き込み可能なバイト範囲もフィールドなしに限る。Q8 は保留。共有の Typed は変えない | |
+| 2026-12-04 | 現在の sp より下 | 完了（2026-12-04、U8-1）。「現在の sp より下には触らない」を定理で述べる（RV32 の Step/Spec の変更） | 割り込みがそこに書き込むため |
+| 2026-12-04 | U9 の方針 | 完了（2026-12-04、U9a〜U9c、CI run `47309542681`）。コードをセグメントのリストにする（RV32 の信頼の根拠の変更）。閉じた集合を `proved`、その後に実際のバイト列上の契約を仮定する `proved_assuming`。ROM を呼ぶものと、到達しうる戻らない関数への呼び出しは拒否する | 呼び出し先の契約が空虚になる経路 P1〜P5 を避けるため |
+| 2026-12-04 | 割り込みと sp の上げ下げ | 完了（2026-12-04、U8-5、CI run `47267606172`）。sp を上げる命令の後、新しい sp より下になったバイトを任意の値とする（RV32 の Step の変更）。U8-1 の「現在の sp より下には触らない」に加える | sp を上げて下げ直す間に割り込みが書き換えたスロットを読む経路を、検査器の規則ではなく定理で除くため |
+| 2026-12-04 | 割り込みの残る穴 | 完了（2026-12-04、U8-6、CI run `47279790591`）。U9 の前に U8-6 として定理で閉じる。(1) sp をスタック領域の上端（入口の sp）より上げる命令はステップとして認めない。(2) sp を下げたときも、新しく sp 以上になったスタックのバイトを任意の値とする | 検査器の規則ではなく定理で、割り込みが sp より下に書く環境を扱うため |
+| 2026-12-04 | sp の一周 | 完了（2026-12-04、U8-6、CI run `47279790591`）。Step の `spOk` に下限（スタック領域の下端以上）も加える（U8-6 の続き） | sp が 2^32 をまたいで 0 に戻ると、モデルではスロットが残るが実機では割り込みの退避領域と重なりうるため |
+| 2026-12-04 | `proved_assuming` の終了コード | 0（`proved` と同じ）のまま | RV64 の `safe prove` とそろえる。`--assume` を書くことが仮定を受け入れる意思表示になる |
+| 2026-12-04 | U9 の後の方向 | 完了（2026-12-04、[`docs/rv32/coverage.md`](docs/rv32/coverage.md)、`scripts/rv32/coverage.py`）。まずテスト用の ELF の全関数について、今の検査器が拒否する理由を機械的に数える（コードは変えない）。その結果から次に広げる規則を選ぶ | |
+| 2026-12-04 | 次に広げる規則 | 完了（2026-12-04、U10、[`docs/rv32/u10-arith.md`](docs/rv32/u10-arith.md)。CI run `47339964722` で検証のジョブはすべて成功。結果をまとめる `rust-typed` だけが Actions の無料枠切れで起動しなかった）。算術命令の規則をそろえる（U10）。信頼の根拠は変えない | 推定で候補が 77 から 106 に増え、他のどの規則の前提にもなる |
+| 2026-12-04 | 測定で証明した 6 関数 | CI のテスト（`safe_prove_proves_firmware_functions`）に入れる | 今後の変更でも実際のファームウェアの関数が証明できることを確かめ続けるため |
+| 2026-12-04 | Actions の無料枠切れ | 枠が回復するまで作業を止める。push もしない | 課金はしない方針のため。再開時は、次に広げる規則（周辺レジスタ、読み出したポインタ、グローバル変数など。[`docs/rv32/coverage.md`](docs/rv32/coverage.md)）を選ぶところから |
+| 2026-12-05 | 作業先の公開範囲 | `selphie-til/NoCompiler-rv32` を public にし、作業を再開する（2026-12-03 の「private ミラーに移す」と 2026-12-04 の「作業を止める」を覆す） | public リポジトリでは標準の GitHub-hosted runner が無料のため |
+| 2026-12-05 | 再開後の作業（「続きをひたすらやって」） | 信頼の根拠と共有の `Typed` を変えない規則だけを進めた。U11（終わらない callee への呼び出しを、型の事実で到達不能な点に限り受理する。U9 で承認済みの (n1)、[`docs/rv32/u11-noreturn.md`](docs/rv32/u11-noreturn.md)、CI run `47466702345`）、U12（閉じた集合と `--assume` の callee への末尾呼び出し、[`docs/rv32/u12-tail.md`](docs/rv32/u12-tail.md)、CI run `47471286089`）、U13（比較の分岐が事実を足す、[`docs/rv32/u13-branch-facts.md`](docs/rv32/u13-branch-facts.md)、CI run `47474878935`）。候補は 106 から 123、`proved` の関数は 28 | 周辺レジスタ、読み出したポインタ（Q8）、グローバル変数、ROM の契約は信頼の根拠か共有部分を変えるので、人間の判断を待つ |
+| 2026-12-05 | 次に広げる規則 | 周辺レジスタ（U14）。[`docs/rv32/u14-periph-design.md`](docs/rv32/u14-periph-design.md) | 推定の増分が最大（上限 +51、設計の精査で +32〜42） |
+| 2026-12-05 | U14 の方式 | 推奨案一式：(a) 大域の窓 `0x60000000..0x600CFFFF`（`.ann` と `Meets` の形は変えない）、(h) 値の変化は `Perm.Havoc` の拡張で入れる、書き込み禁止の表（命令取得、DMA、権限、割り込み、ウォッチドッグ、監視のブロック）を信頼の根拠の定数に置く、窓へのアクセスは `lw`/`sw` だけ、発見法と計測の窓を `0x600CFFFF` までに狭める、読んだ値で決まる終わらない経路とポーリングは扱わず記録する、`HwIoStep` を定義する | RV32 の信頼の根拠の変更（仮定 IO-1〜IO-3） |
+| 2026-12-05 | 周辺レジスタを借用として書く抜け道 | `Sig.Pre` に「借用の範囲とスタック領域が窓と交わらない」を足して定理の前提で塞ぐ（U14 の最初の単位） | 設計の調査で、周辺の番地を借用にした `.ann` が `proved` になり、実機では偽の主張になると分かったため |
+| 2026-12-05 | U14 の完了 | 完了（U14a〜U14d。CI run `47483397329`、`47486378629`、`47489954984`、`47502119543`）。候補は 123 から 158、U14 で `proved` にした関数は 27。CPU_APM の禁止範囲は MODEM_SYSCON と MODEM_LPCON を含んだまま（狭めても今は増えない、U14c で計測） | [`docs/rv32/u14-periph-design.md`](docs/rv32/u14-periph-design.md) の「U14 のまとめ」 |
+| 2026-12-05 | U14d の発見法（AI の判断、2026-12-05 に人間が承認） | `--assume` の発見法は、定数の番地のアクセスごとに `InstrOk` と同じ条件を見る（設計案の「禁止ブロックの定数を作る callee を拒否」から変更）。窓の読み出しがループの中にある callee も拒否する | 字義どおりの規則は MSPI1 へのストアを通し、BUS_MONITOR の読み出しを拒否するため。設計案の P5 の意図（読み出しは許し、書き込みを拒むブロックは拒否）に従った。発見法は定理の外 |
+| 2026-12-05 | U14 の後に広げる規則 | グローバル変数（SRAM と `gp` 相対の大域）。まず設計案と選択肢を出す | 推定の増分が最大（上限 +34） |
+| 2026-12-05 | U15 の方式 | 推奨案一式（[`docs/rv32/u15-globals-design.md`](docs/rv32/u15-globals-design.md)）：(a) `.ann` の `global SYM ro\|rw` 行（Rust が定数の範囲の借用に展開、共有の Typed は変えない）、(h1) 定数の範囲の能力のバイトは各ステップの後に任意（RV32 の信頼の根拠の変更、補題 `havoc_widen`、`pre_sat` は `ro` の定数の範囲もコードと比べる）、`gp` は署名の `in gp: int(__global_pointer$)`、大域の能力を持つ callee は呼び出し元が覆うときに許す（`--assume` も同じ）、パラメータを番地に固定した借用は Rust で拒否して `global` 行に書き換える、名指せるのは大きさのあるオブジェクトのシンボルだけ、`HwIoStep` と同様の遷移を定義する | 割り込みが書く大域（`xTickCount` など）では、排他性の仮定が実機で偽になるため |
+| 2026-12-05 | `gp` を書く命令 | 検査器（Lean と Rust）で拒否する（`[gp]`）。書き換えて戻すものも拒否する。環境の仮定にはしない | ESP-IDF の割り込みの入口は `gp` を設定し直さず、ハンドラは `gp` から大域を読み書きするため。失う関数は 0 |

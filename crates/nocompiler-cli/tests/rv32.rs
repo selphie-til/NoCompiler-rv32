@@ -1,0 +1,2708 @@
+//! The CLI and RISC-V 32 (ESP32-C61, RV32IMC): `nocompiler safe disasm` lists a function of an
+//! ELF32 file, `nocompiler safe check ELF --target riscv32 --function SYM --ann FILE` checks one
+//! (and refuses everything else riscv32 that `safe check` takes), `nocompiler safe prove ELF
+//! --function SYM --ann FILE` proves one in Lean (`proved`, which `checked` is not), every other
+//! command that checks or proves refuses riscv32 with the Phase 4 message and a non-zero status,
+//! and `--target riscv` still means riscv64.
+//!
+//! The objects are built by clang (`--target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32`).
+//! Missing clang or llvm-objdump fails the test; it does not skip. CLANG and LLVM_OBJDUMP name
+//! them; otherwise `clang` and `llvm-objdump` on PATH, then Homebrew's LLVM.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+#[path = "../../nocompiler-rv/tests/common/mod.rs"]
+mod common;
+
+const REFUSAL: &str =
+    "riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)";
+
+/// What `safe check` says of a riscv32 typed assembly text, and of an ELF32 given without
+/// `--function` and `--ann`.
+const TEXT_REFUSAL: &str = "riscv32: typed assembly text is not checked; check one function of an ELF32 image: nocompiler safe check ELF --target riscv32 --function SYM --ann FILE.ann";
+const NEEDS_FUNCTION: &str =
+    "riscv32: safe check takes functions of an ELF32 image: give --function SYM and --ann FILE.ann";
+
+const C_SOURCE: &str = r#"
+__attribute__((section(".flash.text"))) unsigned sum(const unsigned *p, unsigned n) {
+    unsigned s = 0;
+    for (unsigned i = 0; i < n; i++) s += p[i];
+    return s;
+}
+__attribute__((section(".iram0.text"))) unsigned mix(unsigned a, unsigned b) {
+    return (a ^ (b << 3)) % 11 + (a >> 2);
+}
+"#;
+
+/// A typed assembly file written for riscv32: only the `#! target` line says so.
+const RV32_TYPED: &str = "#! target riscv32\n\
+    .text\n\
+    .globl f\n\
+    #: fn f() -> ()\n\
+    f:\n\
+    \tret\n";
+
+fn tool(var: &str, names: &[&str]) -> String {
+    let cands: Vec<String> = match std::env::var(var) {
+        Ok(v) => vec![v],
+        Err(_) => names.iter().map(|s| s.to_string()).collect(),
+    };
+    cands
+        .iter()
+        .find(|c| {
+            Command::new(c)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .unwrap_or_else(|| {
+            panic!("none of {cands:?} runs (set {var}); this test does not skip without it")
+        })
+        .clone()
+}
+
+fn clang() -> String {
+    tool(
+        "CLANG",
+        &[
+            "clang",
+            "/opt/homebrew/opt/llvm/bin/clang",
+            "clang-20",
+            "clang-19",
+        ],
+    )
+}
+
+fn objdump() -> String {
+    tool(
+        "LLVM_OBJDUMP",
+        &[
+            "llvm-objdump",
+            "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+            "llvm-objdump-20",
+            "llvm-objdump-19",
+        ],
+    )
+}
+
+fn nc(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nocompiler"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let d =
+            std::env::temp_dir().join(format!("nocompiler-cli-rv32-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The RV32IMC object of `C_SOURCE`, built once.
+fn object() -> &'static str {
+    static OBJ: OnceLock<String> = OnceLock::new();
+    OBJ.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("nocompiler-cli-rv32-obj-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("t.c");
+        let obj = dir.join("t.o");
+        std::fs::write(&src, C_SOURCE).unwrap();
+        let out = Command::new(clang())
+            .args([
+                "--target=riscv32-unknown-elf",
+                "-march=rv32imc",
+                "-mabi=ilp32",
+                "-O1",
+                "-mno-relax",
+                "-c",
+            ])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "clang: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        obj.to_str().unwrap().to_owned()
+    })
+}
+
+/// What `llvm-objdump -d` says about one function: address, length in bytes and the encoding
+/// as the instruction value (`1141`, `00b05f63`). Older llvm-objdump prints the bytes one by
+/// one in memory order (`41 11`); both are read. The bytes field ends at the first tab.
+fn objdump_function(object: &str, sym: &str) -> Vec<(u32, usize, String)> {
+    let out = Command::new(objdump())
+        .arg("-d")
+        .arg(format!("--disassemble-symbols={sym}"))
+        .arg(object)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut insns = Vec::new();
+    for l in String::from_utf8(out.stdout).unwrap().lines() {
+        let Some(field) = l.split('\t').next() else {
+            continue;
+        };
+        let Some((addr, bytes)) = field.trim_start().split_once(':') else {
+            continue;
+        };
+        let Ok(addr) = u32::from_str_radix(addr, 16) else {
+            continue;
+        };
+        let tokens: Vec<&str> = bytes.split_whitespace().collect();
+        if tokens.is_empty() || !l.contains('\t') {
+            continue;
+        }
+        let value = if tokens.len() == 1 {
+            tokens[0].to_owned()
+        } else {
+            tokens.iter().rev().copied().collect()
+        };
+        insns.push((addr, value.len() / 2, value));
+    }
+    insns
+}
+
+/// The listed instructions of `safe disasm`: address, length, encoding, text.
+fn parse_listing(text: &str) -> Vec<(u32, usize, String, String)> {
+    text.lines()
+        .filter(|l| l.starts_with("0x"))
+        .map(|l| {
+            let mut f = l.split_whitespace();
+            let addr = u32::from_str_radix(f.next().unwrap().trim_start_matches("0x"), 16).unwrap();
+            let len = f.next().unwrap().parse().unwrap();
+            let enc = f.next().unwrap().to_owned();
+            (addr, len, enc, f.collect::<Vec<_>>().join(" "))
+        })
+        .collect()
+}
+
+/// `safe disasm` of `sym` in `obj`, checked against llvm-objdump (addresses, lengths and
+/// encodings); returns the listing, the objdump rows and the raw text.
+fn disasm_agrees_with_objdump(obj: &str, sym: &str) -> (Vec<(u32, usize, String, String)>, String) {
+    let out = nc(&[
+        "safe",
+        "disasm",
+        obj,
+        "--function",
+        sym,
+        "--target",
+        "riscv32",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{sym}: {}", stderr(&out));
+    let text = stdout(&out);
+    let listing = parse_listing(&text);
+    let want = objdump_function(obj, sym);
+    assert!(!want.is_empty(), "objdump found nothing for {sym}");
+    assert_eq!(
+        listing
+            .iter()
+            .map(|(a, n, e, _)| (*a, *n, e.clone()))
+            .collect::<Vec<_>>(),
+        want,
+        "{sym}"
+    );
+    // the header names the function, its address and its size
+    let last = want.last().unwrap();
+    let size = last.0 + last.1 as u32 - want[0].0;
+    assert!(text.starts_with(&format!("{sym}: {:#010x}, {size} bytes\n", want[0].0)));
+    assert!(!text.contains("NoCompiler.RV32.Code"));
+    // every function ends in `ret` (jalr zero, 0(ra))
+    assert_eq!(listing.last().unwrap().3, "jalr zero, 0(ra)", "{sym}");
+    (listing, text)
+}
+
+/// Which instruction lengths a compiler picks is its business (clang 18 emits only 16-bit
+/// instructions for `sum`, clang 23 a 32-bit `bne`), so the mix is asserted over the object's
+/// functions: `ret` is `c.jr ra` for every compiler, and `mix` cannot be done without a 32-bit
+/// `mul`/`mulhu`/`rem` (RV32IMC has no compressed form of them) for `% 11`.
+#[test]
+fn disasm_lists_a_flash_text_function() {
+    let obj = object();
+    let (sum, text) = disasm_agrees_with_objdump(obj, "sum");
+    assert!(sum.len() > 4, "{text}");
+    // a loop: some conditional branch targets an absolute address inside the function (a
+    // compressed `c.bnez` is listed as `bne rs, zero, target`)
+    let end = sum.last().unwrap().0;
+    assert!(sum.iter().any(|i| {
+        let m = i.3.split_whitespace().next().unwrap_or("");
+        ["beq", "bne", "blt", "bge", "bltu", "bgeu"].contains(&m)
+            && i.3
+                .rsplit(", ")
+                .next()
+                .and_then(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).ok())
+                .is_some_and(|t| t <= end)
+    }));
+    let (mix, _) = disasm_agrees_with_objdump(obj, "mix");
+    let both = |l: &[(u32, usize, String, String)], n| l.iter().any(|i| i.1 == n);
+    assert!(
+        both(&sum, 2) || both(&mix, 2),
+        "no 16-bit instruction in {sum:?} {mix:?}"
+    );
+    assert!(
+        both(&sum, 4) || both(&mix, 4),
+        "no 32-bit instruction in {sum:?} {mix:?}"
+    );
+}
+
+#[test]
+fn disasm_lean_prints_the_code_term_and_reads_the_other_section() {
+    let obj = object();
+    let out = nc(&["safe", "disasm", obj, "--function", "mix", "--lean"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(": NoCompiler.RV32.Code)"), "{text}");
+    assert!(text.contains("halves := #[") && text.contains("#16"));
+    let want = objdump_function(obj, "mix");
+    let listing = parse_listing(&text);
+    assert_eq!(listing.len(), want.len());
+    // every encoding appears as a parcel (the 32-bit ones as two, low half first)
+    for (_, _, enc) in &want {
+        let parcels: Vec<String> = match enc.len() {
+            4 => vec![enc.clone()],
+            _ => vec![enc[4..].to_owned(), enc[..4].to_owned()],
+        };
+        for p in parcels {
+            assert!(
+                text.contains(&format!("0x{p}#16")),
+                "{p} missing from {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disasm_rejects_what_is_not_an_rv32_function() {
+    let obj = object();
+    let missing = nc(&["safe", "disasm", obj, "--function", "nope"]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(
+        stderr(&missing).contains("no symbol named nope"),
+        "{}",
+        stderr(&missing)
+    );
+    // an RV64 object is not RV32 code
+    let dir = Scratch::new("rv64");
+    let (src, o64) = (dir.path("t.c"), dir.path("t64.o"));
+    std::fs::write(&src, "unsigned long f(unsigned long a) { return a + 1; }\n").unwrap();
+    let built = Command::new(clang())
+        .args([
+            "--target=riscv64-unknown-elf",
+            "-march=rv64im",
+            "-mabi=lp64",
+            "-O1",
+            "-c",
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&o64)
+        .output()
+        .unwrap();
+    assert!(built.status.success());
+    let wrong = nc(&["safe", "disasm", &o64, "--function", "f"]);
+    assert_eq!(wrong.status.code(), Some(3));
+    assert!(stderr(&wrong).contains("ELFCLASS32"), "{}", stderr(&wrong));
+}
+
+/// `safe check` has no riscv32 front end for typed assembly text: it says so, with status 3 and
+/// never a verdict. An ELF32 image is checked one function at a time (`--function`, `--ann`).
+#[test]
+fn safe_check_refuses_what_it_cannot_check_for_riscv32() {
+    let obj = object();
+    let dir = Scratch::new("refuse-check");
+    let rv32 = dir.path("f.s");
+    std::fs::write(&rv32, RV32_TYPED).unwrap();
+    let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        (
+            "--target",
+            vec!["safe", "check", "--target", "riscv32", &rv32],
+            TEXT_REFUSAL,
+        ),
+        (
+            "--target rv32",
+            vec!["safe", "check", "--target", "rv32", &rv32],
+            TEXT_REFUSAL,
+        ),
+        ("#! target line", vec!["safe", "check", &rv32], TEXT_REFUSAL),
+        (
+            "--image",
+            vec!["safe", "check", &rv32, "--image", obj],
+            TEXT_REFUSAL,
+        ),
+        (
+            "the ELF as FILE",
+            vec!["safe", "check", obj],
+            NEEDS_FUNCTION,
+        ),
+        (
+            "the ELF and --function only",
+            vec!["safe", "check", obj, "--function", "sum"],
+            NEEDS_FUNCTION,
+        ),
+        (
+            "the ELF and --ann only",
+            vec!["safe", "check", obj, "--ann", &rv32],
+            NEEDS_FUNCTION,
+        ),
+    ];
+    for (name, args, message) in cases {
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{name}: {args:?}\n{all}");
+        assert!(all.contains(message), "{name}: {args:?}\n{all}");
+        assert!(!all.contains(": checked"), "{name}: {all}");
+    }
+    // `--function` and `--ann` are for riscv32 images only
+    let sum = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/typed/sum.s");
+    let sum = sum.to_str().unwrap();
+    let out = nc(&["safe", "check", sum, "--function", "sum"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("riscv32 ELF32 image"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Every other command that checks or proves refuses riscv32 before it reads further: the
+/// Phase 4 message, status 3, and never a verdict. (`safe prove` of a riscv32 typed assembly text is
+/// one of them; of an ELF32 function it proves, `safe_prove_proves_firmware_functions`.)
+#[test]
+fn other_checking_commands_refuse_riscv32() {
+    let obj = object();
+    let dir = Scratch::new("refuse");
+    let rv32 = dir.path("f.s");
+    std::fs::write(&rv32, RV32_TYPED).unwrap();
+    let spec = format!("{rv32}:f");
+    let range = format!("{obj}:0:4");
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("link", vec!["safe", "link", &rv32]),
+        ("prove", vec!["safe", "prove", &rv32]),
+        (
+            "skeleton",
+            vec!["safe", "skeleton", obj, "--function", "sum"],
+        ),
+        (
+            "skeleton --target",
+            vec![
+                "safe",
+                "skeleton",
+                obj,
+                "--function",
+                "sum",
+                "--target",
+                "riscv32",
+            ],
+        ),
+        ("verify-text", vec!["safe", "verify-text", &rv32, obj]),
+        (
+            "equiv prove --target",
+            vec!["equiv", "prove", &spec, &spec, "--target", "riscv32"],
+        ),
+        ("equiv prove #!", vec!["equiv", "prove", &spec, &spec]),
+        (
+            "equiv check",
+            vec!["equiv", "check", "--left", &range, "--right", &range],
+        ),
+        (
+            "equiv infer",
+            vec!["equiv", "infer", "--left", &range, "--right", &range],
+        ),
+        ("equiv sig", vec!["equiv", "sig", &rv32]),
+        ("verify", vec!["verify", &spec, &spec]),
+    ];
+    for (name, args) in cases {
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{name}: {args:?}\n{all}");
+        assert!(all.contains(REFUSAL), "{name}: {args:?}\n{all}");
+        assert!(!all.contains(": checked"), "{name}: {all}");
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fixture_elf() -> String {
+    root()
+        .join("tests/rv32/fixtures/esp32c61.elf")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn fixture_ann(name: &str) -> String {
+    root()
+        .join(format!("tests/rv32/fixtures/{name}.ann"))
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `safe check ELF --target riscv32 --function SYM --ann FILE.ann` on the three functions of
+/// the ESP32-C61 firmware fixture: `checked`, status 0; and the Lean record it exports.
+#[test]
+fn safe_check_checks_firmware_functions() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-fw");
+    for name in [
+        "nc_sum",
+        "nc_qmul",
+        "nc_pixel_index",
+        "vListInitialiseItem",
+        "vListInitialise",
+    ] {
+        let ann = fixture_ann(name);
+        let lean = dir.path(&format!("{name}.lean"));
+        let out = nc(&[
+            "safe",
+            "check",
+            &elf,
+            "--target",
+            "riscv32",
+            "--function",
+            name,
+            "--ann",
+            &ann,
+            "--export-lean",
+            &lean,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{name}: {text}{}", stderr(&out));
+        assert!(
+            text.starts_with(&format!("{name}: checked (")),
+            "{name}: {text}"
+        );
+        let module = std::fs::read_to_string(&lean).unwrap();
+        assert!(
+            module.starts_with("import NoCompiler.RV32.Sound.Main"),
+            "{name}"
+        );
+        assert!(
+            module.contains("theorem chk : fn.check code = true"),
+            "{name}"
+        );
+        assert!(module.contains("fn.check_sound code T chk"), "{name}");
+        // the target is read from the image, so `--target` may be left out
+        let out = nc(&["safe", "check", &elf, "--function", name, "--ann", &ann]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", stdout(&out));
+    }
+}
+
+/// A rejection names the function, the instruction (offset and address), the rule and why; the
+/// exit status is 1, and `--export-lean` still writes the record, as a `check = false` module.
+#[test]
+fn safe_check_rejects_with_the_rule_and_the_offset() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("reject-fw");
+    let text = std::fs::read_to_string(fixture_ann("nc_sum")).unwrap();
+    std::fs::write(
+        dir.path("short.ann"),
+        text.replace("bytes[4n]", "bytes[4n - 4]"),
+    )
+    .unwrap();
+    let lean = dir.path("short.lean");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        &dir.path("short.ann"),
+        "--export-lean",
+        &lean,
+    ]);
+    let all = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}{}", stderr(&out));
+    assert!(
+        all.contains(
+            "nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] the 4-byte access at p + 4i"
+        ),
+        "{all}"
+    );
+    assert!(!all.contains(": checked"), "{all}");
+    let module = std::fs::read_to_string(&lean).unwrap();
+    assert!(module.contains("theorem chk : fn.check code = false"));
+    assert!(module.contains("example : fn.instr code 9 = false"));
+}
+
+/// A store to a block of the peripheral window that no store may write (U14c, CACHE) is a `[store]`
+/// rejection that names the block, and `safe prove` does not run Lean.
+#[test]
+fn safe_check_and_prove_refuse_a_store_to_a_denied_block() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("reject-deny");
+    let ann = dir.path("clear.ann");
+    std::fs::write(
+        &ann,
+        "#: fn esp_cache_err_clear_active_err []\n#:   stack  0\n",
+    )
+    .unwrap();
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "esp_cache_err_clear_active_err",
+            "--ann",
+            &ann,
+        ]);
+        let all = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{all}{}", stderr(&out));
+        assert!(
+            all.contains("esp_cache_err_clear_active_err: REJECTED esp_cache_err_clear_active_err+0xa (0x420012a8): [store] "),
+            "{all}"
+        );
+        assert!(
+            all.contains("is not known to be apart from CACHE [0x600c8000, 0x600d0000), a block no store may write"),
+            "{all}"
+        );
+    }
+}
+
+/// Bad inputs are status 3 and say which: the file and line of an annotation, the missing
+/// function, an unreadable `.ann`; and the flags that mean nothing for a riscv32 function (a
+/// proof request among them) are refused, not ignored.
+#[test]
+fn safe_check_riscv32_bad_inputs() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("bad-fw");
+    let good = fixture_ann("nc_sum");
+    // a syntax error on line 17 of the annotation
+    let text = std::fs::read_to_string(&good).unwrap();
+    let bad = dir.path("bad.ann");
+    std::fs::write(&bad, text.replace("inv [i]", "inv [i")).unwrap();
+    let out = nc(&["safe", "check", &elf, "--function", "nc_sum", "--ann", &bad]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("bad.ann:17: [annotation] "),
+        "{}",
+        stderr(&out)
+    );
+    // an annotation that is fine but leaves a join unannotated: rejected (1), not invalid
+    let text = std::fs::read_to_string(fixture_ann("nc_pixel_index")).unwrap();
+    let nojoin = dir.path("nojoin.ann");
+    std::fs::write(
+        &nojoin,
+        text.replace(
+            "[at .Lnc_pixel_index_16]
+#: join
+",
+            "",
+        ),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_pixel_index",
+        "--ann",
+        &nojoin,
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("nc_pixel_index: REJECTED nc_pixel_index+0x16 (0x4080189e): [annotation] 2 edges arrive here"),
+        "{}",
+        stdout(&out)
+    );
+    // no such function, no such annotation file
+    let out = nc(&["safe", "check", &elf, "--function", "nope", "--ann", &good]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr(&out).contains("no symbol named nope"),
+        "{}",
+        stderr(&out)
+    );
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        "/nonexistent.ann",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    // flags that do not apply
+    for flag in [
+        vec!["--prove"],
+        vec!["--certs"],
+        vec!["--states"],
+        vec!["--ledger", "out.json"],
+        vec!["--image", "x.elf"],
+    ] {
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf,
+            "--function",
+            "nc_sum",
+            "--ann",
+            &good,
+        ];
+        args.extend(flag.iter());
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        // `--prove` is a clap error until `--image` and `--export-lean` come with it
+        assert!(
+            matches!(out.status.code(), Some(2) | Some(3)),
+            "{flag:?}: {all}"
+        );
+        assert!(!all.contains(": checked"), "{flag:?}: {all}");
+    }
+    // `--prove` with what clap wants for it: refused with the riscv32 message
+    let lean = dir.path("p.lean");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        &good,
+        "--prove",
+        "--image",
+        &elf,
+        "--export-lean",
+        &lean,
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--prove is not available for riscv32"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn riscv_still_means_riscv64() {
+    let sum = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/typed/sum.s");
+    let sum = sum.to_str().unwrap();
+    for extra in [
+        &[][..],
+        &["--target", "riscv"],
+        &["--target", "riscv64"],
+        &["--target", "rv64"],
+    ] {
+        let mut args = vec!["safe", "check", sum];
+        args.extend_from_slice(extra);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{extra:?}: {text}{}",
+            stderr(&out)
+        );
+        let checked: Vec<&str> = text.lines().filter(|l| l.contains(": checked")).collect();
+        assert_eq!(checked.len(), 3, "{extra:?}: {text}");
+        assert!(!text.contains("REJECTED") && !stderr(&out).contains("riscv32"));
+    }
+}
+
+/// The committed ESP-IDF firmware (`tests/rv32/fixtures/esp32c61.elf`): an `ET_EXEC` image with
+/// no `.text`, code in `.flash.text` and `.iram0.text`. The listing is what GNU objdump
+/// recorded in `esp32c61.txt` for the same function (addresses, lengths and encodings).
+#[test]
+fn disasm_reads_the_esp32c61_firmware_fixture() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let elf = root.join("tests/rv32/fixtures/esp32c61.elf");
+    let record = std::fs::read_to_string(root.join("tests/rv32/fixtures/esp32c61.txt")).unwrap();
+    for (name, count) in [("nc_qmul", 6), ("nc_sum", 11), ("nc_pixel_index", 10)] {
+        let out = nc(&["safe", "disasm", elf.to_str().unwrap(), "--function", name]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", stderr(&out));
+        let listing = parse_listing(&stdout(&out));
+        assert_eq!(listing.len(), count, "{name}: {}", stdout(&out));
+        // objdump's line for each instruction: "42006254:\t4781  \tc.li\ta5,0".
+        for (addr, len, enc, _) in &listing {
+            let line = format!("{addr:08x}:\t{enc}");
+            assert!(
+                record.contains(&line),
+                "{name}: objdump recorded nothing like {line:?} (length {len})"
+            );
+        }
+    }
+}
+
+/// `safe prove` on the three functions of the firmware fixture: the Lean kernel proves
+/// `Meets` for the bytes of the ELF (`proved`, the theorem and its axioms named, status 0), a
+/// JSON row and a ledger are written on request, and the module is kept with `--log-dir`.
+/// Needs Lean (`lake` and a built `lean/`): skipped without, a failure with
+/// NOCOMPILER_REQUIRE_RV32_ORACLES=1 (CI's `core` job).
+#[test]
+fn safe_prove_proves_firmware_functions() {
+    const TEST: &str = "safe_prove_proves_firmware_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-fw");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Main\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let rows = dir.path("rows.jsonl");
+    for name in [
+        "nc_sum",
+        "nc_qmul",
+        "nc_pixel_index",
+        "vListInitialiseItem",
+        "vListInitialise",
+    ] {
+        let ann = fixture_ann(name);
+        let ledger = dir.path(&format!("{name}.ledger.json"));
+        let logs = dir.path(&format!("{name}-logs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        let out = nc(&[
+            "safe",
+            "prove",
+            &elf,
+            "--target",
+            "riscv32",
+            "--function",
+            name,
+            "--ann",
+            &ann,
+            "--out",
+            &rows,
+            "--ledger",
+            &ledger,
+            "--log-dir",
+            &logs,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{name}: {text}{}", stderr(&out));
+        let theorem = format!("RV32Prove.fn_{name}.proved");
+        assert!(
+            text.starts_with(&format!(
+                "{name}: proved (theorem {theorem}; axioms propext, Classical.choice, Quot.sound; "
+            )),
+            "{name}: {text}"
+        );
+        assert!(
+            !text.contains("checked") && !text.contains("NOT PROVED"),
+            "{text}"
+        );
+        // the module the kernel checked: the function's bytes and the statement of `Meets`
+        let module =
+            std::fs::read_to_string(Path::new(&logs).join(format!("rv32_fn_{name}.lean"))).unwrap();
+        assert!(module.contains("def code : NoCompiler.RV32.Code"), "{name}");
+        assert!(
+            module
+                .contains("NoCompiler.RV32.Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig"),
+            "{name}"
+        );
+        // and that `Meets` is not vacuous: some entry state satisfies the precondition, and the
+        // permission of that run is clear of the code (`Protected`)
+        assert!(
+            module.contains("theorem pre_sat (T : NoCompiler.RV32.TokEnv)"),
+            "{name}"
+        );
+        assert!(
+            module.contains("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s"),
+            "{name}"
+        );
+        assert!(
+            module.contains(
+                "NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s)"
+            ),
+            "{name}"
+        );
+        assert!(!module.contains("sorry") && !module.contains("native_decide"));
+        // the ledger marks it proved, with the theorem and the axioms
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let f = &led["files"][0]["functions"][0];
+        assert_eq!(f["name"], name);
+        assert_eq!(f["status"], "proved");
+        assert_eq!(f["kernel"]["result"], "proved");
+        assert_eq!(f["evidence"]["axioms"].as_array().unwrap().len(), 3);
+        assert!(
+            f["evidence"]["theorem"]
+                .as_str()
+                .unwrap()
+                .starts_with(&theorem),
+            "{f}"
+        );
+    }
+    let rows = std::fs::read_to_string(&rows).unwrap();
+    let rows: Vec<serde_json::Value> = rows
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5);
+    assert!(
+        rows.iter()
+            .all(|r| r["result"] == "proved" && r["target"] == "riscv32")
+    );
+    // the target is read from the image: `--target` may be left out
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "nc_qmul",
+        "--ann",
+        &fixture_ann("nc_qmul"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).starts_with("nc_qmul: proved ("),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// A closed set (U9b): `realtime_getres` and `monotonic_getres` (flash) call
+/// `esp_system_get_time_resolution` (IRAM). Given together they are proved in one Lean run: a
+/// `proved` line each, no assumed callee in the ledger.
+#[test]
+fn safe_prove_proves_a_closed_set_of_firmware_functions() {
+    const TEST: &str = "safe_prove_proves_a_closed_set_of_firmware_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-set");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let names = [
+        "realtime_getres",
+        "monotonic_getres",
+        "esp_system_get_time_resolution",
+    ];
+    let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str];
+    for (n, a) in names.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let ledger = dir.path("set.ledger.json");
+    let rows = dir.path("rows.jsonl");
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    args.extend(["--ledger", &ledger, "--out", &rows, "--log-dir", &logs]);
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for (n, line) in names.iter().zip(&lines) {
+        assert!(
+            line.starts_with(&format!("{n}: proved (closed set of 3: ")),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "theorem RV32Prove.set_realtime_getres.proved; axioms propext, Classical.choice, Quot.sound; "
+            ),
+            "{line}"
+        );
+    }
+    assert!(
+        lines[0].contains("calls esp_system_get_time_resolution"),
+        "{text}"
+    );
+    assert!(!lines[2].contains("calls "), "{text}");
+    assert!(
+        !text.contains("checked") && !text.contains("NOT PROVED"),
+        "{text}"
+    );
+    // the module the kernel checked: the three segments, their disjointness, the table, `Prog.ok`
+    let module =
+        std::fs::read_to_string(Path::new(&logs).join("rv32_set_realtime_getres.lean")).unwrap();
+    assert_eq!(module.matches("{ base := 0x").count(), 3, "three segments");
+    assert!(module.contains("theorem disjoint : code.Disjoint = true := by decide +kernel"));
+    assert!(
+        module.contains(
+            "theorem chk : NoCompiler.RV32.Prog.ok code prog = true := by decide +kernel"
+        )
+    );
+    assert!(
+        module.contains("callees := [(0x408002c4#32, sig_"),
+        "the table"
+    );
+    assert!(!module.contains("sorry") && !module.contains("native_decide"));
+    // the ledger: proved, with the callee proved in the same run and none assumed
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let fs = led["files"][0]["functions"].as_array().unwrap();
+    assert_eq!(fs.len(), 3);
+    for (f, n) in fs.iter().zip(&names) {
+        assert_eq!(f["name"], *n);
+        assert_eq!(f["status"], "proved");
+        assert_eq!(
+            f["evidence"]["callees_assumed"],
+            serde_json::json!([]),
+            "{f}"
+        );
+        assert_eq!(f["evidence"]["axioms"].as_array().unwrap().len(), 3);
+    }
+    assert_eq!(
+        fs[0]["evidence"]["callees_proved"],
+        serde_json::json!(["esp_system_get_time_resolution"])
+    );
+    assert_eq!(fs[2]["evidence"]["callees_proved"], serde_json::json!([]));
+    let rows = std::fs::read_to_string(&rows).unwrap();
+    assert_eq!(rows.lines().count(), 3);
+}
+
+/// The functions `scripts/rv32/coverage.py` found provable, proved by hand and run here: four
+/// leaves given as one closed set (a set need not be connected, and one Lean run costs far less than
+/// four), `__esp_sys_init_fn_init_libc_stdio` with its callee, and three leaves that need the U10
+/// arithmetic rules (`lui` and `sltu` with the exit fact `0 <= r <= 1`, `mul` by a constant and `srli`
+/// with `0 <= r < 2^14`, `sub`), the U11 functions, and the U12 tail calls with their targets. Every
+/// line `proved`, status 0, no assumed callee. Needs Lean (see the tests above).
+#[test]
+fn safe_prove_proves_the_surveyed_firmware_functions() {
+    const TEST: &str = "safe_prove_proves_the_surveyed_firmware_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-survey");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 3] = [
+        &[
+            "regdma_link_get_next_continuous_wrapper",
+            "regdma_link_update_branch_continuous_next_wrapper",
+            "systimer_ticks_to_us",
+            "spi_flash_chip_winbond_probe",
+            // U13: a call to `__assert_func` behind a `bgeu` (`assert(x <= N)`); the other five
+            // `pmu_*_param_default` have the same shape (docs/rv32/u13-branch-facts.md)
+            "esp_mspi_get_io",
+            "pmu_hp_system_power_param_default",
+            "pmu_hp_system_clock_param_default",
+            // U14c: stores to the peripheral window (HP_SYSTEM, LP_AON)
+            "spi_flash_encryption_hal_disable",
+            "esp_reset_reason_set_hint",
+        ],
+        &[
+            "__esp_sys_init_fn_init_libc_stdio",
+            "esp_libc_init_global_stdio",
+            // U12: a call, then a tail call (`jal x0`) after the frame is torn down
+            "flash_init_state",
+            "spi_flash_init_chip_state",
+            "mspi_timing_flash_tuning",
+            // U14b: loads from the peripheral window (BUS_MONITOR, EFUSE0); the callee of
+            // get_act_lp_dbias reads one register twice
+            "esp_hw_stack_guard_get_pc",
+            "efuse_hal_get_minor_chip_version",
+            "get_act_lp_dbias",
+            "efuse_hal_blk_version",
+        ],
+        &[
+            "esp_ptr_byte_accessible",
+            "__log10Pow2",
+            "s_compare_reserved_regions",
+            // U11: a call to `__assert_func` on a path the entry constraint rules out
+            "check_lock_nonzero",
+            "regdma_link_get_config_mode",
+            "esp_partition_get",
+            // U12: tail calls by `c.j` and by `auipc t1` + `jalr x0` (into esp_ptr_byte_accessible)
+            "xPortCheckValidTCBMem",
+            "xPortcheckValidStackMem",
+            "xPortCheckValidListMem",
+            "esp_efuse_check_errors",
+            "esp_efuse_utility_check_errors",
+        ],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let ledger = dir.path(&format!("{}.ledger.json", names[0]));
+        args.extend(["--ledger", &ledger]);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(
+                line.starts_with(&format!("{n}: proved (closed set of {}: ", names.len())),
+                "{line}"
+            );
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+        assert!(
+            !text.contains("checked") && !text.contains("NOT PROVED"),
+            "{text}"
+        );
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let fs = led["files"][0]["functions"].as_array().unwrap();
+        assert_eq!(fs.len(), names.len());
+        for (f, n) in fs.iter().zip(names) {
+            assert_eq!(f["name"], *n);
+            assert_eq!(f["status"], "proved", "{f}");
+            assert_eq!(f["evidence"]["callees_assumed"], serde_json::json!([]));
+        }
+    }
+}
+
+/// U15a: functions that name globals with `global SYM ro|rw` (docs/rv32/u15-globals-design.md). The
+/// bytes of each are shared: the theorem lets them change after every step. `xTaskGetTickCount` reads
+/// `xTickCount`, which the tick interrupt writes; `vTaskSuspendAll` reads and writes one global,
+/// `vPortYieldFromISR` writes two; `charge_pump_init` reads a 1-byte global and calls
+/// `efuse_hal_blk_version`, which names none (`VerifiedImg.call_widen`). Needs Lean.
+#[test]
+fn safe_prove_proves_functions_that_name_globals() {
+    const TEST: &str = "safe_prove_proves_functions_that_name_globals";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-globals");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 4] = [
+        &["xTaskGetTickCount"],
+        &["vTaskSuspendAll"],
+        &["vPortYieldFromISR"],
+        &["charge_pump_init", "efuse_hal_blk_version"],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+    }
+}
+
+/// U15b: callees that borrow global variables, covered by their callers' `global` lines. Three
+/// closed sets of tail calls (`spi_flash_op_lock` to `vTaskSuspendAll`, which writes
+/// `uxSchedulerSuspended`; `main_flash_op_status` to `spi_flash_set_erasing_flag`, which writes
+/// `flash_erasing`; `spi_flash_cache_enabled` three deep to `s_get_cache_state`, which reads `ctx`)
+/// are `proved`, and `spi_flash_op_lock` with `vTaskSuspendAll` assumed is `proved_assuming`. Needs
+/// Lean.
+#[test]
+fn safe_prove_proves_callers_of_callees_that_name_globals() {
+    const TEST: &str = "safe_prove_proves_callers_of_callees_that_name_globals";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-callee-globals");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 3] = [
+        &["spi_flash_op_lock", "vTaskSuspendAll"],
+        &["main_flash_op_status", "spi_flash_set_erasing_flag"],
+        &[
+            "spi_flash_cache_enabled",
+            "cache_hal_is_cache_enabled",
+            "s_get_cache_state",
+        ],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+    }
+    let lock = fixture_ann("spi_flash_op_lock");
+    let assumed = format!("vTaskSuspendAll={}", fixture_ann("vTaskSuspendAll"));
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "spi_flash_op_lock",
+        "--ann",
+        &lock,
+        "--assume",
+        &assumed,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("spi_flash_op_lock: proved_assuming (assumes vTaskSuspendAll@0x4200c09c: fn vTaskSuspendAll [] borrow 1082167296 ↦ bytes[4] rw stack 0; "),
+        "{text}"
+    );
+    assert!(
+        text.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+}
+
+/// U15b: a caller that does not cover its callee's global variable is a `[call]` rejection of the
+/// Rust checker. At a tail call: the global not held, held read-only for a read-write one, held only
+/// in part, the same with the callee assumed, and an assumed callee whose two global variables
+/// overlap while one is read-write. At an ordinary call (`jal ra`): held read-only for a read-write
+/// one, and not held.
+#[test]
+fn safe_check_refuses_uncovered_callee_globals() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-callee-globals");
+    let lock = std::fs::read_to_string(fixture_ann("spi_flash_op_lock")).unwrap();
+    let susp = fixture_ann("vTaskSuspendAll");
+    let line = "global uxSchedulerSuspended rw";
+    let overlap = dir.path("overlap.ann");
+    std::fs::write(
+        &overlap,
+        "#: fn vTaskSuspendAll []\n#:   borrow 1082167296 ↦ bytes[4] rw\n#:   borrow 1082167298 ↦ bytes[4] ro\n#:   stack  0\n",
+    )
+    .unwrap();
+    let cases: [(&str, String, Option<&str>, &str); 5] = [
+        (
+            "not held",
+            lock.replacen(&format!("#:   {line}\n"), "", 1),
+            None,
+            "this function borrows no global variable that holds it",
+        ),
+        (
+            "read-only",
+            lock.replacen(line, "global uxSchedulerSuspended ro", 1),
+            None,
+            "this function borrows it read-only only",
+        ),
+        (
+            "in part",
+            lock.replacen(line, "borrow 1082167296 ↦ bytes[2] rw", 1),
+            None,
+            "covers it only in part",
+        ),
+        (
+            "not held, assumed",
+            lock.replacen(&format!("#:   {line}\n"), "", 1),
+            Some(&susp),
+            "this function borrows no global variable that holds it",
+        ),
+        (
+            "overlapping globals, assumed",
+            lock.replacen(line, "borrow 1082167296 ↦ bytes[8] rw", 1),
+            Some(&overlap),
+            "overlap and one of them is read-write",
+        ),
+    ];
+    for (what, text, assumed, msg) in &cases {
+        let ann = dir.path("caller.ann");
+        std::fs::write(&ann, text).unwrap();
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf as &str,
+            "--function",
+            "spi_flash_op_lock",
+            "--ann",
+            &ann,
+        ];
+        let a;
+        match assumed {
+            Some(f) => {
+                a = format!("vTaskSuspendAll={f}");
+                args.extend(["--assume", &a]);
+            }
+            None => args.extend(["--function", "vTaskSuspendAll", "--ann", &susp]),
+        }
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+        assert!(
+            all.contains(
+                "spi_flash_op_lock: REJECTED spi_flash_op_lock+0x0 (0x420007c4): [call] a tail call"
+            ) && all.contains(msg),
+            "{what}: {all}"
+        );
+    }
+    // an ordinary call (`jal ra`): charge_pump_init holds `pvt_pump_enable_flag` read-only
+    let blk = std::fs::read_to_string(fixture_ann("efuse_hal_blk_version")).unwrap();
+    let pump = fixture_ann("charge_pump_init");
+    for (g, msg) in [
+        (
+            "pvt_pump_enable_flag rw",
+            "this function borrows it read-only only",
+        ),
+        (
+            "xTickCount ro",
+            "this function borrows no global variable that holds it",
+        ),
+    ] {
+        let ann = dir.path("callee.ann");
+        std::fs::write(
+            &ann,
+            blk.replacen(
+                "#: fn efuse_hal_blk_version []\n",
+                &format!("#: fn efuse_hal_blk_version []\n#:   global {g}\n"),
+                1,
+            ),
+        )
+        .unwrap();
+        let out = nc(&[
+            "safe",
+            "check",
+            &elf,
+            "--function",
+            "charge_pump_init",
+            "--ann",
+            &pump,
+            "--function",
+            "efuse_hal_blk_version",
+            "--ann",
+            &ann,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{g}: {all}");
+        assert!(
+            all.contains("charge_pump_init: REJECTED charge_pump_init+0x4 (0x40803366): [call] the callee `efuse_hal_blk_version` touches a global variable")
+                && all.contains(msg)
+                && !all.contains("a tail call"),
+            "{g}: {all}"
+        );
+    }
+}
+
+/// U15c: functions that reach global variables from gp. Each says what gp holds,
+/// `in gp: int(__global_pointer$)`, read from the ELF. `modem_clock_device_context`, `instance`,
+/// `esp_register_shutdown_handler` (a loop) and `esp_flash_app_enable_os_functions` (with an argument
+/// buffer) are `proved` alone. `MODEM_CLOCK_instance` calls `modem_clock_device_context`, whose `in gp`
+/// the call checks: a closed set, and `proved_assuming` with that callee assumed. Needs Lean.
+#[test]
+fn safe_prove_proves_functions_with_gp_relative_globals() {
+    const TEST: &str = "safe_prove_proves_functions_with_gp_relative_globals";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-gp");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let sets: [&[&str]; 5] = [
+        &["modem_clock_device_context"],
+        &["instance"],
+        &["esp_register_shutdown_handler"],
+        &["esp_flash_app_enable_os_functions"],
+        &[
+            "MODEM_CLOCK_instance",
+            "modem_clock_device_context",
+            "modem_clock_domain_icg_config",
+        ],
+    ];
+    for names in sets {
+        let anns: Vec<String> = names.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        for (n, a) in names.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), names.len(), "{text}");
+        for (n, line) in names.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+    }
+    let inst = fixture_ann("MODEM_CLOCK_instance");
+    let icg = fixture_ann("modem_clock_domain_icg_config");
+    let assumed = format!(
+        "modem_clock_device_context={}",
+        fixture_ann("modem_clock_device_context")
+    );
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "MODEM_CLOCK_instance",
+        "--ann",
+        &inst,
+        "--function",
+        "modem_clock_domain_icg_config",
+        "--ann",
+        &icg,
+        "--assume",
+        &assumed,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("MODEM_CLOCK_instance: proved_assuming (assumes modem_clock_device_context@0x40801510: fn modem_clock_device_context [] in gp: int(1082161924) borrow 1082161344 ↦ bytes[60] rw out a0: int stack 0; "),
+        "{text}"
+    );
+}
+
+/// U15c: what gp holds is a fact only where the signature says it (`in gp`). A caller that does not
+/// say it, or says another value, cannot call a callee that does: a `[call]` rejection at a tail call
+/// (the callee proved in the set or assumed) and at an ordinary call. The callees are fixtures given
+/// an `in gp` they do not need; with the same clause in the caller the tail call is checked. A wrong
+/// value in a function's own clause puts its gp-relative load outside the object (`[load]`).
+#[test]
+fn safe_check_refuses_a_call_without_the_callees_gp() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-gp");
+    let gp = "#:   in     gp: int(__global_pointer$)\n";
+    let with_gp = |name: &str, head: &str| {
+        let text = std::fs::read_to_string(fixture_ann(name)).unwrap();
+        assert!(text.contains(head), "{name}");
+        text.replacen(head, &format!("{head}{gp}"), 1)
+    };
+    let susp = dir.path("vTaskSuspendAll.ann");
+    std::fs::write(
+        &susp,
+        with_gp("vTaskSuspendAll", "#: fn vTaskSuspendAll []\n"),
+    )
+    .unwrap();
+    let lock = std::fs::read_to_string(fixture_ann("spi_flash_op_lock")).unwrap();
+    let lock_wrong = with_gp("spi_flash_op_lock", "#: fn spi_flash_op_lock []\n").replacen(
+        "__global_pointer$",
+        "1082161928",
+        1,
+    );
+    let lock_gp = with_gp("spi_flash_op_lock", "#: fn spi_flash_op_lock []\n");
+    let tail = "spi_flash_op_lock: REJECTED spi_flash_op_lock+0x0 (0x420007c4): [call] a tail call";
+    let cases: [(&str, &str, bool, Option<&str>); 4] = [
+        (
+            "no in gp",
+            &lock,
+            false,
+            Some(
+                "gp is gp0 at the jump, the callee `vTaskSuspendAll` needs 1082161924 (mod 2^32); gp keeps its entry value here",
+            ),
+        ),
+        (
+            "no in gp, assumed",
+            &lock,
+            true,
+            Some("gp is gp0 at the jump, the callee `vTaskSuspendAll` needs 1082161924"),
+        ),
+        (
+            "another value",
+            &lock_wrong,
+            false,
+            Some("gp is gp0 at the jump, the callee `vTaskSuspendAll` needs 1082161924"),
+        ),
+        ("the same value", &lock_gp, false, None),
+    ];
+    for (what, text, assume, msg) in cases {
+        let ann = dir.path("caller.ann");
+        std::fs::write(&ann, text).unwrap();
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf as &str,
+            "--function",
+            "spi_flash_op_lock",
+            "--ann",
+            &ann,
+        ];
+        let a = format!("vTaskSuspendAll={susp}");
+        if assume {
+            args.extend(["--assume", &a]);
+        } else {
+            args.extend(["--function", "vTaskSuspendAll", "--ann", &susp]);
+        }
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        match msg {
+            Some(msg) => {
+                assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+                assert!(all.contains(tail) && all.contains(msg), "{what}: {all}");
+            }
+            None => {
+                assert_eq!(out.status.code(), Some(0), "{what}: {all}");
+                assert!(
+                    all.contains("spi_flash_op_lock: checked ("),
+                    "{what}: {all}"
+                );
+            }
+        }
+    }
+    // an ordinary call (`jal ra`): charge_pump_init says nothing of gp
+    let blk = dir.path("efuse_hal_blk_version.ann");
+    std::fs::write(
+        &blk,
+        with_gp("efuse_hal_blk_version", "#: fn efuse_hal_blk_version []\n"),
+    )
+    .unwrap();
+    let pump = fixture_ann("charge_pump_init");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "charge_pump_init",
+        "--ann",
+        &pump,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("charge_pump_init: REJECTED charge_pump_init+0x4 (0x40803366): [call] gp is gp0 at the call, the callee `efuse_hal_blk_version` needs 1082161924"),
+        "{all}"
+    );
+    // a wrong value in the function's own clause: the last word it reads is past `s_retention`
+    let inst = dir.path("instance.ann");
+    std::fs::write(
+        &inst,
+        std::fs::read_to_string(fixture_ann("instance"))
+            .unwrap()
+            .replacen("gp: int(__global_pointer$)", "gp: int(1082161928)", 1),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "instance",
+        "--ann",
+        &inst,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("instance: REJECTED instance+0x12 (0x420038d8): [load]"),
+        "{all}"
+    );
+}
+
+/// U15a: what a `global` line may not name, and the borrows at a fixed address that are not constant
+/// ranges, are refused as annotations (status 3) before any checking; a store to a global named
+/// `ro` is a `[store]` rejection.
+#[test]
+fn safe_check_refuses_bad_global_lines() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("check-globals");
+    let tick = std::fs::read_to_string(fixture_ann("xTaskGetTickCount")).unwrap();
+    let mspi = std::fs::read_to_string(fixture_ann("esp_mspi_get_io")).unwrap();
+    let susp = std::fs::read_to_string(fixture_ann("vTaskSuspendAll")).unwrap();
+    let cases: [(&str, &str, String, &str); 7] = [
+        (
+            "rw in flash",
+            "esp_mspi_get_io",
+            mspi.replacen("s_mspi_io_num_default ro", "s_mspi_io_num_default rw", 1),
+            "is in .flash.rodata, which is not writable",
+        ),
+        (
+            "a function symbol",
+            "xTaskGetTickCount",
+            tick.replacen("global xTickCount ro", "global xTaskGetTickCount ro", 1),
+            "is not a data object",
+        ),
+        (
+            "no such symbol",
+            "xTaskGetTickCount",
+            tick.replacen("global xTickCount ro", "global no_such_global ro", 1),
+            "no symbol named no_such_global",
+        ),
+        (
+            "size 0",
+            "xTaskGetTickCount",
+            tick.replacen(
+                "global xTickCount ro",
+                "global rv_core_critical_regs_frame ro",
+                1,
+            ),
+            "has size 0",
+        ),
+        (
+            "no mode",
+            "xTaskGetTickCount",
+            tick.replacen("global xTickCount ro", "global xTickCount", 1),
+            "the mode is `ro` or `rw`",
+        ),
+        (
+            "a pinned parameter",
+            "esp_mspi_get_io",
+            mspi.replacen("fn esp_mspi_get_io [x]", "fn esp_mspi_get_io [x, t]", 1)
+                .replacen(
+                    "global s_mspi_io_num_default ro",
+                    "borrow t ↦ bytes[6] ro",
+                    1,
+                )
+                .replacen("where  0 ≤ x", "where  t = 1107369612 ∧ 0 ≤ x", 1),
+            "fixes this borrow's base to one address",
+        ),
+        (
+            "a fixed address with a variable length",
+            "xTaskGetTickCount",
+            tick.replacen("fn xTaskGetTickCount []", "fn xTaskGetTickCount [n]", 1)
+                .replacen("global xTickCount ro", "borrow 1082167332 ↦ bytes[n] ro", 1),
+            "a borrow at a fixed address needs a constant length",
+        ),
+    ];
+    for (what, f, text, msg) in &cases {
+        let ann = dir.path("bad.ann");
+        std::fs::write(&ann, text).unwrap();
+        let out = nc(&["safe", "check", &elf, "--function", f, "--ann", &ann]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{what}: {all}");
+        assert!(
+            all.contains("[annotation]") && all.contains(msg),
+            "{what}: {all}"
+        );
+    }
+    let ann = dir.path("ro.ann");
+    std::fs::write(
+        &ann,
+        susp.replacen("uxSchedulerSuspended rw", "uxSchedulerSuspended ro", 1),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "vTaskSuspendAll",
+        "--ann",
+        &ann,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("vTaskSuspendAll: REJECTED vTaskSuspendAll+0xa (0x4200c0a6): [store]"),
+        "{all}"
+    );
+}
+
+/// A tail call (U12) to a function that is not in the closed set is refused by the Rust checker,
+/// before Lean, and names the function to add; with it added the set is `checked`.
+#[test]
+fn safe_check_refuses_a_tail_call_outside_the_set() {
+    let elf = fixture_elf();
+    let tcb = fixture_ann("xPortCheckValidTCBMem");
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "xPortCheckValidTCBMem",
+            "--ann",
+            &tcb,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("xPortCheckValidTCBMem: REJECTED xPortCheckValidTCBMem+0x0 (0x420057bc): [call] a tail call (a jump without link out of the function): the call goes to `xPortCheckValidListMem` (0x420057a2), which is not in the closed set: add `--function xPortCheckValidListMem --ann FILE.ann`"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+    }
+    let list = fixture_ann("xPortCheckValidListMem");
+    let acc = fixture_ann("esp_ptr_byte_accessible");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "xPortCheckValidTCBMem",
+        "--ann",
+        &tcb,
+        "--function",
+        "xPortCheckValidListMem",
+        "--ann",
+        &list,
+        "--function",
+        "esp_ptr_byte_accessible",
+        "--ann",
+        &acc,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert_eq!(
+        text.lines().filter(|l| l.contains(": checked (")).count(),
+        3,
+        "{text}"
+    );
+}
+
+/// A call that is never made (U11): `check_lock_nonzero` calls `__assert_func` only when a0 is 0.
+/// Without the bounds of the word in the entry constraint the path may be taken, and the call is
+/// refused without Lean; an entry constraint that contradicts itself (every path dead) is refused
+/// by the witness search (`pre_sat`), so a dead path does not make a vacuous `proved`.
+/// U13: `esp_mspi_get_io`'s `assert(io <= 5)` is a `bgeu`, whose fact holds only of an operand in
+/// `[0, 2^32)`. Without `0 ≤ x` (x = -1 is the word 0xffffffff, which the `bgeu` does not take) or
+/// with a signed range, the call to `__assert_func` may be made: `[call]`, and Lean is not run.
+#[test]
+fn safe_prove_refuses_an_assert_whose_comparison_gives_no_fact() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-cmp");
+    let good = std::fs::read_to_string(fixture_ann("esp_mspi_get_io")).unwrap();
+    let pre = "where  0 ≤ x ∧ x ≤ 5";
+    assert!(good.contains(pre));
+    for (what, to) in [
+        ("x ≤ 5 alone", "where  x ≤ 5"),
+        ("a signed range", "where  -3 ≤ x ∧ x ≤ 5"),
+    ] {
+        let ann = dir.path("cmp.ann");
+        std::fs::write(&ann, good.replacen(pre, to, 1)).unwrap();
+        for cmd in ["check", "prove"] {
+            let out = nc(&[
+                "safe",
+                cmd,
+                &elf,
+                "--function",
+                "esp_mspi_get_io",
+                "--ann",
+                &ann,
+            ]);
+            let all = format!("{}{}", stdout(&out), stderr(&out));
+            assert_eq!(out.status.code(), Some(1), "{what}, {cmd}: {all}");
+            assert!(
+                all.contains("esp_mspi_get_io: REJECTED esp_mspi_get_io+0x16 (0x42000c0c): [call] the call goes to `__assert_func`"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                all.contains("tells only of operands inside its window"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                !all.contains(": proved") && !all.contains(": checked"),
+                "{what}, {cmd}: {all}"
+            );
+        }
+    }
+}
+
+#[test]
+fn safe_prove_refuses_a_call_to_a_noreturn_function_that_may_be_made() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-noreturn");
+    let good = std::fs::read_to_string(fixture_ann("check_lock_nonzero")).unwrap();
+    for (what, to) in [
+        ("p ≠ 0 (p = 2^32 is a model)", "where  p ≠ 0"),
+        ("no entry constraint", "where  true"),
+    ] {
+        let ann = dir.path("ne.ann");
+        std::fs::write(&ann, good.replacen("where  0 < p ∧ p < 2^32", to, 1)).unwrap();
+        for cmd in ["check", "prove"] {
+            let out = nc(&[
+                "safe",
+                cmd,
+                &elf,
+                "--function",
+                "check_lock_nonzero",
+                "--ann",
+                &ann,
+            ]);
+            let all = format!("{}{}", stdout(&out), stderr(&out));
+            assert_eq!(out.status.code(), Some(1), "{what}, {cmd}: {all}");
+            assert!(
+                all.contains("check_lock_nonzero: REJECTED check_lock_nonzero+0xc (0x408015cc): [call] the call goes to `__assert_func` (0x40804036), which is not in the closed set"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                all.contains("A call on a path that the facts rule out is accepted without it"),
+                "{what}, {cmd}: {all}"
+            );
+            assert!(
+                !all.contains(": proved") && !all.contains(": checked"),
+                "{what}, {cmd}: {all}"
+            );
+        }
+    }
+    let ann = dir.path("contradiction.ann");
+    std::fs::write(
+        &ann,
+        good.replacen("where  0 < p ∧ p < 2^32", "where  0 < p ∧ p < 0", 1),
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "check_lock_nonzero",
+        "--ann",
+        &ann,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(
+            "check_lock_nonzero: REJECTED [sig] the precondition has no satisfying assignment found"
+        ),
+        "{all}"
+    );
+    assert!(!all.contains(": proved"), "{all}");
+}
+
+/// What is refused without Lean: a call to a function that is not in the set (the message names
+/// it, status 1), options that do not pair up, a function twice.
+#[test]
+fn safe_check_and_prove_refuse_a_call_outside_the_set() {
+    let elf = fixture_elf();
+    let (rt, callee) = (
+        fixture_ann("realtime_getres"),
+        fixture_ann("esp_system_get_time_resolution"),
+    );
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "realtime_getres",
+            "--ann",
+            &rt,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("realtime_getres: REJECTED realtime_getres+0x16 (0x420058b2): [call] the call goes to `esp_system_get_time_resolution` (0x408002c4), which is not in the closed set: add `--function esp_system_get_time_resolution"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+        // two functions and one annotation
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "realtime_getres",
+            "--function",
+            "esp_system_get_time_resolution",
+            "--ann",
+            &rt,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{cmd}: {all}");
+        assert!(
+            all.contains("give each --function SYM its own --ann"),
+            "{cmd}: {all}"
+        );
+        // a function twice
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "esp_system_get_time_resolution",
+            "--ann",
+            &callee,
+            "--function",
+            "esp_system_get_time_resolution",
+            "--ann",
+            &callee,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("REJECTED [set] `esp_system_get_time_resolution` is named twice"),
+            "{cmd}: {all}"
+        );
+    }
+    // with the callee the Rust checker accepts the set (status 0, a line each)
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "realtime_getres",
+        "--ann",
+        &rt,
+        "--function",
+        "esp_system_get_time_resolution",
+        "--ann",
+        &callee,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.starts_with("realtime_getres: checked ("), "{text}");
+    assert!(
+        text.contains("\nesp_system_get_time_resolution: checked ("),
+        "{text}"
+    );
+}
+
+/// A callee whose contract is assumed (unit U9c): `realtime_getres` is proved with
+/// `esp_system_get_time_resolution` named by `--assume`, so its bytes are in the image but nothing
+/// proves them. The result is `proved_assuming`, the output and the ledger list the assumption, and
+/// the module states the hypothesis. A tail call (U12) may go to an assumed callee too. Needs Lean.
+#[test]
+fn safe_prove_assuming_a_callee_says_proved_assuming() {
+    const TEST: &str = "safe_prove_assuming_a_callee_says_proved_assuming";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-assuming");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let (rt, callee) = (
+        fixture_ann("realtime_getres"),
+        fixture_ann("esp_system_get_time_resolution"),
+    );
+    let assume = format!("esp_system_get_time_resolution={callee}");
+    // the Rust checker says what it assumed
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "realtime_getres",
+        "--ann",
+        &rt,
+        "--assume",
+        &assume,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("realtime_getres: checked (") && text.contains("; assumes esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0)"),
+        "{text}"
+    );
+    let ledger = dir.path("assuming.ledger.json");
+    let rows = dir.path("rows.jsonl");
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "realtime_getres",
+        "--ann",
+        &rt,
+        "--assume",
+        &assume,
+        "--ledger",
+        &ledger,
+        "--out",
+        &rows,
+        "--log-dir",
+        &logs,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("realtime_getres: proved_assuming (assumes esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0; "),
+        "{text}"
+    );
+    assert!(
+        text.contains("theorem RV32Prove.set_realtime_getres.proved; axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+    assert!(!text.contains(": proved ("), "not plain `proved`: {text}");
+    // the module the kernel checked: the hypothesis, in the theorem statements
+    let module =
+        std::fs::read_to_string(Path::new(&logs).join("rv32_set_realtime_getres.lean")).unwrap();
+    assert_eq!(module.matches("{ base := 0x").count(), 2, "two segments");
+    let hyp = "(hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets code p.2.2 p.1 T p.2.1)";
+    assert_eq!(module.matches(hyp).count(), 3, "meets_0, proved_0, proved");
+    assert!(module.contains(
+        "theorem chk : NoCompiler.RV32.Prog.okA code assumed prog = true := by decide +kernel"
+    ));
+    assert!(module.contains("(0x408002c4#32, asig_0, [(0x408002c4#32, 6)])"));
+    assert!(!module.contains("sorry") && !module.contains("native_decide"));
+    // the ledger: `proved_assuming`, the assumption listed, nothing proved with it
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let f = &led["files"][0]["functions"][0];
+    assert_eq!(f["status"], "proved_assuming", "{f}");
+    assert_eq!(f["kernel"]["result"], "proved_assuming");
+    assert_eq!(
+        f["evidence"]["callees_assumed"],
+        serde_json::json!([{
+            "name": "esp_system_get_time_resolution",
+            "address": "0x408002c4",
+            "signature": "fn esp_system_get_time_resolution [] out a0: int(1000) stack 0",
+            "bytes": 6
+        }])
+    );
+    assert_eq!(f["evidence"]["callees_proved"], serde_json::json!([]));
+    assert!(
+        f["evidence"]["theorem"]
+            .as_str()
+            .unwrap()
+            .contains("if (hA : ∀ p ∈ assumed, Meets code p.2.2 p.1 T p.2.1)"),
+        "{f}"
+    );
+    let rows = std::fs::read_to_string(&rows).unwrap();
+    let row: serde_json::Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    assert_eq!(row["result"], "proved_assuming");
+    assert_eq!(row["assumes"][0]["name"], "esp_system_get_time_resolution");
+    // a tail call (U12) to an assumed callee: `esp_efuse_check_errors` is `c.j` to its callee
+    let (ef, eu) = (
+        fixture_ann("esp_efuse_check_errors"),
+        fixture_ann("esp_efuse_utility_check_errors"),
+    );
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "esp_efuse_check_errors",
+        "--ann",
+        &ef,
+        "--assume",
+        &format!("esp_efuse_utility_check_errors={eu}"),
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("esp_efuse_check_errors: proved_assuming (assumes esp_efuse_utility_check_errors@0x420002bc: ")
+            && text.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+}
+
+/// A callee that reads the peripheral window can be assumed (unit U14d): `get_act_hp_dbias` with
+/// `efuse_hal_blk_version` (two `lw` of the EFUSE0 word 0x600b484c) named by `--assume` is
+/// `proved_assuming`; the model has a step for the reads (U14a), so the hypothesis can hold, and the
+/// closed set of the two proves it for the same bytes (`TypedTests/RV32IoAssume.lean` discharges it).
+/// Needs Lean.
+#[test]
+fn safe_prove_assumes_a_callee_that_reads_the_peripheral_window() {
+    const TEST: &str = "safe_prove_assumes_a_callee_that_reads_the_peripheral_window";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-assuming-io");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let (hp, blk) = (
+        fixture_ann("get_act_hp_dbias"),
+        fixture_ann("efuse_hal_blk_version"),
+    );
+    let ledger = dir.path("ledger.json");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "get_act_hp_dbias",
+        "--ann",
+        &hp,
+        "--assume",
+        &format!("efuse_hal_blk_version={blk}"),
+        "--ledger",
+        &ledger,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("get_act_hp_dbias: proved_assuming (assumes efuse_hal_blk_version@0x408006ba: fn efuse_hal_blk_version [] out a0: int(r) where 0 ≤ r ∧ r ≤ 307 stack 0; peripheral reads EFUSE0; ")
+            && text.contains("theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let f = &led["files"][0]["functions"][0];
+    assert_eq!(f["status"], "proved_assuming", "{f}");
+    assert_eq!(
+        f["evidence"]["callees_assumed"][0]["name"],
+        "efuse_hal_blk_version"
+    );
+    // the blocks the caller reads, a report (unit U14d)
+    assert_eq!(
+        f["peripherals"],
+        serde_json::json!({ "reads": ["EFUSE0"], "writes": [] })
+    );
+    // `safe check` reports the blocks too, for each function of the set
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "get_act_hp_dbias",
+        "--ann",
+        &hp,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for name in ["get_act_hp_dbias", "efuse_hal_blk_version"] {
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(&format!("{name}: checked ("))
+                    && l.ends_with(" µs; peripheral reads EFUSE0)")),
+            "{name}: {text}"
+        );
+    }
+    // the closed set proves the callee's contract on the same bytes
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "get_act_hp_dbias",
+        "--ann",
+        &hp,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for name in ["get_act_hp_dbias", "efuse_hal_blk_version"] {
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(&format!(
+                    "{name}: proved (closed set of 2: get_act_hp_dbias, efuse_hal_blk_version; "
+                )) && l.contains("; peripheral reads EFUSE0; theorem RV32Prove.set_get_act_hp_dbias.proved; axioms propext, Classical.choice, Quot.sound; ")),
+            "{name}: {text}"
+        );
+    }
+}
+
+/// What an assumed callee is refused for, without Lean: bytes the screen does not accept (a store
+/// into a block of ioDeny, a call), no bytes in the image (a ROM function), nothing in the set calling
+/// it, a name that is also a function of the set, and a value that is not `SYM=FILE.ann`.
+#[test]
+fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
+    let elf = fixture_elf();
+    let rt = fixture_ann("realtime_getres");
+    let sum = fixture_ann("nc_sum");
+    let callee = fixture_ann("esp_system_get_time_resolution");
+    let dir = Scratch::new("assume-refused");
+    let ann_for = |name: &str| {
+        let f = dir.path(&format!("{name}.ann"));
+        std::fs::write(
+            &f,
+            format!("#: fn {name} []\n#:   out a0: int\n#:   stack 0\n"),
+        )
+        .unwrap();
+        format!("{name}={f}")
+    };
+    let run = |cmd: &str, extra: &[&str]| {
+        let mut args = vec!["safe", cmd, &elf as &str];
+        args.extend_from_slice(extra);
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        (out.status.code(), all)
+    };
+    for cmd in ["check", "prove"] {
+        // stores into CACHE, a block of ioDeny (unit U14d): the model has no step for the store, so
+        // the contract could not hold; refused, and the message says what the screen checks and
+        // that it is no proof
+        let a = ann_for("esp_cache_err_clear_active_err");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("esp_cache_err_clear_active_err: REJECTED [assume] the 4-byte store at 0x420012a8 (+0xa) writes 0x600c816c, in the peripheral window, but CACHE [0x600c8000, 0x600d0000) is a block no store may write (ioDeny)")
+                && all.contains("What the screen checks:")
+                && all.contains("not a proof"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains("proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+        // calls another function
+        let a = ann_for("check_lock_nonzero");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("check_lock_nonzero: REJECTED [assume] the `jal` at")
+                && all.contains("it is a call"),
+            "{cmd}: {all}"
+        );
+        // a ROM function: no bytes in the image
+        let a = ann_for("esp_rom_printf");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains(
+                "esp_rom_printf: REJECTED [assume] its bytes cannot be read from the image"
+            ) && all.contains("a ROM function does not have"),
+            "{cmd}: {all}"
+        );
+        // a callee that passes the screen but that no function of the set calls
+        let c = format!("esp_system_get_time_resolution={callee}");
+        let (code, all) = run(
+            cmd,
+            &["--function", "nc_sum", "--ann", &sum, "--assume", &c],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains(
+                "esp_system_get_time_resolution: REJECTED [assume] no function of the set calls it"
+            ),
+            "{cmd}: {all}"
+        );
+        // proved and assumed at once
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--function",
+                "esp_system_get_time_resolution",
+                "--ann",
+                &callee,
+                "--assume",
+                &c,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("REJECTED [assume]") && all.contains("proved or assumed, not both"),
+            "{cmd}: {all}"
+        );
+        // not SYM=FILE.ann
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                "esp_system_get_time_resolution",
+            ],
+        );
+        assert_eq!(code, Some(3), "{cmd}: {all}");
+        assert!(all.contains("--assume takes SYM=FILE.ann"), "{cmd}: {all}");
+    }
+    // the refusal of the call itself points at both ways out
+    let (code, all) = run("check", &["--function", "realtime_getres", "--ann", &rt]);
+    assert_eq!(code, Some(1), "{all}");
+    assert!(
+        all.contains("or `--assume esp_system_get_time_resolution=FILE.ann` to assume its contract (the result is then `proved_assuming`)"),
+        "{all}"
+    );
+}
+
+/// A read-write range that the precondition puts over the function's own code (`p` within 8 bytes
+/// of `0x4200b278`, `vListInitialise`'s address; not pinned to one address, which U15a refuses as an
+/// annotation) can hold, and the checker accepts the stores into it, but then the
+/// permission is not `Protected` on the code, the premise of the machine theorem: `safe prove`
+/// finds no witness, says so and does not run Lean. Needs no Lean.
+#[test]
+fn safe_prove_riscv32_refuses_a_writable_range_over_the_code() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-over-code");
+    let good = std::fs::read_to_string(fixture_ann("vListInitialise")).unwrap();
+    let ann = dir.path("over.ann");
+    std::fs::write(
+        &ann,
+        good.replacen("4 ∣ p", "4 ∣ p ∧ 1107341944 ≤ p ∧ p ≤ 1107341952", 1),
+    )
+    .unwrap();
+    // `safe check` is the Rust checker alone and accepts it
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "vListInitialise",
+        "--ann",
+        &ann,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let ledger = dir.path("over.ledger.json");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "vListInitialise",
+        "--ann",
+        &ann,
+        "--ledger",
+        &ledger,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(
+            "vListInitialise: REJECTED [sig] the precondition has no satisfying assignment found"
+        ),
+        "{all}"
+    );
+    assert!(
+        all.contains("apart from each other and from the code"),
+        "{all}"
+    );
+    assert!(
+        !all.contains(": proved") && !all.contains("NOT PROVED"),
+        "{all}"
+    );
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    assert_eq!(led["files"][0]["functions"][0]["status"], "rejected");
+}
+
+/// A signature whose precondition no state satisfies would make `Meets` hold for any code. The
+/// Rust checker accepts such an `.ann` (`safe check` says `checked`), but `safe prove` finds no
+/// entry state, says so (`[sig]`), does not run Lean and does not say `proved`. Needs no Lean.
+#[test]
+fn safe_prove_riscv32_refuses_an_unsatisfiable_precondition() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-unsat");
+    let good = std::fs::read_to_string(fixture_ann("nc_sum")).unwrap();
+    let fixture = fixture_ann("nc_sum_contradiction");
+    // the negative fixture is nc_sum.ann with `0 < 0` added to the entry constraint
+    assert_eq!(
+        std::fs::read_to_string(&fixture).unwrap(),
+        good.replacen("where  4 ∣ p", "where  4 ∣ p ∧ 0 < 0", 1)
+    );
+    let mut cases = vec![("0 < 0 (the fixture)", fixture)];
+    // other contradictions: with the borrowed range, and between conjuncts
+    for (what, extra) in [
+        (
+            "the range leaves the address space",
+            "4 * n + p > 4294967296",
+        ),
+        ("two values for n", "n = 3 ∧ n = 4"),
+        ("p negative", "p < 0"),
+    ] {
+        let ann = dir.path(&format!("{}.ann", cases.len()));
+        std::fs::write(&ann, good.replacen("4 ∣ p", &format!("4 ∣ p ∧ {extra}"), 1)).unwrap();
+        cases.push((what, ann));
+    }
+    for (what, ann) in cases {
+        let ledger = dir.path("unsat.ledger.json");
+        let out = nc(&[
+            "safe",
+            "prove",
+            &elf,
+            "--function",
+            "nc_sum",
+            "--ann",
+            &ann,
+            "--ledger",
+            &ledger,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+        assert!(
+            all.contains(
+                "nc_sum: REJECTED [sig] the precondition has no satisfying assignment found"
+            ),
+            "{what}: {all}"
+        );
+        assert!(all.contains("not proved"), "{what}: {all}");
+        assert!(
+            !all.contains(": proved") && !all.contains("NOT PROVED"),
+            "{what}: {all}"
+        );
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let f = &led["files"][0]["functions"][0];
+        assert_eq!(f["status"], "rejected", "{what}: {f}");
+        assert!(f.get("evidence").is_none(), "{what}: {f}");
+    }
+    // `safe check` is the Rust checker alone: it still says `checked`
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "nc_sum",
+        "--ann",
+        &fixture_ann("nc_sum_contradiction"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("nc_sum: checked ("),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// A peripheral register given as a borrowed range (unit U14a, docs/rv32/u14-periph-design.md,
+/// "抜け道"): `efuse_hal_get_minor_chip_version` reads `0x600B484C` (EFUSE0), and an `.ann` that
+/// borrows 80 bytes at `0x600B4800` read-only passes the Rust checker (`checked`), but `Sig.Pre`
+/// keeps every capability off the peripheral window, so no entry state exists and `safe prove`
+/// says `[sig]` without running Lean. Needs no Lean.
+#[test]
+fn safe_prove_riscv32_refuses_a_borrow_in_the_peripheral_window() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-io-borrow");
+    let ann = dir.path("efuse_minor_borrow.ann");
+    // a constant range (unit U15a: a parameter pinned to the address is refused as an annotation)
+    std::fs::write(
+        &ann,
+        "#: fn efuse_hal_get_minor_chip_version []\n\
+         #:   borrow 1611352064 ↦ bytes[80] ro\n\
+         #:   out    a0: int\n\
+         #:   stack  0\n",
+    )
+    .unwrap();
+    let check = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "efuse_hal_get_minor_chip_version",
+        "--ann",
+        &ann,
+    ]);
+    assert_eq!(check.status.code(), Some(0), "{}", stdout(&check));
+    assert!(
+        stdout(&check).starts_with("efuse_hal_get_minor_chip_version: checked ("),
+        "{}",
+        stdout(&check)
+    );
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "efuse_hal_get_minor_chip_version",
+        "--ann",
+        &ann,
+    ]);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(
+            "efuse_hal_get_minor_chip_version: REJECTED [sig] the precondition has no satisfying assignment found"
+        ),
+        "{all}"
+    );
+    assert!(all.contains("peripheral window"), "{all}");
+    assert!(
+        !all.contains(": proved") && !all.contains("NOT PROVED"),
+        "{all}"
+    );
+}
+
+/// Nothing is proved that the checker rejects (a wrong `.ann`: status 1, the rejection, no
+/// `proved`, no Lean), and the arguments `safe prove` does not take for riscv32 are errors.
+#[test]
+fn safe_prove_riscv32_does_not_prove_a_wrong_annotation_or_a_misuse() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("prove-bad");
+    let good = fixture_ann("nc_sum");
+    let text = std::fs::read_to_string(&good).unwrap();
+    for (what, from, to) in [
+        ("buffer 4 bytes short", "bytes[4n]", "bytes[4n - 4]"),
+        ("no alignment", "where  4 ∣ p", "where  2 ∣ p"),
+    ] {
+        assert!(text.contains(from), "{what}");
+        let ann = dir.path("wrong.ann");
+        std::fs::write(&ann, text.replacen(from, to, 1)).unwrap();
+        let out = nc(&["safe", "prove", &elf, "--function", "nc_sum", "--ann", &ann]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{what}: {all}");
+        assert!(
+            all.contains("nc_sum: REJECTED nc_sum+0x12"),
+            "{what}: {all}"
+        );
+        assert!(all.contains("not proved"), "{what}: {all}");
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{what}: {all}"
+        );
+    }
+    // an annotation that does not parse: invalid input, status 3
+    let bad = dir.path("bad.ann");
+    std::fs::write(&bad, text.replace("inv [i]", "inv [i")).unwrap();
+    let out = nc(&["safe", "prove", &elf, "--function", "nc_sum", "--ann", &bad]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("bad.ann:17: [annotation] "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("proved"));
+    // misuse
+    let sum_s = root().join("examples/typed/sum.s");
+    let sum_s = sum_s.to_str().unwrap();
+    let cases: Vec<(&str, Vec<&str>, i32, &str)> = vec![
+        (
+            "no --function and --ann",
+            vec!["safe", "prove", &elf],
+            3,
+            "give --function SYM and --ann FILE.ann",
+        ),
+        (
+            "no --ann",
+            vec!["safe", "prove", &elf, "--function", "nc_sum"],
+            3,
+            "give --function SYM and --ann FILE.ann",
+        ),
+        (
+            "another target",
+            vec![
+                "safe",
+                "prove",
+                &elf,
+                "--function",
+                "nc_sum",
+                "--ann",
+                &good,
+                "--target",
+                "aarch64",
+            ],
+            3,
+            "expected aarch64, found riscv32",
+        ),
+        (
+            "no such function",
+            vec!["safe", "prove", &elf, "--function", "nope", "--ann", &good],
+            3,
+            "no symbol named nope",
+        ),
+        (
+            "--ledger-from",
+            vec![
+                "safe",
+                "prove",
+                &elf,
+                "--function",
+                "nc_sum",
+                "--ann",
+                &good,
+                "--ledger-from",
+                "x.jsonl",
+                "--ledger",
+                "l.json",
+            ],
+            3,
+            "--ledger-from",
+        ),
+        (
+            "two files",
+            vec![
+                "safe",
+                "prove",
+                &elf,
+                &elf,
+                "--function",
+                "nc_sum",
+                "--ann",
+                &good,
+            ],
+            2,
+            "one riscv32 ELF32 image at a time",
+        ),
+        (
+            "--function for another target",
+            vec!["safe", "prove", sum_s, "--function", "sum"],
+            2,
+            "riscv32 ELF32 image",
+        ),
+    ];
+    for (name, args, code, message) in cases {
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(code), "{name}: {args:?}\n{all}");
+        assert!(all.contains(message), "{name}: {all}");
+        assert!(!all.contains(": proved"), "{name}: {all}");
+    }
+}

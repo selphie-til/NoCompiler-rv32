@@ -1,0 +1,17 @@
+# check_lock_nonzero from esp32c61.elf (0x408015c0, 18 bytes, IRAM): the lock check of the newlib
+# locks, an `assert` on its argument.
+#
+#   check_lock_nonzero(lock):  if lock != 0 goto L; sp -= 16; a1 := a2 := a3 := 0; save ra;
+#       __assert_func(...)   -- `jal ra`, does not return
+#   L: ret
+#
+# Safety only. `where 0 < p ∧ p < 2^32` says a0 is not 0: `int(p)` is a word modulo 2^32, so
+# `p ≠ 0` alone would allow p = 2^32, and the fall-through of the `bne` (2^32 ∣ p) would not be
+# dead. With the bound, the facts of the path to `__assert_func` contradict each other, so the
+# checker accepts its points without checking them (unit U11, docs/rv32/u11-noreturn.md):
+# nothing is asked of `__assert_func`, which is not in the closed set, and the 16-byte frame of
+# the dead path needs no `stack`.
+#: fn check_lock_nonzero [p]
+#:   in     a0: int(p)
+#:   where  0 < p ∧ p < 2^32
+#:   stack  0

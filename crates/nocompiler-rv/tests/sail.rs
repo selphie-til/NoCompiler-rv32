@@ -126,7 +126,7 @@ fn lean_semantics_agree_with_sail() {
         let bytes = std::fs::read(&elf).unwrap();
         let bin =
             nocompiler_rv::Text::of_elf(&bytes).expect("generated programs are RV64 without C");
-        let e = nocompiler_rv::elf::Elf::parse(&bytes).unwrap();
+        let e = nocompiler_rv::elf::Elf::parse64(&bytes).unwrap();
         let data = e.section(".data").expect(".data");
         let words: Vec<String> = bin.text.iter().map(|w| format!("0x{w:08x}#32")).collect();
         writeln!(

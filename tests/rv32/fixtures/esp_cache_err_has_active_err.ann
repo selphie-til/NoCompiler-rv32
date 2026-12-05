@@ -1,0 +1,11 @@
+# esp_cache_err_has_active_err from esp32c61.elf (0x4200128a, 20 bytes, flash): whether the cache
+# reports an error, from 5 bits of a CACHE register.
+#
+#   esp_cache_err_has_active_err():  a0 := *(uint32 *)(0x600c8000 + 372) & 31; a0 := (0 < a0); ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, 0x600c8174, CACHE: a block no function
+# may write, but any function may read). Measured after U14b; not run by CI.
+#: fn esp_cache_err_has_active_err []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 1
+#:   stack  0

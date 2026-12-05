@@ -22,12 +22,19 @@
 //!
 //! One JSON line per function: file, function, result (proved | not-proved | out-of-memory |
 //! timeout | heartbeats | lean-error), seconds, peak KB, axioms, return code, first error line.
+//!
+//! For riscv32 the input is one function of an ELF32 image and its annotations (`rv32.rs`).
+//!
 //! `--ledger` also writes a compact ledger: per file, the Rust checker's statuses, with every
 //! kernel-proved function marked proved. `--ledger-from` builds the ledger from earlier results
 //! without running Lean. The limits default to `KERNEL_MEM` (4G), `KERNEL_TIMEOUT` (3600 s) and
 //! `KERNEL_LOGDIR`.
 
-use crate::prove::{cflags_for, clang, env_or, lean_dir, link, root, run, typed_command};
+mod rv32;
+
+use crate::prove::{
+    cflags_for, clang, env_or, lean_dir, link, refuse_unsupported, root, run, typed_command,
+};
 use nocompiler_typed::{
     lean_runtime::{self, Completion, Limits, Mode},
     prove::{AxiomPolicy, Evidence},
@@ -61,6 +68,22 @@ pub struct Args {
     log_dir: Option<String>,
     #[arg(long, hide = true)]
     checker: Option<String>,
+    /// riscv32: a function of the ELF32 image to prove (FILE is the image). Repeat it, with an
+    /// `--ann` each, to prove a closed set: every function the others call is in the set.
+    #[arg(long, value_name = "SYM")]
+    function: Vec<String>,
+    /// riscv32: the annotations of the function given at the same position (`safe annotate`
+    /// format, as for `safe check`).
+    #[arg(long, value_name = "FILE.ann")]
+    ann: Vec<String>,
+    /// riscv32: a callee whose contract is assumed, not proved: `SYM=FILE.ann`, the `.ann` holding
+    /// its signature. The result is `proved_assuming`: it holds if the callee's bytes meet that
+    /// signature, which nothing checks.
+    #[arg(long, value_name = "SYM=FILE.ann")]
+    assume: Vec<String>,
+    /// riscv32: the target, checked against the image's (it is read from the image).
+    #[arg(long, value_parser = |v: &str| nocompiler_typed::target::Target::parse(v).ok_or("expected riscv64, aarch64 or riscv32"))]
+    target: Option<nocompiler_typed::target::Target>,
     #[arg(required = true, value_name = "FILE.s[:FUNCTIONS]")]
     files: Vec<String>,
 }
@@ -161,7 +184,7 @@ fn module(src: &str, tmp: &Path) -> Result<(String, Vec<String>), String> {
     let a64 = nocompiler_typed::target::Target::detect(&text)
         == Some(nocompiler_typed::target::Target::Aarch64);
     if !run(Command::new(clang())
-        .args(cflags_for(&text))
+        .args(cflags_for(&text)?)
         .arg(src)
         .arg("-o")
         .arg(&obj))?
@@ -184,7 +207,7 @@ fn module(src: &str, tmp: &Path) -> Result<(String, Vec<String>), String> {
         .output();
     let body = std::fs::read_to_string(&exp).map_err(|_| "no record".to_string())?;
     let bytes = std::fs::read(&elf).map_err(|e| e.to_string())?;
-    let e = nocompiler_rv::elf::Elf::parse(&bytes).map_err(|_| "no linked .text".to_string())?;
+    let e = nocompiler_rv::elf::Elf::parse64(&bytes).map_err(|_| "no linked .text".to_string())?;
     let sec = e
         .sections
         .iter()
@@ -245,11 +268,25 @@ fn prove(o: &Opts, head: &str, name: &str, tmp: &Path) -> Map<String, Value> {
         row.insert("error".into(), json!(e.to_string()));
         return row;
     }
+    run_job(o, &f, &evidence, &id, row)
+}
+
+/// Run the Lean module `f` under the limits of `o` and classify the outcome into `row`'s
+/// `result` (proved | not-proved | out-of-memory | timeout | heartbeats | lean-error), with the
+/// seconds, the peak memory, the audited axioms of `evidence.theorem` and the first error line.
+/// `id` names the log file and the memory scope. The riscv32 path (`rv32.rs`) uses it too.
+fn run_job(
+    o: &Opts,
+    f: &Path,
+    evidence: &Evidence,
+    id: &str,
+    mut row: Map<String, Value>,
+) -> Map<String, Value> {
     wait_for_memory(&o.mem);
     let scope = format!("kernelcheck-{id}");
     let job = lean_runtime::run(
         &lean_dir(),
-        &f,
+        f,
         Mode::Env,
         Limits {
             wall_secs: (o.timeout != 0).then_some(o.timeout),
@@ -262,7 +299,9 @@ fn prove(o: &Opts, head: &str, name: &str, tmp: &Path) -> Map<String, Value> {
     let out = &job.out;
     let rc = job.rc;
     let ax = evidence.report(&job);
-    let err = out.lines().find(|l| l.contains("error"));
+    // Lean's diagnostics read `FILE:LINE:COL: error: ...`; a bare "error" would also match the
+    // axiom report of a theorem named after a function such as `esp_efuse_check_errors`
+    let err = out.lines().find(|l| l.contains("error:"));
     if let Some(d) = &o.log_dir {
         let _ = std::fs::write(
             Path::new(d).join(format!("{id}.log")),
@@ -336,16 +375,20 @@ fn ledger_entry(src: &str, results: &BTreeMap<(String, String), Map<String, Valu
         }
         let obj = tmp.path().join("x.o");
         let text = std::fs::read_to_string(src).unwrap_or_default();
-        let ok = run(Command::new(clang())
-            .args(cflags_for(&text))
-            .arg(src)
-            .arg("-o")
-            .arg(&obj))
-        .map(|r| r.status.success())
-        .unwrap_or(false);
+        // `Args::run` has refused a target with no checker before this
+        let ok = cflags_for(&text)
+            .and_then(|flags| {
+                run(Command::new(clang())
+                    .args(flags)
+                    .arg(src)
+                    .arg("-o")
+                    .arg(&obj))
+            })
+            .map(|r| r.status.success())
+            .unwrap_or(false);
         if ok {
             if let Ok(b) = std::fs::read(&obj) {
-                if let Ok(e) = nocompiler_rv::elf::Elf::parse(&b) {
+                if let Ok(e) = nocompiler_rv::elf::Elf::parse64(&b) {
                     undef = e
                         .symbols
                         .iter()
@@ -442,6 +485,10 @@ impl Args {
                 .clone()
                 .or_else(|| std::env::var("KERNEL_LOGDIR").ok()),
         };
+        // one function of an ELF32 image for riscv32: its own front end, the same Lean job
+        if let Some(code) = rv32::run(&self, &o) {
+            return code;
+        }
         let mut srcs: Vec<String> = self
             .files
             .iter()
@@ -449,6 +496,17 @@ impl Args {
             .collect();
         srcs.sort();
         srcs.dedup();
+        // a typed assembly file for a target with no checker yet (riscv32) stops here, before
+        // any assembling, linking or Lean
+        for src in &srcs {
+            if let Some(Err(message)) = std::fs::read_to_string(src)
+                .ok()
+                .map(|text| refuse_unsupported(&text))
+            {
+                eprintln!("{src}: {message}");
+                return ExitCode::from(3);
+            }
+        }
         if let Some(from) = &self.ledger_from {
             let mut results = BTreeMap::new();
             let text = match std::fs::read_to_string(from) {

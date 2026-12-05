@@ -1,0 +1,215 @@
+import NoCompiler.RV32.Sound.Tail
+import NoCompiler.RV32.Sound.Rules
+import NoCompiler.RV32.Sound.Sat
+
+/-
+**Soundness of the RV32 checker**: a function the checker accepts meets its signature on the code
+image it was checked against (`RV32.Meets`, total: it terminates, never gets stuck, touches only
+what the signature allows, and returns to the entry ra with sp, gp, tp and s0 to s11 as on entry).
+
+The run is by `Core.Reach.wf` on the rank of `Core.Rank` (loops as intervals of the points, nested
+or apart, each with a measure): every point steps to the return or to a point of smaller rank.
+-/
+namespace NoCompiler.RV32
+open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
+
+/-- A point of the function, its valuation, and the state there. -/
+def At (f : Fn) (ι0 : Val) (a : Nat × Val) (s : State) : Prop :=
+  a.1 < f.size ∧ s.pc = f.pcOf a.1 ∧ ∃ S, f.tyAt a.1 = some S ∧ Holds f ι0 S s a.2
+
+/-- The rank of a point with its valuation (`Core.rank`; the points are in the order of their
+    indices). -/
+def Fn.rk (f : Fn) (a : Nat × Val) : List Nat := Core.rank f.spans f.size a.1 a.2
+
+theorem spans_before {f : Fn} (hst : f.structOk = true) : f.spans.Pairwise Core.Span.Before := by
+  obtain ⟨-, -, -, -, -, -, hpw, -⟩ := structOk_spec hst
+  unfold Fn.spans
+  exact List.pairwise_map.2 (hpw.imp fun h => by simpa [Core.Span.Before] using h)
+
+/-- The measures read variables below `fresh` only. -/
+theorem spans_meas {f : Fn} (hst : f.structOk = true) {ι ι' : Val}
+    (h : ∀ x < f.fresh, ι' x = ι x) : ∀ K ∈ f.spans, K.meas ι' = K.meas ι := by
+  obtain ⟨-, -, -, -, -, hl, -⟩ := structOk_spec hst
+  intro K hK
+  obtain ⟨L, hL, rfl⟩ := List.mem_map.1 hK
+  exact IExpr.eval_congr _ (fun x hx => h x ((hl L hL).2.2 x hx))
+
+/-- An edge that lands at a successor gives a point of smaller rank. -/
+theorem land_sound {f : Fn} (hst : f.structOk = true) {ι0 : Val} {k : Nat} (hk : k < f.size)
+    {ι : Val} {outs : List (Nat × Ty)}
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
+    (hi0 : ∀ p ∈ outs, f.edge (some k) p.2 p.1 = true) {s' : State} (hl : Lands f ι0 ι s' outs) :
+    ∃ a', At f ι0 a' s' ∧ Core.RankLt (f.rk a') (f.rk (k, ι)) := by
+  obtain ⟨p, hp, hpc', ι', h', hlow⟩ := hl
+  obtain ⟨S'', θ, hS'', hok'⟩ := edge_sound (hi0 p hp)
+  obtain ⟨hk', h'', hfwd, hback⟩ := edgeOk_sound hgv h' hok'
+  have hm := spans_meas hst hlow
+  refine ⟨(p.1, IExpr.upd ι' θ), ⟨hk', hpc', S'', hS'', h''⟩, ?_⟩
+  apply Core.rank_lt (spans_before hst) hk hk'
+  · intro K hK hin hin' hlt
+    rw [hfwd k rfl K hK hin hin' hlt, hm K hK]
+  · intro hle
+    obtain ⟨K, hK, hh, hin, h0, hlt⟩ := hback k rfl hle
+    have hmK := hm K hK
+    exact ⟨K, hK, hh, hin, show 0 ≤ K.meas ι by omega,
+      show K.meas (IExpr.upd ι' θ) < K.meas ι by omega⟩
+
+/-- The target of an accepted edge is a point of the function. -/
+theorem edge_lt {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat} (he : f.edge k S k' = true) :
+    k' < f.size := by
+  obtain ⟨S', θ, -, hok⟩ := edge_sound he
+  unfold Fn.edgeOk at hok
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hok | hok
+  · unfold Fn.edgeOk0 at hok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    exact hok.1.1.1
+  · exact hok.1
+
+/-- A call instruction's only successor is the next instruction, typed by the type after the call. -/
+theorem succs_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat × Ty)}
+    (hc : d.instr.effect = Effect.call) (h : f.succs k S d = some outs) :
+    ∃ S', f.callAfter k S d.instr = some S' ∧ outs = [(k + d.len / 2, S')] := by
+  unfold Fn.succs at h
+  rw [hc] at h
+  simp only [Effect.writesGp, Bool.false_eq_true, ↓reduceIte] at h
+  cases hca : f.callAfter k S d.instr with
+  | none => rw [hca] at h; cases h
+  | some S' => rw [hca] at h; cases h; exact ⟨S', rfl, rfl⟩
+
+/-- One point: its instruction steps to the return, or to a point with fewer parcels left. A call
+    runs the callee (`hcalls`: verified, with its region inside `D`); a tail call runs it and
+    returns. -/
+theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
+    (hck : ∀ k < f.size, f.instr c k = true) {T : TokEnv} {ιp : Val} {F : TokFp}
+    (hDf : f.dom.sub D)
+    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
+    {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+    (a : Nat × Val) (s : State) (hat : At f (f.entryVal ιp s0) a s) :
+    Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
+      (fun s' => (¬ InD D s' ∧ (Sig.spec f.sig T).Done (ιp, F) s0 s') ∨
+        ∃ a', At f (f.entryVal ιp s0) a' s' ∧ Core.RankLt (f.rk a') (f.rk a)) s := by
+  obtain ⟨k, ι⟩ := a
+  obtain ⟨hk, hpc, S, hS, h⟩ := hat
+  dsimp only at hk hpc hS h
+  obtain ⟨hs, hrk, hn, hpf, -, -, -, hev, hsz⟩ := structOk_spec hst
+  have hspv := spVar_some hrk
+  have hgv := globFacts_vars hs
+  have hd : InD D s := by unfold InD; rw [hpc]; exact hDf _ (Fn.pcOf_mem hsz hk)
+  have hi0 := hck k hk
+  unfold Fn.instr at hi0
+  rw [hS] at hi0
+  -- a dead point (U11) is never reached
+  have hdd : f.dead S = false := by
+    cases hd : f.dead S
+    · rfl
+    · exact (h.not_dead hd).elim
+  dsimp only at hi0
+  rw [hdd, Bool.or_false] at hi0
+  cases hf : c.fetch (f.pcOf k) with
+  | none => rw [hf] at hi0; cases hi0
+  | some d =>
+    rw [hf] at hi0
+    simp only at hi0
+    have hf' : c.fetch s.pc = some d := by rw [hpc]; exact hf
+    have hlen := fetch_len hf'
+    -- a tail call (U12) returns from this function
+    cases htl : f.tailOk k S d.instr
+    case true =>
+      have hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat := fun x hx => by
+        rw [h.prot x (spVar_protected hx)]
+        have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
+        simpa using this
+      exact Core.Reach.mono (fun _ hq => .inl hq)
+        (tail_sound hst he hpre hsp hspv hpf hgv h hpc hf' hd hcalls htl)
+    rw [htl, Bool.or_false] at hi0
+    unfold Fn.ruleAt at hi0
+    split at hi0
+    · -- the return
+      rename_i hef
+      have hi := effect_ret hef
+      have hkept := kept_eq hst h (by unfold Fn.retOk at hi0; simp only [Bool.and_eq_true] at hi0; exact hi0.1)
+      have hal : aligned (s.reg 1) 2 := by
+        have : s.reg Reg.ra = s0.reg Reg.ra := hkept _ (List.mem_cons_self ..)
+        show aligned (s.reg Reg.ra) 2
+        rw [this]; exact he.retAligned
+      have hx : exec d.instr d.len s = some (s.setPc (s.reg Reg.ra)) := by rw [hi]; exact exec_ret s _ hal
+      have hspok : ((Sig.spec f.sig T).perm (ιp, F) s0).spOk ((s.setPc (s.reg Reg.ra)).reg Reg.sp) :=
+        have hsp0 : s.reg Reg.sp = s0.reg Reg.sp := hkept _ (by decide)
+        Spec.spOk_of_bounds rfl hpre.2.2.2.2.2.1 (by rw [State.reg_setPc, hsp0]; exact Nat.le_refl _)
+          (by rw [State.reg_setPc, hsp0]; omega)
+      refine Core.Reach.one hd ⟨_, .exec hf' (by rw [hi]; trivial) hx hspok (Perm.Havoc.refl _ _ _)⟩ ?_
+      intro s' hst'
+      obtain ⟨s1, hx1, -, hh⟩ := Step.inv hf' hst'
+      rw [hx] at hx1; cases hx1
+      -- the return leaves sp alone, so only the bytes of the peripheral window and of the shared
+      -- regions are havoced, and the slots miss them
+      have hsp0 : ∀ x, f.spVar = some x → f.entryVal ιp s0 x = (s0.reg Reg.sp).toNat := fun x hx => by
+        have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
+        simpa using this
+      let u : State := { s with mem := s'.mem }
+      have hu : Holds f (f.entryVal ιp s0) S u ι :=
+        (h.setPc (s.reg Reg.ra)).havoc_io hh rfl hsp0 hpre.2.2.2.2.2.1 (stk_clear hpre) |>.of_regs
+          (fun r => by simp only [State.reg, hh.regs, State.setPc, u]) rfl
+      have e : s' = u.setPc (u.reg Reg.ra) := by
+        obtain ⟨regs', pc', mem'⟩ := s'
+        have hr := hh.regs; have hp := hh.pc
+        simp only [State.setPc] at hr hp
+        simp only [State.setPc, State.reg, u, State.mk.injEq] at hr hp ⊢
+        exact ⟨hr, hp, trivial⟩
+      rw [e]
+      exact .inl (ret_sound hst he hpre hu hi0)
+    · cases hsu : f.succs k S d with
+      | none => rw [hsu] at hi0; cases hi0
+      | some outs =>
+        rw [hsu] at hi0
+        simp only [List.all_eq_true] at hi0
+        have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
+          rw [h.prot y (param_protected hy)]; exact entryVal_param hn ιp s0 hy
+        have hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat := fun x hx => by
+          rw [h.prot x (spVar_protected hx)]
+          have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
+          simpa using this
+        by_cases hcl : d.instr.effect = Effect.call
+        · obtain ⟨S', hca, rfl⟩ := succs_call hcl hsu
+          have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
+          exact Core.Reach.mono (fun s2 hl => .inr (land_sound hst hk hgv hi0 hl))
+            (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
+              (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) (perm_globs hs T ιp F s0) hspv
+              hpf hgv hev hsz hk h hpc hf' hlen hk'
+              hDf hcalls hcl hca)
+        obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
+          succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp
+            hpre.2.2.2.2.2.1
+            hspv hpf hgv hev h hpc hlen hcl hsu
+        refine Core.Reach.one hd ⟨s1, .exec hf' hok hex hspok (Perm.Havoc.refl _ _ _)⟩ ?_
+        intro s' hst'
+        obtain ⟨s2, hx2, -, hh⟩ := Step.inv hf' hst'
+        rw [hex] at hx2; cases hx2
+        exact .inr (land_sound hst hk hgv hi0 (hlands s' hh))
+
+/-- **Soundness of the RV32 checker**: an accepted function meets its signature, for every
+    meaning of tokens, on the code image it was checked against, inside any region `D` that holds
+    its own parcels and those of the callees it calls, each of which meets its signature there. -/
+theorem Fn.check_sound_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf : f.dom.sub D)
+    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
+    (h : f.check c = true) : Meets c D f.entry T f.sig := by
+  unfold Fn.check at h
+  simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  obtain ⟨⟨⟨hst, -⟩, hentry⟩, hinstr⟩ := h
+  intro ⟨ιp, F⟩ s0 he hpre
+  have h0 := init_holds hst hpre
+  obtain ⟨S0, θ, hS0, hok⟩ := edge_sound hentry
+  obtain ⟨hk0, h1, -⟩ := edgeOk_sound (globFacts_vars (structOk_spec hst).1) h0 hok
+  have hat : At f (f.entryVal ιp s0) (0, IExpr.upd (f.entryVal ιp s0) θ) s0 :=
+    ⟨hk0, by simp [Fn.pcOf, he.pc], S0, hS0, h1⟩
+  have hwf : WellFounded (InvImage Core.RankLt f.rk) := InvImage.wf f.rk Core.rankLt_wf
+  exact Core.Reach.wf hwf (fun a s => At f (f.entryVal ιp s0) a s)
+    (fun a s hat => point_sound hst hinstr hDf hcalls he hpre a s hat) _ s0 hat
+
+/-- A function that calls nothing meets its signature on its own region. -/
+theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true)
+    (hnc : f.callees = []) : Meets c f.dom f.entry T f.sig :=
+  f.check_sound_in c T (fun _ hx => hx) (fun t g Dg hl => by rw [hnc] at hl; cases hl) h
+
+end NoCompiler.RV32

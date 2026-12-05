@@ -1,0 +1,1600 @@
+//! The RV32 checker (`nocompiler_typed::rv32`) on three functions cut from the ESP32-C61
+//! firmware fixture (`tests/rv32/fixtures/esp32c61.elf`), each with its `.ann` file next to it,
+//! and on `.ann` variants that must be rejected, each by the rule and at the parcel offset named
+//! here. `tests/rv32_lean.rs` runs the Lean checker on the same records.
+//!
+//! No tool is needed: the ELF and the `.ann` files are in the repository.
+
+use nocompiler_typed::rv32::check::{First, Rule};
+use nocompiler_typed::rv32::{
+    Checked, Failure, SetChecked, SetError, check_code, check_function, check_set,
+};
+use std::path::{Path, PathBuf};
+
+#[path = "arith/mod.rs"]
+mod arith;
+#[path = "cmp/mod.rs"]
+mod cmp;
+#[path = "frames/mod.rs"]
+mod frames;
+#[path = "io/mod.rs"]
+mod io;
+#[path = "noreturn/mod.rs"]
+mod noreturn;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn elf() -> Vec<u8> {
+    std::fs::read(root().join("tests/rv32/fixtures/esp32c61.elf")).unwrap()
+}
+
+fn ann(name: &str) -> String {
+    std::fs::read_to_string(root().join(format!("tests/rv32/fixtures/{name}.ann"))).unwrap()
+}
+
+/// `text` with the first `from` replaced by `to`; fails if `from` is not there, so a variant
+/// cannot silently become the original.
+fn mutate(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "{from:?} is not in the .ann file");
+    text.replacen(from, to, 1)
+}
+
+fn run(name: &str, ann_text: &str) -> Result<Checked, Failure> {
+    check_function(&elf(), name, ann_text)
+}
+
+fn accepted(name: &str) -> Checked {
+    let c = run(name, &ann(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    c
+}
+
+/// The record is made and the checker refuses it: the first failing instruction and the
+/// rejections as (rule, byte offset).
+fn rejected(name: &str, ann_text: &str) -> (First, Vec<(Rule, Option<u32>)>, String) {
+    let c = run(name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    assert!(!c.outcome.accepted(), "{name} was accepted");
+    let rs = c
+        .outcome
+        .rejects
+        .iter()
+        .map(|r| (r.rule, r.offset))
+        .collect();
+    let msg = c.outcome.rejects[0].msg.clone();
+    (c.outcome.first.unwrap(), rs, msg)
+}
+
+#[test]
+fn the_three_functions_are_checked() {
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let c = accepted(name);
+        assert!(
+            c.record.queries.get() > 0,
+            "{name}: no entailment was asked"
+        );
+    }
+    // the record has a type exactly at the instruction starts (parcels 0..13 of nc_sum, minus the
+    // second parcel of the two 32-bit instructions)
+    let sum = accepted("nc_sum");
+    let points: Vec<usize> = sum.record.types.iter().map(|(k, _)| *k).collect();
+    assert_eq!(points, vec![0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12]);
+    assert_eq!(sum.record.loops.len(), 1);
+    assert_eq!(
+        (sum.record.loops[0].head, sum.record.loops[0].last),
+        (2, 12)
+    );
+    let qmul = accepted("nc_qmul");
+    assert_eq!(qmul.record.entry, 0x4200626e);
+    assert_eq!(
+        qmul.record
+            .types
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 4, 5, 6, 7]
+    );
+}
+
+// ---- nc_sum ----
+
+#[test]
+fn nc_sum_buffer_four_bytes_short() {
+    let a = mutate(&ann("nc_sum"), "bytes[4n]", "bytes[4n - 4]");
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    // the lw at parcel 9 (offset 0x12): the last word is outside the range
+    assert_eq!(first, First::Instr(9));
+    assert_eq!(rs, vec![(Rule::Load, Some(0x12))]);
+    assert!(msg.contains("not known to end inside"), "{msg}");
+}
+
+#[test]
+fn nc_sum_alignment() {
+    let none = mutate(&ann("nc_sum"), "#:   where  4 ∣ p\n", "");
+    let (first, rs, msg) = rejected("nc_sum", &none);
+    assert_eq!(
+        (first, rs),
+        (First::Instr(9), vec![(Rule::Load, Some(0x12))])
+    );
+    assert!(msg.contains("multiple of 4"), "{msg}");
+    let half = mutate(&ann("nc_sum"), "4 ∣ p", "2 ∣ p");
+    let (first, rs, _) = rejected("nc_sum", &half);
+    assert_eq!(
+        (first, rs),
+        (First::Instr(9), vec![(Rule::Load, Some(0x12))])
+    );
+}
+
+#[test]
+fn nc_sum_measures() {
+    // a measure that does not move, and one that grows: the backward edge (c.j at 0x18)
+    for m in ["n", "i"] {
+        let a = mutate(&ann("nc_sum"), "decreases n − i", &format!("decreases {m}"));
+        let (first, rs, msg) = rejected("nc_sum", &a);
+        assert_eq!(first, First::Instr(12), "{m}");
+        assert_eq!(rs, vec![(Rule::Rank, Some(0x18))], "{m}");
+        assert!(msg.contains("does not lower the measure"), "{m}: {msg}");
+    }
+}
+
+#[test]
+fn nc_sum_without_the_loop_annotation() {
+    let a = mutate(
+        &ann("nc_sum"),
+        "[at .Lnc_sum_4]\n#: inv [i] a5: int(i), a4: int where 0 ≤ i ≤ n decreases n − i\n",
+        "",
+    );
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!(first, First::Instr(12));
+    assert_eq!(rs, vec![(Rule::Rank, Some(0x18))]);
+    assert!(msg.contains("not the head of a loop"), "{msg}");
+}
+
+#[test]
+fn nc_sum_without_the_loop_facts() {
+    // nothing known of i: not even that the load is at or above the buffer
+    let a = mutate(&ann("nc_sum"), "where 0 ≤ i ≤ n ", "");
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!(first, First::Instr(9));
+    assert_eq!(rs, vec![(Rule::Load, Some(0x12)), (Rule::Rank, Some(0x18))]);
+    assert!(msg.contains("not known to be at or above"), "{msg}");
+}
+
+#[test]
+fn nc_sum_register_with_the_wrong_type_at_the_head() {
+    // a0 is the pointer on the way in, not the counter: the entry-side edge (parcel 1 -> 2)
+    let a = mutate(
+        &ann("nc_sum"),
+        "a5: int(i), a4: int",
+        "a5: int(i), a4: int, a0: int(i)",
+    );
+    let (first, rs, msg) = rejected("nc_sum", &a);
+    assert_eq!(first, First::Instr(1));
+    assert_eq!(rs[0], (Rule::Edge, Some(0x2)));
+    assert!(msg.contains("edge to offset 0x4"), "{msg}");
+}
+
+#[test]
+fn nc_sum_read_write_borrow_is_in_the_profile() {
+    // loads read a read-write range as well as a read-only one
+    let a = mutate(&ann("nc_sum"), "bytes[4n] ro", "bytes[4n] rw");
+    let c = run("nc_sum", &a).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+}
+
+#[test]
+fn borrows_outside_the_profile() {
+    // a heap capability, a field, a guard: the validity of the capability would read the memory
+    // or the allocator
+    for (what, from, to) in [
+        ("heap", "bytes[4n] ro", "bytes[4n] rw heap"),
+        ("field", "bytes[4n] ro", "bytes[4n] ro {0: int(0)}"),
+    ] {
+        let a = mutate(&ann("nc_sum"), from, to);
+        let (first, rs, msg) = rejected("nc_sum", &a);
+        assert_eq!(
+            (first, rs),
+            (First::StructOk, vec![(Rule::Sig, None)]),
+            "{what}"
+        );
+        assert!(msg.contains("outside the profile"), "{what}: {msg}");
+    }
+}
+
+// ---- vListInitialiseItem, vListInitialise: stores to a read-write range ----
+
+#[test]
+fn the_store_functions_are_checked() {
+    let item = accepted("vListInitialiseItem");
+    assert_eq!(item.record.entry, 0x4200b28c);
+    let list = accepted("vListInitialise");
+    assert_eq!(list.record.entry, 0x4200b278);
+    // one type at each instruction start: 0, 2, 3, 4, 5, 6, 7, 9
+    let points: Vec<usize> = list.record.types.iter().map(|(k, _)| *k).collect();
+    assert_eq!(points, vec![0, 2, 3, 4, 5, 6, 7, 9]);
+}
+
+#[test]
+fn a_store_needs_a_read_write_range_that_covers_it() {
+    // read-only: no store is allowed (the first one, at offset 0 of the item)
+    let a = mutate(&ann("vListInitialiseItem"), "bytes[20] rw", "bytes[20] ro");
+    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
+    assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+    assert!(msg.contains("no borrowed read-write byte range"), "{msg}");
+    // 4 bytes short: the store at 16 ends at 20
+    let a = mutate(&ann("vListInitialiseItem"), "↦ bytes[20]", "↦ bytes[16]");
+    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
+    assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+    assert!(msg.contains("not known to end inside"), "{msg}");
+    // the list: the stores at 4, 8, 12 are inside 16 bytes, the one at 16 (offset 0xc) is not
+    let a = mutate(&ann("vListInitialise"), "↦ bytes[20]", "↦ bytes[16]");
+    let (first, rs, _) = rejected("vListInitialise", &a);
+    assert_eq!(
+        (first, rs),
+        (First::Instr(6), vec![(Rule::Store, Some(0xc))])
+    );
+    // the range starts after the pointer: p + 4 is the first byte, and the last store (offset 0,
+    // the instruction at 0xe) is below it
+    let a = mutate(&ann("vListInitialise"), "borrow p ↦", "borrow p + 4 ↦");
+    let (first, rs, msg) = rejected("vListInitialise", &a);
+    assert_eq!(first, First::Instr(7));
+    assert_eq!(rs, vec![(Rule::Store, Some(0xe))]);
+    assert!(msg.contains("at or above"), "{msg}");
+}
+
+#[test]
+fn a_store_must_be_aligned() {
+    for text in [
+        mutate(&ann("vListInitialiseItem"), "#:   where  4 ∣ p\n", ""),
+        mutate(&ann("vListInitialiseItem"), "4 ∣ p", "2 ∣ p"),
+    ] {
+        let (first, rs, msg) = rejected("vListInitialiseItem", &text);
+        assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+        assert!(msg.contains("multiple of 4"), "{msg}");
+    }
+}
+
+#[test]
+fn a_borrow_with_a_field_is_outside_the_profile() {
+    let a = mutate(
+        &ann("vListInitialiseItem"),
+        "bytes[20] rw",
+        "bytes[20] rw {0: int(0)}",
+    );
+    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
+    assert_eq!((first, rs), (First::StructOk, vec![(Rule::Sig, None)]));
+    assert!(msg.contains("outside the profile"), "{msg}");
+}
+
+#[test]
+fn a_witness_keeps_a_constant_range_off_the_code() {
+    use nocompiler_typed::rv32::witness;
+    // U15a: a read-only range with a constant base and length is a global, whose bytes may change
+    // after every step; over the function's own code `Protected` cannot hold, and no witness exists
+    let over = mutate(
+        &ann("vListInitialise"),
+        "borrow p ↦ bytes[20] rw",
+        "borrow p ↦ bytes[20] rw, 1107341944 ↦ bytes[4] ro",
+    );
+    let c = run("vListInitialise", &over).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    let e = witness::find(&c.record, &c.code).unwrap_err();
+    assert!(e.starts_with(witness::NONE_FOUND), "{e}");
+    // the same range elsewhere (xTickCount's word) has one; a read-only range over a parameter is
+    // not shared and may still meet the code
+    let away = mutate(
+        &ann("vListInitialise"),
+        "borrow p ↦ bytes[20] rw",
+        "borrow p ↦ bytes[20] rw, 1082167332 ↦ bytes[4] ro",
+    );
+    let c = run("vListInitialise", &away).unwrap();
+    witness::find(&c.record, &c.code).unwrap();
+    assert!(witness::const_range(&c.record.sig.borrow[1]));
+    assert!(!witness::const_range(&c.record.sig.borrow[0]));
+}
+
+#[test]
+fn a_witness_keeps_the_writable_range_apart() {
+    use nocompiler_typed::rv32::witness;
+    // the precondition puts the address on the function's own code (within 8 bytes of its start; a
+    // single address is a pinned borrow, refused since U15a): the range it may write is the code, so
+    // `Protected` cannot hold and no witness is found, though the record is accepted
+    let a = mutate(
+        &ann("vListInitialise"),
+        "4 ∣ p",
+        "4 ∣ p ∧ 1107341944 ≤ p ∧ p ≤ 1107341952",
+    );
+    let c = run("vListInitialise", &a).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    let e = witness::find(&c.record, &c.code).unwrap_err();
+    assert!(e.starts_with(witness::NONE_FOUND), "{e}");
+    assert!(e.contains("apart"), "{e}");
+    // a precondition that leaves room: a lower bound inside the code makes the first value tried
+    // (the least) overlap, and the search moves the range away
+    let a = mutate(&ann("vListInitialise"), "4 ∣ p", "4 ∣ p ∧ 1107341944 ≤ p");
+    let c = run("vListInitialise", &a).unwrap();
+    let w = witness::find(&c.record, &c.code).unwrap();
+    let p = w.vals.iter().find(|(x, _)| *x == 0).unwrap().1;
+    assert!(p >= 1107341944 + 20 && p % 4 == 0, "{p}");
+    // two read-write ranges that the precondition leaves free get different places
+    let a = mutate(
+        &ann("vListInitialiseItem"),
+        "#:   where  4 ∣ p",
+        "#:   where  4 ∣ p",
+    )
+    .replace("[p]", "[p, q]")
+    .replace("in     a0: int(p)", "in     a0: int(p), a1: int(q)")
+    .replace(
+        "borrow p ↦ bytes[20] rw",
+        "borrow p ↦ bytes[20] rw, q ↦ bytes[8] rw",
+    );
+    let c = run("vListInitialiseItem", &a).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    let w = witness::find(&c.record, &c.code).unwrap();
+    let get = |v| w.vals.iter().find(|(x, _)| *x == v).map_or(0, |p| p.1);
+    let (p, q) = (get(0), get(1));
+    assert!(p + 20 <= q || q + 8 <= p, "p = {p}, q = {q}");
+}
+
+// ---- nc_qmul, nc_pixel_index ----
+
+#[test]
+fn nc_qmul_signatures_it_does_not_meet() {
+    // `ensures false`: the return (parcel 7, offset 0xe)
+    let a = mutate(&ann("nc_qmul"), "out  a0: int", "out  a0: int where false");
+    let (first, rs, msg) = rejected("nc_qmul", &a);
+    assert_eq!((first, rs), (First::Instr(7), vec![(Rule::Ret, Some(0xe))]));
+    assert!(msg.contains("exit constraint"), "{msg}");
+    // an `out` register the function never gives a type
+    let a = mutate(&ann("nc_qmul"), "out  a0: int", "out  a0: int, a2: int");
+    let (first, rs, msg) = rejected("nc_qmul", &a);
+    assert_eq!((first, rs), (First::Instr(7), vec![(Rule::Ret, Some(0xe))]));
+    assert!(msg.contains("a2"), "{msg}");
+}
+
+#[test]
+fn nc_pixel_index_needs_its_join() {
+    let a = mutate(
+        &ann("nc_pixel_index"),
+        "[at .Lnc_pixel_index_16]\n#: join\n",
+        "",
+    );
+    match run("nc_pixel_index", &a) {
+        Err(Failure::Record { rejects: rs, .. }) => {
+            assert_eq!(rs.len(), 1, "{rs:?}");
+            assert_eq!((rs[0].rule, rs[0].offset), (Rule::Annotation, Some(0x16)));
+            assert!(rs[0].msg.contains("2 edges arrive here"), "{}", rs[0].msg);
+            assert!(rs[0].msg.contains(".Lnc_pixel_index_16"), "{}", rs[0].msg);
+        }
+        other => panic!("{:?}", other.map(|c| c.outcome.rejects)),
+    }
+}
+
+#[test]
+fn nc_pixel_index_both_returns_are_checked() {
+    // a0 = x on exit holds on neither path
+    let a = mutate(
+        &ann("nc_pixel_index"),
+        "out  a0: int",
+        "out  a0: int(r) where r = x",
+    );
+    let (first, rs, _) = rejected("nc_pixel_index", &a);
+    assert_eq!(first, First::Instr(10));
+    assert_eq!(rs, vec![(Rule::Ret, Some(0x14)), (Rule::Ret, Some(0x18))]);
+}
+
+// ---- annotations that make no record ----
+
+fn record_error(name: &str, a: &str) -> (Rule, Option<usize>, String) {
+    match run(name, a) {
+        Err(Failure::Record { rejects: rs, .. }) => (rs[0].rule, rs[0].line, rs[0].msg.clone()),
+        Err(Failure::Ann(e)) => (Rule::Annotation, Some(e.line), e.msg),
+        other => panic!("{:?}", other.map(|c| c.outcome.rejects)),
+    }
+}
+
+#[test]
+fn annotation_errors_name_their_line() {
+    let sum = ann("nc_sum");
+    let line_of = |needle: &str| sum.lines().position(|l| l.contains(needle)).unwrap() + 1;
+    // a label that is the middle of the 32-bit bne at offset 4
+    let a = mutate(&sum, "[at .Lnc_sum_4]", "[at .Lnc_sum_6]");
+    let (rule, line, msg) = record_error("nc_sum", &a);
+    assert_eq!(
+        (rule, line),
+        (Rule::Annotation, Some(line_of("[at .Lnc_sum_4]")))
+    );
+    assert!(msg.contains("middle of a 32-bit instruction"), "{msg}");
+    // an offset outside the function
+    let a = mutate(&sum, "[at .Lnc_sum_4]", "[at .Lnc_sum_40]");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("not an instruction of the function"), "{msg}");
+    // a label of another function
+    let a = mutate(&sum, "[at .Lnc_sum_4]", "[at .Lnc_qmul_4]");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("neither nc_sum nor"), "{msg}");
+    // a loop head without a measure
+    let a = mutate(&sum, " decreases n − i", "");
+    let (rule, line, msg) = record_error("nc_sum", &a);
+    assert_eq!((rule, line), (Rule::Annotation, Some(line_of("inv [i]"))));
+    assert!(msg.contains("decreases"), "{msg}");
+    // an unknown variable
+    let a = mutate(&sum, "a5: int(i)", "a5: int(j)");
+    let (_, line, msg) = record_error("nc_sum", &a);
+    assert_eq!(line, Some(line_of("inv [i]")));
+    assert!(msg.contains("unknown variable 'j'"), "{msg}");
+    // a kept register
+    let a = mutate(&sum, "a4: int", "s0: int");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("s0 cannot be annotated"), "{msg}");
+    // 64-bit ranges
+    let a = mutate(&sum, "in     a0: int(p)", "in     a0: u64(p)");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("64-bit"), "{msg}");
+    // `with` hints are not read
+    let a = format!("{sum}\n[at .Lnc_sum_8]\n#: with x := 1\n");
+    let (_, _, msg) = record_error("nc_sum", &a);
+    assert!(msg.contains("with"), "{msg}");
+    // the signature of another function
+    let a = mutate(&sum, "fn nc_sum", "fn nc_other");
+    let (_, line, msg) = record_error("nc_sum", &a);
+    assert_eq!(line, Some(line_of("fn nc_sum")));
+    assert!(msg.contains("nc_other"), "{msg}");
+    // a syntax error in an annotation
+    let a = mutate(&sum, "inv [i]", "inv [i");
+    let (_, line, _) = record_error("nc_sum", &a);
+    assert_eq!(line, Some(line_of("inv [i]")));
+}
+
+#[test]
+fn not_a_function_of_the_image() {
+    assert!(matches!(
+        run("nc_nope", &ann("nc_sum")),
+        Err(Failure::Elf(m)) if m.contains("no symbol named nc_nope")
+    ));
+    assert!(matches!(
+        check_function(b"not an elf", "nc_sum", &ann("nc_sum")),
+        Err(Failure::Elf(_))
+    ));
+}
+
+/// The text audit `safe prove` runs before Lean sees the module: the accepted module passes, and
+/// what could make a module claim more than the kernel proved does not.
+#[test]
+fn the_text_audit_of_a_proof_module() {
+    use nocompiler_typed::rv32::{lean, witness};
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let c = accepted(name);
+        let w = witness::find(&c.record, &c.code).unwrap();
+        let module =
+            |c: &Checked| lean::module(&c.record, &c.code, &c.outcome, Some(&w), "RV32Prove.fn");
+        let text = module(&c);
+        assert_eq!(lean::audit(&text), Ok(()), "{name}");
+        // the real statements are there
+        for t in [
+            lean::MEETS_THEOREM,
+            lean::CHK_THEOREM,
+            lean::PRE_SAT_THEOREM,
+            lean::PROVED_THEOREM,
+        ] {
+            assert!(text.contains(t), "{name}: {t}");
+        }
+        // a module without a witness has no `pre_sat`, so it is not one `safe prove` accepts
+        let no_witness = lean::module(&c.record, &c.code, &c.outcome, None, "RV32Prove.fn");
+        assert!(
+            lean::audit(&no_witness).unwrap_err().contains("pre_sat"),
+            "{name}"
+        );
+        let bad = |from: &str, to: &str| {
+            assert!(text.contains(from), "{from:?}");
+            lean::audit(&text.replacen(from, to, 1)).unwrap_err()
+        };
+        assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
+        assert!(bad("fn.check_sound code T chk", "sorry").contains("sorry"));
+        assert!(bad("fn.check_sound code T chk", "by admit").contains("admit"));
+        assert!(bad("\ntheorem chk", "\naxiom bad : False\ntheorem chk").contains("axiom"));
+        assert!(
+            bad("\ntheorem chk", "\nunsafe def x := 1\ntheorem chk").contains("unsafe"),
+            "{name}"
+        );
+        // another theorem, a weaker statement, a missing proof of chk
+        assert!(
+            bad(
+                "\ntheorem chk",
+                "\ntheorem extra : True := trivial\ntheorem chk"
+            )
+            .contains("other theorems")
+        );
+        assert!(bad("fn.entry T fn.sig", "fn.entry T Sig.empty").contains("meets"));
+        // `pre_sat` weakened or dropped: another region, `True`, no theorem, another proof
+        assert!(
+            bad(
+                "NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s",
+                "NoCompiler.RV32.Entry [] fn.entry s"
+            )
+            .contains("pre_sat")
+        );
+        assert!(bad("(NoCompiler.RV32.Sig.spec fn.sig T).pre a s ∧", "True ∧").contains("pre_sat"));
+        // `Protected` dropped: the premise of the machine theorem is no longer part of `pre_sat`
+        assert!(
+            bad(
+                "NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s) :=",
+                "True :="
+            )
+            .contains("pre_sat")
+        );
+        assert!(
+            bad("theorem pre_sat", "theorem pre_sat_other").contains("pre_sat"),
+            "{name}"
+        );
+        assert!(bad("fn.pre_sat code T chk wit", "sorry").contains("sorry"));
+        assert!(bad("fn.pre_sat code T chk wit", "fn.pre_sat code T chk wit2").contains("pre_sat"));
+        assert!(bad("⟨meets T, pre_sat T⟩", "⟨meets T, sorry⟩").contains("sorry"));
+        assert!(
+            bad(
+                "Meets code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig ∧",
+                "True ∧"
+            )
+            .contains("proved")
+        );
+        assert!(bad("fn.check code = true", "fn.check code = false").contains("chk"));
+        // a name that closes the comment cannot add text: the module names it only sanitized
+        let mut c2 = accepted(name);
+        c2.record.name = "x -/ axiom bad : False /- y".into();
+        let t2 = module(&c2);
+        assert_eq!(lean::audit(&t2), Ok(()), "{name}: {t2}");
+        assert!(!t2.contains("axiom bad"));
+    }
+}
+
+/// The witness behind `pre_sat`: found for the three functions and for variants whose
+/// entry constraint needs a value other than 0 or a stack position other than the first one tried
+/// (`witness::check` is `Fn.satOk` in Rust); none for a precondition that cannot hold.
+#[test]
+fn a_witness_for_the_precondition() {
+    use nocompiler_typed::rv32::witness;
+    let sum = ann("nc_sum");
+    for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
+        let c = accepted(name);
+        let w = witness::find(&c.record, &c.code).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            w.ra,
+            c.code.base.wrapping_add(2 * c.record.size as u32),
+            "{name}"
+        );
+    }
+    // a value no small number gives (found by bisection), a large one, a stack that the first
+    // sp would hit (p in a short interval: one address is a pinned borrow, refused since U15a)
+    for (what, text, vals, sp) in [
+        (
+            "p in an interval, n fixed",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 123456 ≤ p ∧ p ≤ 123460 ∧ n = 77"),
+            vec![(0, 123456), (1, 77)],
+            None,
+        ),
+        (
+            "p in the top of memory",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 4000000000 ≤ p"),
+            vec![(0, 4_000_000_000), (1, 0)],
+            None,
+        ),
+        (
+            "the stack meets the first sp",
+            mutate(
+                &mutate(
+                    &sum,
+                    "4 ∣ p",
+                    "4 ∣ p ∧ 1082261000 ≤ p ∧ p ≤ 1082261004 ∧ n = 1000",
+                ),
+                "stack  0",
+                "stack  16",
+            ),
+            vec![(0, 1_082_261_000), (1, 1000)],
+            Some(16),
+        ),
+    ] {
+        let c = run("nc_sum", &text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(c.outcome.accepted(), "{what}");
+        let w = witness::find(&c.record, &c.code).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(w.vals, vals, "{what}");
+        if let Some(sp) = sp {
+            assert_eq!(w.sp, sp, "{what}");
+        }
+    }
+    // no witness: the Rust checker may accept the record, `pre_sat` cannot be stated for it
+    let contradiction = ann("nc_sum_contradiction");
+    assert!(contradiction.contains("0 < 0"));
+    for (what, text) in [
+        ("0 < 0", contradiction),
+        (
+            "range past the end",
+            mutate(&sum, "4 ∣ p", "4 ∣ p ∧ 4 * n + p > 4294967296"),
+        ),
+        ("two values", mutate(&sum, "4 ∣ p", "4 ∣ p ∧ n = 3 ∧ n = 4")),
+        ("p < 0", mutate(&sum, "4 ∣ p", "4 ∣ p ∧ p < 0")),
+    ] {
+        let c = run("nc_sum", &text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let e = witness::find(&c.record, &c.code).unwrap_err();
+        assert!(e.starts_with(witness::NONE_FOUND), "{what}: {e}");
+    }
+}
+
+// ---- stack frames (unit U8): the hand-written parcel sequences of lean/TypedTests/RV32Frame.lean ----
+
+fn hand(name: &str, stack: u32) -> Checked {
+    let code = frames::code(name).unwrap();
+    check_code(code, name, &frames::ann(name, stack)).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn a_frame_that_saves_and_restores_s0_and_ra_is_checked() {
+    let c = hand("frame", 16);
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    // the record has the slots: after the two stores, one at sp0-4 (ra) and one at sp0-8 (s0)
+    let slots = |k: usize| {
+        c.record
+            .types
+            .iter()
+            .find(|(j, _)| *j == k)
+            .map(|(_, t)| t.slots.iter().map(|(c, _)| *c).collect::<Vec<_>>())
+            .unwrap()
+    };
+    assert_eq!(slots(1), Vec::<i128>::new());
+    assert_eq!(slots(2), vec![-4]);
+    assert_eq!(slots(3), vec![-8, -4]);
+    // sp is raised at parcel 8: the slots go
+    assert_eq!(slots(9), Vec::<i128>::new());
+}
+
+#[test]
+fn a_loop_that_reads_the_saved_slot_keeps_it_at_the_head() {
+    let c = hand("frame_loop", 16);
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    assert_eq!(c.record.loops.len(), 1);
+    let head = &c.record.types.iter().find(|(k, _)| *k == 3).unwrap().1;
+    assert_eq!(
+        head.slots.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        vec![-8]
+    );
+}
+
+#[test]
+fn the_frame_refusals() {
+    for (name, stack, k, rule, part) in frames::REFUSED {
+        let c = hand(name, *stack);
+        assert_eq!(
+            c.outcome.first,
+            Some(First::Instr(*k)),
+            "{name}: {:?}",
+            c.outcome.rejects
+        );
+        let r = &c.outcome.rejects[0];
+        assert_eq!(r.rule.as_str(), *rule, "{name}: {}", r.msg);
+        assert_eq!(r.offset, Some(2 * *k as u32), "{name}");
+        assert!(r.msg.contains(part), "{name}: {}", r.msg);
+        // only the instruction the refusal names: no other fails but the ones after it (which
+        // see the type the record gives)
+        assert!(
+            c.outcome
+                .rejects
+                .iter()
+                .all(|r| r.offset >= Some(2 * *k as u32)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_slot_filter_alone_refuses_the_read_after_sp_is_lowered_again() {
+    // `relower`: the load at parcel 4 is accepted (in the stack region, not below the current sp)
+    // and only the return refuses
+    let c = hand("relower", 16);
+    assert!(c.outcome.rejects.iter().all(|r| r.rule == Rule::Ret));
+    assert_eq!(c.outcome.rejects.len(), 1);
+}
+
+// ---- a closed set of functions (U9b) ----
+
+const CALLEE: &str = "esp_system_get_time_resolution";
+
+fn set_of(fns: &[(&str, String)]) -> Result<SetChecked, SetError> {
+    let pairs: Vec<(&str, &str)> = fns.iter().map(|(n, a)| (*n, a.as_str())).collect();
+    check_set(&elf(), &pairs)
+}
+
+fn named(names: &[&'static str]) -> Vec<(&'static str, String)> {
+    names.iter().map(|n| (*n, ann(n))).collect()
+}
+
+/// The first rejection of a set that is made and refused: (function, rule, byte offset, message).
+fn set_refused(fns: &[(&str, String)]) -> (String, Rule, Option<u32>, String) {
+    match set_of(fns) {
+        Ok(s) => {
+            let m = s
+                .members
+                .iter()
+                .find(|m| !m.outcome.accepted())
+                .expect("the set was accepted");
+            let r = &m.outcome.rejects[0];
+            (m.record.name.clone(), r.rule, r.offset, r.msg.clone())
+        }
+        Err((name, Failure::Record { rejects, .. })) => (
+            name,
+            rejects[0].rule,
+            rejects[0].offset,
+            rejects[0].msg.clone(),
+        ),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn a_closed_set_is_checked_with_its_callee_after_its_callers() {
+    // given callee first; the result lists the callers first (the order of `Prog.ok`)
+    let s = set_of(&named(&[CALLEE, "realtime_getres", "monotonic_getres"])).unwrap();
+    for m in &s.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+    let order: Vec<&str> = s.members.iter().map(|m| m.record.name.as_str()).collect();
+    assert_eq!(order.last(), Some(&CALLEE), "{order:?}");
+    let get = |n: &str| s.members.iter().find(|m| m.record.name == n).unwrap();
+    // each caller's table has the callee, with the callee's full region
+    for n in ["realtime_getres", "monotonic_getres"] {
+        let f = &get(n).record;
+        assert_eq!(f.callees.len(), 1, "{n}");
+        assert_eq!(f.callees[0].name, CALLEE);
+        assert_eq!(f.callees[0].entry, 0x408002c4);
+        assert_eq!(f.full_dom(), vec![(f.entry, 38), (0x408002c4, 6)], "{n}");
+    }
+    assert!(get(CALLEE).record.callees.is_empty());
+    assert_eq!(s.image.segs.len(), 3);
+    assert_eq!(s.image.overlap(), None);
+    // a witness for each, in the image of all three: ra is outside every region
+    for m in &s.members {
+        let w = nocompiler_typed::rv32::witness::find_in(&m.record, &s.image)
+            .unwrap_or_else(|e| panic!("{}: {e}", m.record.name));
+        for (b, n) in m.record.full_dom() {
+            assert!(u64::from(w.ra.wrapping_sub(b)) >= n, "{}", m.record.name);
+        }
+    }
+}
+
+#[test]
+fn functions_that_call_nothing_make_a_set_of_their_own() {
+    let s = set_of(&named(&["nc_sum", "nc_qmul"])).unwrap();
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    assert_eq!(s.members.len(), 2);
+    assert!(s.members.iter().all(|m| m.record.callees.is_empty()));
+}
+
+#[test]
+fn the_text_audit_of_a_set_module() {
+    use nocompiler_typed::rv32::{lean, witness};
+    let s = set_of(&named(&["realtime_getres", CALLEE])).unwrap();
+    let ws: Vec<_> = s
+        .members
+        .iter()
+        .map(|m| witness::find_in(&m.record, &s.image).unwrap())
+        .collect();
+    let parts: Vec<lean::Member> = s
+        .members
+        .iter()
+        .zip(&ws)
+        .map(|(m, w)| lean::Member {
+            f: &m.record,
+            witness: w,
+        })
+        .collect();
+    let text = lean::set_module(&parts, &[], &s.image, "RV32Prove.set");
+    assert_eq!(lean::audit_set(&text, 2, &[]), Ok(()));
+    // the module says which function calls which, through the table
+    assert!(
+        text.contains("callees := [(0x408002c4#32, sig_1, [(0x408002c4#32, 6)])]"),
+        "{text}"
+    );
+    let bad = |from: &str, to: &str| {
+        assert!(text.contains(from), "{from:?}");
+        lean::audit_set(&text.replacen(from, to, 1), 2, &[]).unwrap_err()
+    };
+    assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
+    // the segments' disjointness, the checker and the loaded image are each needed
+    assert!(bad("theorem disjoint", "theorem disjoint_other").contains("disjoint"));
+    assert!(bad("code.Disjoint = true", "code.Disjoint = false").contains("disjoint"));
+    assert!(bad("theorem loaded", "theorem loaded_other").contains("loaded"));
+    assert!(bad("Prog.ok code prog = true", "Prog.ok code [] = true").contains("chk"));
+    assert!(bad("Prog.sound code T prog chk fn_0", "sorry").contains("sorry"));
+    // a weaker `Meets` for one function, a dropped `pre_sat`, another theorem
+    assert!(
+        bad(
+            "fn_1.fullDom fn_1.entry T fn_1.sig",
+            "fn_1.dom fn_1.entry T fn_1.sig"
+        )
+        .contains("meets_1")
+    );
+    assert!(
+        bad(
+            "⟨meets_0 T, pre_sat_0 T, loaded⟩",
+            "⟨meets_0 T, sorry, loaded⟩"
+        )
+        .contains("sorry")
+    );
+    assert!(
+        bad(
+            "\ntheorem chk",
+            "\ntheorem extra : True := trivial\ntheorem chk"
+        )
+        .contains("other theorems")
+    );
+    // one function's theorems are not another's: a module of two audited as one of three
+    assert!(lean::audit_set(&text, 3, &[]).is_err());
+}
+
+/// `realtime_getres` with the IRAM function it calls assumed (U9c), not in the set.
+fn assuming_set() -> SetChecked {
+    let rt = ann("realtime_getres");
+    let callee = ann(CALLEE);
+    nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[("realtime_getres", rt.as_str())],
+        &[(CALLEE, callee.as_str())],
+    )
+    .unwrap_or_else(|(n, _)| panic!("{n}: the set is refused"))
+}
+
+#[test]
+fn an_assumed_callee_is_in_the_image_and_the_table_but_not_in_the_set() {
+    let s = assuming_set();
+    assert_eq!(s.members.len(), 1);
+    assert!(s.members[0].outcome.accepted());
+    assert_eq!(s.assumed.len(), 1);
+    assert_eq!(
+        s.assumed[0].show(),
+        "esp_system_get_time_resolution@0x408002c4: fn esp_system_get_time_resolution [] out a0: int(1000) stack 0"
+    );
+    // the callee's bytes are a segment, apart from the caller's
+    assert_eq!(s.image.segs.len(), 2);
+    assert_eq!(s.image.overlap(), None);
+    // the caller's table has it, with its own bytes as the region
+    let c = &s.members[0].record.callees[0];
+    assert_eq!(
+        (c.name.as_str(), c.entry, c.dom.clone()),
+        (CALLEE, 0x408002c4, vec![(0x408002c4, 6)])
+    );
+    // the same name as a function of the set is the closed set's business, not an assumption
+    let rt = ann("realtime_getres");
+    let callee = ann(CALLEE);
+    let both = nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[("realtime_getres", rt.as_str()), (CALLEE, callee.as_str())],
+        &[(CALLEE, callee.as_str())],
+    );
+    assert!(matches!(both, Err((_, Failure::Assume { .. }))));
+}
+
+#[test]
+fn the_text_audit_pins_the_assumption() {
+    use nocompiler_typed::rv32::{lean, witness};
+    let s = assuming_set();
+    let w = witness::find_in(&s.members[0].record, &s.image).unwrap();
+    let parts = [lean::Member {
+        f: &s.members[0].record,
+        witness: &w,
+    }];
+    let text = lean::set_module(&parts, &s.assumed, &s.image, "RV32Prove.set");
+    assert_eq!(lean::audit_set(&text, 1, &s.assumed), Ok(()));
+    assert_eq!(text.matches(lean::ASSUME_HYP).count(), 3, "{text}");
+    // the same text is not a module of a closed set, and a closed set's is not this
+    assert!(lean::audit_set(&text, 1, &[]).is_err());
+    let bad = |from: &str, to: &str| {
+        assert!(text.contains(from), "{from:?}");
+        lean::audit_set(&text.replacen(from, to, 1), 1, &s.assumed).unwrap_err()
+    };
+    // the hypothesis dropped from a theorem, or weakened
+    assert!(bad(lean::ASSUME_HYP, "").contains("meets_0"));
+    assert!(
+        bad(
+            "(hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets code p.2.2 p.1 T p.2.1)",
+            "(hA : ∀ p ∈ assumed, True)"
+        )
+        .contains("meets_0")
+    );
+    // the list of assumed callees and their signatures are as the checker wrote them
+    assert!(bad("def assumed :", "def assumed_other :").contains("assumed"));
+    assert!(
+        bad(
+            "asig_0, [(0x408002c4#32, 6)]",
+            "asig_0, [(0x408002c4#32, 4)]"
+        )
+        .contains("assumed")
+    );
+    assert!(
+        bad(
+            "outRegs := [(10, (e (1000) []))]",
+            "outRegs := [(10, (e (7) []))]"
+        )
+        .contains("asig_0")
+    );
+    // the checker uses the list, and the soundness lemma takes the hypothesis
+    assert!(bad("Prog.okA code assumed prog", "Prog.okA code [] prog").contains("chk"));
+    assert!(bad("Prog.soundA code T assumed hA prog chk fn_0", "sorry").contains("sorry"));
+    assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
+}
+
+#[test]
+fn a_call_outside_the_set_is_refused_and_says_which_function() {
+    let (name, rule, off, msg) = set_refused(&named(&["realtime_getres"]));
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("realtime_getres", Rule::Call, Some(0x16))
+    );
+    assert!(msg.contains(CALLEE) && msg.contains("--function"), "{msg}");
+    // the same for a function given to `check_function` alone
+    assert!(matches!(
+        run("monotonic_getres", &ann("monotonic_getres")),
+        Err(Failure::Record { rejects, .. }) if rejects[0].rule == Rule::Call
+    ));
+}
+
+#[test]
+fn a_call_into_the_rom_is_refused() {
+    // realtime_getres with its `auipc`/`jalr` pointing at 0x4000003c (the ROM's `ets_delay_us`):
+    // auipc ra, 0xfdffa; jalr ra, 1934(ra)
+    let mut code = nocompiler_rv::rv32_elf::function(&elf(), "realtime_getres").unwrap();
+    code.halves[9..13].copy_from_slice(&[0xa097, 0xfdff, 0x80e7, 0x78e0]);
+    let e = check_code(code, "realtime_getres", &ann("realtime_getres"))
+        .err()
+        .unwrap();
+    let Failure::Record { rejects, .. } = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(
+        (rejects[0].rule, rejects[0].offset),
+        (Rule::Call, Some(0x16))
+    );
+    assert!(rejects[0].msg.contains("ROM region"), "{}", rejects[0].msg);
+    assert!(rejects[0].msg.contains("0x4000003c"), "{}", rejects[0].msg);
+}
+
+#[test]
+fn a_call_the_rule_refuses_names_why() {
+    let caller = ann("realtime_getres");
+    let callee = ann(CALLEE);
+    // the callee never returns
+    let never = mutate(
+        &callee,
+        "#:   stack  0",
+        "#:   ensures false\n#:   stack  0",
+    );
+    let (name, rule, off, msg) =
+        set_refused(&[("realtime_getres", caller.clone()), (CALLEE, never)]);
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("realtime_getres", Rule::Call, Some(0x16))
+    );
+    assert!(msg.contains("never returns"), "{msg}");
+    // its stack is more than the caller has
+    let big = mutate(&callee, "#:   stack  0", "#:   stack  32");
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, big)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("not known to fit"), "{msg}");
+    // it asks for a parameter that no register of the caller has at the call
+    let wants = mutate(
+        &callee,
+        "#: fn esp_system_get_time_resolution []\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a1: int(q)\n",
+    );
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, wants)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("has no type"), "{msg}");
+    // an entry constraint that does not follow: a0 is the caller's `p`, a multiple of 4
+    let pre = mutate(
+        &callee,
+        "#: fn esp_system_get_time_resolution []\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a0: int(q)\n#:   where  q = 5\n",
+    );
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, pre)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("entry constraint"), "{msg}");
+    // a callee with a capability that is not a global variable (unit U15b): a buffer over a parameter
+    let cap = mutate(
+        &callee,
+        "#: fn esp_system_get_time_resolution []\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a0: int(q)\n#:   borrow q ↦ bytes[4] ro\n",
+    );
+    let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller), (CALLEE, cap)]);
+    assert_eq!(rule, Rule::Call);
+    assert!(msg.contains("not a global variable"), "{msg}");
+}
+
+#[test]
+fn a_set_names_each_function_once() {
+    let e = set_of(&named(&["nc_sum", "nc_sum"])).err().unwrap();
+    assert!(matches!(e, (_, Failure::Set(m)) if m.contains("twice")));
+}
+
+// ---- the arithmetic rules (unit U10): the hand-written programs of lean/TypedTests/RV32Arith.lean ----
+
+fn arith_check(name: &str, ann_text: &str) -> Checked {
+    let code = arith::code(name).unwrap();
+    check_code(code, name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn every_arithmetic_rule_gives_the_type_its_signature_claims() {
+    for name in arith::NAMES {
+        let c = arith_check(name, &arith::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_claim_the_arithmetic_rules_do_not_give_is_refused_at_the_return() {
+    for (name, from, to) in arith::REFUSED {
+        let text = mutate(&arith::ann(name), from, to);
+        let c = arith_check(name, &text);
+        assert!(!c.outcome.accepted(), "{name}: {from} -> {to} was accepted");
+        // the claim is about the exit, so only the return refuses (or, for the load, the load)
+        let rule = c.outcome.rejects[0].rule;
+        assert!(
+            matches!(rule, Rule::Ret | Rule::Load),
+            "{name}: {:?}: {}",
+            rule,
+            c.outcome.rejects[0].msg
+        );
+    }
+}
+
+// ---- dead types (unit U11): a path the entry constraint rules out ----
+
+fn noreturn_check(name: &str, ann_text: &str) -> Result<Checked, Failure> {
+    check_code(noreturn::code(name).unwrap(), name, ann_text)
+}
+
+/// The points of the record that have the type of a dead point.
+fn dead_points(c: &Checked) -> Vec<usize> {
+    c.record
+        .types
+        .iter()
+        .filter(|(_, t)| t.is_bottom())
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+#[test]
+fn a_path_the_entry_constraint_rules_out_is_not_checked() {
+    for (name, dead) in [
+        ("dead_load", vec![1]),
+        ("dead_join", vec![]),
+        ("dead_call", vec![1, 2, 3]),
+        ("dead_tail", vec![2, 3, 4]),
+    ] {
+        let c =
+            noreturn_check(name, &noreturn::ann(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+        assert_eq!(dead_points(&c), dead, "{name}");
+        // nothing is asked of the callee: no table
+        assert!(c.record.callees.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_path_that_may_be_taken_is_checked() {
+    for (name, from, to) in noreturn::REFUSED {
+        let text = mutate(&noreturn::ann(name), from, to);
+        let c = noreturn_check(name, &text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(!c.outcome.accepted(), "{name}: {from} -> {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        let want = if *name == "dead_load" {
+            Rule::Load
+        } else {
+            Rule::Ret
+        };
+        assert_eq!(r.rule, want, "{name}: {}", r.msg);
+    }
+    // a live join without an annotation, and a live call to no function of a table: no record
+    for (name, rule) in [("dead_join", Rule::Annotation), ("dead_call", Rule::Call)] {
+        let text = mutate(
+            &noreturn::ann(name),
+            noreturn::NONZERO,
+            "where  0 ≤ p ∧ p < 2^32",
+        );
+        match noreturn_check(name, &text) {
+            Err(Failure::Record { rejects, .. }) => {
+                assert_eq!(rejects[0].rule, rule, "{name}: {}", rejects[0].msg)
+            }
+            Err(e) => panic!("{name}: {e:?}"),
+            Ok(c) => panic!("{name}: a record was made: {:?}", c.outcome.rejects),
+        }
+    }
+}
+
+#[test]
+fn a_record_that_calls_a_live_point_dead_is_refused() {
+    use nocompiler_typed::rv32::check::Ty;
+    let c = noreturn_check("dead_load", &noreturn::ann("dead_load")).unwrap();
+    let mut f = c.record;
+    // the return (point 2) is reached by the taken edge, whose facts are satisfiable
+    for (k, t) in f.types.iter_mut() {
+        if *k == 2 {
+            *t = Ty::bottom();
+        }
+    }
+    let out = f.check(&c.code);
+    assert_eq!(out.first, Some(First::Instr(0)), "{:?}", out.rejects);
+    assert_eq!(out.rejects[0].rule, Rule::Edge, "{}", out.rejects[0].msg);
+}
+
+#[test]
+fn check_lock_nonzero_calls_assert_func_only_on_a_dead_path() {
+    let c = run("check_lock_nonzero", &ann("check_lock_nonzero")).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    // after the `bne` (point 0): the path to `jal __assert_func` (points 1 to 6); the `ret` (8) is live
+    assert_eq!(dead_points(&c), vec![1, 2, 3, 4, 5, 6]);
+    assert!(c.record.callees.is_empty());
+    // `p ≠ 0` allows p = 2^32: the call is made, and `__assert_func` is not in the set
+    let ne = mutate(
+        &ann("check_lock_nonzero"),
+        "where  0 < p ∧ p < 2^32",
+        "where  p ≠ 0",
+    );
+    match run("check_lock_nonzero", &ne) {
+        Err(Failure::Record { rejects, .. }) => {
+            assert_eq!(rejects[0].rule, Rule::Call, "{}", rejects[0].msg);
+            assert_eq!(rejects[0].offset, Some(0xc));
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
+    }
+}
+
+// ---- tail calls (unit U12, docs/rv32/u12-tail.md) ----
+
+/// The closed sets of real functions with tail calls: `c.j` to the next function, `c.j` and then
+/// `auipc t1` + `jalr x0` (a chain of two), and a call followed by `jal x0` after the frame is torn
+/// down.
+const TAIL_SETS: &[&[&str]] = &[
+    &["esp_efuse_check_errors", "esp_efuse_utility_check_errors"],
+    &[
+        "xPortCheckValidTCBMem",
+        "xPortcheckValidStackMem",
+        "xPortCheckValidListMem",
+        "esp_ptr_byte_accessible",
+    ],
+    &[
+        "flash_init_state",
+        "spi_flash_init_chip_state",
+        "mspi_timing_flash_tuning",
+    ],
+];
+
+#[test]
+fn a_tail_call_into_the_set_is_accepted_and_its_target_is_in_the_table() {
+    for names in TAIL_SETS {
+        let set = set_of(&named(names)).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+        for m in &set.members {
+            assert!(
+                m.outcome.accepted(),
+                "{}: {:?}",
+                m.record.name,
+                m.outcome.rejects
+            );
+        }
+        let table = |name: &str| -> Vec<String> {
+            let m = set.members.iter().find(|m| m.record.name == name).unwrap();
+            m.record.callees.iter().map(|c| c.name.clone()).collect()
+        };
+        match names[0] {
+            "esp_efuse_check_errors" => {
+                assert_eq!(table(names[0]), ["esp_efuse_utility_check_errors"])
+            }
+            "xPortCheckValidTCBMem" => {
+                assert_eq!(table(names[0]), ["xPortCheckValidListMem"]);
+                assert_eq!(table(names[1]), ["xPortCheckValidListMem"]);
+                assert_eq!(table(names[2]), ["esp_ptr_byte_accessible"]);
+            }
+            _ => {
+                let mut t = table(names[0]);
+                t.sort();
+                assert_eq!(t, ["mspi_timing_flash_tuning", "spi_flash_init_chip_state"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tail_call_outside_the_set_is_refused_and_says_which_function() {
+    // alone, the tail call's target is not in the table, so the function never has `callees = []`
+    // with an accepted tail call
+    let (name, rule, off, msg) = set_refused(&named(&["xPortCheckValidTCBMem"]));
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidTCBMem", Rule::Call, Some(0))
+    );
+    assert!(
+        msg.contains("a tail call")
+            && msg.contains("`xPortCheckValidListMem`")
+            && msg.contains("--function"),
+        "{msg}"
+    );
+    let (name, rule, off, msg) =
+        set_refused(&named(&["xPortCheckValidTCBMem", "xPortCheckValidListMem"]));
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidListMem", Rule::Call, Some(0x12))
+    );
+    assert!(msg.contains("`esp_ptr_byte_accessible`"), "{msg}");
+}
+
+#[test]
+fn a_tail_call_whose_callee_does_not_give_this_functions_exit_is_refused() {
+    // the callee's result is 0 or 1; this function claims it is 0
+    let mut fns = named(TAIL_SETS[1]);
+    fns[0].1 = mutate(&fns[0].1, "where 0 ≤ r ≤ 1", "where r = 0");
+    let (name, rule, off, msg) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidTCBMem", Rule::Call, Some(0))
+    );
+    assert!(
+        msg.contains("exit constraint") && msg.contains("must follow from the callee's"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_tail_call_whose_callee_needs_more_stack_is_refused() {
+    let mut fns = named(&[
+        "xPortCheckValidTCBMem",
+        "xPortCheckValidListMem",
+        "esp_ptr_byte_accessible",
+    ]);
+    fns[1].1 = mutate(&fns[1].1, "#:   stack 0", "#:   stack 16");
+    let (name, rule, off, msg) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule, off),
+        ("xPortCheckValidTCBMem", Rule::Call, Some(0))
+    );
+    assert!(
+        msg.contains("`stack 16`") && msg.contains("`stack 0`"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_tail_call_into_the_rom_is_refused() {
+    // multi_heap_aligned_alloc_offs: `auipc t1` + `jalr x0` to 0x40000498, a ROM function
+    let text = "#: fn multi_heap_aligned_alloc_offs [p]\n#:   in a0: int(p)\n#:   stack 0\n";
+    let rejects = match run("multi_heap_aligned_alloc_offs", text) {
+        Ok(c) => c.outcome.rejects,
+        Err(Failure::Record { rejects, .. }) => rejects,
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!((rejects[0].rule, rejects[0].offset), (Rule::Call, Some(4)));
+    assert!(
+        rejects[0].msg.contains("a tail call") && rejects[0].msg.contains("ROM region"),
+        "{}",
+        rejects[0].msg
+    );
+}
+
+/// `flash_init_state`'s parcels with `patch` applied at parcel `at`, checked with its two callees
+/// in its table (the record builder's table, as `check_set` makes it).
+fn flash_variant(at: usize, patch: &[u16]) -> Vec<nocompiler_typed::rv32::check::Reject> {
+    use nocompiler_typed::rv32::{ann as ann_, check::Callee, infer};
+    let elf = elf();
+    let mut code = nocompiler_rv::rv32_elf::function(&elf, "flash_init_state").unwrap();
+    code.halves[at..at + patch.len()].copy_from_slice(patch);
+    let callees: Vec<Callee> = ["spi_flash_init_chip_state", "mspi_timing_flash_tuning"]
+        .iter()
+        .map(|n| {
+            let c = nocompiler_rv::rv32_elf::function(&elf, n).unwrap();
+            let a = ann_::parse(&ann(n), n).unwrap();
+            Callee {
+                name: n.to_string(),
+                entry: c.base,
+                sig: infer::signature(n, &a).unwrap(),
+                dom: vec![(c.base, 2 * c.halves.len() as u64)],
+            }
+        })
+        .collect();
+    let a = ann_::parse(&ann("flash_init_state"), "flash_init_state").unwrap();
+    match infer::build_in(&code, "flash_init_state", &a, callees, vec![]) {
+        Ok(f) => f.check(&code).rejects,
+        Err(rejects) => rejects,
+    }
+}
+
+#[test]
+fn a_tail_call_before_the_frame_is_torn_down_is_refused() {
+    assert!(flash_variant(0, &[0x1141]).is_empty(), "the original");
+    // `addi sp, sp, 16` replaced by `c.nop`: sp is still `sp0 - 16` at the jump
+    let r = flash_variant(4, &[0x0001]);
+    assert_eq!((r[0].rule, r[0].offset), (Rule::Call, Some(0xa)), "{r:?}");
+    assert!(
+        r[0].msg.contains("sp is") && r[0].msg.contains("frame must be torn down"),
+        "{}",
+        r[0].msg
+    );
+    // `lw ra, 12(sp)` replaced by `c.nop`: ra is what the call left
+    let r = flash_variant(3, &[0x0001]);
+    assert_eq!((r[0].rule, r[0].offset), (Rule::Call, Some(0xa)), "{r:?}");
+    assert!(r[0].msg.contains("ra has no type"), "{}", r[0].msg);
+}
+
+#[test]
+fn a_tail_call_through_a_register_of_unknown_value_is_refused() {
+    // `jal x0, mspi_timing_flash_tuning` replaced by `jalr x0, 0(a1)`
+    let r = flash_variant(5, &[0x8067, 0x0005]);
+    assert_eq!((r[0].rule, r[0].offset), (Rule::Call, Some(0xa)), "{r:?}");
+    assert!(
+        r[0].msg.contains("a tail call") && r[0].msg.contains("has no type"),
+        "{}",
+        r[0].msg
+    );
+}
+
+// ---- comparison branches (unit U13): the facts of `bltu`, `bgeu`, `blt`, `bge` ----
+
+fn cmp_check(name: &str, ann_text: &str) -> Result<Checked, Failure> {
+    check_code(cmp::code(name).unwrap(), name, ann_text)
+}
+
+#[test]
+fn comparison_branches_give_the_facts_their_paths_rely_on() {
+    for name in cmp::NAMES {
+        let c = cmp_check(name, &cmp::ann(name)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+        // the `lw` (parcel 3) of a `cmp_*` program is on the path the comparison rules out; the
+        // `bounds_*` programs have no dead point, their load is in range
+        let dead = if name.starts_with("cmp_") {
+            vec![3]
+        } else {
+            vec![]
+        };
+        assert_eq!(dead_points(&c), dead, "{name}");
+    }
+}
+
+#[test]
+fn a_comparison_that_does_not_rule_the_path_out_is_refused() {
+    for (name, to) in cmp::REFUSED {
+        let text = mutate(&cmp::ann(name), cmp::pre(name), to);
+        let c = cmp_check(name, &text).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        // the `lw` of `cmp_*` and the `lbu` of `bounds_*` are both at byte 6
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Load, Some(6)),
+            "{name}: {to}: {}",
+            r.msg
+        );
+        assert!(dead_points(&c).is_empty(), "{name}: {to}");
+    }
+}
+
+// ---- loads from the peripheral window (unit U14b) ----
+
+fn io_check(name: &str, ann_text: &str) -> Checked {
+    check_code(io::code(name).unwrap(), name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn a_word_of_the_peripheral_window_may_be_read() {
+    for name in io::NAMES {
+        let c = io_check(name, &io::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_read_of_the_window_gives_nothing_more_than_a_fresh_word() {
+    for (name, from, to, rule, at) in io::REFUSED {
+        let c = io_check(name, &mutate(&io::ann(name), from, to));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule.as_str(), r.offset),
+            (*rule, Some(*at)),
+            "{name}: {to}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn a_load_that_is_not_a_word_of_the_window_is_refused() {
+    for (name, at) in io::REFUSED_CODE {
+        let c = io_check(name, &io::ann(name));
+        assert!(!c.outcome.accepted(), "{name} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Load, Some(*at)),
+            "{name}: {}",
+            r.msg
+        );
+        // an address known to be at or above the window's start says why it is not a word of the
+        // window; one below it (io_below) or not known to be there (io_deref, the word read) does not
+        assert_eq!(
+            r.msg.contains("peripheral window"),
+            !matches!(*name, "io_deref" | "io_below"),
+            "{name}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn the_firmware_functions_that_read_the_window_are_checked() {
+    for name in [
+        "esp_hw_stack_guard_get_pc",
+        "efuse_hal_get_minor_chip_version",
+    ] {
+        accepted(name);
+    }
+    let set = set_of(&named(&["get_act_lp_dbias", "efuse_hal_blk_version"]))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    for m in &set.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+}
+
+// ---- stores to the peripheral window (unit U14c) ----
+
+#[test]
+fn a_word_of_the_window_outside_the_deny_list_may_be_written() {
+    for name in io::STORE_NAMES {
+        let c = io_check(name, &io::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_store_whose_range_may_reach_a_denied_block_is_refused() {
+    for (name, from, to, at) in io::STORE_REFUSED {
+        let c = io_check(name, &mutate(&io::ann(name), from, to));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Store, Some(*at)),
+            "{name}: {to}: {}",
+            r.msg
+        );
+        assert!(
+            r.msg
+                .contains("not a word of the peripheral window a store may write"),
+            "{name}: {to}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn a_store_that_is_not_a_writable_word_of_the_window_is_refused() {
+    for (name, at) in io::STORE_REFUSED_CODE {
+        let c = io_check(name, &io::ann(name));
+        assert!(!c.outcome.accepted(), "{name} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule, r.offset),
+            (Rule::Store, Some(*at)),
+            "{name}: {}",
+            r.msg
+        );
+        // an address at or above the window's start says why; a store to a block of the deny list
+        // names the block
+        assert_eq!(
+            r.msg.contains("peripheral window"),
+            *name != "ios_below",
+            "{name}: {}",
+            r.msg
+        );
+        // ios_straddle fails the window's end first, before the deny list
+        let block = match *name {
+            "ios_cache" => Some("CACHE [0x600c8000, 0x600d0000)"),
+            "ios_first" => Some("MSPI0 [0x60002000, 0x60003000)"),
+            "ios_last" => Some("MSPI1 [0x60003000, 0x60004000)"),
+            _ => None,
+        };
+        if let Some(b) = block {
+            assert!(
+                r.msg
+                    .contains(&format!("is not known to be apart from {b}")),
+                "{name}: {}",
+                r.msg
+            );
+        }
+    }
+}
+
+#[test]
+fn the_firmware_functions_that_write_the_window_are_checked() {
+    accepted("spi_flash_encryption_hal_disable");
+    let c = accepted("esp_reset_reason_set_hint");
+    // the path to `jal __assert_func` (parcels 3 to 9) is dead under `p < 32768`
+    assert_eq!(dead_points(&c), vec![3, 4, 5, 6, 7, 8, 9]);
+    // p = 32768 is allowed: the call is made, and `__assert_func` is not in the set
+    let wide = mutate(
+        &ann("esp_reset_reason_set_hint"),
+        "where  0 ≤ p ∧ p < 32768",
+        "where  0 ≤ p ∧ p < 32769",
+    );
+    match run("esp_reset_reason_set_hint", &wide) {
+        Err(Failure::Record { rejects, .. }) => {
+            assert_eq!(rejects[0].rule, Rule::Call, "{}", rejects[0].msg);
+            assert_eq!(rejects[0].offset, Some(0x12));
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
+    }
+    // a store to CACHE, a block of the deny list
+    let (_, rs, msg) = rejected(
+        "esp_cache_err_clear_active_err",
+        "#: fn esp_cache_err_clear_active_err []\n#:   stack  0\n",
+    );
+    assert_eq!(rs, vec![(Rule::Store, Some(0xa))], "{msg}");
+    assert!(
+        msg.contains("is not known to be apart from CACHE [0x600c8000, 0x600d0000)"),
+        "{msg}"
+    );
+}
+
+// ---- the blocks of the window a function touches (unit U14d, a report) ----
+
+#[test]
+fn the_blocks_a_function_reads_and_writes_are_reported() {
+    let blocks = |c: &Checked| {
+        let asked = c.record.queries.get();
+        let b = c.io_blocks();
+        // the report asks entailments of its own, which `queries` does not count
+        assert_eq!(c.record.queries.get(), asked);
+        (b.reads, b.writes)
+    };
+    let none: Vec<&str> = vec![];
+    // a constant address names its block (BUS_MONITOR is denied to stores only)
+    let c = io_check("io_guard", &io::ann("io_guard"));
+    assert_eq!(blocks(&c), (vec!["BUS_MONITOR"], none.clone()));
+    let c = io_check("io_last", &io::ann("io_last"));
+    assert_eq!(blocks(&c), (vec!["CACHE"], none.clone()));
+    // a parameter anywhere in the window may be any block; one inside HP_SYSTEM only that one
+    let c = io_check("io_param", &io::ann("io_param"));
+    assert_eq!(
+        blocks(&c).0.len(),
+        nocompiler_typed::rv32::check::IO_BLOCKS.len()
+    );
+    let c = io_check("ios_param", &io::ann("ios_param"));
+    assert_eq!(blocks(&c), (none.clone(), vec!["HP_SYSTEM"]));
+    // the slot of ra in the frame is not the window
+    let c = io_check("ios_frame", &io::ann("ios_frame"));
+    assert_eq!(blocks(&c), (none.clone(), vec!["HP_SYSTEM"]));
+    // firmware: several blocks, in address order; nothing at a dead point
+    let c = accepted("rtc_clk_32k_disable_external");
+    assert_eq!(
+        blocks(&c),
+        (
+            vec!["IO_MUX", "PMU", "LP_AON"],
+            vec!["IO_MUX", "PMU", "LP_AON"]
+        )
+    );
+    let c = accepted("esp_reset_reason_set_hint");
+    assert_eq!(blocks(&c), (none.clone(), vec!["LP_AON"]));
+    let c = accepted("nc_sum");
+    assert_eq!(blocks(&c), (none.clone(), none.clone()));
+    // a rejected function reports nothing
+    let c = io_check("io_straddle", &io::ann("io_straddle"));
+    assert!(!c.outcome.accepted());
+    assert_eq!(blocks(&c), (none.clone(), none));
+}

@@ -1,0 +1,11 @@
+# systimer_ticks_to_us from esp32c61.elf (0x40803fa8, 12 bytes, IRAM): a 64-bit shift right by
+# 4 of the register pair (a1:a0), returned in (a1:a0).
+#
+#   systimer_ticks_to_us(lo, hi):  a5 := hi << 28; a0 := (lo >> 4) + a5; a1 := hi >> 4; ret
+#
+# Safety only: it touches no memory. Found by `scripts/rv32/coverage.py`; run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn systimer_ticks_to_us [x, y]
+#:   in   a0: int(x), a1: int(y)
+#:   out  a0: int, a1: int
+#:   stack 0

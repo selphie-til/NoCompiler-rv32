@@ -32,7 +32,7 @@ pub struct SkeletonArgs {
     #[arg(long, value_name = "SYM")]
     function: String,
     /// The instruction set (default: the object's e_machine).
-    #[arg(long, value_name = "ARCH", value_parser = ["riscv64", "aarch64"])]
+    #[arg(long, value_name = "ARCH", value_parser = ["riscv64", "aarch64", "riscv32"])]
     target: Option<String>,
     /// Write to FILE instead of stdout.
     #[arg(short = 'o', long, value_name = "FILE")]
@@ -82,7 +82,7 @@ pub struct VerifyArgs {
     #[arg(long, value_name = "SPEC")]
     ann: Option<PathBuf>,
     /// The instruction set (default: the object's e_machine).
-    #[arg(long, value_name = "ARCH", value_parser = ["riscv64", "aarch64"])]
+    #[arg(long, value_name = "ARCH", value_parser = ["riscv64", "aarch64", "riscv32"])]
     target: Option<String>,
     /// Print the result and differences as JSON.
     #[arg(long)]
@@ -107,6 +107,21 @@ fn write(output: Option<&Path>, text: &str) -> Result<(), Failure> {
             print!("{text}");
             Ok(())
         }
+    }
+}
+
+/// A target with no checker yet (`riscv32`), asked for with `--target` or read off the object's
+/// header (an ELF32 file, which this ELF64 reader would otherwise report as malformed).
+fn refuse_unsupported(target: Option<&str>, bytes: &[u8]) -> Result<(), Failure> {
+    let asked = target.and_then(nocompiler_typed::target::Target::parse);
+    let found = nocompiler_typed::target::Target::of_elf(bytes);
+    match [asked, found]
+        .into_iter()
+        .flatten()
+        .find_map(|t| t.unsupported())
+    {
+        Some(message) => Err((BAD_INPUT, message.into())),
+        None => Ok(()),
     }
 }
 
@@ -139,6 +154,7 @@ fn isa_of(target: Option<&str>, obj: &elf::Object, path: &Path) -> Result<Isa, F
 
 pub fn skeleton(a: SkeletonArgs) -> Result<u8, Failure> {
     let bytes = read(&a.object)?;
+    refuse_unsupported(a.target.as_deref(), &bytes)?;
     let obj = elf::Object::parse(&bytes)
         .map_err(|e| (BAD_INPUT, format!("{}: {e}", a.object.display())))?;
     let isa = isa_of(a.target.as_deref(), &obj, &a.object)?;
@@ -177,6 +193,7 @@ fn first_global(text: &str) -> Option<String> {
 pub fn verify_text(a: VerifyArgs) -> Result<u8, Failure> {
     let text = read_text(&a.file)?;
     let bytes = read(&a.object)?;
+    refuse_unsupported(a.target.as_deref(), &bytes)?;
     let obj = elf::Object::parse(&bytes)
         .map_err(|e| (BAD_INPUT, format!("{}: {e}", a.object.display())))?;
     let isa = isa_of(a.target.as_deref(), &obj, &a.object)?;

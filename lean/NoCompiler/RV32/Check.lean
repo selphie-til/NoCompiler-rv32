@@ -1,0 +1,991 @@
+import NoCompiler.RV32.Sem
+import NoCompiler.Typed.CheckBase
+
+/-
+The Lean checker for typed RV32 (ILP32): registers, branches, loops, loads from borrowed byte
+ranges and stores to read-write ones, and a stack frame (phase4-design.md, units U3 and U4;
+phase5-widening-design.md, units U7 and U8).
+
+The record and the edge discipline are those of the RISC-V checker (NoCompiler/Typed/Check.lean) and
+the AArch64 one (NoCompiler/A64/Check.lean): a type before every instruction, each instruction's rule
+computes the type after it, and every edge is checked against the target's recorded type by
+entailment (`STy.ent`, certificates and all) under an instantiation θ that the heuristic proposes and
+`sub` re-checks. The record is a hint and is not trusted: `Fn.check_sound` (RV32/Sound/Main.lean)
+proves that an accepted function meets its signature.
+
+The data shape:
+
+* `Ty`: the type of a point, the registers' value types (a register not listed is any word; x0 is
+  always `0`), facts, and the stack slots (the 4-byte word at `sp₀ + c`, where `sp₀` is the entry
+  sp, has a type; U8). No flags (RISC-V compares inside the branch) and no capabilities: the
+  borrowed ranges are the signature's and never change (they have no fields, so a store cannot
+  change what a capability says), so what they say of the address space is a global fact
+  (`Fn.globFacts`, with the entry constraint) that every entailment reads.
+* `Fn`: the record. The points are parcel indices, `pcOf k = entry + 2k` (so a function may start at
+  an address that is 2 mod 4, as nc_qmul does), `size` is the number of 16-bit parcels, and `types`
+  has an entry for the first parcel of each instruction and for no other. `loops` are intervals of
+  the points with a measure.
+* `Instr.effect`: the rule table, one `Effect` per instruction of the profile; every instruction it
+  does not name is rejected.
+
+The profile: every register-writing instruction of RV32IM (U10, docs/rv32/u10-arith.md). The type of
+the result is a linear form for `addi`, `add`, `sub`, `slli`, `lui`, `xori -1` and for `sll` and `mul`
+by a constant; a fresh word with facts for `andi` and `and` by a constant (`u mod 2^k` for a mask of
+the low bits, `u - u mod 2^k` for `-2^k`, at most the constant otherwise), `srli` and `srl` by a
+constant (below `2^(32 - n)`), `remu` by a constant, and the comparisons (0 or 1); and an unknown
+word for the rest (`or`, `xor`, `ori`, `srai`, `sra`, `div*`, `rem`, `mulh*`, and the operations whose
+operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
+is an unknown word and whose address must lie inside a borrowed byte range and be aligned
+(`loadOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window (`ioLoadOk`, U14b:
+`lw` only, a fresh unknown word every time); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
+be aligned (`storeOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window
+outside every block of `ioDeny` (`ioStoreOk`, U14c: `sw` only, nothing recorded), and which change
+no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
+`a < b` of the words read unsigned or signed, U13); `jal x0`;
+and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
+its source and lowers the loop's measure. A signature that borrows byte ranges
+(read-only or read-write, without fields) and takes and gives nothing.
+
+The frame (U8): sp is only ever written with a value `sp₀ + d`, `-stack ≤ d ≤ 0` (`succs`). A load or
+store whose address is in `[sp, sp₀)` (`stackOk`: sp is the register's type, not below `sp₀ - stack`)
+is allowed (the machine allows nothing below the current sp, `Perm.stackAt`); a 4-byte store at a
+known `sp₀ + c` records a slot, a 4-byte load at a slot gives the register the slot's type, raising sp
+drops the slots below it, any other store overlapping a slot drops it. This is how a callee-saved
+register is saved and restored. `retOk` is unchanged.
+
+Calls (U9b): `jal ra`, `c.jal`, and `auipc ra` followed by `jalr ra` through the constant it made,
+to a callee in the function's table (`Fn.callees`: entry address, signature, code region). The callee is
+verified in the same run (a closed set of functions, `Prog`, RV32/Sound/Prog.lean) and its region is
+apart from this function's. At the call the callee's `in` registers have the types its signature asks
+for (a parameter is the type of the register that carries it), its entry constraint follows, sp is
+16-aligned, and the callee's stack fits in what is left of this function's (`callStackOk`). After it
+returns, sp, gp, tp and s0 to s11 keep their types and the slots stay; the `out` registers have the
+callee's types and the exit constraint is a fact; every other register is an unknown word. `auipc rd`
+gives `rd` a constant. Calls through a register of unknown value are refused, and so is a callee with
+a partial signature or a capability other than a borrowed global variable. (Unit U15b) A callee may
+borrow global variables (constant-range capabilities, `globCap`) when this function borrows each of
+them in a constant-range capability of the same or a stronger mode (`coverOk`): the callee then
+touches only bytes this function already treats as shared.
+
+The `in` clause of a kept register (unit U15c, `in gp: int(c)`, where `c` is `__global_pointer$`) is a
+fact about the variable of the register's entry value (`keptInFacts`, part of `globFacts`), not the
+register's type: the register keeps its entry value's variable, and a global variable addressed from
+gp is a known constant. No instruction writes gp (`Effect.writesGp`, refused by `succs`), so gp holds
+its entry value at every instruction: an interrupt handler, which addresses globals from gp, never
+runs with another value. A callee with such
+a clause is called like any other: its `in` registers must have the types it asks for, so the caller
+needs the same fact (its own `in gp`).
+
+Tail calls (U12, docs/rv32/u12-tail.md): `jal x0` (`c.j`) or `jalr x0` through a known constant to a
+callee of the same table (`tailOk`). The function hands its return to the callee, so at the jump ra,
+sp, gp, tp and s0 to s11 hold their entry values (the frame is torn down) and this function's exit
+must follow from the callee's.
+
+Dead points (U11, docs/rv32/u11-noreturn.md): a type whose facts contradict each other (`dead`: the
+negation of one of them follows) is never reached. An edge from such a type is accepted whatever its
+target (`edgeOk`), and so is the instruction at a point with such a type (`instr`). This is how a
+call to `__assert_func` or `abort` is accepted: the branch that leads to it adds a fact that the
+entry constraint contradicts, so the call is never made and nothing is asked of its callee.
+
+Not trusted: nothing here is read to believe a result; the soundness theorem is.
+-/
+namespace NoCompiler.RV32
+open NoCompiler.Typed
+
+/-! ## Types -/
+
+/-- The type of a program point: the value type of some registers (a register not listed is any
+    word, and x0 is `0`), facts about the index variables, and where the entailments get their
+    certificates. -/
+structure Ty where
+  regs : List (Reg × IExpr)
+  facts : List Constr
+  certs : CertMode := .search
+  /-- The stack slots: the 4-byte word at `sp₀ + c` (the entry sp plus `c`) is `int(e)`. -/
+  slots : List (Int × IExpr) := []
+  deriving DecidableEq, Repr
+
+namespace Ty
+def reg (S : Ty) (r : Reg) : Option IExpr := if r = 0 then some (.lit 0) else S.regs.lookup r
+
+/-- `rd` is `e` afterwards; a write to x0 changes nothing. -/
+def setReg (S : Ty) (rd : Reg) (e : IExpr) : Ty :=
+  if rd = 0 then S else { S with regs := (rd, e) :: S.regs.filter (·.1 != rd) }
+
+def addFacts (S : Ty) (ps : List Constr) : Ty := { S with facts := ps ++ S.facts }
+
+/-- `rd` is the unknown word `x`: `0 ≤ x < 2^32`. -/
+def setAny (S : Ty) (rd : Reg) (x : Var) : Ty :=
+  (S.setReg rd (.var x)).addFacts [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32))]
+
+def maxVar (S : Ty) : Nat :=
+  max (max (S.regs.foldr (fun p m => max p.2.maxVar m) 0) (S.facts.foldr (fun p m => max p.maxVar m) 0))
+    (S.slots.foldr (fun p m => max p.2.maxVar m) 0)
+end Ty
+
+/-- `a ≡ b (mod 2^32)`. -/
+def eqMod32 (a b : IExpr) : Constr := .dvd (2 ^ 32) (a.sub b)
+
+/-! ## The rule table -/
+
+/-- How the value an instruction writes is typed: as a linear form of the operands' types, or as
+    a fresh variable `x` with facts about it (`Form.tyx`). `Form.Writes` (RV32/Sound/Arith.lean) says
+    what each means of the word; `Form.sound` proves it. -/
+inductive Form
+  /-- `rs1 + sext(imm)`. -/
+  | addi (rs1 : Reg) (imm : BitVec 12)
+  /-- `rs1 + rs2`. -/
+  | add (rs1 rs2 : Reg)
+  /-- `rs1 << sh`. -/
+  | slli (rs1 : Reg) (sh : BitVec 5)
+  /-- The constant `w` (`lui`). -/
+  | const (w : Word)
+  /-- `rs1 - rs2`. -/
+  | sub (rs1 rs2 : Reg)
+  /-- `rs1 << (rs2 mod 32)`. -/
+  | sll (rs1 rs2 : Reg)
+  /-- `rs1 >> (rs2 mod 32)`. -/
+  | srl (rs1 rs2 : Reg)
+  /-- `rs1 * rs2`. -/
+  | mul (rs1 rs2 : Reg)
+  /-- `rs1 ^ sext(imm)`. -/
+  | xori (rs1 : Reg) (imm : BitVec 12)
+  /-- `rs1 & sext(imm)`. -/
+  | andi (rs1 : Reg) (imm : BitVec 12)
+  /-- `rs1 & rs2`. -/
+  | and (rs1 rs2 : Reg)
+  /-- `rs1 >> sh`. -/
+  | srli (rs1 : Reg) (sh : BitVec 5)
+  /-- `rs1 % rs2` unsigned (`rs1` when `rs2` is 0). -/
+  | remu (rs1 rs2 : Reg)
+  /-- 0 or 1: the signed and unsigned comparisons. -/
+  | bool
+  /-- No linear form: an unknown word. -/
+  | any
+  deriving DecidableEq, Repr
+
+/-- What an instruction does, as far as the checker is concerned. -/
+inductive Effect
+  /-- Write `rd`, and continue at the next instruction. -/
+  | write (rd : Reg) (form : Form)
+  /-- A conditional branch by `off` bytes from its own address. -/
+  | branch (op : BrOp) (rs1 rs2 : Reg) (off : Word)
+  /-- `jal x0, off`: continue `off` bytes from the instruction's address. -/
+  | jump (off : Word)
+  /-- `jalr x0, 0(ra)`: return. -/
+  | ret
+  /-- `jal ra, off` or `jalr ra, off(rs1)`: a call, checked by `Fn.callAfter`. -/
+  | call
+  /-- `auipc rd, imm`: `rd` is the constant `pc + (imm << 12)`. -/
+  | auipc (rd : Reg) (imm : BitVec 20)
+  /-- A load of `op.width` bytes, `rd := mem[rs1 + off]`, continuing at the next instruction. -/
+  | load (op : LdOp) (rd rs1 : Reg) (off : BitVec 12)
+  /-- A store of `op.width` bytes, `mem[rs1 + off] := rs2`, continuing at the next instruction. -/
+  | store (op : StOp) (rs1 rs2 : Reg) (off : BitVec 12)
+  /-- Outside the profile. -/
+  | reject
+  deriving DecidableEq, Repr
+
+/-- The rule table. -/
+def Instr.effect : Instr → Effect
+  | .lui rd imm => .write rd (.const (imm.setWidth 32 <<< 12))
+  | .iop .addi rd rs1 imm => .write rd (.addi rs1 imm)
+  | .iop .slti rd _ _ => .write rd .bool
+  | .iop .sltiu rd _ _ => .write rd .bool
+  | .iop .xori rd rs1 imm => .write rd (.xori rs1 imm)
+  | .iop .ori rd _ _ => .write rd .any
+  | .iop .andi rd rs1 imm => .write rd (.andi rs1 imm)
+  | .shift .slli rd rs1 sh => .write rd (.slli rs1 sh)
+  | .shift .srli rd rs1 sh => .write rd (.srli rs1 sh)
+  | .shift .srai rd _ _ => .write rd .any
+  | .rop .add rd rs1 rs2 => .write rd (.add rs1 rs2)
+  | .rop .sub rd rs1 rs2 => .write rd (.sub rs1 rs2)
+  | .rop .sll rd rs1 rs2 => .write rd (.sll rs1 rs2)
+  | .rop .slt rd _ _ => .write rd .bool
+  | .rop .sltu rd _ _ => .write rd .bool
+  | .rop .xor rd _ _ => .write rd .any
+  | .rop .srl rd rs1 rs2 => .write rd (.srl rs1 rs2)
+  | .rop .sra rd _ _ => .write rd .any
+  | .rop .or rd _ _ => .write rd .any
+  | .rop .and rd rs1 rs2 => .write rd (.and rs1 rs2)
+  | .rop .mul rd rs1 rs2 => .write rd (.mul rs1 rs2)
+  | .rop .mulh rd _ _ => .write rd .any
+  | .rop .mulhsu rd _ _ => .write rd .any
+  | .rop .mulhu rd _ _ => .write rd .any
+  | .rop .div rd _ _ => .write rd .any
+  | .rop .divu rd _ _ => .write rd .any
+  | .rop .rem rd _ _ => .write rd .any
+  | .rop .remu rd rs1 rs2 => .write rd (.remu rs1 rs2)
+  | .branch op rs1 rs2 off => .branch op rs1 rs2 (off.signExtend 32)
+  | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else if rd = Reg.ra then .call else .reject
+  | .jalr rd rs1 off =>
+    if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else if rd = Reg.ra then .call else .reject
+  | .auipc rd imm => .auipc rd imm
+  | .load op rd rs1 off => .load op rd rs1 off
+  | .store op rs1 rs2 off => .store op rs1 rs2 off
+
+/-- The instruction writes gp (2026-12-05): a register write, a load or an `auipc` into gp. `jal` and
+    `jalr` into gp are `reject` already. -/
+def Effect.writesGp : Effect → Bool
+  | .write rd _ | .load _ rd _ _ | .auipc rd _ => decide (rd = Reg.gp)
+  | _ => false
+
+/-- The constant a type says a register has: no variable in it. -/
+def litOf (e : Option IExpr) : Option Int :=
+  e.bind fun e => if e.terms.isEmpty then some e.const else none
+
+/-- The facts `0 ≤ x < 2^32` of an unknown word. -/
+def wordFacts (x : Var) : List Constr := [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32))]
+
+/-- The type of the written value, if it is a linear form of types the point has (exact: the word is
+    that expression modulo 2^32). The sp rule needs this. -/
+def Form.ty (S : Ty) : Form → Option IExpr
+  | .addi rs1 imm => (S.reg rs1).map fun a => a.add (.lit imm.toInt)
+  | .add rs1 rs2 =>
+    match S.reg rs1, S.reg rs2 with
+    | some a, some b => some (a.add b)
+    | _, _ => none
+  | .slli rs1 sh => (S.reg rs1).map fun a => a.smul (2 ^ sh.toNat)
+  | .const w => some (.lit w.toNat)
+  | .sub rs1 rs2 =>
+    match S.reg rs1, S.reg rs2 with
+    | some a, some b => some (a.sub b)
+    | _, _ => none
+  | .sll rs1 rs2 =>
+    match S.reg rs1, litOf (S.reg rs2) with
+    | some a, some c => some (a.smul (2 ^ (c % 32).toNat))
+    | _, _ => none
+  | .mul rs1 rs2 =>
+    match S.reg rs1, litOf (S.reg rs2) with
+    | some a, some c => some (a.smul c)
+    | _, _ =>
+      match litOf (S.reg rs1), S.reg rs2 with
+      | some c, some b => some (b.smul c)
+      | _, _ => none
+  | .xori rs1 imm => if imm.toInt = -1 then (S.reg rs1).map fun a => (IExpr.lit (-1)).sub a else none
+  | _ => none
+
+/-- `x` is `a mod 2^k`: `0 ≤ x < 2^k` and `2^k ∣ a - x`. -/
+def lowTy (a : Option IExpr) (x : Var) (k : Nat) : IExpr × List Constr :=
+  match a with
+  | some a => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k)), .dvd (2 ^ k) (a.sub (.var x))])
+  | none => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k))])
+
+/-- The `k ≤ 32` with `c = 2^k - 1` (a mask of the low bits), if any. -/
+def lowK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ k - 1
+/-- The `k ≤ 32` with `c = 2^32 - 2^k` (a mask of the high bits), if any. -/
+def highK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ 32 - 2 ^ k
+
+/-- The type of `u & c`, `u` of type `a`, `0 ≤ c < 2^32`: a mask of the low `k` bits gives `u mod 2^k`;
+    a mask `-2^k` gives `u - (u mod 2^k)`, a multiple of `2^k`; any other mask a value at most `c`. -/
+def maskTy (a : Option IExpr) (x : Var) (c : Nat) : IExpr × List Constr :=
+  match lowK c with
+  | some k => lowTy a x k
+  | none =>
+    match highK c, a with
+    | some k, some a =>
+      (a.sub (.var x), [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k)), .dvd (2 ^ k) (a.sub (.var x))])
+    | _, _ => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit c)])
+
+/-- The type of `u % c` unsigned, `u` of type `a`, `0 < c < 2^32`: for a power of two `c = 2^k` as
+    `u mod 2^k`, otherwise a value below `c`. -/
+def remuTy (a : Option IExpr) (x : Var) (c : Nat) : IExpr × List Constr :=
+  if c = 0 then (.var x, wordFacts x) else
+  match lowK (c - 1) with
+  | some k => lowTy a x k
+  | none => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit (c - 1))])
+
+/-- The type of the written value and the facts about the fresh variable `x` that it uses
+    (`x` is not a variable of the point's type). A linear form has no facts. -/
+def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
+  match form.ty S with
+  | some e => (e, [])
+  | none =>
+    match form with
+    | .srli _ sh => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - sh.toNat)))])
+    | .srl _ rs2 =>
+      match litOf (S.reg rs2) with
+      | some c => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - (c % 32).toNat)))])
+      | none => (.var x, wordFacts x)
+    | .andi rs1 imm => maskTy (S.reg rs1) x (imm.toInt % 2 ^ 32).toNat
+    | .and rs1 rs2 =>
+      match litOf (S.reg rs2), litOf (S.reg rs1) with
+      | some c, _ => maskTy (S.reg rs1) x (c % 2 ^ 32).toNat
+      | none, some c => maskTy (S.reg rs2) x (c % 2 ^ 32).toNat
+      | none, none => (.var x, wordFacts x)
+    | .remu rs1 rs2 =>
+      match litOf (S.reg rs2) with
+      | some c => remuTy (S.reg rs1) x (c % 2 ^ 32).toNat
+      | none => (.var x, wordFacts x)
+    | .bool => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit 1)])
+    | _ => (.var x, wordFacts x)
+
+/-- `lo ≤ e < lo + 2^32`: a register of type `e` reads as `e` itself in the window from `lo`
+    (unsigned `lo = 0`, signed `lo = -2^31`), since its word is `e` modulo 2^32. -/
+def inWindow (lo : Int) (e : IExpr) : Constr := .and (.le (.lit lo) e) (.lt e (.lit (lo + 2 ^ 32)))
+
+/-- How a comparison with the window from `lo` reads a register of type `e` (unit U13): a constant
+    as its representative in the window, with no condition; any other `e` as itself, on condition
+    that it lies in the window. -/
+def cmpRead (lo : Int) (e : IExpr) : IExpr × Option Constr :=
+  match litOf (some e) with
+  | some c => (.lit (lo + (c - lo) % 2 ^ 32), none)
+  | none => (e, some (inWindow lo e))
+
+/-- `p`, or `¬g ∨ p` on condition `g`. -/
+def onlyIf : Option Constr → Constr → Constr
+  | none, p => p
+  | some g, p => .or (.not g) p
+
+/-- Both conditions. -/
+def andCond : Option Constr → Option Constr → Option Constr
+  | none, h => h
+  | some g, none => some g
+  | some g, some h => some (.and g h)
+
+/-- What `a < b` in the window from `lo` tells the two arms: `a < b` on the one where it holds and
+    `b ≤ a` on the other, each on condition that the operands that are not constants lie in the
+    window (the facts are unconditional, so the Rust and Lean checkers add the same ones). -/
+def ltFacts (lo : Int) (a b : IExpr) : Constr × Constr :=
+  let (a', ga) := cmpRead lo a
+  let (b', gb) := cmpRead lo b
+  let g := andCond ga gb
+  (onlyIf g (.lt a' b'), onlyIf g (.le b' a'))
+
+/-- What a branch tells the two successors: `beq` and `bne` between registers whose types are
+    known say that the two are, or are not, equal modulo 2^32; `bltu`/`bgeu` (unsigned, the window
+    `[0, 2^32)`) and `blt`/`bge` (signed, `[-2^31, 2^31)`) say `a < b` or `b ≤ a` of what the words
+    read as (`ltFacts`). -/
+def brFacts (S : Ty) (op : BrOp) (rs1 rs2 : Reg) : List Constr × List Constr :=
+  match op, S.reg rs1, S.reg rs2 with
+  | .beq, some a, some b => ([eqMod32 a b], [.not (eqMod32 a b)])
+  | .bne, some a, some b => ([.not (eqMod32 a b)], [eqMod32 a b])
+  | .bltu, some a, some b => let p := ltFacts 0 a b; ([p.1], [p.2])
+  | .bgeu, some a, some b => let p := ltFacts 0 a b; ([p.2], [p.1])
+  | .blt, some a, some b => let p := ltFacts (-2 ^ 31) a b; ([p.1], [p.2])
+  | .bge, some a, some b => let p := ltFacts (-2 ^ 31) a b; ([p.2], [p.1])
+  | _, _, _ => ([], [])
+
+/-! ## The function record -/
+
+/-- What the checker needs about one function. -/
+structure Fn where
+  sig : Sig
+  /-- Entry address (2-aligned) and the number of 16-bit parcels. -/
+  entry : Word
+  size : Nat
+  /-- The variable standing for the entry value of each kept register: `ra`, then
+      `preservedRegs` (sp, gp, tp, s0 to s11). -/
+  regVar : List (Reg × Var)
+  /-- The loops: intervals of parcel indices, each with the variables its head rebinds and a
+      measure that every backward edge to the head lowers. Nested or apart. -/
+  loops : List Loop := []
+  /-- The record: the type before the instruction that starts at each parcel index. -/
+  types : List (Nat × Ty)
+  /-- Fresh variables are allocated from here up. -/
+  fresh : Nat
+  entryCerts : CertMode := .search
+  /-- The callees a call may go to: the entry address, the signature, and the code region (the
+      callee's own and those of its callees, which the callee is verified in). -/
+  callees : List (Word × Sig × Dom) := []
+  deriving Repr
+
+/-- Point `k` lies in the loop's interval. -/
+def inLoop (L : Loop) (k : Nat) : Bool := decide (L.head ≤ k) && decide (k ≤ L.last)
+
+/-- The registers the return check compares with their entry values. -/
+def keptRegs : List Reg := Reg.ra :: preservedRegs
+
+namespace Fn
+variable (f : Fn)
+
+def pcOf (k : Nat) : Word := f.entry + BitVec.ofNat 32 (2 * k)
+def tyAt (k : Nat) : Option Ty := f.types.lookup k
+
+/-- The code region: the function's own parcels. -/
+def dom : Dom := [(f.entry, 2 * f.size)]
+
+/-- Parameters and entry values: never rebound. -/
+def protectedVars : List Var := f.sig.params ++ f.regVar.map (·.2)
+
+/-- What a borrowed byte capability says of its range (the validity of the capability): it
+    starts at or above 0, has a length of at least 0, and ends inside the address space. -/
+def capFactsOf (b : Borrow) : List Constr :=
+  match b.cap.kind with
+  | .bytes x => [.le (.lit 0) x.base, .le (.lit 0) x.len, .le (x.base.add x.len) (.lit (2 ^ 32))]
+  | .token _ => []
+
+/-- (unit U15c) What the `in` clause of a kept register says (`in gp: int(c)`), as facts about the
+    variable of the register's entry value: a word, equal to the clause's expression modulo 2^32. The
+    entry type gives the register that variable, not the clause's expression (`initTy`); `succs`
+    refuses every write to gp, so gp keeps that variable at every point. -/
+def keptInFacts : List Constr :=
+  f.sig.inRegs.flatMap fun p => match f.regVar.lookup p.1 with
+    | some x => eqMod32 (.var x) p.2 :: wordFacts x
+    | none => []
+
+/-- The facts that hold at every point: the entry constraint, the borrowed capabilities' ranges, and
+    (unit U15c) the `in` clauses of the kept registers. They mention parameters and the entry values
+    of the kept registers only (which are never rebound). -/
+def globFacts : List Constr := f.sig.pre :: (f.sig.borrow.flatMap capFactsOf ++ f.keptInFacts)
+
+/-- The type as the entailment procedure reads it: the facts of the point and the global ones; no
+    capabilities (their facts are `globFacts`), so the hypotheses of every query are exactly
+    these facts. -/
+def sty (S : Ty) : STy := { regs := [], facts := f.globFacts ++ S.facts, caps := [], certs := S.certs }
+
+/-- `Ψ ⊢ ψ`. -/
+def ent (S : Ty) (ψ : Constr) : Bool := (f.sty S).ent ψ
+
+/-- `a ≡ b (mod 2^32)` under Ψ. -/
+def entEq (S : Ty) (a b : IExpr) : Bool := a.same b || f.ent S (eqMod32 a b)
+
+/-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
+def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
+  S'.facts.all (fun p => f.ent S (p.subst θ)) &&
+  S'.regs.all (fun (r, e') => match S.reg r with
+    | some e => f.entEq S e (e'.subst θ)
+    | none => false) &&
+  S'.slots.all (fun (c, e') => match S.slots.lookup c with
+    | some e => f.entEq S e (e'.subst θ)
+    | none => false)
+
+/-- The type at the entry, from the signature: the `in` registers other than the kept ones, and each
+    kept register its entry value's variable (the `in` clause of a kept register is a fact,
+    `keptInFacts`). -/
+def initTy : Ty where
+  regs := f.sig.inRegs.filter (fun p => (f.regVar.lookup p.1).isNone) ++
+    f.regVar.map (fun p => (p.1, .var p.2))
+  facts := []
+  certs := f.entryCerts
+
+/-! ### Loops -/
+
+def loopAt (k : Nat) : Option Loop := f.loops.find? (·.head == k)
+
+/-! ### Edges -/
+
+/-- The facts of `S` contradict each other (unit U11): the negation of one of them follows, by the
+    entailment procedure. No state has such a type, so an edge or a point with it is never taken.
+    (The goal is `¬p`, not `ff`: the procedure keeps only the facts that share a variable with the
+    goal, and `ff` has none.) The type `{facts := [.ff]}` that the record gives a dead point is one. -/
+def dead (S : Ty) : Bool := S.facts.any fun p => f.ent S (.not p)
+
+/-- `edgeOk` along a path that may be taken: to a point of the function, binding no protected
+    variable and, along an edge inside a loop (other than a backward one to its head), no variable
+    of its measure; a backward edge (to an earlier or the same point) goes to the head of a loop
+    holding its source and lowers the loop's non-negative measure. -/
+def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+  let back := match k with | some k => decide (k' ≤ k) | none => false
+  decide (k' < f.size) &&
+  θ.all (fun p => !f.protectedVars.contains p.1 &&
+    f.loops.all fun K =>
+      (match k with
+       | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
+       | none => true) || !K.meas.vars.contains p.1) &&
+  f.sub S θ S' &&
+  (if back then
+    match f.loopAt k', k with
+    | some L, some k => inLoop L k && f.ent S (.le (.lit 0) L.meas) &&
+        f.ent S (.lt (L.meas.subst θ) L.meas)
+    | _, _ => false
+   else true)
+
+/-- Check the edge from instruction `k` (or the entry, `k = none`) to `k'`, the type after the
+    instruction being `S`: `edgeOk0`, or `S` is `dead` (a path never taken, U11: the target's type
+    and the measure need not follow from it). -/
+def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+  f.edgeOk0 k S S' k' θ || (decide (k' < f.size) && f.dead S)
+
+/-- The type as the instantiation heuristic reads it (`STy` keeps `0` as the zero register, as `Ty`
+    does). -/
+def heur (S : Ty) : STy := { regs := S.regs, facts := S.facts }
+
+/-- Check the edge; the instantiation is found heuristically (untrusted, `edgeOk` re-checks). A
+    target without a recorded type is rejected. -/
+def edge (k : Option Nat) (S : Ty) (k' : Nat) : Bool :=
+  match f.tyAt k' with
+  | none => false
+  | some S' =>
+    let back := match k with | some k => decide (k' ≤ k) | none => false
+    let sv := (heur S).vars
+    -- a register whose type is a bare variable that the source does not have there
+    let changed := S'.regs.filterMap fun (r, e') =>
+      match e'.asVar with
+      | some y => if S.reg r == some e' then none else some y
+      | none => none
+    let bindable (x : Var) : Bool := !f.protectedVars.contains x &&
+      f.loops.all fun K =>
+        (match k with
+         | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
+         | none => true) || !K.meas.vars.contains x
+    -- a backward edge rebinds the variables of the loop head
+    let nv := (if back then ((f.loopAt k').map (·.vars)).getD [] else []) ++
+      ((heur S').vars.filter (fun x => !sv.contains x)).eraseDups ++
+      (changed.filter bindable).eraseDups
+    f.edgeOk k S S' k' ((heur S).instantiate (heur S') nv)
+
+/-! ### The rules -/
+
+/-- A fresh variable for the instruction at a point of type `S`. -/
+def freshAt (S : Ty) : Var := max f.fresh (S.maxVar + 1)
+
+/-- The index of the parcel at `pcOf k + off`, if it is one of the function's. -/
+def target (k : Nat) (off : Word) : Option Nat :=
+  let t := f.pcOf k + off
+  let j := (t - f.entry).toNat / 2
+  if f.pcOf j = t ∧ j < f.size then some j else none
+
+/-- A load of `w` bytes at `e` stays inside a borrowed byte capability and is aligned to its width
+    (the machine gets stuck on a misaligned one). The capability's range lies in the address space
+    by `globFacts`. -/
+def loadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  (f.sig.borrow.any fun b => match b.cap.kind with
+    | .bytes x => f.ent S (.le x.base e) && f.ent S (.le (e.add (.lit w)) (x.base.add x.len))
+    | .token _ => false) &&
+  (w == 1 || f.ent S (.dvd w e))
+
+/-- A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is aligned
+    to its width (the machine gets stuck on a misaligned one). The capability's range lies in the
+    address space by `globFacts`. Nothing is recorded of the stored value: a borrowed range has no
+    fields, so what a capability says does not depend on the bytes in it. -/
+def storeOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  (f.sig.borrow.any fun b => match b.cap.kind with
+    | .bytes x => x.mode == .rw && f.ent S (.le x.base e) &&
+        f.ent S (.le (e.add (.lit w)) (x.base.add x.len))
+    | .token _ => false) &&
+  (w == 1 || f.ent S (.dvd w e))
+
+/-- A load of `w` bytes at `e` is a word of the peripheral window (unit U14b,
+    docs/rv32/u14-periph-design.md): `w` is 4 (`lw`), the four bytes from `e` lie in
+    `[0x60000000, 0x600D0000)` (`ioWindow`), and `e` is 4-aligned (the machine gets stuck on a
+    misaligned one). Every block of the window may be read, `ioDeny` too. The word read is any word
+    (`Perm.Havoc` makes the window arbitrary after every step), so the rule gives a fresh unknown. -/
+def ioLoadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  w == 4 && f.ent S (.le (.lit 0x60000000) e) && f.ent S (.le (e.add (.lit 4)) (.lit 0x600D0000)) &&
+  f.ent S (.dvd 4 e)
+
+/-- A store of `w` bytes at `e` is a word of the peripheral window that a store may write (unit U14c,
+    docs/rv32/u14-periph-design.md): a word of the window as `ioLoadOk` asks, and the four bytes lie
+    in no block of `ioDeny` (`RV32/Step.lean`, the table the theorem states): for each block
+    `[b, b + n)`, `e + 4 ≤ b` or `b + n ≤ e`. The value written is not recorded (`Perm.Havoc` makes
+    the window arbitrary after every step), and no slot or fact changes: the window is apart from
+    the stack region and from every borrowed range (`Sig.Pre`). The deny queries come last, so a
+    store that is not a word of the window does not ask them. -/
+def ioStoreOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  f.ioLoadOk S e w && ioDeny.all fun r =>
+    f.ent S (.or (.le (e.add (.lit 4)) (.lit r.base.toNat)) (.le (.lit (r.base.toNat + r.size)) e))
+
+/-- The variable of the entry sp. -/
+def spVar : Option Var := f.regVar.lookup Reg.sp
+
+/-- What is known of the entry sp `sp₀`: in the address space, 16-aligned (`Entry`), at least `stack`
+    (`Sig.Pre`). They are read by the queries of a stack access only (`stackOk`), and `stack_facts`
+    (RV32/Sound/Stack.lean) shows them. -/
+def spFacts : List Constr :=
+  match f.spVar with
+  | some x => [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32)), .dvd 16 (.var x),
+               .le (.lit f.sig.stack) (.var x)]
+  | none => []
+
+/-- `e` is `sp₀ + c`, syntactically: every term is on sp₀'s variable, the coefficients sum to 1. -/
+def offOf (e : IExpr) : Option Int :=
+  f.spVar.bind fun x =>
+    if e.terms.all (fun t => t.2 == x) && (e.terms.map (·.1)).sum == 1 then some e.const else none
+
+/-- A load or store of `w` bytes at `e` is in the stack region, `[sp₀ − stack, sp₀)`, not below the
+    current sp (whose type is `es`, never below `sp₀ − stack`) and aligned to its width. -/
+def stackOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  match f.spVar, S.reg Reg.sp with
+  | some x, some es =>
+    let S1 := S.addFacts f.spFacts
+    f.ent S1 (.le ((IExpr.var x).add (.lit (-(f.sig.stack : Int)))) es) &&
+    f.ent S1 (.le es e) && f.ent S1 (.le (e.add (.lit w)) (.var x)) &&
+    (w == 1 || f.ent S1 (.dvd w e))
+  | _, _ => false
+
+/-- The slots after a store of `w` bytes of `v` at `e` in the stack: the overlapped ones go; a 4-byte
+    store at a known offset becomes a slot. An unknown offset forgets them all. -/
+def slotsAfter (S : Ty) (e : IExpr) (w : Nat) (v : Option IExpr) : List (Int × IExpr) :=
+  match f.offOf e with
+  | some c =>
+    let kept := S.slots.filter fun p => decide (p.1 + 4 ≤ c) || decide (c + w ≤ p.1)
+    match v with
+    | some v => if w = 4 then (c, v) :: kept else kept
+    | none => kept
+  | none => []
+
+/-- The type of the slot a 4-byte load at `e` reads, if it is one. -/
+def slotTy (S : Ty) (e : IExpr) : Option IExpr := (f.offOf e).bind fun c => S.slots.lookup c
+
+/-- The type after writing `rd` by `form`: the form's type, and the facts about the fresh
+    variable it may use. -/
+def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
+  let r := form.tyx S (f.freshAt S)
+  (S.setReg rd r.1).addFacts r.2
+
+/-- The type after a load from the stack into `rd`: the slot's type for a 4-byte load of a slot,
+    otherwise an unknown word. -/
+def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty :=
+  match op, f.slotTy S e with
+  | .lw, some v => S.setReg rd v
+  | _, _ => f.writeTy S rd .any
+
+end Fn
+
+/-! ### Calls -/
+
+/-- The regions `D` and `E` are apart: their ranges do not wrap and no range of one meets one of
+    the other. -/
+def Dom.apart (D E : Dom) : Bool :=
+  D.all fun r => E.all fun q =>
+    decide (r.1.toNat + r.2 ≤ 2 ^ 32) && decide (q.1.toNat + q.2 ≤ 2 ^ 32) &&
+      (decide (r.1.toNat + r.2 ≤ q.1.toNat) || decide (q.1.toNat + q.2 ≤ r.1.toNat))
+
+/-- (unit U15b) A borrow of a global variable, as a callee may have one: a constant-range capability
+    (`Cap.constRange`: unguarded, base and length numbers) of bytes without fields on entry or exit,
+    not on the heap, at least one byte long and inside the address space. The result is its byte
+    range. -/
+def globCap (b : Borrow) : Option BytesCap :=
+  if Cap.constRange b.cap && b.outFields.isEmpty then
+    match b.cap.kind with
+    | .bytes x =>
+      if !x.heap && x.fields.isEmpty && decide (0 ≤ x.base.const) && decide (0 < x.len.const) &&
+          decide (x.base.const + x.len.const ≤ 2 ^ 32) then some x else none
+    | .token _ => none
+  else none
+
+/-- Two global variables of a callee's signature may be lent together (its `Separated`): both
+    read-only, or apart. -/
+def globApart (b b' : Borrow) : Bool :=
+  match globCap b, globCap b' with
+  | some x, some y =>
+    (x.mode == .ro && y.mode == .ro) || decide (x.base.const + x.len.const ≤ y.base.const) ||
+      decide (y.base.const + y.len.const ≤ x.base.const)
+  | _, _ => false
+
+/-- Every two borrows of the list may be lent together (`globApart`). -/
+def globSep : List Borrow → Bool
+  | [] => true
+  | b :: bs => bs.all (globApart b) && globSep bs
+
+/-- (unit U15b) The caller's borrow `b'` covers the callee's `b`: both are global variables
+    (`globCap`), `b'` is read-write if `b` is, and `b`'s range lies inside `b'`'s. -/
+def coversCap (b' b : Borrow) : Bool :=
+  match globCap b', globCap b with
+  | some x', some x =>
+    (x'.mode == .rw || x.mode == .ro) && decide (x'.base.const ≤ x.base.const) &&
+      decide (x.base.const + x.len.const ≤ x'.base.const + x'.len.const)
+  | _, _ => false
+
+/-- The shape of a callee's signature that a call can use: its only capabilities are borrowed global
+    variables (`globCap`, unit U15b), which may be lent together (`globSep`), not partial, `in`
+    registers other than ra (which the call overwrites) over its parameters, and every variable of
+    the entry and exit constraints and of the `out` registers in scope. -/
+def calleeSigOk (g : Sig) : Bool :=
+  g.borrow.all (fun b => (globCap b).isSome) && globSep g.borrow &&
+  g.take.isEmpty && g.give.isEmpty && !g.isPartial &&
+  (g.inRegs.all fun p => p.1 != Reg.ra && p.2.vars.all g.params.contains) &&
+  g.pre.vars.all g.params.contains &&
+  (g.outRegs.all fun p => p.2.vars.all fun y => g.params.contains y || g.outVars.contains y) &&
+  g.post.vars.all (fun y => g.params.contains y || g.outVars.contains y) &&
+  decide g.outVars.Nodup && decide g.params.Nodup &&
+  (g.outVars.all fun y => !g.params.contains y)
+
+/-- The value of the callee's parameter `y`: the type of the register that its `in` clause gives as
+    `int(y)`. (Not trusted: `callAfter` checks the entry conditions under the result.) -/
+def callInst0 (S : Ty) (g : Sig) (y : Var) : Option IExpr :=
+  match g.inRegs.find? (fun p => p.2.asVar == some y) with
+  | some (r, _) => S.reg r
+  | none => none
+
+/-- The values of the parameters `ys`, if every one has one. -/
+def instOf (S : Ty) (g : Sig) : List Var → Option Subst
+  | [] => some []
+  | y :: ys =>
+    match callInst0 S g y with
+    | some e => (instOf S g ys).map ((y, e) :: ·)
+    | none => none
+
+def callInst (S : Ty) (g : Sig) : Option Subst := instOf S g g.params
+
+namespace Fn
+variable (f : Fn)
+
+/-- (unit U15b) Each global variable the callee `g` borrows is covered by one this function borrows
+    (`coversCap`): a call lends the callee only bytes the caller already treats as shared. -/
+def coverOk (g : Sig) : Bool := g.borrow.all fun b => f.sig.borrow.any fun b' => coversCap b' b
+
+/-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
+    `jal`'s, or `jalr`'s when the register is a known constant. -/
+def callTarget (k : Nat) (S : Ty) : Instr → Option Word
+  | .jal _ off => some (f.pcOf k + off.signExtend 32)
+  | .jalr _ rs1 off =>
+    (S.reg rs1).bind fun e =>
+      if e.terms.isEmpty then some ((BitVec.ofInt 32 e.const + off.signExtend 32) &&& ~~~1) else none
+  | _ => none
+
+/-- The stack at a call: the sp is 16-aligned, not above `sp₀`, and the callee's stack
+    (`g.stack` bytes below it) lies inside this function's. -/
+def callStackOk (S : Ty) (g : Sig) : Bool :=
+  match f.spVar, S.reg Reg.sp with
+  | some x, some es =>
+    let S1 := S.addFacts f.spFacts
+    f.ent S1 (.le (((IExpr.var x).add (.lit (-(f.sig.stack : Int)))).add (.lit g.stack)) es) &&
+    f.ent S1 (.le es (.var x)) && f.ent S1 (.dvd 16 es)
+  | _, _ => false
+
+/-- The type after a call returns: the callee's `out` registers have its types (its `out` variables
+    renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, no other register is typed; the
+    callee's exit constraint is a fact; the slots stay (the callee does not touch the stack above
+    the sp it was called with). -/
+def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
+  let x := f.freshAt S
+  let ρ : Subst := θ ++ g.outVars.zipIdx.map fun (p : Var × Nat) => (p.1, IExpr.var (x + p.2))
+  { regs := g.outRegs.map (fun p => (p.1, p.2.subst ρ)) ++ S.regs.filter (fun p => preservedRegs.contains p.1)
+    facts := g.post.subst ρ :: S.facts
+    certs := S.certs
+    slots := S.slots }
+
+/-- The type after the call instruction `i` at point `k` of type `S`, if the call is allowed: the
+    target is a callee of the table, at an even address, in a region apart from this function's,
+    the callee's signature has the shape of `calleeSigOk` and this function covers its global
+    variables (`coverOk`), its `in` registers have the types it asks for, its entry constraint
+    follows, and the stack fits (`callStackOk`). -/
+def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
+  match f.callTarget k S i with
+  | none => none
+  | some t =>
+    match f.callees.lookup t with
+    | none => none
+    | some (g, Dg) =>
+      match callInst S g with
+      | none => none
+      | some θ =>
+        if calleeSigOk g && f.coverOk g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
+            (g.inRegs.all fun p => match S.reg p.1 with
+              | some e => f.entEq S e (p.2.subst θ)
+              | none => false) &&
+            f.ent S (g.pre.subst θ) && f.callStackOk S g then
+          some (f.afterCall S g θ)
+        else none
+
+end Fn
+
+namespace Fn
+variable (f : Fn)
+
+/-- The successors of the instruction `d` at point `k` (type `S`) with the types after it; `none`
+    rejects it. The next instruction is `d.len / 2` parcels on. No instruction writes gp
+    (`Effect.writesGp`): ESP-IDF's interrupt entry does not set gp and its handlers address global
+    variables from it, so gp holds its entry value at every instruction, not only at the return. -/
+def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
+  if d.instr.effect.writesGp then none else
+  match d.instr.effect with
+  | .write rd form =>
+    if rd = Reg.sp then
+      -- sp is only written with `sp₀ + d`, `-stack ≤ d ≤ 0`; the slots below the new sp go
+      match form.ty S with
+      | some e =>
+        match f.offOf e with
+        | some c =>
+          if decide (-(f.sig.stack : Int) ≤ c ∧ c ≤ 0) then
+            some [(k + d.len / 2, { S.setReg rd e with slots := S.slots.filter fun p => decide (c ≤ p.1) })]
+          else none
+        | none => none
+      | none => none
+    else some [(k + d.len / 2, f.writeTy S rd form)]
+  | .branch op rs1 rs2 off =>
+    (f.target k off).map fun j =>
+      let p := brFacts S op rs1 rs2
+      [(j, S.addFacts p.1), (k + d.len / 2, S.addFacts p.2)]
+  | .jump off => (f.target k off).map fun j => [(j, S)]
+  | .load op rd rs1 off =>
+    match S.reg rs1 with
+    | some a =>
+      let e := a.add (.lit off.toInt)
+      if rd = Reg.sp then none
+      else if f.loadOk S e op.width then
+        some [(k + d.len / 2, f.writeTy S rd .any)]
+      else if f.stackOk S e op.width then some [(k + d.len / 2, f.loadTy S op rd e)]
+      else if f.ioLoadOk S e op.width then some [(k + d.len / 2, f.writeTy S rd .any)]
+      else none
+    | none => none
+  | .store op rs1 rs2 off =>
+    match S.reg rs1 with
+    | some a =>
+      let e := a.add (.lit off.toInt)
+      if f.storeOk S e op.width then some [(k + d.len / 2, S)]
+      else if f.stackOk S e op.width then
+        some [(k + d.len / 2, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })]
+      else if f.ioStoreOk S e op.width then some [(k + d.len / 2, S)]
+      else none
+    | none => none
+  | .call => (f.callAfter k S d.instr).map fun S' => [(k + d.len / 2, S')]
+  | .auipc rd imm =>
+    if rd = Reg.sp then none
+    else some [(k + d.len / 2, S.setReg rd (.lit ((f.pcOf k + imm.setWidth 32 <<< 12).toNat)))]
+  | .ret => none
+  | .reject => none
+
+/-- The exit, as the instantiation heuristic reads it. -/
+def outHeur : STy := { regs := f.sig.outRegs, facts := [f.sig.post] }
+
+/-- The kept registers (ra, sp, gp, tp, s0 to s11) hold their entry values. -/
+def keptOk (S : Ty) : Bool :=
+  f.regVar.all (fun (r, x) => match S.reg r with
+    | some e => f.entEq S e (.var x)
+    | none => false)
+
+/-- The exit: the `out` registers and the exit constraint hold under an instantiation of the `out`
+    variables. -/
+def exitOk (S : Ty) : Bool :=
+  let θ := (heur S).instantiate f.outHeur f.sig.outVars
+  θ.all (fun p => f.sig.outVars.contains p.1) &&
+  f.sig.outRegs.all (fun (r, e) => match S.reg r with
+    | some v => f.entEq S v (e.subst θ)
+    | none => false) &&
+  f.ent S (f.sig.post.subst θ)
+
+/-- The return check: the kept registers hold their entry values, and the exit holds. -/
+def retOk (S : Ty) : Bool := f.keptOk S && f.exitOk S
+
+/-- A tail call (unit U12, docs/rv32/u12-tail.md): `jal x0` or `jalr x0` to a callee of the table,
+    which returns to this function's caller. At the jump the kept registers hold their entry values
+    (`keptOk`: the frame is torn down, ra and the callee-saved registers are restored, sp is `sp₀`),
+    the callee's `in` registers and entry constraint hold and its global variables are covered
+    (`coverOk`) as at a call, its stack fits in this function's, and this function's exit follows from the callee's: `exitOk` of the type after the
+    callee returns (`afterCall`; no slots, since the stack below `sp₀` is the callee's). -/
+def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
+  (match i with
+   | .jal rd _ => decide (rd = 0)
+   | .jalr rd _ _ => decide (rd = 0)
+   | _ => false) &&
+  match f.callTarget k S i with
+  | none => false
+  | some t =>
+    match f.callees.lookup t with
+    | none => false
+    | some (g, _) =>
+      match callInst S g with
+      | none => false
+      | some θ =>
+        calleeSigOk g && f.coverOk g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
+          (g.inRegs.all fun p => match S.reg p.1 with
+            | some e => f.entEq S e (p.2.subst θ)
+            | none => false) &&
+          f.ent S (g.pre.subst θ) && f.keptOk S &&
+          f.exitOk (f.afterCall { S with slots := [] } g θ)
+
+/-- Check instruction `d` at point `k`, of type `S`. -/
+def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
+  match d.instr.effect with
+  | .ret => f.retOk S
+  | _ =>
+    match f.succs k S d with
+    | some outs => outs.all fun (k', S') => f.edge (some k) S' k'
+    | none => false
+
+/-- Check the instruction at point `k` of the image. A point is a parcel index from the entry; the
+    image may be larger than the function. The instruction passes its rule, or is a tail call
+    (`tailOk`, U12). A point whose type is `dead` is never reached, and its instruction is accepted
+    whatever it is (U11: a call to a function that does not return, behind a branch that the facts
+    rule out). -/
+def instr (c : Code) (k : Nat) : Bool :=
+  match f.tyAt k with
+  | none => true
+  | some S =>
+    (match c.fetch (f.pcOf k) with
+     | some d => f.ruleAt k S d || f.tailOk k S d.instr
+     | none => false) || f.dead S
+
+/-! ### Structure -/
+
+/-- A borrow of the profile: an unguarded byte range, read-only or read-write, without fields (so
+    its validity does not depend on the memory), not on the heap, over parameters. -/
+def borrowOk (σ : Sig) (b : Borrow) : Bool :=
+  b.cap.guard == .tt && b.outFields.isEmpty &&
+  match b.cap.kind with
+  | .bytes x => !x.heap && x.fields.isEmpty &&
+      x.base.vars.all σ.params.contains && x.len.vars.all σ.params.contains
+  | .token _ => false
+
+/-- The signature stays inside this profile: only byte ranges borrowed, nothing taken or given,
+    not `partial`, and every variable in scope. -/
+def sigOk : Bool :=
+  let σ := f.sig
+  σ.borrow.all (borrowOk σ) && σ.take.isEmpty && σ.give.isEmpty && !σ.isPartial &&
+  (σ.inRegs.all fun p => p.2.vars.all σ.params.contains) &&
+  σ.pre.vars.all σ.params.contains &&
+  (σ.outRegs.all fun p => p.2.vars.all (fun y => σ.params.contains y || σ.outVars.contains y)) &&
+  σ.post.vars.all (fun y => σ.params.contains y || σ.outVars.contains y) &&
+  decide σ.outVars.Nodup && (σ.outVars.all fun y => !σ.params.contains y)
+
+/-- The conditions on the record and the entry: variables apart and below `fresh`, the kept
+    registers, loops in range and nested or apart, an even entry (so that every point is
+    2-aligned) and a size in range. -/
+def structOk : Bool :=
+  f.sigOk &&
+  f.regVar.map (·.1) == keptRegs &&
+  decide f.protectedVars.Nodup &&
+  (f.protectedVars.all (· < f.fresh)) &&
+  (f.sig.outVars.all fun y => !f.protectedVars.contains y) &&
+  (f.loops.all fun L => decide (L.head ≤ L.last) && decide (L.last < f.size) &&
+     L.meas.vars.all (· < f.fresh)) &&
+  -- loops in the order of their heads, each apart from or inside the ones before it
+  decide (f.loops.Pairwise fun K L => K.head < L.head ∧ (K.last < L.head ∨ L.last ≤ K.last)) &&
+  decide (f.entry.toNat % 2 = 0) && decide (2 * f.size < 2 ^ 32)
+
+/-- The parcel indices at which the instructions of the function start, found by decoding from
+    parcel 0 (`fuel` parcels at most): `none` if a parcel does not decode, an instruction would
+    run past `size`, or the decoding does not end exactly at `size`. -/
+def starts (c : Code) : Nat → Nat → Option (List Nat)
+  | 0, k => if k = f.size then some [] else none
+  | fuel + 1, k =>
+    if k = f.size then some [] else
+    match c.fetch (f.pcOf k) with
+    | some d => if k + d.len / 2 ≤ f.size then (starts c fuel (k + d.len / 2)).map (k :: ·) else none
+    | none => none
+
+/-- The recorded points are exactly the starts of the decoded instructions, so no branch can land in
+    the middle of a 32-bit instruction. -/
+def pointsOk (c : Code) : Bool := f.starts c f.size 0 == some (f.types.map (·.1))
+
+/-- The whole function. -/
+def check (c : Code) : Bool :=
+  f.structOk && f.pointsOk c && f.edge none f.initTy 0 && (List.range f.size).all (f.instr c)
+
+/-- The code region of the function and of every callee it calls (each callee's entry in the table
+    holds its own full region). -/
+def fullDom : Dom := f.dom ++ f.callees.flatMap (·.2.2)
+
+end Fn
+
+/-! ### A closed set of functions -/
+
+/-- A closed set: every function is accepted on the image `c`, and every callee in its table is one
+    of the functions after it (same entry, same signature, and the callee's full region), so the
+    callers come first and a call never goes back to a caller or to itself. Each function then
+    meets its signature on its full region (`Prog.sound`, RV32/Sound/Prog.lean), and nothing is
+    assumed of any callee. -/
+def Prog.ok (c : Code) : List Fn → Bool
+  | [] => true
+  | f :: fs =>
+    f.check c &&
+    (f.callees.all fun p => fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) &&
+    Prog.ok c fs
+
+/-- A set with assumed callees (unit U9c): as `Prog.ok`, but a callee in a table may also be one of
+    the assumed entries `A` (same entry, signature and region), whose contract is not decided here:
+    `Prog.soundA` states it as a hypothesis. The functions of the list are accepted on `c` as
+    before; the assumed callees' bytes are segments of `c`, and nothing is checked of them. -/
+def Prog.okA (c : Code) (A : List (Word × Typed.Sig × Dom)) : List Fn → Bool
+  | [] => true
+  | f :: fs =>
+    f.check c &&
+    (f.callees.all fun p =>
+      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) ||
+      (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2 == p.2.2)) &&
+    Prog.okA c A fs
+
+end NoCompiler.RV32

@@ -1,0 +1,2760 @@
+//! The RV32 (ILP32) checker, rule by rule the one of `lean/NoCompiler/RV32/Check.lean`.
+//!
+//! The data shape is the Lean one (phase4-design.md, "U5 が出力する記録の形"):
+//!
+//! * [`Ty`]: the type of a point, the registers' value types (a register not listed is any word,
+//!   x0 is `0`) and facts. No flags, no capabilities: the borrowed ranges are the signature's and
+//!   never change, so they are global facts ([`Fn::glob_facts`]) read by every entailment.
+//! * [`Fn`]: the record. Points are parcel indices, `pc_of k = entry + 2k`; `types` has an entry
+//!   for the first parcel of each instruction and for no other; `loops` are intervals of points
+//!   with a measure.
+//! * [`effect`]: the rule table, one [`Effect`] per instruction of the profile; every instruction
+//!   it does not name is rejected.
+//!
+//! [`Fn::check`] is `Fn.check` of the Lean file, conjunct by conjunct and in the same order:
+//! `struct_ok` (`structOk`), `points_ok` (`pointsOk`), the entry `edge`, then `instr` at every
+//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `ioLoadOk`, `storeOk`, `ioStoreOk`). A rejection names the
+//! parcel offset and the rule. The Lean checker proves a record sound; this one decides the
+//! same record in Rust, with the quantifier-free Presburger procedure (`presburger::prove`) where
+//! Lean runs `STy.ent`. Where the two could differ (completeness of the entailment procedure and
+//! of the instantiation heuristic, which are untrusted on both sides) the Lean agreement test
+//! (`tests/rv32_lean.rs`) is what says so.
+
+use crate::formula::Formula;
+use crate::lin::{Lin, Names, Var};
+use crate::presburger::{self, Verdict};
+use crate::sig::{CapKind, Sig};
+use crate::syntax::{FnKind, Mode};
+use nocompiler_rv::rv32::{BrOp, Decoded, IOp, Instr, LdOp, ROp, ShOp, StOp, decode_at};
+use nocompiler_rv::rv32_elf::Code;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 2^32.
+pub const TWO32: i128 = 1 << 32;
+
+/// The registers the return check compares with their entry values: `ra`, then sp, gp, tp, s0,
+/// s1, s2 to s11 (`keptRegs`).
+pub const KEPT: [u8; 16] = [1, 2, 3, 4, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+
+/// The register sp.
+pub const SP: u8 = 2;
+
+/// The register gp.
+pub const GP: u8 = 3;
+
+/// The peripheral window `[IO_LO, IO_HI)` (`ioWindow` of `RV32/Step.lean`, unit U14a).
+pub const IO_LO: i128 = 0x6000_0000;
+pub const IO_HI: i128 = 0x600D_0000;
+
+/// The blocks of the peripheral window, `(name, base, denied)`, in address order: the bases of
+/// ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h` inside the window, by the names
+/// of docs/rv32/u14-periph-design.md (its table of `reg_base.h`). A block runs from its base to the
+/// next one (CACHE, the last, to [`IO_HI`]), so every word of the window is in exactly one block;
+/// CPU_APM covers MODEM_SYSCON (`0x600A9C00`) and MODEM_LPCON (`0x600AF000`), which `reg_base.h`
+/// does not list. `denied`: no store may write the block, the table `ioDeny` of `RV32/Step.lean`
+/// (unit U14a), which [`io_deny`] lists and `rv32_lean.rs` checks against Lean. The other blocks
+/// are only names, for the report of the blocks a function touches ([`io_block_at`]).
+pub const IO_BLOCKS: [(&str, i128, bool); 51] = [
+    ("UART0", 0x6000_0000, false),
+    ("UART1", 0x6000_1000, false),
+    ("MSPI0", 0x6000_2000, true),
+    ("MSPI1", 0x6000_3000, true),
+    ("I2C", 0x6000_4000, false),
+    ("UART2", 0x6000_6000, false),
+    ("LEDC", 0x6000_7000, false),
+    ("TIMG0", 0x6000_8000, false),
+    ("TIMG1", 0x6000_9000, false),
+    ("SYSTIMER", 0x6000_A000, false),
+    ("I2S", 0x6000_C000, false),
+    ("SARADC", 0x6000_E000, false),
+    ("USB_SERIAL_JTAG", 0x6000_F000, false),
+    ("INTMTX", 0x6001_0000, true),
+    ("SOC_ETM", 0x6001_3000, false),
+    ("HINF", 0x6001_6000, false),
+    ("SLC", 0x6001_7000, false),
+    ("HOST", 0x6001_8000, false),
+    ("PVT", 0x6001_9000, false),
+    ("AHB_DMA", 0x6008_0000, true),
+    ("SPI2", 0x6008_1000, true),
+    ("SHA", 0x6008_9000, false),
+    ("ECC_MULT", 0x6008_B000, false),
+    ("ECDSA", 0x6008_E000, false),
+    ("IO_MUX", 0x6009_0000, false),
+    ("GPIO", 0x6009_1000, false),
+    ("GPIO_EXT", 0x6009_1E00, false),
+    ("MEM_MONITOR", 0x6009_2000, true),
+    ("PAU", 0x6009_3000, false),
+    ("HP_SYSTEM", 0x6009_5000, false),
+    ("PCR", 0x6009_6000, false),
+    ("TEE", 0x6009_8000, true),
+    ("HP_APM", 0x6009_9000, true),
+    ("CPU_APM", 0x6009_A000, true),
+    ("PMU", 0x600B_0000, false),
+    ("LP_CLKRST", 0x600B_0400, false),
+    ("LP_TIMER", 0x600B_0C00, false),
+    ("LP_AON", 0x600B_1000, false),
+    ("LP_WDT", 0x600B_1C00, true),
+    ("LPPERI", 0x600B_2800, false),
+    ("LP_ANA", 0x600B_2C00, false),
+    ("LP_TEE", 0x600B_3400, true),
+    ("LP_APM", 0x600B_3800, true),
+    ("LP_IO_MUX", 0x600B_4000, false),
+    ("LP_GPIO", 0x600B_4400, false),
+    ("EFUSE0", 0x600B_4800, false),
+    ("OTP_DEBUG", 0x600B_4C00, false),
+    ("TRACE", 0x600C_0000, false),
+    ("BUS_MONITOR", 0x600C_2000, true),
+    ("INTPRI", 0x600C_5000, true),
+    ("CACHE", 0x600C_8000, true),
+];
+
+/// The end of the `i`th block of [`IO_BLOCKS`]: the next base, or [`IO_HI`] for the last.
+fn io_block_end(i: usize) -> i128 {
+    IO_BLOCKS.get(i + 1).map_or(IO_HI, |b| b.1)
+}
+
+/// The blocks no store may write, `(name, base, size)`: `ioDeny` of `RV32/Step.lean`, in its
+/// order (the address order of [`IO_BLOCKS`]).
+pub fn io_deny() -> impl Iterator<Item = (&'static str, i128, i128)> {
+    IO_BLOCKS
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.2)
+        .map(|(i, &(name, base, _))| (name, base, io_block_end(i) - base))
+}
+
+/// The block of the window that holds the byte at `a`, if `a` is in the window.
+pub fn io_block_at(a: i128) -> Option<&'static str> {
+    (IO_LO..IO_HI).contains(&a).then(|| {
+        let i = IO_BLOCKS.partition_point(|b| b.1 <= a) - 1;
+        IO_BLOCKS[i].0
+    })
+}
+
+/// Every block with its extent, `(name, base, end)`.
+pub fn io_blocks() -> impl Iterator<Item = (&'static str, i128, i128)> {
+    IO_BLOCKS
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, base, _))| (name, base, io_block_end(i)))
+}
+
+/// The blocks of the peripheral window a function reads and writes ([`Fn::io_blocks`]), each in
+/// the order of [`IO_BLOCKS`]. A report, not part of any verdict: the theorem does not say which
+/// blocks a function touches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IoBlocks {
+    pub reads: Vec<&'static str>,
+    pub writes: Vec<&'static str>,
+}
+
+impl IoBlocks {
+    pub fn is_empty(&self) -> bool {
+        self.reads.is_empty() && self.writes.is_empty()
+    }
+}
+
+pub type Subst = BTreeMap<Var, Lin>;
+
+/// The rule a rejection is under. `as_str` is what a diagnostic prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// The annotation (`.ann` file) cannot be turned into a record.
+    Annotation,
+    /// The signature leaves the profile (`sigOk`).
+    Sig,
+    /// The record's structure (`structOk`).
+    Struct,
+    /// The recorded points are not exactly the instruction starts (`pointsOk`).
+    Points,
+    /// An instruction outside the profile (`Instr.effect` is `reject`).
+    Profile,
+    /// A branch or jump to something that is not a parcel of the function (`target`).
+    Target,
+    /// An edge: the target's type does not follow, or a variable may not be rebound (`edgeOk`).
+    Edge,
+    /// A backward edge that does not lower its loop's measure (`edgeOk`).
+    Rank,
+    /// sp written with anything but the entry sp plus an offset in `[-stack, 0]` (`succs`).
+    Sp,
+    /// gp written at all (`Effect.writesGp`, refused by `succs`).
+    Gp,
+    /// A call that the call rule refuses (`callAfter`): a target outside the closed set, a callee
+    /// whose entry conditions do not follow, a stack that does not fit.
+    Call,
+    /// A load outside the borrowed ranges, the stack frame and the peripheral window, or not
+    /// aligned (`loadOk`, `stackOk`, `ioLoadOk`).
+    Load,
+    /// A store outside the borrowed read-write ranges and the stack frame, or not aligned
+    /// (`storeOk`, `stackOk`).
+    Store,
+    /// The return: kept registers, `out` registers and the exit constraint (`retOk`).
+    Ret,
+}
+
+impl Rule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rule::Annotation => "annotation",
+            Rule::Sig => "sig",
+            Rule::Struct => "struct",
+            Rule::Points => "points",
+            Rule::Profile => "profile",
+            Rule::Target => "target",
+            Rule::Edge => "edge",
+            Rule::Rank => "rank",
+            Rule::Sp => "sp",
+            Rule::Gp => "gp",
+            Rule::Call => "call",
+            Rule::Load => "load",
+            Rule::Store => "store",
+            Rule::Ret => "ret",
+        }
+    }
+}
+
+/// A rejection: the rule, the byte offset from the function's start (when it is about one
+/// instruction) and what is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reject {
+    pub rule: Rule,
+    pub offset: Option<u32>,
+    pub line: Option<usize>,
+    pub msg: String,
+}
+
+impl Reject {
+    pub fn at(rule: Rule, k: usize, msg: impl Into<String>) -> Reject {
+        Reject {
+            rule,
+            offset: Some(2 * k as u32),
+            line: None,
+            msg: msg.into(),
+        }
+    }
+    pub fn plain(rule: Rule, msg: impl Into<String>) -> Reject {
+        Reject {
+            rule,
+            offset: None,
+            line: None,
+            msg: msg.into(),
+        }
+    }
+}
+
+/// The first conjunct of `Fn.check` that is false: what the Lean agreement test says the Lean
+/// checker must refuse at (`structOk`, `pointsOk`, the entry edge, or `instr` at a parcel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum First {
+    StructOk,
+    PointsOk,
+    EntryEdge,
+    Instr(usize),
+}
+
+/// The result of [`Fn::check`].
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    pub first: Option<First>,
+    pub rejects: Vec<Reject>,
+}
+
+impl Outcome {
+    pub fn accepted(&self) -> bool {
+        self.first.is_none()
+    }
+}
+
+/// The type of a program point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ty {
+    pub regs: Vec<(u8, Lin)>,
+    pub facts: Vec<Formula>,
+    /// The stack slots: the 4-byte word at `sp0 + c` (the entry sp plus `c`) is `int(e)`.
+    pub slots: Vec<(i128, Lin)>,
+}
+
+fn word_facts(x: Var) -> Vec<Formula> {
+    vec![
+        Formula::Ge(Lin::var(x)),
+        Formula::lt(&Lin::var(x), &Lin::konst(TWO32)).expect("small"),
+    ]
+}
+
+impl Ty {
+    /// The type the record gives a dead point (unit U11): the fact `false`, nothing else.
+    pub fn bottom() -> Ty {
+        Ty {
+            regs: vec![],
+            facts: vec![Formula::False],
+            slots: vec![],
+        }
+    }
+
+    /// The type has the fact `false` (it is `bottom`, or a type made from it).
+    pub fn is_bottom(&self) -> bool {
+        self.facts.contains(&Formula::False)
+    }
+
+    /// `Ty.reg`: x0 is `0`, a register not listed has no type.
+    pub fn reg(&self, r: u8) -> Option<Lin> {
+        if r == 0 {
+            return Some(Lin::konst(0));
+        }
+        self.regs
+            .iter()
+            .find(|(q, _)| *q == r)
+            .map(|(_, e)| e.clone())
+    }
+
+    /// `rd` is `e` afterwards; a write to x0 changes nothing.
+    pub fn set_reg(&self, rd: u8, e: Lin) -> Ty {
+        if rd == 0 {
+            return self.clone();
+        }
+        let mut regs = vec![(rd, e)];
+        regs.extend(self.regs.iter().filter(|(q, _)| *q != rd).cloned());
+        Ty {
+            regs,
+            facts: self.facts.clone(),
+            slots: self.slots.clone(),
+        }
+    }
+
+    pub fn add_facts(&self, mut ps: Vec<Formula>) -> Ty {
+        ps.extend(self.facts.iter().cloned());
+        Ty {
+            regs: self.regs.clone(),
+            facts: ps,
+            slots: self.slots.clone(),
+        }
+    }
+
+    /// `rd` is the unknown word `x`: `0 <= x < 2^32`.
+    pub fn set_any(&self, rd: u8, x: Var) -> Ty {
+        self.set_reg(rd, Lin::var(x)).add_facts(word_facts(x))
+    }
+
+    /// The largest variable of the type's expressions, facts and slots (0 when it has none).
+    pub fn max_var(&self) -> u32 {
+        let slots = self
+            .slots
+            .iter()
+            .flat_map(|(_, e)| e.vars())
+            .map(|v| v.0)
+            .max()
+            .unwrap_or(0);
+        self.vars()
+            .into_iter()
+            .map(|v| v.0)
+            .max()
+            .unwrap_or(0)
+            .max(slots)
+    }
+
+    /// The variables of the registers' types and the facts, in increasing order (the slots are
+    /// not read by the instantiation: `Fn.heur` has none).
+    pub fn vars(&self) -> Vec<Var> {
+        let mut set = std::collections::BTreeSet::new();
+        for (_, e) in &self.regs {
+            set.extend(e.vars());
+        }
+        for f in &self.facts {
+            f.vars(&mut set);
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// (Unit U15c) What a refused `in` register of a callee says when it is a kept one (gp, say): a
+/// kept register keeps its entry value, about which only this function's own `in` clause says
+/// anything.
+fn kept_in_hint(r: u8) -> String {
+    if KEPT[1..].contains(&r) {
+        format!(
+            "; {} keeps its entry value here, and only this function's own `in {}: int(..)` says what it is (for gp, `in gp: int(__global_pointer$)`)",
+            reg_name(r),
+            reg_name(r)
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// `a == b (mod 2^32)`.
+pub fn eq_mod32(a: &Lin, b: &Lin) -> Option<Formula> {
+    Some(Formula::Dvd(TWO32, a.sub(b)?))
+}
+
+/// A loop: an interval of points, the variables its head rebinds, and the measure every
+/// backward edge to the head lowers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loop {
+    pub head: usize,
+    pub last: usize,
+    pub vars: Vec<Var>,
+    pub meas: Lin,
+}
+
+fn in_loop(l: &Loop, k: usize) -> bool {
+    l.head <= k && k <= l.last
+}
+
+/// How the value an instruction writes is typed (`Form`): as a linear form of the operands' types,
+/// or as a fresh variable with facts about it ([`form_tyx`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// `rs1 + sext(imm)`.
+    Addi(u8, i32),
+    /// `rs1 + rs2`.
+    Add(u8, u8),
+    /// `rs1 << sh`.
+    Slli(u8, u32),
+    /// The constant word (`lui`).
+    Const(u32),
+    /// `rs1 - rs2`.
+    Sub(u8, u8),
+    /// `rs1 << (rs2 mod 32)`.
+    Sll(u8, u8),
+    /// `rs1 >> (rs2 mod 32)`.
+    Srl(u8, u8),
+    /// `rs1 * rs2`.
+    Mul(u8, u8),
+    /// `rs1 ^ sext(imm)`.
+    Xori(u8, i32),
+    /// `rs1 & sext(imm)`.
+    Andi(u8, i32),
+    /// `rs1 & rs2`.
+    And(u8, u8),
+    /// `rs1 >> sh`.
+    Srli(u8, u32),
+    /// `rs1 % rs2`, unsigned.
+    Remu(u8, u8),
+    /// 0 or 1: the signed and unsigned comparisons.
+    Bool,
+    /// No linear form: an unknown word.
+    Any,
+}
+
+/// What an instruction does, as far as the checker is concerned (`Effect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Write(u8, Form),
+    Branch(BrOp, u8, u8, i32),
+    Jump(i32),
+    Ret,
+    /// `jal ra, off` or `jalr ra, off(rs1)`: a call, checked by [`Fn::call_after`].
+    Call,
+    /// `auipc rd, imm`: `rd` is the constant `pc + (imm << 12)`; the immediate is the raw 20 bits.
+    Auipc(u8, u32),
+    Load(LdOp, u8, u8, i32),
+    /// `Store(op, rs1, rs2, off)`: the base is `rs1`; the stored value is not recorded.
+    Store(StOp, u8, u8, i32),
+    Reject,
+}
+
+impl Effect {
+    /// The instruction writes gp: a register write, a load or an `auipc` into gp
+    /// (`Effect.writesGp`). `jal` and `jalr` into gp are [`Effect::Reject`] already.
+    pub fn writes_gp(self) -> bool {
+        matches!(
+            self,
+            Effect::Write(GP, _) | Effect::Load(_, GP, _, _) | Effect::Auipc(GP, _)
+        )
+    }
+}
+
+/// The rule table (`Instr.effect`).
+pub fn effect(i: &Instr) -> Effect {
+    use Form as F;
+    let w = |rd: nocompiler_rv::rv32::Reg, f: Form| Effect::Write(rd.0, f);
+    match *i {
+        Instr::Lui(rd, imm) => w(rd, F::Const(imm.value << 12)),
+        Instr::IOp(IOp::Addi, rd, rs1, imm) => w(rd, F::Addi(rs1.0, imm.signed())),
+        Instr::IOp(IOp::Slti | IOp::Sltiu, rd, _, _) => w(rd, F::Bool),
+        Instr::IOp(IOp::Xori, rd, rs1, imm) => w(rd, F::Xori(rs1.0, imm.signed())),
+        Instr::IOp(IOp::Ori, rd, _, _) => w(rd, F::Any),
+        Instr::IOp(IOp::Andi, rd, rs1, imm) => w(rd, F::Andi(rs1.0, imm.signed())),
+        Instr::Shift(ShOp::Slli, rd, rs1, sh) => w(rd, F::Slli(rs1.0, sh.value & 31)),
+        Instr::Shift(ShOp::Srli, rd, rs1, sh) => w(rd, F::Srli(rs1.0, sh.value & 31)),
+        Instr::Shift(ShOp::Srai, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Add, rd, rs1, rs2) => w(rd, F::Add(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Sub, rd, rs1, rs2) => w(rd, F::Sub(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Sll, rd, rs1, rs2) => w(rd, F::Sll(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Slt | ROp::Sltu, rd, _, _) => w(rd, F::Bool),
+        Instr::ROp(ROp::Xor | ROp::Sra | ROp::Or, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Srl, rd, rs1, rs2) => w(rd, F::Srl(rs1.0, rs2.0)),
+        Instr::ROp(ROp::And, rd, rs1, rs2) => w(rd, F::And(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Mul, rd, rs1, rs2) => w(rd, F::Mul(rs1.0, rs2.0)),
+        Instr::ROp(ROp::Mulh | ROp::Mulhsu | ROp::Mulhu, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Div | ROp::Divu | ROp::Rem, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Remu, rd, rs1, rs2) => w(rd, F::Remu(rs1.0, rs2.0)),
+        Instr::Branch(op, rs1, rs2, off) => Effect::Branch(op, rs1.0, rs2.0, off.signed()),
+        Instr::Jal(rd, off) if rd.0 == 0 => Effect::Jump(off.signed()),
+        Instr::Jal(rd, _) if rd.0 == 1 => Effect::Call,
+        Instr::Jalr(rd, rs1, off) if rd.0 == 0 && rs1.0 == 1 && off.signed() == 0 => Effect::Ret,
+        Instr::Jalr(rd, _, _) if rd.0 == 1 => Effect::Call,
+        Instr::Auipc(rd, imm) => Effect::Auipc(rd.0, imm.value),
+        Instr::Load(op, rd, rs1, off) => Effect::Load(op, rd.0, rs1.0, off.signed()),
+        Instr::Store(op, rs1, rs2, off) => Effect::Store(op, rs1.0, rs2.0, off.signed()),
+        _ => Effect::Reject,
+    }
+}
+
+/// The instruction at parcel `k` of the function's code (`Code.fetch (pcOf k)`).
+pub fn fetch(code: &Code, k: usize) -> Option<Decoded> {
+    let lo = *code.halves.get(k)?;
+    decode_at(lo, code.halves.get(k + 1).copied())
+}
+
+/// The index of the parcel at `pc_of k + off`, if it is one of the function's (`Fn.target`).
+pub fn target_of(entry: u32, size: usize, k: usize, off: i32) -> Option<usize> {
+    let pc = entry.wrapping_add(2 * k as u32);
+    let t = pc.wrapping_add(off as u32);
+    let j = (t.wrapping_sub(entry) / 2) as usize;
+    (entry.wrapping_add((2 * j) as u32) == t && j < size).then_some(j)
+}
+
+/// How a comparison with the window from `lo` reads a register of type `e` (`cmpRead`, unit U13): a
+/// constant as its representative in `[lo, lo + 2^32)`, with no condition; any other type as itself,
+/// on condition that it lies in the window (`inWindow`). `None` on overflow.
+fn cmp_read(lo: i128, e: &Lin) -> Option<(Lin, Option<Formula>)> {
+    match e.as_const() {
+        Some(c) => Some((Lin::konst(lo + c.checked_sub(lo)?.rem_euclid(TWO32)), None)),
+        None => {
+            let window = Formula::And(vec![
+                Formula::le(&Lin::konst(lo), e)?,
+                Formula::lt(e, &Lin::konst(lo + TWO32))?,
+            ]);
+            Some((e.clone(), Some(window)))
+        }
+    }
+}
+
+/// What `a < b` in the window from `lo` tells the two arms (`ltFacts`): `a < b` and `b ≤ a` of what the
+/// words read as, each as `¬g ∨ …` on condition `g` that the operands that are not constants lie in
+/// the window. The same formulas as the Lean checker's, so both add the same facts.
+fn lt_facts(lo: i128, a: &Lin, b: &Lin) -> Option<(Formula, Formula)> {
+    let (a, ga) = cmp_read(lo, a)?;
+    let (b, gb) = cmp_read(lo, b)?;
+    let g = match (ga, gb) {
+        (None, h) => h,
+        (Some(g), None) => Some(g),
+        (Some(g), Some(h)) => Some(Formula::And(vec![g, h])),
+    };
+    let only_if = |p: Formula| match &g {
+        None => p,
+        Some(g) => Formula::Or(vec![Formula::Not(Box::new(g.clone())), p]),
+    };
+    Some((only_if(Formula::lt(&a, &b)?), only_if(Formula::le(&b, &a)?)))
+}
+
+/// The signed window `[-2^31, 2^31)`; the unsigned one starts at 0.
+const SIGNED_LO: i128 = -(1 << 31);
+
+/// What a branch tells the two successors (`brFacts`).
+fn br_facts(s: &Ty, op: BrOp, rs1: u8, rs2: u8) -> (Vec<Formula>, Vec<Formula>) {
+    let lt = |lo: i128, a: &Lin, b: &Lin, taken_lt: bool| match lt_facts(lo, a, b) {
+        Some((lt, ge)) if taken_lt => (vec![lt], vec![ge]),
+        Some((lt, ge)) => (vec![ge], vec![lt]),
+        None => (vec![], vec![]),
+    };
+    match (op, s.reg(rs1), s.reg(rs2)) {
+        (BrOp::Bltu, Some(a), Some(b)) => lt(0, &a, &b, true),
+        (BrOp::Bgeu, Some(a), Some(b)) => lt(0, &a, &b, false),
+        (BrOp::Blt, Some(a), Some(b)) => lt(SIGNED_LO, &a, &b, true),
+        (BrOp::Bge, Some(a), Some(b)) => lt(SIGNED_LO, &a, &b, false),
+        (BrOp::Beq, Some(a), Some(b)) => match eq_mod32(&a, &b) {
+            Some(f) => (vec![f.clone()], vec![Formula::negate(f)]),
+            None => (vec![], vec![]),
+        },
+        (BrOp::Bne, Some(a), Some(b)) => match eq_mod32(&a, &b) {
+            Some(f) => (vec![Formula::negate(f.clone())], vec![f]),
+            None => (vec![], vec![]),
+        },
+        _ => (vec![], vec![]),
+    }
+}
+
+/// The constant a type says a register has: no variable in it (`litOf`).
+fn lit_of(e: Option<Lin>) -> Option<i128> {
+    e.and_then(|e| e.as_const())
+}
+
+/// The type of the written value, if it is a linear form of types the point has (`Form.ty`): exact,
+/// the word is that expression modulo 2^32. The sp rule needs this.
+fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
+    match f {
+        Form::Addi(rs1, imm) => s.reg(rs1)?.add_const(i128::from(imm)),
+        Form::Add(rs1, rs2) => s.reg(rs1)?.add(&s.reg(rs2)?),
+        Form::Slli(rs1, sh) => s.reg(rs1)?.scale(1i128 << sh),
+        Form::Const(w) => Some(Lin::konst(i128::from(w))),
+        Form::Sub(rs1, rs2) => s.reg(rs1)?.sub(&s.reg(rs2)?),
+        Form::Sll(rs1, rs2) => {
+            let a = s.reg(rs1)?;
+            let c = lit_of(s.reg(rs2))?;
+            a.scale(1i128 << c.rem_euclid(32))
+        }
+        Form::Mul(rs1, rs2) => match (s.reg(rs1), lit_of(s.reg(rs2))) {
+            (Some(a), Some(c)) => a.scale(c),
+            _ => match (lit_of(s.reg(rs1)), s.reg(rs2)) {
+                (Some(c), Some(b)) => b.scale(c),
+                _ => None,
+            },
+        },
+        Form::Xori(rs1, -1) => Lin::konst(-1).sub(&s.reg(rs1)?),
+        _ => None,
+    }
+}
+
+type Typed = Option<(Lin, Vec<Formula>)>;
+
+/// `x` unknown: `0 <= x < 2^32`.
+fn any_ty(x: Var) -> Typed {
+    Some((Lin::var(x), word_facts(x)))
+}
+
+/// `x` with `0 <= x < bound`.
+fn below_ty(x: Var, bound: i128) -> Typed {
+    let v = Lin::var(x);
+    Some((
+        v.clone(),
+        vec![Formula::Ge(v.clone()), Formula::lt(&v, &Lin::konst(bound))?],
+    ))
+}
+
+/// `x` is `a mod 2^k`: `0 <= x < 2^k` and `2^k | a - x` (`lowTy`).
+fn low_ty(a: Option<Lin>, x: Var, k: u32) -> Typed {
+    let v = Lin::var(x);
+    let pk = 1i128 << k;
+    let mut fs = vec![Formula::Ge(v.clone()), Formula::lt(&v, &Lin::konst(pk))?];
+    if let Some(a) = a {
+        fs.push(Formula::Dvd(pk, a.sub(&v)?));
+    }
+    Some((v, fs))
+}
+
+/// The `k <= 32` with `c = 2^k - 1` (`lowK`).
+fn low_k(c: i128) -> Option<u32> {
+    (0..=32).find(|k| c == (1i128 << k) - 1)
+}
+
+/// The `k <= 32` with `c = 2^32 - 2^k` (`highK`).
+fn high_k(c: i128) -> Option<u32> {
+    (0..=32).find(|k| c == TWO32 - (1i128 << k))
+}
+
+/// The type of `u & c`, `u` of type `a`, `0 <= c < 2^32` (`maskTy`).
+fn mask_ty(a: Option<Lin>, x: Var, c: i128) -> Typed {
+    if let Some(k) = low_k(c) {
+        return low_ty(a, x, k);
+    }
+    let v = Lin::var(x);
+    match (high_k(c), a) {
+        (Some(k), Some(a)) => {
+            let e = a.sub(&v)?;
+            Some((
+                e.clone(),
+                vec![
+                    Formula::Ge(v.clone()),
+                    Formula::lt(&v, &Lin::konst(1i128 << k))?,
+                    Formula::Dvd(1i128 << k, e),
+                ],
+            ))
+        }
+        _ => Some((
+            v.clone(),
+            vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(c))?],
+        )),
+    }
+}
+
+/// The type of `u % c` unsigned, `u` of type `a`, `0 <= c < 2^32` (`remuTy`).
+fn remu_ty(a: Option<Lin>, x: Var, c: i128) -> Typed {
+    if c == 0 {
+        return any_ty(x);
+    }
+    if let Some(k) = low_k(c - 1) {
+        return low_ty(a, x, k);
+    }
+    let v = Lin::var(x);
+    Some((
+        v.clone(),
+        vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(c - 1))?],
+    ))
+}
+
+/// The type of the written value and the facts about the fresh variable `x` that it uses
+/// (`Form.tyx`). A linear form has no facts. `None` on arithmetic overflow.
+fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
+    if let Some(e) = form_ty(s, form) {
+        return Some((e, vec![]));
+    }
+    match form {
+        Form::Srli(_, sh) => below_ty(x, 1i128 << (32 - sh)),
+        Form::Srl(_, rs2) => match lit_of(s.reg(rs2)) {
+            Some(c) => below_ty(x, 1i128 << (32 - c.rem_euclid(32))),
+            None => any_ty(x),
+        },
+        Form::Andi(rs1, imm) => mask_ty(s.reg(rs1), x, i128::from(imm).rem_euclid(TWO32)),
+        Form::And(rs1, rs2) => match (lit_of(s.reg(rs2)), lit_of(s.reg(rs1))) {
+            (Some(c), _) => mask_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
+            (None, Some(c)) => mask_ty(s.reg(rs2), x, c.rem_euclid(TWO32)),
+            (None, None) => any_ty(x),
+        },
+        Form::Remu(rs1, rs2) => match lit_of(s.reg(rs2)) {
+            Some(c) => remu_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
+            None => any_ty(x),
+        },
+        Form::Bool => {
+            let v = Lin::var(x);
+            Some((
+                v.clone(),
+                vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(1))?],
+            ))
+        }
+        _ => any_ty(x),
+    }
+}
+
+fn reg_name(r: u8) -> &'static str {
+    crate::isa::Reg(r).name()
+}
+
+/// A code region (`Dom`): `(base, bytes)` ranges.
+pub type Dom = Vec<(u32, u64)>;
+
+/// A callee in a function's table (`Fn.callees`): its entry, its signature and its full code
+/// region (its own parcels and those of its callees).
+#[derive(Clone, Debug)]
+pub struct Callee {
+    pub name: String,
+    pub entry: u32,
+    pub sig: Sig,
+    pub dom: Dom,
+}
+
+/// The ROM is mapped below the IRAM (`0x40800000`) in the ESP32-C61 address space; a call into
+/// it is refused, because the ROM's bytes, sizes and stack use are not in the ELF.
+pub const ROM: std::ops::Range<u32> = 0x4000_0000..0x4080_0000;
+
+/// What `Lean`'s `Fn` has, with the names of the variables for diagnostics.
+#[derive(Clone, Debug)]
+pub struct Fn {
+    pub name: String,
+    pub sig: Sig,
+    /// The entry address (2-aligned) and the number of 16-bit parcels.
+    pub entry: u32,
+    pub size: usize,
+    /// The variable standing for the entry value of each kept register, in `KEPT` order.
+    pub reg_var: Vec<(u8, Var)>,
+    pub loops: Vec<Loop>,
+    /// The record: the type before the instruction that starts at each parcel index, in
+    /// increasing order of the index.
+    pub types: Vec<(usize, Ty)>,
+    /// Fresh variables are allocated from here up.
+    pub fresh: u32,
+    pub names: Names,
+    /// Entailment queries asked (for the report).
+    pub queries: Cell<u64>,
+    /// The functions a call may go to (`callees`): the ones of the closed set that this
+    /// function calls, each with its full code region.
+    pub callees: Vec<Callee>,
+    /// The names of the function symbols of the image, for the diagnostics of a refused call.
+    pub symbols: Vec<(u32, String)>,
+}
+
+type R<T> = Result<T, Reject>;
+
+/// A borrowed global variable (`globCap`, unit U15b): its byte range `[base, base + len)` and mode.
+#[derive(Clone, Copy, Debug)]
+struct Glob {
+    base: i128,
+    len: i128,
+    rw: bool,
+}
+
+impl Glob {
+    fn end(&self) -> i128 {
+        self.base + self.len
+    }
+    /// The range lies inside `x`'s (`coversCap` without the mode).
+    fn contains(&self, x: &Glob) -> bool {
+        self.base <= x.base && x.end() <= self.end()
+    }
+    /// `coversCap`: inside, and read-write if `x` is.
+    fn covers(&self, x: &Glob) -> bool {
+        (self.rw || !x.rw) && self.contains(x)
+    }
+    fn meets(&self, x: &Glob) -> bool {
+        self.base < x.end() && x.base < self.end()
+    }
+    fn show(&self) -> String {
+        format!(
+            "bytes [{:#010x}, {:#010x}) {}",
+            self.base,
+            self.end(),
+            if self.rw { "rw" } else { "ro" }
+        )
+    }
+}
+
+/// `globCap`: a borrow of a global variable, an unguarded byte range whose base and length are
+/// numbers ([`witness::const_range`](super::witness::const_range)), without fields on entry or exit,
+/// not on the heap, at least one byte long and inside the address space. Err says what it is not.
+fn glob_cap(b: &crate::sig::SigCap) -> Result<Glob, String> {
+    if !super::witness::const_range(b) {
+        return Err("its base or length is not a number, or it is guarded".into());
+    }
+    if b.out_fields.as_ref().is_some_and(|f| !f.is_empty()) {
+        return Err("it has exit fields".into());
+    }
+    let CapKind::Bytes {
+        base,
+        len,
+        mode,
+        heap,
+        fields,
+        u8s,
+    } = &b.kind
+    else {
+        return Err("it is a token".into());
+    };
+    if *heap || !fields.is_empty() || !u8s.is_empty() {
+        return Err("it is on the heap or has fields".into());
+    }
+    let (base, len) = (base.konst, len.konst);
+    if !(0 <= base && 0 < len && base + len <= 1 << 32) {
+        return Err(format!(
+            "its range ({base:#x}, {len} bytes) is empty or leaves the address space"
+        ));
+    }
+    Ok(Glob {
+        base,
+        len,
+        rw: *mode == Mode::Rw,
+    })
+}
+
+/// `globApart`: two global variables of a callee may be lent together: both read-only, or apart.
+fn glob_apart(x: &Glob, y: &Glob) -> bool {
+    (!x.rw && !y.rw) || x.end() <= y.base || y.end() <= x.base
+}
+
+impl Fn {
+    pub fn pc_of(&self, k: usize) -> u32 {
+        self.entry.wrapping_add((2 * k) as u32)
+    }
+
+    /// The code region: the function's own parcels (`Fn.dom`).
+    pub fn dom(&self) -> Dom {
+        vec![(self.entry, 2 * self.size as u64)]
+    }
+
+    /// The code region of the function and of every callee (`Fn.fullDom`).
+    pub fn full_dom(&self) -> Dom {
+        let mut d = self.dom();
+        for c in &self.callees {
+            d.extend(c.dom.iter().copied());
+        }
+        d
+    }
+
+    pub fn ty_at(&self, k: usize) -> Option<&Ty> {
+        self.types.iter().find(|(j, _)| *j == k).map(|(_, t)| t)
+    }
+
+    /// Parameters and entry values: never rebound.
+    pub fn protected_vars(&self) -> Vec<Var> {
+        let mut v = self.sig.params.clone();
+        v.extend(self.reg_var.iter().map(|(_, x)| *x));
+        v
+    }
+
+    /// The facts that hold at every point (`globFacts`): the signature's ([`Fn::sig_facts`]) and
+    /// (unit U15c) the `in` clauses of the kept registers ([`Fn::kept_in_facts`]).
+    pub fn glob_facts(&self) -> Vec<Formula> {
+        let mut v = self.sig_facts();
+        v.extend(self.kept_in_facts());
+        v
+    }
+
+    /// (Unit U15c) What the `in` clause of a kept register says (`in gp: int(c)`), as facts about
+    /// the variable of the register's entry value: a word, equal to the clause's expression modulo
+    /// 2^32 (`keptInFacts`). The register's type stays that variable ([`Fn::init_ty`]).
+    pub fn kept_in_facts(&self) -> Vec<Formula> {
+        let mut v = Vec::new();
+        for (r, e) in &self.sig.ins {
+            if let Some((_, x)) = self.reg_var.iter().find(|(q, _)| *q == r.0) {
+                v.extend(eq_mod32(&Lin::var(*x), e));
+                v.extend(word_facts(*x));
+            }
+        }
+        v
+    }
+
+    /// The facts of the signature alone: the entry constraint and the borrowed capabilities'
+    /// ranges. They mention parameters only (what a witness values, `witness.rs`).
+    pub fn sig_facts(&self) -> Vec<Formula> {
+        let mut v: Vec<Formula> = self.sig.pre.clone();
+        for b in &self.sig.borrow {
+            if let CapKind::Bytes { base, len, .. } = &b.kind {
+                v.push(Formula::Ge(base.clone()));
+                v.push(Formula::Ge(len.clone()));
+                if let Some(e) = base
+                    .add(len)
+                    .and_then(|e| Formula::le(&e, &Lin::konst(TWO32)))
+                {
+                    v.push(e);
+                }
+            }
+        }
+        v
+    }
+
+    // ---- names, for diagnostics ----
+
+    fn var_name(&self, v: Var) -> String {
+        if (v.0 as usize) < self.names.len() {
+            self.names.name(v).to_string()
+        } else {
+            format!("v{}", v.0)
+        }
+    }
+
+    pub fn show_lin(&self, l: &Lin) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (v, c) in &l.terms {
+            let n = self.var_name(*v);
+            parts.push(match *c {
+                1 => n,
+                -1 => format!("-{n}"),
+                c => format!("{c}{n}"),
+            });
+        }
+        if l.konst != 0 || parts.is_empty() {
+            parts.push(l.konst.to_string());
+        }
+        parts.join(" + ").replace("+ -", "- ")
+    }
+
+    pub fn show_formula(&self, f: &Formula) -> String {
+        match f {
+            Formula::True => "true".into(),
+            Formula::False => "false".into(),
+            Formula::Ge(e) => format!("{} >= 0", self.show_lin(e)),
+            Formula::Eq(e) => format!("{} = 0", self.show_lin(e)),
+            Formula::Dvd(c, e) => format!("{c} | {}", self.show_lin(e)),
+            Formula::And(fs) => format!(
+                "({})",
+                fs.iter()
+                    .map(|g| self.show_formula(g))
+                    .collect::<Vec<_>>()
+                    .join(" && ")
+            ),
+            Formula::Or(fs) => format!(
+                "({})",
+                fs.iter()
+                    .map(|g| self.show_formula(g))
+                    .collect::<Vec<_>>()
+                    .join(" || ")
+            ),
+            Formula::Not(g) => format!("!({})", self.show_formula(g)),
+        }
+    }
+
+    // ---- entailment ----
+
+    /// `Psi |- goal`, with `Psi` the global facts and the type's (`Fn.ent`). An overflow or a
+    /// spent budget is "not entailed".
+    pub fn ent(&self, s: &Ty, goal: &Formula) -> bool {
+        self.queries.set(self.queries.get() + 1);
+        let mut hyps = self.glob_facts();
+        hyps.extend(s.facts.iter().cloned());
+        presburger::prove(&hyps, goal) == Verdict::Proved
+    }
+
+    /// The facts of `s` contradict each other (`Fn.dead`, unit U11): the negation of one of them
+    /// follows. The Lean checker asks `¬p` for each fact `p` (its procedure keeps only the facts
+    /// that share a variable with the goal, so the goal `false` would see none of them); this asks
+    /// the same, after a first query `false` with every fact (which fails on a live type, the usual
+    /// case). A spent budget is "not dead": this side may be stricter than Lean, not weaker.
+    pub fn dead(&self, s: &Ty) -> bool {
+        self.ent(s, &Formula::False)
+            && s.facts
+                .iter()
+                .any(|p| self.ent(s, &Formula::Not(Box::new(p.clone()))))
+    }
+
+    /// `a == b (mod 2^32)` under Psi (`Fn.entEq`).
+    pub fn ent_eq(&self, s: &Ty, a: &Lin, b: &Lin) -> bool {
+        a == b || eq_mod32(a, b).is_some_and(|f| self.ent(s, &f))
+    }
+
+    fn subst_lin(l: &Lin, theta: &Subst) -> R<Lin> {
+        l.subst_all(theta)
+            .ok_or_else(|| Reject::plain(Rule::Edge, "overflow in a substitution"))
+    }
+
+    fn subst_formula(f: &Formula, theta: &Subst) -> R<Formula> {
+        f.map_lin(&mut |l| l.subst_all(theta))
+            .ok_or_else(|| Reject::plain(Rule::Edge, "overflow in a substitution"))
+    }
+
+    /// `S <= theta S'`: every fact and register type of `S'` follows from `S` (`Fn.sub`).
+    pub fn sub(&self, s: &Ty, theta: &Subst, sp: &Ty) -> R<()> {
+        for p in &sp.facts {
+            let q = Self::subst_formula(p, theta)?;
+            if !self.ent(s, &q) {
+                return Err(Reject::plain(
+                    Rule::Edge,
+                    format!(
+                        "the target's fact {} does not follow",
+                        self.show_formula(&q)
+                    ),
+                ));
+            }
+        }
+        for (r, e2) in &sp.regs {
+            let want = Self::subst_lin(e2, theta)?;
+            match s.reg(*r) {
+                None => {
+                    return Err(Reject::plain(
+                        Rule::Edge,
+                        format!(
+                            "{} has no type here, the target needs {}",
+                            reg_name(*r),
+                            self.show_lin(&want)
+                        ),
+                    ));
+                }
+                Some(e) => {
+                    if !self.ent_eq(s, &e, &want) {
+                        return Err(Reject::plain(
+                            Rule::Edge,
+                            format!(
+                                "{} is {} here, the target needs {} (mod 2^32)",
+                                reg_name(*r),
+                                self.show_lin(&e),
+                                self.show_lin(&want)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for (c, e2) in &sp.slots {
+            let want = Self::subst_lin(e2, theta)?;
+            match s.slots.iter().find(|(d, _)| d == c) {
+                None => {
+                    return Err(Reject::plain(
+                        Rule::Edge,
+                        format!(
+                            "the stack slot at sp0{c:+} is not known here, the target needs {}",
+                            self.show_lin(&want)
+                        ),
+                    ));
+                }
+                Some((_, e)) => {
+                    if !self.ent_eq(s, e, &want) {
+                        return Err(Reject::plain(
+                            Rule::Edge,
+                            format!(
+                                "the stack slot at sp0{c:+} is {} here, the target needs {} (mod 2^32)",
+                                self.show_lin(e),
+                                self.show_lin(&want)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- instantiation (an untrusted heuristic: `edge_ok` re-checks any theta) ----
+
+    /// Find `theta y` from a register whose target type is `c + a*y + rest` with every variable
+    /// of `rest` already known (`STy.solveFrom`).
+    fn solve_from(s: &Ty, t: &Ty, theta: &Subst, y: Var, known: &[Var]) -> Option<Lin> {
+        t.regs.iter().find_map(|(r, e2)| {
+            let e = s.reg(*r)?;
+            let a = e2.coef(y);
+            if a == 0 {
+                return None;
+            }
+            let mut rest = e2.clone();
+            rest.terms.remove(&y);
+            if !rest.vars().all(|x| known.contains(&x)) {
+                return None;
+            }
+            let diff = e.sub(&rest.subst_all(theta)?)?;
+            if a == 1 || a == -1 {
+                diff.scale(a)
+            } else if diff.konst % a == 0 && diff.terms.values().all(|c| c % a == 0) {
+                Some(Lin {
+                    terms: diff.terms.iter().map(|(v, c)| (*v, c / a)).collect(),
+                    konst: diff.konst / a,
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Solve `a = b` for `y` (`STy.solveLin`).
+    fn solve_lin(a: &Lin, b: &Lin, y: Var) -> Option<Lin> {
+        let k = a.coef(y);
+        if k == 0 {
+            return None;
+        }
+        let mut rest = a.clone();
+        rest.terms.remove(&y);
+        let l = b.sub(&rest)?;
+        if l.konst % k == 0 && l.terms.values().all(|c| c % k == 0) {
+            Some(Lin {
+                terms: l.terms.iter().map(|(v, c)| (*v, c / k)).collect(),
+                konst: l.konst / k,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Candidates for `y` from a target fact matched against the source facts of the same shape
+    /// (`STy.factCands`).
+    fn fact_cands(s: &Ty, theta: &Subst, y: Var, p: &Formula) -> Vec<Lin> {
+        let mut out = Vec::new();
+        match p {
+            Formula::Dvd(c, a) => {
+                if let Some(a) = a.subst_all(theta) {
+                    for q in &s.facts {
+                        if let Formula::Dvd(c2, b) = q
+                            && c == c2
+                            && let Some(e) = Self::solve_lin(&a, b, y)
+                        {
+                            out.push(e);
+                        }
+                    }
+                }
+            }
+            Formula::Eq(a) => {
+                if let Some(a) = a.subst_all(theta) {
+                    for q in &s.facts {
+                        if let Formula::Eq(b) = q {
+                            out.extend(Self::solve_lin(&a, b, y));
+                            out.extend(b.scale(-1).and_then(|nb| Self::solve_lin(&a, &nb, y)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// `STy.instantiate`: the substitution for `new_vars` (the variables of the target `t` that
+    /// the source `s` does not have), found through the registers and then the facts.
+    fn instantiate(s: &Ty, t: &Ty, new_vars: &[Var]) -> Subst {
+        let mut known: Vec<Var> = s
+            .vars()
+            .into_iter()
+            .chain(t.vars())
+            .filter(|x| !new_vars.contains(x))
+            .collect();
+        let mut theta = Subst::new();
+        for _ in 0..3 {
+            for &y in new_vars {
+                if theta.contains_key(&y) {
+                    continue;
+                }
+                if let Some(e) = Self::solve_from(s, t, &theta, y, &known) {
+                    theta.insert(y, e);
+                    known.push(y);
+                }
+            }
+        }
+        // `instantiateExt`: more of theta from the target's facts, twice
+        for _ in 0..2 {
+            for &y in new_vars {
+                if theta.contains_key(&y) {
+                    continue;
+                }
+                let mut best: Option<Lin> = None;
+                for p in &t.facts {
+                    let mut vs = std::collections::BTreeSet::new();
+                    p.vars(&mut vs);
+                    if !vs.contains(&y) {
+                        continue;
+                    }
+                    for e in Self::fact_cands(s, &theta, y, p) {
+                        if !e
+                            .vars()
+                            .all(|x| !new_vars.contains(&x) || theta.contains_key(&x))
+                        {
+                            continue;
+                        }
+                        if best.as_ref().is_none_or(|b| e.terms.len() < b.terms.len()) {
+                            best = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = best {
+                    theta.insert(y, e);
+                }
+            }
+        }
+        theta
+    }
+
+    // ---- edges ----
+
+    pub fn loop_at(&self, k: usize) -> Option<&Loop> {
+        self.loops.iter().find(|l| l.head == k)
+    }
+
+    /// Check the edge from instruction `k` (or the entry, `k = None`) to `kp`, the type after
+    /// the instruction being `s`, under `theta` (`Fn.edgeOk`).
+    fn edge_ok(&self, k: Option<usize>, s: &Ty, sp: &Ty, kp: usize, theta: &Subst) -> R<()> {
+        let at = |m: String| match k {
+            Some(k) => Reject::at(Rule::Edge, k, m),
+            None => Reject::plain(Rule::Edge, m),
+        };
+        let back = k.is_some_and(|k| kp <= k);
+        if kp >= self.size {
+            return Err(at(format!("the edge leaves the function (parcel {kp})")));
+        }
+        let prot = self.protected_vars();
+        for y in theta.keys() {
+            if prot.contains(y) {
+                return Err(at(format!(
+                    "the edge to offset {:#x} would rebind {}, a parameter or an entry value",
+                    2 * kp,
+                    self.var_name(*y)
+                )));
+            }
+            for l in &self.loops {
+                let restricted = match k {
+                    Some(k) => in_loop(l, k) && in_loop(l, kp) && !(back && l.head == kp),
+                    None => false,
+                };
+                if restricted && l.meas.vars().any(|x| x == *y) {
+                    return Err(at(format!(
+                        "an edge inside the loop at offset {:#x} would rebind {}, a variable of its measure",
+                        2 * l.head,
+                        self.var_name(*y)
+                    )));
+                }
+            }
+        }
+        if back && self.loop_at(kp).is_none() {
+            return Err(Reject::at(
+                Rule::Rank,
+                k.expect("back edge has a source"),
+                format!(
+                    "backward edge to offset {:#x}, which is not the head of a loop (annotate it with `inv [..] .. decreases ..`)",
+                    2 * kp
+                ),
+            ));
+        }
+        self.sub(s, theta, sp)
+            .map_err(|e| at(format!("edge to offset {:#x}: {}", 2 * kp, e.msg)))?;
+        if back {
+            let k = k.expect("back edge has a source");
+            let l = self.loop_at(kp).expect("a loop head, checked above");
+            if !in_loop(l, k) {
+                return Err(Reject::at(
+                    Rule::Rank,
+                    k,
+                    format!(
+                        "backward edge to the loop head at offset {:#x}, from outside the loop's interval",
+                        2 * kp
+                    ),
+                ));
+            }
+            let nonneg = Formula::Ge(l.meas.clone());
+            if !self.ent(s, &nonneg) {
+                return Err(Reject::at(
+                    Rule::Rank,
+                    k,
+                    format!(
+                        "the measure {} of the loop at offset {:#x} is not known to be non-negative",
+                        self.show_lin(&l.meas),
+                        2 * kp
+                    ),
+                ));
+            }
+            let m2 = Self::subst_lin(&l.meas, theta)?;
+            let lower = Formula::lt(&m2, &l.meas)
+                .ok_or_else(|| Reject::plain(Rule::Rank, "overflow in a measure"))?;
+            if !self.ent(s, &lower) {
+                return Err(Reject::at(
+                    Rule::Rank,
+                    k,
+                    format!(
+                        "the backward edge does not lower the measure {} of the loop at offset {:#x} (it becomes {})",
+                        self.show_lin(&l.meas),
+                        2 * kp,
+                        self.show_lin(&m2)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the edge; the instantiation is found heuristically (untrusted, `edge_ok` re-checks).
+    /// A target without a recorded type is rejected (`Fn.edge`).
+    pub fn edge(&self, k: Option<usize>, s: &Ty, kp: usize) -> R<()> {
+        let Some(sp) = self.ty_at(kp) else {
+            let m = format!("no type is recorded at offset {:#x}", 2 * kp);
+            return Err(match k {
+                Some(k) => Reject::at(Rule::Edge, k, m),
+                None => Reject::plain(Rule::Edge, m),
+            });
+        };
+        let back = k.is_some_and(|k| kp <= k);
+        let sv = s.vars();
+        let prot = self.protected_vars();
+        // a register whose type is a bare variable that the source does not have there
+        let changed: Vec<Var> = sp
+            .regs
+            .iter()
+            .filter_map(|(r, e2)| {
+                let y = e2.as_var()?;
+                (s.reg(*r).as_ref() != Some(e2)).then_some(y)
+            })
+            .collect();
+        let bindable = |x: Var| {
+            !prot.contains(&x)
+                && self.loops.iter().all(|l| {
+                    let restricted = match k {
+                        Some(k) => in_loop(l, k) && in_loop(l, kp) && !(back && l.head == kp),
+                        None => false,
+                    };
+                    !restricted || !l.meas.vars().any(|v| v == x)
+                })
+        };
+        let mut nv: Vec<Var> = Vec::new();
+        if back && let Some(l) = self.loop_at(kp) {
+            nv.extend(l.vars.iter().copied());
+        }
+        let mut new_in_target: Vec<Var> =
+            sp.vars().into_iter().filter(|x| !sv.contains(x)).collect();
+        new_in_target.dedup();
+        nv.extend(new_in_target);
+        let mut ch: Vec<Var> = changed.into_iter().filter(|x| bindable(*x)).collect();
+        ch.sort();
+        ch.dedup();
+        nv.extend(ch);
+        let theta = Self::instantiate(s, sp, &nv);
+        match self.edge_ok(k, s, sp, kp, &theta) {
+            // a path never taken (U11): `edgeOk0 || (k' < size && dead S)`
+            Err(_) if kp < self.size && self.dead(s) => Ok(()),
+            r => r,
+        }
+    }
+
+    // ---- rules ----
+
+    /// A fresh variable for the instruction at a point of type `s` (`freshAt`).
+    pub fn fresh_at(&self, s: &Ty) -> Var {
+        Var(self.fresh.max(s.max_var() + 1))
+    }
+
+    /// A load of `w` bytes at `e` stays inside a borrowed byte capability and is aligned to its
+    /// width (`loadOk`). Err names what failed.
+    fn load_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
+        let mut why = String::from("there is no borrowed byte range");
+        let mut inside = false;
+        for b in &self.sig.borrow {
+            let CapKind::Bytes { base, len, .. } = &b.kind else {
+                continue;
+            };
+            let lo = Formula::le(base, e);
+            let hi = e
+                .add_const(i128::from(w))
+                .zip(base.add(len))
+                .and_then(|(a, b)| Formula::le(&a, &b));
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => {
+                    if !self.ent(s, &lo) {
+                        why = format!(
+                            "the address {} is not known to be at or above the range's start {}",
+                            self.show_lin(e),
+                            self.show_lin(base)
+                        );
+                    } else if !self.ent(s, &hi) {
+                        why = format!(
+                            "the {w}-byte access at {} is not known to end inside the range [{}, {} + {})",
+                            self.show_lin(e),
+                            self.show_lin(base),
+                            self.show_lin(base),
+                            self.show_lin(len)
+                        );
+                    } else {
+                        inside = true;
+                        break;
+                    }
+                }
+                _ => why = "overflow".into(),
+            }
+        }
+        if !inside {
+            return Err(why);
+        }
+        if w != 1 && !self.ent(s, &Formula::Dvd(i128::from(w), e.clone())) {
+            return Err(format!(
+                "the address {} is not known to be a multiple of {w} (a misaligned access gets the machine stuck)",
+                self.show_lin(e)
+            ));
+        }
+        Ok(())
+    }
+
+    /// A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is
+    /// aligned to its width (`storeOk`). Err names what failed.
+    fn store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
+        let mut why = String::from("there is no borrowed read-write byte range");
+        let mut inside = false;
+        for b in &self.sig.borrow {
+            let CapKind::Bytes {
+                base, len, mode, ..
+            } = &b.kind
+            else {
+                continue;
+            };
+            if *mode != Mode::Rw {
+                continue;
+            }
+            let lo = Formula::le(base, e);
+            let hi = e
+                .add_const(i128::from(w))
+                .zip(base.add(len))
+                .and_then(|(a, b)| Formula::le(&a, &b));
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => {
+                    if !self.ent(s, &lo) {
+                        why = format!(
+                            "the address {} is not known to be at or above the range's start {}",
+                            self.show_lin(e),
+                            self.show_lin(base)
+                        );
+                    } else if !self.ent(s, &hi) {
+                        why = format!(
+                            "the {w}-byte store at {} is not known to end inside the range [{}, {} + {})",
+                            self.show_lin(e),
+                            self.show_lin(base),
+                            self.show_lin(base),
+                            self.show_lin(len)
+                        );
+                    } else {
+                        inside = true;
+                        break;
+                    }
+                }
+                _ => why = "overflow".into(),
+            }
+        }
+        if !inside {
+            return Err(why);
+        }
+        if w != 1 && !self.ent(s, &Formula::Dvd(i128::from(w), e.clone())) {
+            return Err(format!(
+                "the address {} is not known to be a multiple of {w} (a misaligned access gets the machine stuck)",
+                self.show_lin(e)
+            ));
+        }
+        Ok(())
+    }
+
+    /// A load of `w` bytes at `e` is a word of the peripheral window (`ioLoadOk`, unit U14b): `w`
+    /// is 4, the four bytes lie in `[0x60000000, 0x600D0000)` and `e` is 4-aligned. The
+    /// conjuncts are Lean's; only the order differs, which changes the message, not the verdict.
+    /// Err is `None` when the address is not known to be at or above the window's start (the
+    /// access was not meant for the window), and otherwise names what failed.
+    fn io_load_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), Option<String>> {
+        self.io_word_ok(s, e, w, false)
+    }
+
+    /// The conjuncts of `ioLoadOk`, for a load or (`store`) a store; only the width's message
+    /// differs.
+    fn io_word_ok(&self, s: &Ty, e: &Lin, w: u32, store: bool) -> Result<(), Option<String>> {
+        if !Formula::le(&Lin::konst(IO_LO), e).is_some_and(|f| self.ent(s, &f)) {
+            return Err(None);
+        }
+        if w != 4 {
+            return Err(Some(if store {
+                format!(
+                    "a {w}-byte store to the peripheral window (only `sw`, a 4-byte word, may write it)"
+                )
+            } else {
+                format!(
+                    "a {w}-byte load from the peripheral window (only `lw`, a 4-byte word, may read it)"
+                )
+            }));
+        }
+        if !e
+            .add_const(4)
+            .and_then(|t| Formula::le(&t, &Lin::konst(IO_HI)))
+            .is_some_and(|f| self.ent(s, &f))
+        {
+            return Err(Some(format!(
+                "the 4-byte access at {} is not known to end inside the peripheral window [0x60000000, 0x600d0000)",
+                self.show_lin(e)
+            )));
+        }
+        if !self.ent(s, &Formula::Dvd(4, e.clone())) {
+            return Err(Some(format!(
+                "the address {} in the peripheral window is not known to be a multiple of 4",
+                self.show_lin(e)
+            )));
+        }
+        Ok(())
+    }
+
+    /// A store of `w` bytes at `e` is a word of the window that a store may write (`ioStoreOk`,
+    /// unit U14c): the conjuncts of `ioLoadOk`, then, for each block `[b, b + n)` of `io_deny()` in
+    /// order, `e + 4 ≤ b ∨ b + n ≤ e`. Err as for `io_load_ok`; a block not shown apart is named.
+    fn io_store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), Option<String>> {
+        self.io_word_ok(s, e, w, true)?;
+        for (name, b, n) in io_deny() {
+            let apart = e.add_const(4).and_then(|t| {
+                Some(Formula::Or(vec![
+                    Formula::le(&t, &Lin::konst(b))?,
+                    Formula::le(&Lin::konst(b + n), e)?,
+                ]))
+            });
+            if !apart.is_some_and(|f| self.ent(s, &f)) {
+                return Err(Some(format!(
+                    "the 4-byte store at {} is not known to be apart from {name} [{b:#x}, {:#x}), a block no store may write",
+                    self.show_lin(e),
+                    b + n
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- the stack frame (U8) ----
+
+    /// The variable of the entry sp (`spVar`).
+    fn sp_var(&self) -> Option<Var> {
+        self.reg_var.iter().find(|(r, _)| *r == SP).map(|(_, x)| *x)
+    }
+
+    /// What is known of the entry sp `sp0`, read by the queries of a stack access only
+    /// (`spFacts`): in the address space, 16-aligned, at least `stack`.
+    fn sp_facts(&self) -> Vec<Formula> {
+        match self.sp_var() {
+            Some(x) => {
+                let mut v = word_facts(x);
+                v.push(Formula::Dvd(16, Lin::var(x)));
+                if let Some(f) = Formula::le(&Lin::konst(self.sig.stack), &Lin::var(x)) {
+                    v.push(f);
+                }
+                v
+            }
+            None => vec![],
+        }
+    }
+
+    /// `e` is `sp0 + c`, syntactically (`offOf`): the only variable is sp0's, with coefficient 1.
+    fn off_of(&self, e: &Lin) -> Option<i128> {
+        let x = self.sp_var()?;
+        (e.terms.len() == 1 && e.coef(x) == 1).then_some(e.konst)
+    }
+
+    /// A load or store of `w` bytes at `e` is in the stack region `[sp0 - stack, sp0)`, not below
+    /// the current sp, and aligned to its width (`stackOk`). Err names what failed.
+    fn stack_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
+        let (Some(x), Some(es)) = (self.sp_var(), s.reg(SP)) else {
+            return Err("sp has no type".into());
+        };
+        let s1 = s.add_facts(self.sp_facts());
+        let vx = Lin::var(x);
+        let low = vx.add_const(-self.sig.stack);
+        let top = e.add_const(i128::from(w));
+        if !low
+            .and_then(|l| Formula::le(&l, &es))
+            .is_some_and(|f| self.ent(&s1, &f))
+        {
+            return Err("sp is not known to be within `stack` of the entry sp".into());
+        }
+        if !Formula::le(&es, e).is_some_and(|f| self.ent(&s1, &f)) {
+            return Err(format!(
+                "the address {} is not known to be at or above the current sp {}",
+                self.show_lin(e),
+                self.show_lin(&es)
+            ));
+        }
+        if !top
+            .and_then(|t| Formula::le(&t, &vx))
+            .is_some_and(|f| self.ent(&s1, &f))
+        {
+            return Err(format!(
+                "the {w}-byte access at {} is not known to end below the entry sp",
+                self.show_lin(e)
+            ));
+        }
+        if w != 1 && !self.ent(&s1, &Formula::Dvd(i128::from(w), e.clone())) {
+            return Err(format!(
+                "the address {} is not known to be a multiple of {w} (a misaligned access gets the machine stuck)",
+                self.show_lin(e)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The slots after a store of `w` bytes of `v` at `e` in the stack (`slotsAfter`): the
+    /// overlapped ones go; a 4-byte store at a known offset becomes a slot; an unknown offset
+    /// forgets them all.
+    fn slots_after(&self, s: &Ty, e: &Lin, w: u32, v: Option<Lin>) -> Vec<(i128, Lin)> {
+        let Some(c) = self.off_of(e) else {
+            return vec![];
+        };
+        let w = i128::from(w);
+        let kept = s
+            .slots
+            .iter()
+            .filter(|(d, _)| d + 4 <= c || c + w <= *d)
+            .cloned();
+        match v {
+            Some(v) if w == 4 => std::iter::once((c, v)).chain(kept).collect(),
+            _ => kept.collect(),
+        }
+    }
+
+    /// The type of the slot a load at `e` reads, if it is one (`slotTy`).
+    fn slot_ty(&self, s: &Ty, e: &Lin) -> Option<Lin> {
+        let c = self.off_of(e)?;
+        s.slots
+            .iter()
+            .find(|(d, _)| *d == c)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// The type after a load from the stack into `rd` (`loadTy`).
+    fn load_ty(&self, s: &Ty, op: LdOp, rd: u8, e: &Lin) -> Ty {
+        match (op, self.slot_ty(s, e)) {
+            (LdOp::Lw, Some(v)) => s.set_reg(rd, v),
+            _ => self.write_ty(s, rd, Form::Any),
+        }
+    }
+
+    /// What a rejected access says: why it is not in a borrowed range, and, when the signature has a
+    /// stack, why it is not in the stack frame either.
+    fn access_msg(&self, heap: Result<(), String>, stack: String) -> String {
+        let heap = heap.err().unwrap_or_default();
+        if self.sig.stack > 0 {
+            format!("{heap}; and it is not in the stack frame: {stack}")
+        } else {
+            heap
+        }
+    }
+
+    /// The type after writing `rd` by `form` (`writeTy`).
+    fn write_ty(&self, s: &Ty, rd: u8, form: Form) -> Ty {
+        let x = self.fresh_at(s);
+        match form_tyx(s, form, x) {
+            Some((e, fs)) => s.set_reg(rd, e).add_facts(fs),
+            None => s.set_any(rd, x),
+        }
+    }
+
+    // ---- calls (U9b) ----
+
+    /// The address a call at point `k` goes to: `jal`'s, or `jalr`'s when the register is a known
+    /// constant (`callTarget`). Err says why not.
+    fn call_target(&self, k: usize, s: &Ty, i: &Instr) -> Result<u32, String> {
+        match *i {
+            Instr::Jal(_, off) => Ok(self.pc_of(k).wrapping_add(off.signed() as u32)),
+            Instr::Jalr(_, rs1, off) => match s.reg(rs1.0) {
+                Some(e) if e.terms.is_empty() => {
+                    let c = e.konst.rem_euclid(TWO32) as u32;
+                    Ok(c.wrapping_add(off.signed() as u32) & !1)
+                }
+                Some(e) => Err(format!(
+                    "the call goes through {}, whose value {} is not a known constant (a call through a register of unknown value is not supported)",
+                    reg_name(rs1.0),
+                    self.show_lin(&e)
+                )),
+                None => Err(format!(
+                    "the call goes through {}, which has no type here",
+                    reg_name(rs1.0)
+                )),
+            },
+            _ => Err("not a call".into()),
+        }
+    }
+
+    /// Why a call to `t` is not to a function of the closed set.
+    fn outside_msg(&self, t: u32) -> String {
+        // a call that is never made needs no callee (U11)
+        const DEAD: &str = ". A call on a path that the facts rule out is accepted without it: if the call is never made (an `assert` on an argument), say so in the entry constraint (`where`), with the bounds of the word (`0 < p ∧ p < 2^32`, not `p ≠ 0`); a comparison (`bltu`, `bge`, ...) tells only of operands inside its window (`0 ≤ x ∧ x ≤ 5`, not `x ≤ 5`)";
+        let named = self.symbols.iter().find(|(a, _)| *a == t).map(|(_, n)| n);
+        let msg = match named {
+            Some(n) if n == &self.name => format!(
+                "the call goes to {t:#010x}, this function itself; a recursive call is not supported (the closed set has no cycle)"
+            ),
+            Some(n) => format!(
+                "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run, or `--assume {n}=FILE.ann` to assume its contract (the result is then `proved_assuming`)"
+            ),
+            None if ROM.contains(&t) => format!(
+                "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): a ROM function has no bytes or size in the image, so a call to it can neither be proved nor assumed",
+                ROM.start, ROM.end
+            ),
+            None => format!(
+                "the call goes to {t:#010x}, which is not the entry of a function symbol of the image, and not in the closed set"
+            ),
+        };
+        if named == Some(&self.name) {
+            msg
+        } else {
+            msg + DEAD
+        }
+    }
+
+    /// The shape of a callee's signature that a call can use (`calleeSigOk`). Err says what is
+    /// outside it. (Unit U15b) Its only capabilities are borrowed global variables
+    /// ([`glob_cap`]), every two of which may be lent together (`globSep`).
+    fn callee_sig_ok(g: &Sig) -> Result<(), String> {
+        if !(g.take.is_empty() && g.give.is_empty()) {
+            return Err("it takes or gives a capability, which a call does not support".into());
+        }
+        let mut globs = Vec::new();
+        for b in &g.borrow {
+            globs.push(glob_cap(b).map_err(|m| {
+                format!(
+                    "it borrows a range that is not a global variable ({m}); a callee may borrow only global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers)"
+                )
+            })?);
+        }
+        for (i, x) in globs.iter().enumerate() {
+            for y in &globs[i + 1..] {
+                if !glob_apart(x, y) {
+                    return Err(format!(
+                        "its global variables {} and {} overlap and one of them is read-write, so they cannot be lent together",
+                        x.show(),
+                        y.show()
+                    ));
+                }
+            }
+        }
+        if g.partial {
+            return Err("it is `partial`".into());
+        }
+        let mut scope: std::collections::BTreeSet<Var> = g.params.iter().copied().collect();
+        let in_params = |vs: &std::collections::BTreeSet<Var>| vs.iter().all(|v| scope.contains(v));
+        for (r, e) in &g.ins {
+            if r.0 == 1 {
+                return Err("it takes an argument in ra, which the call overwrites".into());
+            }
+            if !e.vars().all(|v| scope.contains(&v)) {
+                return Err("an `in` register mentions a variable that is not a parameter".into());
+            }
+        }
+        let mut pre = std::collections::BTreeSet::new();
+        for f in &g.pre {
+            f.vars(&mut pre);
+        }
+        if !in_params(&pre) {
+            return Err("its entry constraint mentions a variable that is not a parameter".into());
+        }
+        scope.extend(g.out_vars.iter().copied());
+        let mut post = std::collections::BTreeSet::new();
+        for f in &g.post {
+            f.vars(&mut post);
+        }
+        if !g
+            .outs
+            .iter()
+            .all(|(_, e)| e.vars().all(|v| scope.contains(&v)))
+            || !post.iter().all(|v| scope.contains(v))
+        {
+            return Err(
+                "its exit mentions a variable that is neither a parameter nor an `out` variable"
+                    .into(),
+            );
+        }
+        let nodup =
+            |v: &[Var]| v.iter().collect::<std::collections::BTreeSet<_>>().len() == v.len();
+        if !nodup(&g.out_vars)
+            || !nodup(&g.params)
+            || g.out_vars.iter().any(|y| g.params.contains(y))
+        {
+            return Err("a parameter or `out` variable appears twice".into());
+        }
+        Ok(())
+    }
+
+    /// (Unit U15b) Each global variable the callee `g` borrows is covered by one this function
+    /// borrows, of the same or a stronger mode (`coverOk`). Err says which is not and why.
+    fn cover_ok(&self, g: &Sig) -> Result<(), String> {
+        let mine: Vec<Glob> = self
+            .sig
+            .borrow
+            .iter()
+            .filter_map(|b| glob_cap(b).ok())
+            .collect();
+        for b in &g.borrow {
+            let Ok(x) = glob_cap(b) else { continue };
+            if mine.iter().any(|y| y.covers(&x)) {
+                continue;
+            }
+            let why = if mine.iter().any(|y| y.contains(&x)) {
+                "this function borrows it read-only only; a read-write global variable of the callee needs a read-write one (`global SYM rw`) here".to_string()
+            } else if let Some(y) = mine.iter().find(|y| y.meets(&x)) {
+                format!(
+                    "this function's global variable {} covers it only in part; one constant-range capability must hold the whole range",
+                    y.show()
+                )
+            } else {
+                "this function borrows no global variable that holds it; add `global SYM ro|rw` for it to this function's `.ann` (an argument buffer or the stack cannot cover a callee's global variable)".to_string()
+            };
+            return Err(format!("it borrows {} and {why}", x.show()));
+        }
+        Ok(())
+    }
+
+    /// The values of the callee's parameters: the type of the register that its `in` clause
+    /// gives as `int(y)` (`callInst`). Err names the parameter that has none.
+    fn call_inst(s: &Ty, g: &Sig) -> Result<Subst, String> {
+        let mut theta = Subst::new();
+        for y in &g.params {
+            let name = || {
+                g.src_names
+                    .get(y)
+                    .cloned()
+                    .unwrap_or_else(|| format!("v{}", y.0))
+            };
+            let Some((r, _)) = g.ins.iter().find(|(_, e)| e.as_var() == Some(*y)) else {
+                return Err(format!(
+                    "the callee's parameter `{}` is not given by an `in` register as `int({})`",
+                    name(),
+                    name()
+                ));
+            };
+            let Some(e) = s.reg(r.0) else {
+                return Err(format!(
+                    "{} carries the callee's parameter `{}` and has no type here",
+                    reg_name(r.0),
+                    name()
+                ));
+            };
+            theta.insert(*y, e);
+        }
+        Ok(theta)
+    }
+
+    /// The stack at a call: sp is 16-aligned, not above `sp0`, and the callee's stack (`stack`
+    /// bytes below it) lies inside this function's (`callStackOk`). Err names what failed.
+    fn call_stack_ok(&self, s: &Ty, g: &Sig) -> Result<(), String> {
+        let (Some(x), Some(es)) = (self.sp_var(), s.reg(SP)) else {
+            return Err("sp has no type".into());
+        };
+        let s1 = s.add_facts(self.sp_facts());
+        let vx = Lin::var(x);
+        let fits = vx
+            .add_const(-self.sig.stack)
+            .and_then(|l| l.add_const(g.stack))
+            .and_then(|l| Formula::le(&l, &es));
+        if !fits.is_some_and(|f| self.ent(&s1, &f)) {
+            return Err(format!(
+                "the callee's stack ({} bytes below the current sp) is not known to fit in this function's `stack {}`",
+                g.stack, self.sig.stack
+            ));
+        }
+        if !Formula::le(&es, &vx).is_some_and(|f| self.ent(&s1, &f)) {
+            return Err("sp is not known to be at or below the entry sp".into());
+        }
+        if !self.ent(&s1, &Formula::Dvd(16, es)) {
+            return Err("sp is not known to be a multiple of 16 at the call".into());
+        }
+        Ok(())
+    }
+
+    /// The type after a call returns (`afterCall`): the callee's `out` registers have its types
+    /// (its `out` variables renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, the
+    /// exit constraint is a fact, the slots stay.
+    fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<Ty> {
+        let x = self.fresh_at(s).0;
+        let mut rho = theta.clone();
+        for (i, y) in g.out_vars.iter().enumerate() {
+            rho.entry(*y).or_insert_with(|| Lin::var(Var(x + i as u32)));
+        }
+        let mut regs: Vec<(u8, Lin)> = Vec::new();
+        for (r, e) in &g.outs {
+            regs.push((r.0, Self::subst_lin(e, &rho)?));
+        }
+        regs.extend(
+            s.regs
+                .iter()
+                .filter(|(r, _)| KEPT[1..].contains(r))
+                .cloned(),
+        );
+        let post = Self::subst_formula(&Formula::and(g.post.clone()), &rho)?;
+        let mut facts = vec![post];
+        facts.extend(s.facts.iter().cloned());
+        Ok(Ty {
+            regs,
+            facts,
+            slots: s.slots.clone(),
+        })
+    }
+
+    /// The type after the call instruction `i` at point `k` of type `s`, if the call is allowed
+    /// (`callAfter`): the target is a callee of the table, at an even address, in a region apart
+    /// from this function's, its signature has the shape of `calleeSigOk`, its `in` registers
+    /// have the types it asks for, its entry constraint follows, and the stack fits. With `side`
+    /// false only what the type after the call needs is looked for (the record builder).
+    fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
+        let bad = |m: String| Reject::at(Rule::Call, k, m);
+        let t = self.call_target(k, s, i).map_err(bad)?;
+        let Some(c) = self.callees.iter().find(|c| c.entry == t) else {
+            return Err(bad(self.outside_msg(t)));
+        };
+        let g = &c.sig;
+        let theta = Self::call_inst(s, g).map_err(bad)?;
+        if !side {
+            return self.after_call(s, g, &theta);
+        }
+        Self::callee_sig_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` has a signature a call cannot use: {m}",
+                c.name
+            ))
+        })?;
+        self.cover_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` touches a global variable this function does not lend: {m}",
+                c.name
+            ))
+        })?;
+        if g.no_return() {
+            return Err(bad(format!(
+                "the callee `{}` never returns (its exit constraint is false); a call to it is refused",
+                c.name
+            )));
+        }
+        if t % 2 != 0 {
+            return Err(bad(format!("the call target {t:#010x} is odd")));
+        }
+        let apart = self.dom().iter().all(|&(b, n)| {
+            c.dom.iter().all(|&(b2, n2)| {
+                u64::from(b) + n <= 1 << 32
+                    && u64::from(b2) + n2 <= 1 << 32
+                    && (u64::from(b) + n <= u64::from(b2) || u64::from(b2) + n2 <= u64::from(b))
+            })
+        });
+        if !apart {
+            return Err(bad(format!(
+                "the code of the callee `{}` overlaps this function's",
+                c.name
+            )));
+        }
+        for (r, e) in &g.ins {
+            let want = Self::subst_lin(e, &theta)?;
+            match s.reg(r.0) {
+                Some(v) if self.ent_eq(s, &v, &want) => {}
+                Some(v) => {
+                    return Err(bad(format!(
+                        "{} is {} at the call, the callee `{}` needs {} (mod 2^32){}",
+                        reg_name(r.0),
+                        self.show_lin(&v),
+                        c.name,
+                        self.show_lin(&want),
+                        kept_in_hint(r.0)
+                    )));
+                }
+                None => {
+                    return Err(bad(format!(
+                        "{} has no type at the call, the callee `{}` needs {}",
+                        reg_name(r.0),
+                        c.name,
+                        self.show_lin(&want)
+                    )));
+                }
+            }
+        }
+        let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
+        if !self.ent(s, &pre) {
+            return Err(bad(format!(
+                "the callee `{}`'s entry constraint {} does not follow at the call",
+                c.name,
+                self.show_formula(&pre)
+            )));
+        }
+        self.call_stack_ok(s, g).map_err(bad)?;
+        self.after_call(s, g, &theta)
+    }
+
+    /// The successors of the instruction `d` at point `k` (type `s`) with the types after it
+    /// (`succs`). With `side` false the side condition of a load is not checked: the record
+    /// builder uses that to still produce a record that the checker then rejects.
+    pub fn succs(&self, k: usize, s: &Ty, d: &Decoded, side: bool) -> R<Vec<(usize, Ty)>> {
+        let next = k + usize::from(d.len) / 2;
+        // no instruction writes gp: interrupt handlers address global variables from it
+        if side && effect(&d.instr).writes_gp() {
+            return Err(Reject::at(
+                Rule::Gp,
+                k,
+                format!(
+                    "`{}` writes gp; gp is never written (interrupt handlers address global variables from it)",
+                    d.instr.asm(self.pc_of(k))
+                ),
+            ));
+        }
+        match effect(&d.instr) {
+            Effect::Write(rd, form) if rd == SP => {
+                // sp is only written with `sp0 + d`, `-stack <= d <= 0`; the slots below it go
+                let bad = |m: String| Reject::at(Rule::Sp, k, m);
+                // without the side conditions the record is still made (and then refused)
+                let lax = || Ok(vec![(next, self.write_ty(s, rd, form))]);
+                let Some(e) = form_ty(s, form) else {
+                    if !side {
+                        return lax();
+                    }
+                    return Err(bad(
+                        "sp is written with a value that is not a linear form of the types here"
+                            .into(),
+                    ));
+                };
+                let Some(c) = self.off_of(&e) else {
+                    if !side {
+                        return lax();
+                    }
+                    return Err(bad(format!(
+                        "sp would be {}, which is not the entry sp plus an offset",
+                        self.show_lin(&e)
+                    )));
+                };
+                if !(-self.sig.stack <= c && c <= 0) {
+                    if !side {
+                        return lax();
+                    }
+                    return Err(bad(format!(
+                        "sp would be {} below the entry sp; the signature allows `stack {}`, and sp never rises above its entry value",
+                        -c, self.sig.stack
+                    )));
+                }
+                let mut t = s.set_reg(rd, e);
+                t.slots.retain(|(d, _)| c <= *d);
+                Ok(vec![(next, t)])
+            }
+            Effect::Write(rd, form) => Ok(vec![(next, self.write_ty(s, rd, form))]),
+            Effect::Branch(op, rs1, rs2, off) => {
+                let Some(j) = target_of(self.entry, self.size, k, off) else {
+                    return Err(Reject::at(
+                        Rule::Target,
+                        k,
+                        format!(
+                            "the branch target {:#010x} is not a parcel of the function",
+                            self.pc_of(k).wrapping_add(off as u32)
+                        ),
+                    ));
+                };
+                let (taken, fall) = br_facts(s, op, rs1, rs2);
+                Ok(vec![(j, s.add_facts(taken)), (next, s.add_facts(fall))])
+            }
+            Effect::Jump(off) => match target_of(self.entry, self.size, k, off) {
+                Some(j) => Ok(vec![(j, s.clone())]),
+                None => Err(Reject::at(
+                    Rule::Target,
+                    k,
+                    format!(
+                        "the jump target {:#010x} is not a parcel of the function",
+                        self.pc_of(k).wrapping_add(off as u32)
+                    ),
+                )),
+            },
+            Effect::Load(op, rd, rs1, off) => {
+                let Some(a) = s.reg(rs1) else {
+                    return Err(Reject::at(
+                        Rule::Load,
+                        k,
+                        format!("{} has no type, so the address is unknown", reg_name(rs1)),
+                    ));
+                };
+                let e = a
+                    .add_const(i128::from(off))
+                    .ok_or_else(|| Reject::at(Rule::Load, k, "overflow"))?;
+                if rd == SP {
+                    if !side {
+                        return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                    }
+                    return Err(Reject::at(
+                        Rule::Sp,
+                        k,
+                        "sp is loaded, so it is not the entry sp plus an offset",
+                    ));
+                }
+                // `loadOk`, then `stackOk`, then `ioLoadOk` (U14b), in Lean's order
+                let heap = self.load_ok(s, &e, op.width());
+                if heap.is_ok() {
+                    return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                }
+                let why = match self.stack_ok(s, &e, op.width()) {
+                    Ok(()) => return Ok(vec![(next, self.load_ty(s, op, rd, &e))]),
+                    Err(why) => why,
+                };
+                match self.io_load_ok(s, &e, op.width()) {
+                    Ok(()) => Ok(vec![(next, self.write_ty(s, rd, Form::Any))]),
+                    Err(io) => {
+                        if side {
+                            let mut msg = self.access_msg(heap, why);
+                            if let Some(io) = io {
+                                msg.push_str("; and it is not a word of the peripheral window: ");
+                                msg.push_str(&io);
+                            }
+                            Err(Reject::at(Rule::Load, k, msg))
+                        } else {
+                            Ok(vec![(next, self.write_ty(s, rd, Form::Any))])
+                        }
+                    }
+                }
+            }
+            Effect::Store(op, rs1, rs2, off) => {
+                let Some(a) = s.reg(rs1) else {
+                    return Err(Reject::at(
+                        Rule::Store,
+                        k,
+                        format!("{} has no type, so the address is unknown", reg_name(rs1)),
+                    ));
+                };
+                let e = a
+                    .add_const(i128::from(off))
+                    .ok_or_else(|| Reject::at(Rule::Store, k, "overflow"))?;
+                let heap = self.store_ok(s, &e, op.width());
+                if heap.is_ok() {
+                    return Ok(vec![(next, s.clone())]);
+                }
+                // `storeOk`, then `stackOk`, then `ioStoreOk` (U14c), in Lean's order
+                let why = match self.stack_ok(s, &e, op.width()) {
+                    Ok(()) => {
+                        let mut t = s.clone();
+                        t.slots = self.slots_after(s, &e, op.width(), s.reg(rs2));
+                        return Ok(vec![(next, t)]);
+                    }
+                    Err(why) => why,
+                };
+                match self.io_store_ok(s, &e, op.width()) {
+                    Ok(()) => Ok(vec![(next, s.clone())]),
+                    Err(io) => {
+                        if side {
+                            let mut msg = self.access_msg(heap, why);
+                            if let Some(io) = io {
+                                msg.push_str(
+                                    "; and it is not a word of the peripheral window a store may write: ",
+                                );
+                                msg.push_str(&io);
+                            }
+                            Err(Reject::at(Rule::Store, k, msg))
+                        } else {
+                            Ok(vec![(next, s.clone())])
+                        }
+                    }
+                }
+            }
+            Effect::Call => Ok(vec![(next, self.call_after(k, s, &d.instr, side)?)]),
+            Effect::Auipc(rd, imm) => {
+                if rd == SP {
+                    if !side {
+                        return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                    }
+                    return Err(Reject::at(
+                        Rule::Sp,
+                        k,
+                        "sp is written by auipc, so it is not the entry sp plus an offset",
+                    ));
+                }
+                let v = self.pc_of(k).wrapping_add(imm << 12);
+                Ok(vec![(next, s.set_reg(rd, Lin::konst(i128::from(v))))])
+            }
+            Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
+            Effect::Reject => Err(Reject::at(
+                Rule::Profile,
+                k,
+                format!(
+                    "`{}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, auipc, loads, stores, branches, jal x0, ret, and calls: jal ra, jalr ra)",
+                    d.instr.asm(self.pc_of(k))
+                ),
+            )),
+        }
+    }
+
+    /// The kept registers hold their entry values (`keptOk`), at `what` (the return or a tail
+    /// call); a failure is under `rule`.
+    fn kept_ok(&self, k: usize, s: &Ty, rule: Rule, what: &str) -> R<()> {
+        let bad = |m: String| Reject::at(rule, k, m);
+        for (r, x) in &self.reg_var {
+            match s.reg(*r) {
+                None => {
+                    return Err(bad(format!(
+                        "{} has no type at {what} (it must hold its entry value)",
+                        reg_name(*r)
+                    )));
+                }
+                Some(e) => {
+                    if !self.ent_eq(s, &e, &Lin::var(*x)) {
+                        return Err(bad(format!(
+                            "{} is {} at {what}, not its entry value",
+                            reg_name(*r),
+                            self.show_lin(&e)
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The exit (`exitOk`): the `out` registers and the exit constraint hold under an
+    /// instantiation of the `out` variables, at `what`; a failure is under `rule`.
+    fn exit_ok(&self, k: usize, s: &Ty, rule: Rule, what: &str) -> R<()> {
+        let bad = |m: String| Reject::at(rule, k, m);
+        let post = Formula::and(self.sig.post.clone());
+        let out = Ty {
+            regs: self
+                .sig
+                .outs
+                .iter()
+                .map(|(r, e)| (r.0, e.clone()))
+                .collect(),
+            facts: vec![post.clone()],
+            slots: vec![],
+        };
+        let theta = Self::instantiate(s, &out, &self.sig.out_vars);
+        for (r, e) in &self.sig.outs {
+            let want = Self::subst_lin(e, &theta)?;
+            match s.reg(r.0) {
+                None => {
+                    return Err(bad(format!(
+                        "the `out` register {} has no type at {what}",
+                        reg_name(r.0)
+                    )));
+                }
+                Some(v) => {
+                    if !self.ent_eq(s, &v, &want) {
+                        return Err(bad(format!(
+                            "the `out` register {} is {} at {what}, the signature says {}",
+                            reg_name(r.0),
+                            self.show_lin(&v),
+                            self.show_lin(&want)
+                        )));
+                    }
+                }
+            }
+        }
+        let goal = Self::subst_formula(&post, &theta)?;
+        if !self.ent(s, &goal) {
+            return Err(bad(format!(
+                "the exit constraint {} does not follow at {what}",
+                self.show_formula(&goal)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The return check (`retOk`): the kept registers hold their entry values, and the exit holds.
+    fn ret_ok(&self, k: usize, s: &Ty) -> R<()> {
+        self.kept_ok(k, s, Rule::Ret, "the return")?;
+        self.exit_ok(k, s, Rule::Ret, "the return")
+    }
+
+    /// The instruction is a jump without link out of the function: `jal x0` to an address that is
+    /// not a parcel of the function, or `jalr x0` other than the return. Only these are checked
+    /// as tail calls (`tailOk` also accepts nothing else that the other rules refuse).
+    fn tail_shaped(&self, k: usize, i: &Instr) -> bool {
+        match *i {
+            Instr::Jal(rd, off) => {
+                rd.0 == 0 && target_of(self.entry, self.size, k, off.signed()).is_none()
+            }
+            Instr::Jalr(rd, rs1, off) => rd.0 == 0 && !(rs1.0 == 1 && off.signed() == 0),
+            _ => false,
+        }
+    }
+
+    /// A tail call (`tailOk`, unit U12): a jump without link to a callee of the table, which
+    /// returns to this function's caller. At the jump the kept registers hold their entry values
+    /// (the frame is torn down), the callee's `in` registers and entry constraint hold as at a
+    /// call, its stack fits in this function's, and this function's exit follows from the type
+    /// after the callee returns (without the slots).
+    fn tail_ok(&self, k: usize, s: &Ty, i: &Instr) -> R<()> {
+        let bad = |m: String| {
+            Reject::at(
+                Rule::Call,
+                k,
+                format!("a tail call (a jump without link out of the function): {m}"),
+            )
+        };
+        let t = self.call_target(k, s, i).map_err(bad)?;
+        let Some(c) = self.callees.iter().find(|c| c.entry == t) else {
+            return Err(bad(self.outside_msg(t)));
+        };
+        let g = &c.sig;
+        let theta = Self::call_inst(s, g).map_err(bad)?;
+        Self::callee_sig_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` has a signature a call cannot use: {m}",
+                c.name
+            ))
+        })?;
+        self.cover_ok(g).map_err(|m| {
+            bad(format!(
+                "the callee `{}` touches a global variable this function does not lend: {m}",
+                c.name
+            ))
+        })?;
+        if g.no_return() {
+            return Err(bad(format!(
+                "the callee `{}` never returns (its exit constraint is false); a tail call to it is refused",
+                c.name
+            )));
+        }
+        if t % 2 != 0 {
+            return Err(bad(format!("the target {t:#010x} is odd")));
+        }
+        if g.stack > self.sig.stack {
+            return Err(bad(format!(
+                "the callee `{}` uses `stack {}`, more than this function's `stack {}`; at a tail call the callee's stack is this function's, below the entry sp",
+                c.name, g.stack, self.sig.stack
+            )));
+        }
+        for (r, e) in &g.ins {
+            let want = Self::subst_lin(e, &theta)?;
+            match s.reg(r.0) {
+                Some(v) if self.ent_eq(s, &v, &want) => {}
+                Some(v) => {
+                    return Err(bad(format!(
+                        "{} is {} at the jump, the callee `{}` needs {} (mod 2^32){}",
+                        reg_name(r.0),
+                        self.show_lin(&v),
+                        c.name,
+                        self.show_lin(&want),
+                        kept_in_hint(r.0)
+                    )));
+                }
+                None => {
+                    return Err(bad(format!(
+                        "{} has no type at the jump, the callee `{}` needs {}",
+                        reg_name(r.0),
+                        c.name,
+                        self.show_lin(&want)
+                    )));
+                }
+            }
+        }
+        let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
+        if !self.ent(s, &pre) {
+            return Err(bad(format!(
+                "the callee `{}`'s entry constraint {} does not follow at the jump",
+                c.name,
+                self.show_formula(&pre)
+            )));
+        }
+        let what = format!("the tail call to `{}`", c.name);
+        self.kept_ok(k, s, Rule::Call, &what).map_err(|r| {
+            Reject::at(
+                Rule::Call,
+                k,
+                format!(
+                    "{}: the callee returns to this function's caller, so the frame must be torn down first (sp at the entry sp, ra and the callee-saved registers restored)",
+                    r.msg
+                ),
+            )
+        })?;
+        let mut s0 = s.clone();
+        s0.slots.clear();
+        let after = self.after_call(&s0, g, &theta)?;
+        self.exit_ok(k, &after, Rule::Call, &what).map_err(|r| {
+            Reject::at(
+                Rule::Call,
+                k,
+                format!(
+                    "{}: this function's exit must follow from the callee's (`{}`'s `out` registers and exit constraint, and the registers it keeps)",
+                    r.msg, c.name
+                ),
+            )
+        })
+    }
+
+    /// Check instruction `d` at point `k`, of type `s` (`ruleAt`).
+    /// A jump without link out of the function is checked as a tail call (`ruleAt k S d ||
+    /// tailOk k S d.instr`; the other rules refuse it).
+    fn rule_at(&self, k: usize, s: &Ty, d: &Decoded) -> R<()> {
+        if self.tail_shaped(k, &d.instr) {
+            return self.tail_ok(k, s, &d.instr);
+        }
+        match effect(&d.instr) {
+            Effect::Ret => self.ret_ok(k, s),
+            _ => {
+                for (kp, sp) in self.succs(k, s, d, true)? {
+                    self.edge(Some(k), &sp, kp)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Check the instruction at point `k` of the image (`instr`): a parcel without a recorded
+    /// type has nothing to check, and neither has a point whose type is dead (U11).
+    /// The blocks of the window that the loads and stores of an accepted function may touch,
+    /// for the report of `safe check` and `safe prove` (unit U14d; it decides nothing). An access
+    /// counts when its rule is the window's (`ioLoadOk`, `ioStoreOk`: not a borrowed range, not
+    /// the frame) at a point that is not dead. A constant address names its block; any other
+    /// address names every block the facts do not keep its four bytes apart from. The entailments
+    /// asked here are not counted in `queries`.
+    pub fn io_blocks(&self, code: &Code) -> IoBlocks {
+        let asked = self.queries.get();
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for (k, s) in &self.types {
+            let Some(d) = fetch(code, *k) else { continue };
+            let (rs1, off, w, store) = match effect(&d.instr) {
+                Effect::Load(op, _, rs1, off) => (rs1, off, op.width(), false),
+                Effect::Store(op, rs1, _, off) => (rs1, off, op.width(), true),
+                _ => continue,
+            };
+            if s.is_bottom() || self.dead(s) {
+                continue;
+            }
+            let Some(e) = s.reg(rs1).and_then(|a| a.add_const(i128::from(off))) else {
+                continue;
+            };
+            let io = if store {
+                self.store_ok(s, &e, w).is_err()
+                    && self.stack_ok(s, &e, w).is_err()
+                    && self.io_store_ok(s, &e, w).is_ok()
+            } else {
+                self.load_ok(s, &e, w).is_err()
+                    && self.stack_ok(s, &e, w).is_err()
+                    && self.io_load_ok(s, &e, w).is_ok()
+            };
+            if !io {
+                continue;
+            }
+            let into = if store { &mut writes } else { &mut reads };
+            match e.as_const() {
+                Some(c) => into.extend(io_blocks().position(|(_, b, end)| b <= c && c < end)),
+                None => into.extend(io_blocks().enumerate().filter_map(|(i, (_, b, end))| {
+                    let apart = e.add_const(4).and_then(|t| {
+                        Some(Formula::Or(vec![
+                            Formula::le(&t, &Lin::konst(b))?,
+                            Formula::le(&Lin::konst(end), &e)?,
+                        ]))
+                    });
+                    (!apart.is_some_and(|f| self.ent(s, &f))).then_some(i)
+                })),
+            }
+        }
+        self.queries.set(asked);
+        let names = |set: BTreeSet<usize>| set.into_iter().map(|i| IO_BLOCKS[i].0).collect();
+        IoBlocks {
+            reads: names(reads),
+            writes: names(writes),
+        }
+    }
+
+    pub fn instr(&self, code: &Code, k: usize) -> R<()> {
+        match self.ty_at(k) {
+            None => Ok(()),
+            Some(s) => {
+                let r = match fetch(code, k) {
+                    Some(d) => self.rule_at(k, s, &d),
+                    None => Err(Reject::at(
+                        Rule::Points,
+                        k,
+                        "the parcels here do not decode to an instruction of the profile",
+                    )),
+                };
+                match r {
+                    Err(_) if self.dead(s) => Ok(()),
+                    r => r,
+                }
+            }
+        }
+    }
+
+    // ---- structure ----
+
+    /// A borrow of the profile: an unguarded byte range, read-only or read-write, without
+    /// fields, not on the heap, over parameters (`borrowOk`).
+    fn borrow_ok(&self, b: &crate::sig::SigCap) -> Result<(), String> {
+        let params = &self.sig.params;
+        if b.guard != Formula::True {
+            return Err("a guarded capability is outside the profile".into());
+        }
+        if b.out_fields.as_ref().is_some_and(|f| !f.is_empty()) {
+            return Err("exit fields of a borrow are outside the profile".into());
+        }
+        match &b.kind {
+            CapKind::Bytes {
+                base,
+                len,
+                heap,
+                fields,
+                u8s,
+                ..
+            } => {
+                if *heap || !fields.is_empty() || !u8s.is_empty() {
+                    return Err("heap capabilities and fields are outside the profile".into());
+                }
+                if !base.vars().chain(len.vars()).all(|v| params.contains(&v)) {
+                    return Err("a borrowed range may only mention the parameters".into());
+                }
+                Ok(())
+            }
+            CapKind::Token(_) => Err("tokens are outside the profile".into()),
+        }
+    }
+
+    /// The signature stays inside the profile (`sigOk`), and what the Lean `Sig` cannot say
+    /// (a frame, `unsafe`/`extern`).
+    pub fn sig_ok(&self) -> Result<(), String> {
+        let s = &self.sig;
+        let params = &s.params;
+        for b in &s.borrow {
+            self.borrow_ok(b)?;
+        }
+        if !s.take.is_empty() || !s.give.is_empty() {
+            return Err("take and give are outside the profile".into());
+        }
+        if s.partial {
+            return Err("`partial` is outside the profile".into());
+        }
+        if s.frame.is_some() {
+            return Err("a `frame` clause is outside the profile".into());
+        }
+        if s.kind != FnKind::Safe {
+            return Err("only a safe function is checked".into());
+        }
+        if !s
+            .ins
+            .iter()
+            .all(|(_, e)| e.vars().all(|v| params.contains(&v)))
+        {
+            return Err("an `in` type mentions a variable that is not a parameter".into());
+        }
+        let mut pre_vars = std::collections::BTreeSet::new();
+        for f in &s.pre {
+            f.vars(&mut pre_vars);
+        }
+        if !pre_vars.iter().all(|v| params.contains(v)) {
+            return Err("the entry `where` mentions a variable that is not a parameter".into());
+        }
+        let inside = |v: Var| params.contains(&v) || s.out_vars.contains(&v);
+        if !s.outs.iter().all(|(_, e)| e.vars().all(inside)) {
+            return Err("an `out` type mentions an unbound variable".into());
+        }
+        let mut post_vars = std::collections::BTreeSet::new();
+        for f in &s.post {
+            f.vars(&mut post_vars);
+        }
+        if !post_vars.iter().all(|v| inside(*v)) {
+            return Err("the exit `where` mentions an unbound variable".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if !s
+            .out_vars
+            .iter()
+            .all(|v| seen.insert(*v) && !params.contains(v))
+        {
+            return Err("the `out` variables must be distinct and not parameters".into());
+        }
+        Ok(())
+    }
+
+    /// The conditions on the record and the entry (`structOk`).
+    pub fn struct_ok(&self) -> Result<(), (Rule, String)> {
+        self.sig_ok().map_err(|m| (Rule::Sig, m))?;
+        self.struct_rest().map_err(|m| (Rule::Struct, m))
+    }
+
+    /// `structOk` without `sigOk`.
+    fn struct_rest(&self) -> Result<(), String> {
+        if self.reg_var.iter().map(|(r, _)| *r).collect::<Vec<_>>() != KEPT {
+            return Err("the kept registers are not ra, sp, gp, tp, s0 to s11 in order".into());
+        }
+        let prot = self.protected_vars();
+        let mut seen = std::collections::BTreeSet::new();
+        if !prot.iter().all(|v| seen.insert(*v)) {
+            return Err("a parameter or kept register's variable appears twice".into());
+        }
+        if !prot.iter().all(|v| v.0 < self.fresh) {
+            return Err("a protected variable is not below `fresh`".into());
+        }
+        if self.sig.out_vars.iter().any(|y| prot.contains(y)) {
+            return Err("an `out` variable is also a parameter".into());
+        }
+        for l in &self.loops {
+            if !(l.head <= l.last && l.last < self.size) {
+                return Err(format!(
+                    "the loop at offset {:#x} is out of range",
+                    2 * l.head
+                ));
+            }
+            if !l.meas.vars().all(|v| v.0 < self.fresh) {
+                return Err("a measure mentions a variable not below `fresh`".into());
+            }
+        }
+        for (i, kk) in self.loops.iter().enumerate() {
+            for l in &self.loops[i + 1..] {
+                if !(kk.head < l.head && (kk.last < l.head || l.last <= kk.last)) {
+                    return Err(format!(
+                        "the loops at offsets {:#x} and {:#x} are neither nested nor apart",
+                        2 * kk.head,
+                        2 * l.head
+                    ));
+                }
+            }
+        }
+        if self.entry % 2 != 0 {
+            return Err("the entry is not 2-aligned".into());
+        }
+        if 2 * self.size >= 1usize << 32 {
+            return Err("the function does not fit the address space".into());
+        }
+        Ok(())
+    }
+
+    /// The parcel indices at which the instructions start, found by decoding from parcel 0
+    /// (`starts`): `None` if a parcel does not decode, an instruction would run past `size`,
+    /// or the decoding does not end exactly at `size`.
+    pub fn starts(&self, code: &Code) -> Result<Vec<usize>, (usize, String)> {
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k != self.size {
+            match fetch(code, k) {
+                None => {
+                    return Err((
+                        k,
+                        "the parcels here do not decode to an RV32IMC instruction".into(),
+                    ));
+                }
+                Some(d) => {
+                    let n = usize::from(d.len) / 2;
+                    if k + n > self.size {
+                        return Err((
+                            k,
+                            "the instruction runs past the end of the function".into(),
+                        ));
+                    }
+                    out.push(k);
+                    k += n;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The recorded points are exactly the starts of the decoded instructions (`pointsOk`).
+    pub fn points_ok(&self, code: &Code) -> R<()> {
+        let starts = self
+            .starts(code)
+            .map_err(|(k, m)| Reject::at(Rule::Points, k, m))?;
+        let recorded: Vec<usize> = self.types.iter().map(|(k, _)| *k).collect();
+        if starts == recorded {
+            return Ok(());
+        }
+        for k in &recorded {
+            if !starts.contains(k) {
+                return Err(Reject::at(
+                    Rule::Points,
+                    *k,
+                    "a type is recorded here, but no instruction starts here (the middle of a 32-bit instruction?)",
+                ));
+            }
+        }
+        for k in &starts {
+            if !recorded.contains(k) {
+                return Err(Reject::at(
+                    Rule::Points,
+                    *k,
+                    "an instruction starts here and no type is recorded",
+                ));
+            }
+        }
+        Err(Reject::plain(
+            Rule::Points,
+            "the recorded points are not in increasing order",
+        ))
+    }
+
+    /// The initial type, from the signature (`initTy`): the `in` registers other than the kept
+    /// ones, and each kept register its entry value's variable (its `in` clause, if any, is a fact,
+    /// [`Fn::kept_in_facts`]).
+    pub fn init_ty(&self) -> Ty {
+        let mut regs: Vec<(u8, Lin)> = self
+            .sig
+            .ins
+            .iter()
+            .filter(|(r, _)| !self.reg_var.iter().any(|(q, _)| *q == r.0))
+            .map(|(r, e)| (r.0, e.clone()))
+            .collect();
+        regs.extend(self.reg_var.iter().map(|(r, x)| (*r, Lin::var(*x))));
+        Ty {
+            regs,
+            facts: vec![],
+            slots: vec![],
+        }
+    }
+
+    /// The whole function (`check`): `struct_ok`, `points_ok`, the entry edge, every instruction.
+    /// Short-circuits as the Lean `&&` does between the three first, and then reports every
+    /// instruction that fails (the first of them is what `first` names).
+    pub fn check(&self, code: &Code) -> Outcome {
+        if let Err((rule, m)) = self.struct_ok() {
+            return Outcome {
+                first: Some(First::StructOk),
+                rejects: vec![Reject::plain(rule, m)],
+            };
+        }
+        if let Err(r) = self.points_ok(code) {
+            return Outcome {
+                first: Some(First::PointsOk),
+                rejects: vec![r],
+            };
+        }
+        if let Err(r) = self.edge(None, &self.init_ty(), 0) {
+            return Outcome {
+                first: Some(First::EntryEdge),
+                rejects: vec![Reject {
+                    msg: format!("at the entry: {}", r.msg),
+                    ..r
+                }],
+            };
+        }
+        let mut out = Outcome::default();
+        for k in 0..self.size {
+            if let Err(r) = self.instr(code, k) {
+                if out.first.is_none() {
+                    out.first = Some(First::Instr(k));
+                }
+                out.rejects.push(r);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_blocks_tile_the_window_and_name_each_word() {
+        assert_eq!(IO_BLOCKS[0].1, IO_LO);
+        assert!(IO_BLOCKS.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(io_block_at(0x600B_484C), Some("EFUSE0"));
+        assert_eq!(io_block_at(0x600A_F018), Some("CPU_APM"));
+        assert_eq!(io_block_at(0x600C_FFFC), Some("CACHE"));
+        assert_eq!(io_block_at(IO_HI), None);
+        assert_eq!(io_block_at(IO_LO - 4), None);
+        // the denied blocks and their sizes (base to the next base), as U14a fixed them
+        let deny: Vec<_> = io_deny().map(|(n, _, size)| (n, size)).collect();
+        assert_eq!(deny.len(), 15);
+        assert!(deny.contains(&("CPU_APM", 0x16000)) && deny.contains(&("CACHE", 0x8000)));
+    }
+}

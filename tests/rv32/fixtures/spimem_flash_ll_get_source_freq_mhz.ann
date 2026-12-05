@@ -1,0 +1,18 @@
+# spimem_flash_ll_get_source_freq_mhz from esp32c61.elf (0x40802492, 64 bytes, IRAM): the MSPI clock
+# source frequency in MHz divided by the divider, both read from PCR.
+#
+#   spimem_flash_ll_get_source_freq_mhz():  a4 := 0x60096000; a5 := (*(a4 + 40) >> 8) & 3;
+#       a0 := 17; if a5 == 1 goto L; a0 := 480; if a5 == 2 goto L; a0 := 0; if a5 != 0 goto L;
+#       a0 := (*(a4 + 232) >> 24) & 127;
+#   L: a5 := (*(a4 + 40) & 255) + 1; a0 := a0 / a5 (signed); a0 := a0 & 255; ret
+#
+# Three `lw` of the peripheral window (unit U14b, 0x60096028 twice and 0x600960e8). The second read
+# of 0x60096028 is a fresh word, unrelated to the first. The result is at most 255. Four edges reach
+# L (offset 0x2e). Measured after U14b; not run by CI.
+#: fn spimem_flash_ll_get_source_freq_mhz []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 255
+#:   stack  0
+
+[at .Lspimem_flash_ll_get_source_freq_mhz_2e]
+#: join a0: int

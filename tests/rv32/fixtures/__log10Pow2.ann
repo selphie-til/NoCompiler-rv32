@@ -1,0 +1,13 @@
+# __log10Pow2 from esp32c61.elf (0x4200a5ce, 14 bytes, flash): floor(log10(2^e)) for the float
+# printing code.
+#
+#   __log10Pow2(e):  a5 := 19 << 12 (lui); a5 := a5 + 1089; a0 := e * a5; a0 := a0 >> 18; ret
+#
+# Safety only, and the result is below 2^14 (`srli` by 18 leaves 14 bits). The constant `a5` is
+# 0x13441 (`lui` then `addi`), so the `mul` is `mul` by a constant. Unlocked by the U10 rules; run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn __log10Pow2 [e]
+#:   in   a0: int(e)
+#:   out  a0: int(r)
+#:   where 0 ≤ r < 16384
+#:   stack 0

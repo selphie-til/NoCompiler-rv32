@@ -1,0 +1,7 @@
+# nc_qmul from esp32c61.elf (0x4200626e, 16 bytes, 2 mod 4): a Q16 fixed-point multiply,
+# straight-line code. Safety only: it touches no memory and returns to ra with the callee-saved
+# registers as they were.
+#: fn nc_qmul [x, y]
+#:   in   a0: int(x), a1: int(y)
+#:   out  a0: int
+#:   stack 0
