@@ -539,7 +539,9 @@ What this says.
   is a known number. The reason is ESP-IDF's interrupt entry: it does not set `gp`, and a handler
   addresses globals from it, so an interrupt while a function had changed `gp` would run its handler
   with wrong addresses. A dead point (U11) is never reached and its instruction is not checked, as for
-  every rule. `init_holds` (`RV32/Sound/Entry.lean`) shows the
+  every rule. That `gp` is never written is a property of the checker, read in `Effect.writesGp` and
+  `Fn.succs` (`RV32/Check.lean`) together with the kernel's check that `Fn.check` accepts the code: no
+  theorem states it, and `Meets` speaks of `gp` only at the return. `init_holds` (`RV32/Sound/Entry.lean`) shows the
   facts at the entry from `RegsHave`. A callee's `in gp` is an `in` register like any other: at a call,
   a tail call and a call to an assumed callee, the caller's `gp` must have that value, which only the
   caller's own `in gp` says (its `gp` is otherwise its unknown entry value). Refused with `[call]` and
