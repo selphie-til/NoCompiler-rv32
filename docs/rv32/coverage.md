@@ -306,7 +306,7 @@ U14 の後に 1 つ足すと増える数は、U14c の後と同じである（�
 - 大域だけを能力に持つ callee は `CALLEE` の阻害要因にしない（U15b）。
 - 番地の定数に数（引数か型付きの数、添字）を足したものは、添字付きの大域（`CONSTX`）として扱う。U15 の前は出所不明のポインタ（`MEM:unknown-base`）に落ちていた。
 - 発見法の模型 `screen_ok` は、大域に入らない定数の番地、ループの中の定数の番地のロード（窓と大域）、`gp` への書き込みで落とす（U15d の `rv32::assume::screen`）。
-- `CTRL:back-tail` を足した。U15d で `.ann` を書いて分かった模型の穴で、U15 とは関係ない。後ろ向きの分岐かジャンプのうち、行き先から元の命令に戻れないもの（前に置かれた共有の末尾への飛び込み）は、ループではない。チェッカーは後ろ向きの辺をすべてループの辺と見なし、行き先に `inv .. decreases ..` を求め、辺が測度を下げることを確かめる（`[rank]`）。ループの外から来た辺では測度の変数が束縛されていないので、どの `.ann` でも通らない。`charge_pump_enable` と `s_update_cache_state`（U15 で候補になると予測した 2 つ）で確かめた。比べるために、U15 の前の模型にも同じ規則を足して数え直した。
+- `CTRL:back-tail` を足した。U15d で `.ann` を書いて分かった模型の穴で、U15 とは関係ない。後ろ向きの分岐かジャンプのうち、行き先から元の命令に戻れないもの（前に置かれた共有の末尾への飛び込み）は、ループではない。チェッカーは後ろ向きの辺をすべてループの辺と見なし、行き先に `inv .. decreases ..` を求め、辺が測度を下げることを確かめる（`[rank]`）。ループの外から来た辺では測度の変数が束縛されておらず、パラメータは束縛し直せないので、どの `.ann` でも通らないと推論した（試したのは `inv` と `join` の 1 つの形）。`charge_pump_enable` と `s_update_cache_state`（U15 で候補になると予測した 2 つ）で確かめた。比べるために、U15 の前の模型にも同じ規則を足して数え直した。
 
 | 項目 | U15 の前（U14 の後の模型に `CTRL:back-tail` を足したもの） | U15 の後 |
 | --- | --- | --- |
@@ -321,7 +321,7 @@ U14 の後に 1 つ足すと増える数は、U14c の後と同じである（�
 
 ### 実測：増えた 35 関数
 
-35 関数すべてに `.ann` を書き、34 を `safe prove` で `proved` にした（手元、macOS arm64。公理はすべて `propext`、`Classical.choice`、`Quot.sound`）。残る `psa_free_key_slot` は `safe check` で `checked` になるが、`safe prove` は Lean のカーネルの検査が 1200 秒で終わらず `NOT PROVED (timeout)` だった（どこが重いかは調べていない）。
+35 関数すべてに `.ann` を書き、34 を `safe prove` で `proved` にした（手元、macOS arm64。公理はすべて `propext`、`Classical.choice`、`Quot.sound`）。残る `psa_free_key_slot` は `safe check` で `checked` になるが、`safe prove` は Lean のカーネルの検査が 1200 秒で終わらず `NOT PROVED (timeout)` だった（どこが重いかは調べていない。44 での割り算の逆数 `0xba2e8ba3` との `mul` が大きな係数を生むと推定）。
 
 - 23 はフィクスチャにある。U15a〜c で置いた 15 と、U15d で置いた 8（`mmu_hal_ctx_init`、`spi_flash_brownout_need_reset`、`vTaskInternalSetTimeOutState`、`xTaskGetCurrentTaskHandleForCore`、`xTaskGetSchedulerState`、`intr_handler_get`、`intr_handler_set`、`esp_app_format_init_elf_sha256.part.0`）。
 - 11 は U15a の測定の作業用の `.ann` を `global` の行に書き換えたもので、U15d で HEAD のチェッカーで証明し直した（フィクスチャには置いていない）：`esp_log_util_set_cache_enabled_cb`、`esp_reset_reason`、`rtc_clk_bbpll_disable`、`rtos_current_tcb`、`s_cache_hal_init_ctx`、`soc_get_available_memory_region_max_count`、`uxTaskGetNumberOfTasks`、`vTaskMissedYield`、`xPortInIsrContext`、`xTaskGetCurrentTaskHandle`、`xTaskGetTickCountFromISR`（1.7〜3.3 秒）。

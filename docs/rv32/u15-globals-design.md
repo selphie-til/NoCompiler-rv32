@@ -726,7 +726,7 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 | `xTaskGetSchedulerState` | 2 つの `global ... ro`、`join a0: int` | 2.0 秒 |
 | `intr_handler_get`、`intr_handler_set` | `global s_intr_handlers ro`／`rw`、`where 0 ≤ n ∧ n ≤ 31` | 2.0 秒、2.0 秒 |
 | `esp_app_format_init_elf_sha256.part.0` | `in gp`、`global esp_app_desc ro`、`global app_elf_sha256_str rw`、ループの `inv` と `join` 2 つ | 3.1 秒 |
-| `psa_free_key_slot` | 数の借用 `borrow 1082166960 ↦ bytes[184] rw`（`global_data` は同名のオブジェクトが 2 つ）、引数の 36 バイトの `borrow rw`、`join` 4 つ | `checked`（223 の問い合わせ）。`safe prove` は `NOT PROVED (timeout)`：1 回目は 3600 秒（Time Machine のバックアップで入出力が詰まっていた）、2 回目は 1200 秒（Lean が CPU を使い切っていた）。フィクスチャには置いていない |
+| `psa_free_key_slot` | 数の借用 `borrow 1082166960 ↦ bytes[184] rw`（`global_data` は同名のオブジェクトが 2 つ）、引数の 36 バイトの `borrow rw`、`join` 4 つ | `checked`（223 の問い合わせ）。`safe prove` は `NOT PROVED (timeout)`：1 回目は 3600 秒（Lean はほとんど入出力待ちの状態で、Time Machine のバックアップが動いていた。入出力が詰まっていたのは推定）、2 回目は 1200 秒（Lean が CPU を使い切っていた）。フィクスチャには置いていない |
 
 公理はすべて `propext`、`Classical.choice`、`Quot.sound`。
 
@@ -758,8 +758,8 @@ def Perm.writable (P : Perm) (x : Word) : Prop :=
 
 ### 残ること
 
-- `CTRL:back-tail`：前に置かれた共有の末尾へ後ろ向きに飛び込む関数（`-Os` が戻りの命令列を共有するとき）は、チェッカーが後ろ向きの辺をすべてループの辺と見なすので、どの `.ann` でも `[rank]` で拒否される。U15 で候補になると予測した `charge_pump_enable` と `s_update_cache_state` がこれで拒否された（`backward edge to offset 0x2e, which is not the head of a loop`。行き先に `inv` を書くと `the measure ... is not known to be non-negative`）。180 関数が持ち、1 つ足すと 14 増える。規則（`Fn.edgeOk`）の変更で、信頼の根拠には触れない見込み。設計していない。
-- `psa_free_key_slot` の `safe prove` が 1200 秒で終わらない。Rust は 12 ミリ秒で `checked` にする。どこが重いかは調べていない（`mul` が 2 つあり、添字 `n` で `16 << n` を作る。推定）。
+- `CTRL:back-tail`：前に置かれた共有の末尾へ後ろ向きに飛び込む関数（`-Os` が戻りの命令列を共有するとき）は、チェッカーが後ろ向きの辺をすべてループの辺と見なすので、どの `.ann` でも `[rank]` で拒否される。U15 で候補になると予測した `charge_pump_enable` と `s_update_cache_state` がこれで拒否された（`backward edge to offset 0x2e, which is not the head of a loop`。`s_update_cache_state` の行き先に `inv [k] ... decreases k + 1` と `join` を書くと `the measure k + 1 ... is not known to be non-negative` と、もう 1 つの後ろ向きの辺の `[rank]`）。どの `.ann` でも通らないことは、試した形と次の推論による：行き先から戻れない辺の元では、ループの `inv` の変数が束縛されておらず、パラメータは束縛し直せない（保護される変数）ので、測度が負でないことも下がることも示せない。180 関数が持ち、1 つ足すと 14 増える。規則（`Fn.edgeOk`）の変更で、信頼の根拠には触れない見込み。設計していない。
+- `psa_free_key_slot` の `safe prove` が 1200 秒で終わらない。Rust は 12 ミリ秒で `checked` にする。どこが重いかは調べていない。推定：`mul a5, a5, a3` の `a3 = 0xba2e8ba3` は 44 での正確な割り算の逆数で、チェッカーがこれを線形式にすると、Presburger の証明書に 31 億ほどの係数が入り、`decide +kernel` で重くなる。
 - 大域の値に依る関数（`GLOBAL:value` の 5、`fix_cache_generation_overflow` など）。
 - 区画の外の番地（`GLOBAL:outside` の 17）。数の借用なら書けるが、名前のない番地を `.ann` にどう書くかは決めていない。
 - 同名のオブジェクト（`global_data`、`TAG` など）を `global` の行で書く方法。今は数の借用で書く。
