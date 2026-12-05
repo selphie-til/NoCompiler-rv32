@@ -25,6 +25,8 @@
 
 #[path = "arith/mod.rs"]
 mod arith;
+#[path = "backtail/mod.rs"]
+mod backtail;
 #[path = "cmp/mod.rs"]
 mod cmp;
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
@@ -412,6 +414,24 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     for (name, _) in io::REFUSED_CODE {
         v.push((name, "not a word of the window", io::ann(name), false));
     }
+    // U16: backward edges into a tail, and a cycle without a loop
+    for name in backtail::NAMES {
+        v.push((name, "backward edge into a tail", backtail::ann(name), true));
+    }
+    for name in backtail::REFUSED {
+        v.push((
+            name,
+            "a cycle with no loop head",
+            backtail::ann(name),
+            false,
+        ));
+    }
+    v.push((
+        "s_update_cache_state",
+        "accepted",
+        fixture("s_update_cache_state"),
+        true,
+    ));
     // U14c: stores to the peripheral window
     for name in [
         "spi_flash_encryption_hal_disable",
@@ -448,6 +468,7 @@ fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::C
         .or_else(|| noreturn::code(name))
         .or_else(|| cmp::code(name))
         .or_else(|| io::code(name))
+        .or_else(|| backtail::code(name))
     {
         Some(code) => check_code(code, name, ann),
         None => check_function(elf, name, ann),
@@ -723,6 +744,8 @@ fn lean_decides_what_rust_decides() {
             + io::NAMES.len()
             + 2
             + io::STORE_NAMES.len()
+            + backtail::NAMES.len()
+            + 1
     );
     assert!(
         rejected
@@ -735,6 +758,7 @@ fn lean_decides_what_rust_decides() {
                 + io::REFUSED_CODE.len()
                 + io::STORE_REFUSED.len()
                 + io::STORE_REFUSED_CODE.len()
+                + backtail::REFUSED.len()
                 + 3, // gp_restore, gp_load, gp_auipc (unit U15c; gp_write is in the 28)
         "{rejected}"
     );

@@ -2785,3 +2785,87 @@ fn safe_prove_riscv32_does_not_prove_a_wrong_annotation_or_a_misuse() {
         assert!(!all.contains(": proved"), "{name}: {all}");
     }
 }
+
+/// U16: backward edges into a shared tail. `s_update_cache_state` jumps back to the tail that stores
+/// and returns, and `charge_pump_enable` (with its callee) jumps back to its epilogue twice: both are
+/// `checked`, the record lists the tail (`tails := [[17, 19]]`, parcels 0x22 and 0x26), and the first
+/// is `proved`. Needs Lean for the proof.
+#[test]
+fn safe_prove_proves_backward_edges_into_a_tail() {
+    const TEST: &str = "safe_prove_proves_backward_edges_into_a_tail";
+    let elf = fixture_elf();
+    let dir = Scratch::new("back-tail");
+    let ann = fixture_ann("s_update_cache_state");
+    let lean = dir.path("s_update_cache_state.lean");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "s_update_cache_state",
+        "--ann",
+        &ann,
+        "--export-lean",
+        &lean,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with("s_update_cache_state: checked ("),
+        "{text}"
+    );
+    let module = std::fs::read_to_string(&lean).unwrap();
+    assert!(module.contains("tails := [[17, 19]]"), "{module}");
+    let cpe = fixture_ann("charge_pump_enable");
+    let blk = fixture_ann("efuse_hal_blk_version");
+    let out = nc(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "charge_pump_enable",
+        "--ann",
+        &cpe,
+        "--function",
+        "efuse_hal_blk_version",
+        "--ann",
+        &blk,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.starts_with("charge_pump_enable: checked ("), "{text}");
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Main\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "s_update_cache_state",
+        "--ann",
+        &ann,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.starts_with("s_update_cache_state: proved ("), "{text}");
+    assert!(
+        text.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+}

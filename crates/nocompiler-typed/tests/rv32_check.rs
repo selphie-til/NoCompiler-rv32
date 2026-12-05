@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "arith/mod.rs"]
 mod arith;
+#[path = "backtail/mod.rs"]
+mod backtail;
 #[path = "cmp/mod.rs"]
 mod cmp;
 #[path = "frames/mod.rs"]
@@ -1046,6 +1048,57 @@ fn a_claim_the_arithmetic_rules_do_not_give_is_refused_at_the_return() {
             "{name}: {:?}: {}",
             rule,
             c.outcome.rejects[0].msg
+        );
+    }
+}
+
+// ---- backward edges into a tail (unit U16) ----
+
+fn backtail_check(name: &str) -> Checked {
+    check_code(backtail::code(name).unwrap(), name, &backtail::ann(name))
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn a_backward_edge_into_a_tail_needs_no_loop() {
+    for (name, tails) in [
+        ("back_tail", vec![vec![2]]),
+        ("tail_chain", vec![vec![2], vec![2, 4, 5]]),
+    ] {
+        let c = backtail_check(name);
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+        assert_eq!(c.record.tails, tails, "{name}");
+        // without the tails, the backward edges are a loop's and their targets are no loop heads
+        let mut f = c.record.clone();
+        f.tails.clear();
+        let r = &f.check(&c.code).rejects[0];
+        assert_eq!(r.rule, Rule::Rank, "{name}: {}", r.msg);
+    }
+}
+
+#[test]
+fn a_backward_edge_that_closes_a_cycle_needs_a_loop() {
+    let c = backtail_check("loop_no_inv");
+    assert!(c.record.tails.is_empty());
+    let r = &c.outcome.rejects[0];
+    assert_eq!((r.rule, r.offset), (Rule::Rank, Some(2)), "{}", r.msg);
+    // no set of points called a tail lets the cycle through: the loop leaves a tail that holds
+    // the head only, and a tail that holds the whole loop is not entered by the backward edge
+    for tails in [
+        vec![vec![0]],
+        vec![vec![0, 1]],
+        vec![vec![0, 1, 2]],
+        vec![vec![0], vec![1]],
+    ] {
+        let mut f = c.record.clone();
+        f.tails = tails.clone();
+        let out = f.check(&c.code);
+        assert!(!out.accepted(), "{tails:?}");
+        assert_eq!(
+            out.rejects[0].rule,
+            Rule::Rank,
+            "{tails:?}: {}",
+            out.rejects[0].msg
         );
     }
 }

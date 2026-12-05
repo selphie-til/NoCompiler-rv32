@@ -1,0 +1,23 @@
+# s_update_cache_state from esp32c61.elf (0x408050a8, 52 bytes, IRAM): record a cache state in `ctx`
+# (0x40808fa0, 8 bytes, `.dram0.bss`).
+#
+#   s_update_cache_state(c, t, v):  if c != 1 { sp -= 16; save ra; abort() }   -- falls into abort
+#       a5 := &ctx;
+#       if t == c { ctx[2] := v; ret }
+#       if t == 0 { L: ctx[3] := v; ret }                -- L is at +0x22
+#       if t != 2 goto the abort above                    -- backward, at +0x2a
+#       ctx[2] := v; goto L                               -- backward, at +0x32 (unit U16)
+#
+# The jump at +0x32 goes back to the shared tail L (`sb`, `ret`), from which it cannot be reached:
+# the record calls L's points a tail (`Fn.tails`, unit U16, docs/rv32/u16-back-tail.md), so the edge
+# needs no loop. The branch at +0x2a goes back to the path to `abort`, which reaches it again; under
+# the entry constraint both edges into that path are dead (unit U11), so `abort` is never called.
+# Safety only.
+#: fn s_update_cache_state [c, t, v]
+#:   in     a0: int(c), a1: int(t), a2: int(v)
+#:   global ctx rw
+#:   where  c = 1 ∧ 0 ≤ t ∧ t ≤ 2
+#:   stack  0
+
+[at .Ls_update_cache_state_22]
+#: join
