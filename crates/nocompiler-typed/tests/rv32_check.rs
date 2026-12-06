@@ -187,11 +187,17 @@ fn nc_sum_read_write_borrow_is_in_the_profile() {
 
 #[test]
 fn borrows_outside_the_profile() {
-    // a heap capability, a field, a guard: the validity of the capability would read the memory
-    // or the allocator
+    // a heap capability, a byte field, exit fields other than the entry ones: the validity of the
+    // capability would read the allocator, or a field would not hold at every point (unit U18b
+    // accepts word fields, the same on entry and exit)
     for (what, from, to) in [
         ("heap", "bytes[4n] ro", "bytes[4n] rw heap"),
-        ("field", "bytes[4n] ro", "bytes[4n] ro {0: int(0)}"),
+        ("byte field", "bytes[4n] ro", "bytes[4n] ro {0: u8(0)}"),
+        (
+            "other exit fields",
+            "bytes[4n] ro",
+            "bytes[4n] ro {0: int(0)} -> {0: int(1)}",
+        ),
     ] {
         let a = mutate(&ann("nc_sum"), from, to);
         let (first, rs, msg) = rejected("nc_sum", &a);
@@ -258,15 +264,14 @@ fn a_store_must_be_aligned() {
 }
 
 #[test]
-fn a_borrow_with_a_field_is_outside_the_profile() {
+fn a_borrow_with_a_field_the_store_misses() {
+    // unit U18b: a word field is in the profile, and the store at 16 misses the field at 0
     let a = mutate(
         &ann("vListInitialiseItem"),
         "bytes[20] rw",
         "bytes[20] rw {0: int(0)}",
     );
-    let (first, rs, msg) = rejected("vListInitialiseItem", &a);
-    assert_eq!((first, rs), (First::StructOk, vec![(Rule::Sig, None)]));
-    assert!(msg.contains("outside the profile"), "{msg}");
+    assert!(run("vListInitialiseItem", &a).unwrap().outcome.accepted());
 }
 
 #[test]

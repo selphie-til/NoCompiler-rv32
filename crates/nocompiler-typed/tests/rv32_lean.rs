@@ -191,7 +191,7 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             mutate(&sum, "bytes[4n] ro", "bytes[4n] rw heap"),
             false,
         ),
-        // see "borrow with other exit fields" below (unit U18a)
+        // exit fields other than the entry ones (unit U18a): refused by both, structurally
         (
             "nc_sum",
             "borrow with other exit fields",
@@ -246,8 +246,7 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             mutate(&item, "4 ∣ p", "2 ∣ p"),
             false,
         ),
-        // a word field the store misses is accepted by Lean since unit U18a and still refused by
-        // Rust (U18b); exit fields other than the entry ones are refused by both, structurally
+        // exit fields other than the entry ones are refused by both, structurally (unit U18a)
         (
             "vListInitialiseItem",
             "borrow with other exit fields",
@@ -661,29 +660,37 @@ fn lean_decides_what_rust_decides() {
         }
     }
     let (item, list) = (fixture("vListInitialiseItem"), fixture("vListInitialise"));
-    let forge = |name: &str, text: &str, vals: Vec<(u32, i128)>, module: &str| {
-        let checked = check_function(&elf, name, text).unwrap();
-        assert!(checked.outcome.accepted(), "{module}");
-        let forged = witness::Witness {
-            vals,
-            sp: 0x4082_0000,
-            ra: checked
-                .code
-                .base
-                .wrapping_add(2 * checked.record.size as u32),
+    let forge =
+        |name: &str, text: &str, vals: Vec<(u32, i128)>, words: Vec<(u32, u32)>, module: &str| {
+            let checked = check_function(&elf, name, text).unwrap();
+            assert!(checked.outcome.accepted(), "{module}");
+            let forged = witness::Witness {
+                vals,
+                sp: 0x4082_0000,
+                ra: checked
+                    .code
+                    .base
+                    .wrapping_add(2 * checked.record.size as u32),
+                words,
+            };
+            lean::module(
+                &checked.record,
+                &checked.code,
+                &checked.outcome,
+                Some(&forged),
+                module,
+            )
         };
-        lean::module(
-            &checked.record,
-            &checked.code,
-            &checked.outcome,
-            Some(&forged),
-            module,
-        )
-    };
     // `ra` is the end of the code: outside it, as `satOk` wants
     refused.push((
         "a read-write range over the code".into(),
-        forge("vListInitialise", &list, vec![(0, 0x4200_b278)], "Forged1"),
+        forge(
+            "vListInitialise",
+            &list,
+            vec![(0, 0x4200_b278)],
+            vec![],
+            "Forged1",
+        ),
     ));
     refused.push((
         "two read-write ranges that meet".into(),
@@ -691,6 +698,7 @@ fn lean_decides_what_rust_decides() {
             "vListInitialiseItem",
             &two_borrows(&item),
             vec![(0, 0), (1, 16)],
+            vec![],
             "Forged2",
         ),
     ));
@@ -705,6 +713,7 @@ fn lean_decides_what_rust_decides() {
             .code
             .base
             .wrapping_add(2 * checked.record.size as u32),
+        words: vec![],
     };
     refused.push((
         "`0 < 0` with a forged witness".into(),

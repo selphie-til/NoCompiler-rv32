@@ -8,7 +8,7 @@
 //! decides `Fn.satOk` on it. Nothing in this file is trusted: a wrong witness makes the Lean
 //! module fail.
 //!
-//! The witness is a valuation of the parameters, an sp and an ra.
+//! The witness is a valuation of the parameters, an sp, an ra and (unit U18b) words of memory.
 //!
 //! * The valuation satisfies [`Fn::sig_facts`] (the entry constraint and the borrowed ranges
 //!   lying in the address space). The facts of `Fn::glob_facts` about the entry values of the kept
@@ -30,6 +30,13 @@
 //!   meets it), another disjunction of intervals added to the facts. A signature that fixes a range
 //!   inside the window has no witness: that is how `safe prove` refuses a peripheral register given
 //!   as a borrowed range.
+//! * (unit U18b) The precondition reads memory when a borrowed range has word fields: the witness
+//!   writes each field's value (its expression under the valuation, modulo 2^32) as a 4-byte
+//!   little-endian word at its address ([`field_words`]), every other byte being 0. The valuation
+//!   satisfies where each field lies (in [`Fn::sig_facts`]), and a range with fields keeps clear of
+//!   the image like a writable one: a field whose value differed from the code bytes under it would
+//!   hold in no state that also holds the image. Two fields that ask different values of one byte
+//!   have no witness.
 //! * ra is `entry + 2 * size`: outside the code and 2-aligned.
 //! * sp is 16-aligned, at least `stack`, the stack region below it meets no borrowed range and is
 //!   clear of the image and of the window; the first of a few candidates that does.
@@ -57,6 +64,9 @@ pub struct Witness {
     pub vals: Vec<(u32, i128)>,
     pub sp: u32,
     pub ra: u32,
+    /// (unit U18b) Words of memory, `(address, value)`, each 4 bytes little-endian (`Wit.words`;
+    /// the first of two that meet wins, as `Wit.mem` writes them from the last).
+    pub words: Vec<(u32, u32)>,
 }
 
 type Val = BTreeMap<u32, i128>;
@@ -207,6 +217,52 @@ fn segments(image: &Image) -> Vec<(i128, i128)> {
         .collect()
 }
 
+/// The capability has word fields (`Fn.hasFields`).
+fn has_fields(c: &crate::sig::SigCap) -> bool {
+    matches!(&c.kind, CapKind::Bytes { fields, .. } if !fields.is_empty())
+}
+
+/// (Unit U18b) The words the fields of the borrowed ranges read under the valuation `v`: for each
+/// word field, in the order of the borrows and then of the offsets, its address `base + off` and
+/// its value modulo 2^32.
+pub fn field_words(f: &Fn, v: &Val) -> Result<Vec<(u32, u32)>, String> {
+    let mut out = Vec::new();
+    for c in &f.sig.borrow {
+        let CapKind::Bytes { base, fields, .. } = &c.kind else {
+            continue;
+        };
+        for (off, ty) in fields {
+            let a = eval_lin(base, v)
+                .and_then(|b| b.checked_add(*off))
+                .ok_or("overflow")?;
+            let a = u32::try_from(a).map_err(|_| "a field lies outside the address space")?;
+            let x = eval_lin(ty, v).ok_or("overflow")?.rem_euclid(TWO32) as u32;
+            out.push((a, x));
+        }
+    }
+    Ok(out)
+}
+
+/// The 4-byte little-endian word at `a` of the memory `Wit.mem` builds from `words` (the first
+/// of two words that meet wins; every other byte is 0).
+fn read_word(words: &[(u32, u32)], a: u32) -> u32 {
+    let byte = |x: u32| -> u8 {
+        words
+            .iter()
+            .find_map(|&(wa, wv)| {
+                let i = x.wrapping_sub(wa);
+                (i < 4).then(|| wv.to_le_bytes()[i as usize])
+            })
+            .unwrap_or(0)
+    };
+    u32::from_le_bytes([
+        byte(a),
+        byte(a.wrapping_add(1)),
+        byte(a.wrapping_add(2)),
+        byte(a.wrapping_add(3)),
+    ])
+}
+
 /// `Fn.satOk` of the Lean file, for the valuation `v`, sp and ra, with `code` the image the
 /// writable bytes must stay clear of: a function that calls nothing.
 pub fn check(f: &Fn, v: &Val, sp: u32, ra: u32, code: &Code) -> Result<(), String> {
@@ -254,10 +310,10 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
         return Err("the stack does not fit below sp".into());
     }
     let segs = segments(image);
-    // (base, length, read-write, kept off the code: read-write or a constant range)
+    // (base, length, read-write, kept off the code: read-write, a constant range or with fields)
     let mut ranges: Vec<(i128, i128, bool, bool)> = Vec::new();
     for c in f.sig.borrow.iter().chain(&f.sig.take) {
-        let shared = const_range(c);
+        let shared = const_range(c) || has_fields(c);
         let CapKind::Bytes {
             base, len, mode, ..
         } = &c.kind
@@ -296,7 +352,10 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
         }
         for &(b, n, _, prot) in &ranges {
             if prot && !(n == 0 || b + n <= cb || cb + cn <= b) {
-                return Err("a read-write or constant range meets the function's code".into());
+                return Err(
+                    "a read-write or constant range, or a range with fields, meets the function's code"
+                        .into(),
+                );
             }
         }
         if !(stack == 0 || sp as i128 <= cb || cb + cn + stack <= sp as i128) {
@@ -314,6 +373,30 @@ pub fn check_in(f: &Fn, v: &Val, sp: u32, ra: u32, image: &Image) -> Result<(), 
             return Err("ra is inside the code".into());
         }
     }
+    // (unit U18b) every field holds in the memory of the words
+    let words = field_words(f, v)?;
+    for c in &f.sig.borrow {
+        let CapKind::Bytes {
+            base, len, fields, ..
+        } = &c.kind
+        else {
+            continue;
+        };
+        let (b, n) = (ev(base)?, ev(len)?);
+        for (off, ty) in fields {
+            let a = b + off;
+            if !(off + 4 <= n && a.rem_euclid(4) == 0 && 0 <= a && a + 4 <= TWO32) {
+                return Err(format!(
+                    "the word field at offset {off} does not lie, aligned, in its range"
+                ));
+            }
+            if i128::from(read_word(&words, a as u32)) != ev(ty)?.rem_euclid(TWO32) {
+                return Err(format!(
+                    "the word field at offset {off} does not hold: another field asks another value of its bytes"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -324,9 +407,10 @@ pub fn const_range(c: &crate::sig::SigCap) -> bool {
         && matches!(&c.kind, CapKind::Bytes { base, len, .. } if base.is_const() && len.is_const())
 }
 
-/// The facts that keep the read-write ranges apart from the other ranges and from every segment, and
-/// every range off the peripheral window, as disjunctions of integer intervals (`Separated`,
-/// `Protected` and the window conjunct of `Sig.Pre`).
+/// The facts that keep the read-write ranges apart from the other ranges; them, the constant ranges
+/// and (unit U18b) the ranges with fields apart from every segment; and every range off the
+/// peripheral window, as disjunctions of integer intervals (`Separated`, `Protected` and the window
+/// conjunct of `Sig.Pre`).
 fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
     let segs = segments(image);
     let ranges: Vec<(&Lin, &Lin, bool, bool)> = f
@@ -341,7 +425,7 @@ fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
                 base,
                 len,
                 *mode == Mode::Rw,
-                *mode == Mode::Rw || const_range(c),
+                *mode == Mode::Rw || const_range(c) || has_fields(c),
             )),
             CapKind::Token(_) => None,
         })
@@ -453,7 +537,13 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
         match check_in(f, &v, sp, ra, image) {
             Ok(()) => {
                 let vals = v.iter().map(|(x, c)| (*x, *c)).collect();
-                return Ok(Witness { vals, sp, ra });
+                let words = field_words(f, &v).map_err(|e| none(&e))?;
+                return Ok(Witness {
+                    vals,
+                    sp,
+                    ra,
+                    words,
+                });
             }
             Err(e) => last = e,
         }

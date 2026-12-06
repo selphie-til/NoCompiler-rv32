@@ -173,12 +173,10 @@ fn cap(c: &SigCap) -> String {
     )
 }
 
+/// A borrow, with its exit fields as the syntax means them: the entry fields when no `->` is
+/// written (unit U18b; `borrowOk` accepts none or the entry ones).
 fn borrow(c: &SigCap) -> String {
-    let out = c
-        .out_fields
-        .as_ref()
-        .map(|f| fields(f, false))
-        .unwrap_or_default();
+    let out = fields(&c.exit_fields(), false);
     format!("{{ cap := {}, outFields := [{}] }}", cap(c), out.join(", "))
 }
 
@@ -273,14 +271,21 @@ fn comment_safe(name: &str) -> String {
         .collect()
 }
 
-/// The witness as a Lean `Wit`: the valuation, sp and ra.
+/// The witness as a Lean `Wit`: the valuation, sp, ra and (unit U18b) the words of memory the
+/// fields read.
 fn wit(w: &Witness) -> String {
     let vals: Vec<String> = w.vals.iter().map(|(x, c)| format!("({x}, {c})")).collect();
+    let words: Vec<String> = w
+        .words
+        .iter()
+        .map(|(a, v)| format!("(0x{a:08x}#32, 0x{v:08x}#32)"))
+        .collect();
     format!(
-        "def wit : NoCompiler.RV32.Wit :=\n  {{ vals := [{}], sp := 0x{:08x}#32, ra := 0x{:08x}#32 }}",
+        "def wit : NoCompiler.RV32.Wit :=\n  {{ vals := [{}], sp := 0x{:08x}#32, ra := 0x{:08x}#32, words := [{}] }}",
         vals.join(", "),
         w.sp,
-        w.ra
+        w.ra,
+        words.join(", ")
     )
 }
 
@@ -362,6 +367,10 @@ pub fn module(
             match first {
                 First::StructOk => {
                     let _ = writeln!(s, "example : fn.structOk = false := by decide +kernel");
+                }
+                First::FieldsOk => {
+                    let _ = writeln!(s, "example : fn.structOk = true := by decide +kernel");
+                    let _ = writeln!(s, "example : fn.fieldsOk = false := by decide +kernel");
                 }
                 First::PointsOk => {
                     let _ = writeln!(s, "example : fn.structOk = true := by decide +kernel");

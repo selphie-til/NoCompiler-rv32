@@ -4,7 +4,11 @@
 //!
 //! * [`Ty`]: the type of a point, the registers' value types (a register not listed is any word,
 //!   x0 is `0`) and facts. No flags, no capabilities: the borrowed ranges are the signature's and
-//!   never change, so they are global facts ([`Fn::glob_facts`]) read by every entailment.
+//!   never change, so they are global facts ([`Fn::glob_facts`]) read by every entailment. (Unit
+//!   U18b) A borrowed range may have word fields, the same at every point: the global facts say
+//!   where each lies, a `lw` at one gets the field's type ([`Fn::field_ty`]), no store touches one,
+//!   their bytes miss every constant range ([`Fn::fields_ok`]), and a function with fields makes no
+//!   call or tail call ([`Fn::fieldless`]).
 //! * [`Fn`]: the record. Points are parcel indices, `pc_of k = entry + 2k`; `types` has an entry
 //!   for the first parcel of each instruction and for no other; `loops` are intervals of points
 //!   with a measure.
@@ -12,8 +16,8 @@
 //!   it does not name is rejected.
 //!
 //! [`Fn::check`] is `Fn.check` of the Lean file, conjunct by conjunct and in the same order:
-//! `struct_ok` (`structOk`), `points_ok` (`pointsOk`), the entry `edge`, then `instr` at every
-//! parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `ioLoadOk`, `storeOk`, `ioStoreOk`). A rejection names the
+//! `struct_ok` (`structOk`), `fields_ok` (`fieldsOk`), `points_ok` (`pointsOk`), the entry
+//! `edge`, then `instr` at every parcel (`instr`, `ruleAt`, `succs`, `retOk`, `edgeOk`, `sub`, `loadOk`, `ioLoadOk`, `storeOk`, `ioStoreOk`). A rejection names the
 //! parcel offset and the rule. The Lean checker proves a record sound; this one decides the
 //! same record in Rust, with the quantifier-free Presburger procedure (`presburger::prove`) where
 //! Lean runs `STy.ent`. Where the two could differ (completeness of the entailment procedure and
@@ -260,10 +264,13 @@ impl Reject {
 }
 
 /// The first conjunct of `Fn.check` that is false: what the Lean agreement test says the Lean
-/// checker must refuse at (`structOk`, `pointsOk`, the entry edge, or `instr` at a parcel).
+/// checker must refuse at (`structOk`, `fieldsOk`, `pointsOk`, the entry edge, or `instr` at a
+/// parcel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum First {
     StructOk,
+    /// (unit U18b) `fieldsOk`: a word field may meet a constant range.
+    FieldsOk,
     PointsOk,
     EntryEdge,
     Instr(usize),
@@ -797,6 +804,9 @@ pub struct CallNames {
 
 type R<T> = Result<T, Reject>;
 
+/// (Unit U18b) Why a function with fields makes no call or tail call (`fieldless`).
+const FIELDS_CALL: &str = "this function's signature has word fields, and a function with fields makes no call or tail call: the callee may write memory the caller borrows, and a field holds at every point";
+
 /// A borrowed global variable (`globCap`, unit U15b): its byte range `[base, base + len)` and mode.
 #[derive(Clone, Copy, Debug)]
 struct Glob {
@@ -872,6 +882,15 @@ fn glob_apart(x: &Glob, y: &Glob) -> bool {
     (!x.rw && !y.rw) || x.end() <= y.base || y.end() <= x.base
 }
 
+/// `apart a la b lb` (unit U18a): the `la` bytes from `a` and the `lb` bytes from `b` do not meet,
+/// as integers. `None` on overflow.
+fn apart(a: &Lin, la: &Lin, b: &Lin, lb: &Lin) -> Option<Formula> {
+    Some(Formula::or(vec![
+        Formula::le(&a.add(la)?, b)?,
+        Formula::le(&b.add(lb)?, a)?,
+    ]))
+}
+
 impl Fn {
     pub fn pc_of(&self, k: usize) -> u32 {
         self.entry.wrapping_add((2 * k) as u32)
@@ -924,12 +943,16 @@ impl Fn {
         v
     }
 
-    /// The facts of the signature alone: the entry constraint and the borrowed capabilities'
-    /// ranges. They mention parameters only (what a witness values, `witness.rs`).
+    /// The facts of the signature alone: the entry constraint, the borrowed capabilities' ranges
+    /// and (unit U18b) where each word field lies (`capFactsOf`: `off + 4 ≤ len` and `4 ∣ base +
+    /// off`). They mention parameters only (what a witness values, `witness.rs`).
     pub fn sig_facts(&self) -> Vec<Formula> {
         let mut v: Vec<Formula> = self.sig.pre.clone();
         for b in &self.sig.borrow {
-            if let CapKind::Bytes { base, len, .. } = &b.kind {
+            if let CapKind::Bytes {
+                base, len, fields, ..
+            } = &b.kind
+            {
                 v.push(Formula::Ge(base.clone()));
                 v.push(Formula::Ge(len.clone()));
                 if let Some(e) = base
@@ -937,6 +960,10 @@ impl Fn {
                     .and_then(|e| Formula::le(&e, &Lin::konst(TWO32)))
                 {
                     v.push(e);
+                }
+                for off in fields.keys() {
+                    v.extend(Formula::le(&Lin::konst(off + 4), len));
+                    v.extend(base.add_const(*off).map(|a| Formula::Dvd(4, a)));
                 }
             }
         }
@@ -1472,14 +1499,19 @@ impl Fn {
         Ok(())
     }
 
-    /// A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is
-    /// aligned to its width (`storeOk`). Err names what failed.
+    /// A store of `w` bytes at `e` stays inside a borrowed read-write byte capability, misses the 4
+    /// bytes of each of that capability's word fields (unit U18b), and is aligned to its width
+    /// (`storeOk`). Err names what failed.
     fn store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
         let mut why = String::from("there is no borrowed read-write byte range");
         let mut inside = false;
         for b in &self.sig.borrow {
             let CapKind::Bytes {
-                base, len, mode, ..
+                base,
+                len,
+                mode,
+                fields,
+                ..
             } = &b.kind
             else {
                 continue;
@@ -1507,6 +1539,17 @@ impl Fn {
                             self.show_lin(base),
                             self.show_lin(base),
                             self.show_lin(len)
+                        );
+                    } else if let Some(off) = fields.keys().find(|off| {
+                        !base
+                            .add_const(**off)
+                            .and_then(|a| apart(e, &Lin::konst(i128::from(w)), &a, &Lin::konst(4)))
+                            .is_some_and(|f| self.ent(s, &f))
+                    }) {
+                        why = format!(
+                            "the {w}-byte store at {} is not known to miss the word field at {} + {off}; a field holds at every point, so no store may change it",
+                            self.show_lin(e),
+                            self.show_lin(base)
                         );
                     } else {
                         inside = true;
@@ -1694,12 +1737,41 @@ impl Fn {
             .map(|(_, v)| v.clone())
     }
 
-    /// The type after a load from the stack into `rd` (`loadTy`).
-    fn load_ty(&self, s: &Ty, op: LdOp, rd: u8, e: &Lin) -> Ty {
-        match (op, self.slot_ty(s, e)) {
+    /// The type after a load into `rd` whose word, for a 4-byte load, is known to be `int(v)` when
+    /// `v` is given (`loadTyOf`).
+    fn load_ty_of(&self, s: &Ty, op: LdOp, rd: u8, v: Option<Lin>) -> Ty {
+        match (op, v) {
             (LdOp::Lw, Some(v)) => s.set_reg(rd, v),
             _ => self.write_ty(s, rd, Form::Any),
         }
+    }
+
+    /// The type after a load from the stack into `rd` (`loadTy`).
+    fn load_ty(&self, s: &Ty, op: LdOp, rd: u8, e: &Lin) -> Ty {
+        self.load_ty_of(s, op, rd, self.slot_ty(s, e))
+    }
+
+    /// (Unit U18b) The type of the word a 4-byte load at `e` reads from a borrowed range, if `e`
+    /// is, modulo 2^32, the address of a word field of a borrowed capability (`fieldTy`): the
+    /// field's expression, from the first such field (borrows in order, fields by offset).
+    pub fn field_ty(&self, s: &Ty, e: &Lin) -> Option<Lin> {
+        self.sig.borrow.iter().find_map(|b| match &b.kind {
+            CapKind::Bytes { base, fields, .. } => fields.iter().find_map(|(off, ty)| {
+                base.add_const(*off)
+                    .filter(|a| self.ent_eq(s, e, a))
+                    .map(|_| ty.clone())
+            }),
+            CapKind::Token(_) => None,
+        })
+    }
+
+    /// (Unit U18b) No borrowed range of the signature has a field (`fieldless`). A function with
+    /// fields makes no call and no tail call: a callee may write memory the caller borrows.
+    pub fn fieldless(&self) -> bool {
+        self.sig.borrow.iter().all(|b| match &b.kind {
+            CapKind::Bytes { fields, .. } => fields.is_empty(),
+            CapKind::Token(_) => true,
+        })
     }
 
     /// What a rejected access says: why it is not in a borrowed range, and, when the signature has a
@@ -2054,6 +2126,9 @@ impl Fn {
             )));
         }
         self.call_stack_ok(s, g).map_err(bad)?;
+        if !self.fieldless() {
+            return Err(bad(FIELDS_CALL.into()));
+        }
         self.after_call(s, g, &theta)
     }
 
@@ -2160,7 +2235,12 @@ impl Fn {
                 // `loadOk`, then `stackOk`, then `ioLoadOk` (U14b), in Lean's order
                 let heap = self.load_ok(s, &e, op.width());
                 if heap.is_ok() {
-                    return Ok(vec![(next, self.write_ty(s, rd, Form::Any))]);
+                    let v = if op == LdOp::Lw {
+                        self.field_ty(s, &e)
+                    } else {
+                        None
+                    };
+                    return Ok(vec![(next, self.load_ty_of(s, op, rd, v))]);
                 }
                 let why = match self.stack_ok(s, &e, op.width()) {
                     Ok(()) => return Ok(vec![(next, self.load_ty(s, op, rd, &e))]),
@@ -2444,7 +2524,11 @@ impl Fn {
                     r.msg, c.name
                 ),
             )
-        })
+        })?;
+        if !self.fieldless() {
+            return Err(bad(FIELDS_CALL.into()));
+        }
+        Ok(())
     }
 
     /// Check instruction `d` at point `k`, of type `s` (`ruleAt`).
@@ -2615,15 +2699,14 @@ impl Fn {
 
     // ---- structure ----
 
-    /// A borrow of the profile: an unguarded byte range, read-only or read-write, without
-    /// fields, not on the heap, over parameters (`borrowOk`).
+    /// A borrow of the profile (`borrowOk`): an unguarded byte range, read-only or read-write, not
+    /// on the heap, over parameters, and (unit U18b) with word fields over parameters that hold at
+    /// every point: the exit fields are none or the entry ones, and a constant range (a global
+    /// variable, whose bytes may change at any moment) has none. Byte fields (`u8`) are outside.
     fn borrow_ok(&self, b: &crate::sig::SigCap) -> Result<(), String> {
         let params = &self.sig.params;
         if b.guard != Formula::True {
             return Err("a guarded capability is outside the profile".into());
-        }
-        if b.out_fields.as_ref().is_some_and(|f| !f.is_empty()) {
-            return Err("exit fields of a borrow are outside the profile".into());
         }
         match &b.kind {
             CapKind::Bytes {
@@ -2634,8 +2717,25 @@ impl Fn {
                 u8s,
                 ..
             } => {
-                if *heap || !fields.is_empty() || !u8s.is_empty() {
-                    return Err("heap capabilities and fields are outside the profile".into());
+                if *heap || !u8s.is_empty() {
+                    return Err(
+                        "heap capabilities and byte (`u8`) fields are outside the profile".into(),
+                    );
+                }
+                if b.out_fields
+                    .as_ref()
+                    .is_some_and(|o| !o.is_empty() && o != fields)
+                {
+                    return Err("exit fields of a borrow other than its entry fields are outside the profile: a field holds at every point".into());
+                }
+                if !fields.is_empty() && super::witness::const_range(b) {
+                    return Err("a constant range (a global variable, whose bytes may change at any moment) has no fields".into());
+                }
+                if !fields
+                    .values()
+                    .all(|e| e.vars().all(|v| params.contains(&v)))
+                {
+                    return Err("a field may only mention the parameters".into());
                 }
                 if !base.vars().chain(len.vars()).all(|v| params.contains(&v)) {
                     return Err("a borrowed range may only mention the parameters".into());
@@ -2644,6 +2744,49 @@ impl Fn {
             }
             CapKind::Token(_) => Err("tokens are outside the profile".into()),
         }
+    }
+
+    /// (Unit U18b) The 4 bytes of every word field miss the range of every constant-range
+    /// capability of the signature (`fieldsOk`), by the global facts alone (the query has an empty
+    /// type).
+    pub fn fields_ok(&self) -> Result<(), String> {
+        let empty = Ty {
+            regs: vec![],
+            facts: vec![],
+            slots: vec![],
+        };
+        for b in &self.sig.borrow {
+            let CapKind::Bytes { base, fields, .. } = &b.kind else {
+                continue;
+            };
+            for off in fields.keys() {
+                for g in &self.sig.borrow {
+                    if !super::witness::const_range(g) {
+                        continue;
+                    }
+                    let CapKind::Bytes {
+                        base: gb, len: gl, ..
+                    } = &g.kind
+                    else {
+                        continue;
+                    };
+                    let ok = base
+                        .add_const(*off)
+                        .and_then(|a| apart(&a, &Lin::konst(4), gb, gl))
+                        .is_some_and(|f| self.ent(&empty, &f));
+                    if !ok {
+                        return Err(format!(
+                            "the word field at {} + {off} is not known to miss the global variable [{}, {} + {}): its bytes may change after every step, so a field there would not hold",
+                            self.show_lin(base),
+                            self.show_lin(gb),
+                            self.show_lin(gb),
+                            self.show_lin(gl)
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The signature stays inside the profile (`sigOk`), and what the Lean `Sig` cannot say
@@ -2837,14 +2980,20 @@ impl Fn {
         }
     }
 
-    /// The whole function (`check`): `struct_ok`, `points_ok`, the entry edge, every instruction.
-    /// Short-circuits as the Lean `&&` does between the three first, and then reports every
-    /// instruction that fails (the first of them is what `first` names).
+    /// The whole function (`check`): `struct_ok`, `fields_ok`, `points_ok`, the entry edge, every
+    /// instruction. Short-circuits as the Lean `&&` does between the four first, and then reports
+    /// every instruction that fails (the first of them is what `first` names).
     pub fn check(&self, code: &Code) -> Outcome {
         if let Err((rule, m)) = self.struct_ok() {
             return Outcome {
                 first: Some(First::StructOk),
                 rejects: vec![Reject::plain(rule, m)],
+            };
+        }
+        if let Err(m) = self.fields_ok() {
+            return Outcome {
+                first: Some(First::FieldsOk),
+                rejects: vec![Reject::plain(Rule::Sig, m)],
             };
         }
         if let Err(r) = self.points_ok(code) {
