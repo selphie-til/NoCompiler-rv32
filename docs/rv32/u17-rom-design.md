@@ -333,6 +333,78 @@ ROM の入口と契約の表を Lean の定数として信頼の根拠に置き�
 - `wdt_hal_*` の呼び出し元のうち、どれが MWDT（TIMG、拒否表にない）でどれが RWDT（LP_WDT、拒否表にある）かは数えていない。
 - `esp-rom-elfs` の ELF に、リポジトリの Apache-2.0 と別の条項があるか。
 
+## U17a の完了
+
+2026-12-06。人間は推奨の答えをすべて選んだ（`AGENTS.md` の「U17 の方式」）。その (b) のうち U17a（ROM の ELF、表の項、閉じた集合、リセットする関数の拒否）を入れた。U17b〜d はしていない。Lean は 1 行も変えていない（信頼の根拠の `RV32/{Step,Spec,Isa,Compressed,Machine,Adequacy,Sem}.lean`、共有の `lean/NoCompiler/Typed/`、`lean::audit` が固定する文面のどれも）。RV64 と AArch64 の経路も変えていない。CI は走らせていない（push していない）。
+
+### ROM の ELF の確認
+
+- `esp32c61_rev100_rom.elf` の sha256 は `c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e` で、この文書の値と一致した（測定）。
+- アーカイブ `esp-rom-elfs-20260528.tar.gz` の sha256 は `caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54fe46`。ESP-IDF v6.1.1 の `tools/tools.json` を `raw.githubusercontent.com` から取り直し、`esp-rom-elfs` の版 `20260528` の値と一致することを確かめた。取り直した `tools.json` は、設計のときに取ったものとバイト単位で同じだった。アーカイブから ELF を取り出し直しても sha256 は同じだった。
+- ELF は `tests/rv32/fixtures/esp32c61_rev100_rom.elf` に `git add -f` で置いた。URL、2 つの sha256、ライセンス（リポジトリの Apache-2.0）、日付は隣の `esp32c61_rev100_rom.txt` に書いた。
+- ROM の ELF の実行可能な区画（`.fixed.text`、`.init.text`、`.text`）は、どれも mask ROM の `0x40000000..0x40040000` に入る。
+
+### 入れたもの
+
+- `--rom ROM.elf`（`safe check` と `safe prove`）。sha256 を `crates/nocompiler-typed/src/rv32/rom.rs` に固定し、違うファイルは終了コード 3 で拒否する。文面は `[rom] sha256 … is not that of esp32c61_rev100_rom.elf (c4ee…), the only ROM image accepted`。riscv32 でない入力に `--rom` を付けると終了コード 2。
+- 名前の解決（`mod.rs` の `read_function`）。`--function` と `--assume` の名前について、アプリの ELF に区画の中の `STT_FUNC` がなければ ROM の ELF で引く。アプリの ELF が ROM の関数に付ける名前は表の項の番地の絶対記号で、`NOTYPE` のもの（`rtc_get_reset_reason`、`Cache_Get_Line_Size`）と、`FUNC` で大きさ 42 のもの（`__lshrdi3`、`__ashldi3`）がある。どちらもアプリのバイトを指さないので、ROM で引く。アプリの ELF が読めないときは ROM で引かない。`--rom` がなく、名前がアプリの ELF で ROM の番地を指すなら、文面は `--rom` を渡すよう書く。
+- 表の項（`rv32_elf::stub`）。番地が ROM の `.fixed.text` にあり、4 バイトが 32 ビットの `jal zero, 実装` の 1 命令に解読でき、その番地の記号が 1 つ（`__call_X`）のときだけ表の項とする。集合の関数の呼び出し先（`call_targets`）が表の項で、`jal` の行き先が集合の関数か仮定の callee の入口なら、表の項を 4 バイトの関数として集合に足す。署名は実装の `.ann` のヘッダで、`[at ..]` のブロックは捨てる（表の項は 1 命令なので要らず、実装のオフセットは表の項にない）。記録の名前は `__call_X`、ヘッダの名前は実装の名前と照合する（`infer::build_as`）。表の項の `jal zero` は実装への末尾呼び出し（U12）として検査される。足した表の項は `SetChecked::stubs` にあり、出力では与えた関数の後に 1 行ずつ並び、集合の一覧（`set`）にも入る。
+- チップをリセットする関数（質問 6 の (a)）。`software_reset`、`software_reset_cpu` と表の項 `__call_software_reset`、`__call_software_reset_cpu` の番地を ROM の ELF で引き、名指し（`--function`、`--assume`。`REJECTED [set] \`software_reset\` resets the chip …`）と呼び出し（`[call]`）を拒否する。アプリの名前 `esp_rom_software_reset_system` と `esp_rom_software_reset_cpu` は表の項と同じ番地なので、番地で判定すれば別名もすべて含む。
+- 拒否の文面（`check::CallNames`）。ROM の番地への呼び出しが集合にないとき、`--rom` がなければ ROM の ELF を渡すよう書く。表の項の実装が集合にないときは、`--function X --ann FILE.ann` か `--assume X=FILE.ann` を書く。リセットする関数なら、名前で拒否したと書く。表の項でも ROM の関数でもない番地なら、その旨を書く。`check.rs` の ROM の拒否は、もともと Rust の文面だけにあった（判定は「表にない行き先」）。今回変えたのも文面だけである。
+- ROM の関数の `.ann` は `global` と `__global_pointer$` を使えない。ROM の大域は U17b の範囲なので、U17b の規則（ヒープ側は `ro` だけ）を入れる前に名指せる道を作らないためである。
+- 出力。像に ROM のバイトがある結果は、行に `rom esp32c61_rev100_rom.elf sha256 c4ee…` を書き、行（`--out`）と台帳の `evidence` に `rom`（`file`、`name`、`sha256`）を入れる。台帳の `meaning` に ROM-1 の 1 文を足した。`--rom` を渡しても像に ROM のバイトがなければ書かない（その結果は ROM-1 に依らない）。
+- `docs/isa/trust.md` に「The ROM」の節と仮定 ROM-1 を足し、ROM の呼び出しを常に拒否すると書いていた 4 箇所を直した。`docs/typed/cli.md` に `--rom` の節を足した。
+- `scripts/rv32/coverage.py` の `NORETURN_NAMES` に、リセットする関数とアプリの別名の 4 つを足した。
+
+### 2 つの ELF のセグメント
+
+Lean の検査器と定理は、セグメントがどのファイルから来たかを見ない。生成するモジュールの `code` は、アプリの関数、ROM の実装、表の項のセグメントを並べたもので、`theorem disjoint : code.Disjoint = true := by decide +kernel` と `theorem loaded : ∃ m, code.Loaded m` がそのまま通る。3 つの対象を 1 つの集合にした試し（12 セグメント）では、セグメントの基底は `0x4200b194`、`0x4200b174`、`0x40000018`、`0x4001da62`、`0x4200a8c8`、`0x40000910`、`0x4002f178`、`0x4000087c`、`0x4002f1a2`、`0x408051dc`、`0x40000614`、`0x4002ae14` だった（フラッシュ、IRAM、ROM の表、ROM の `.text`）。`pre_sat` の証拠（`witness::find_in`）も、ROM のセグメントを含む像について見つかり、Lean が受理した。`Protected` は、スタックと書き込める範囲が ROM のバイトとも交わらないことを、ほかのセグメントと同じく述べる。
+
+### 証明した関数（測定）
+
+2026-12-06、手元（macOS arm64）、`--mem 4G --timeout 600`。公理はどれも `propext`、`Classical.choice`、`Quot.sound`。
+
+| 集合（与えた関数と、足された表の項） | 結果 | 時間 |
+| --- | --- | --- |
+| `cache_hal_get_cache_line_size`、`Cache_Get_Line_Size`、`__call_Cache_Get_Line_Size` | 3 つとも `proved` | 12.7 s |
+| `__shiftright128`、`__lshrdi3`、`__ashldi3`、`__call___ashldi3`、`__call___lshrdi3` | 5 つとも `proved` | 17.4 s |
+| `esp_reset_reason_init`、`esp_reset_reason_get_hint`、`rtc_get_reset_reason`、`__call_rtc_get_reset_reason` | 4 つとも `proved`（`global writes s_reset_reason`、`peripheral writes LP_AON`） | 17.1 s |
+| `cache_hal_get_cache_line_size`、`__call_Cache_Get_Line_Size`、仮定 `Cache_Get_Line_Size` | 2 つとも `proved_assuming` | 14.5 s |
+| 上の 3 つの集合を 1 つにしたもの（12 関数） | 12 とも `proved` | 53.2 s |
+
+`.ann` は `tests/rv32/fixtures/` に置いた（呼び出し元 3 つと ROM の関数 4 つ。`esp_reset_reason_get_hint.ann` は既存）。
+
+- `cache_hal_get_cache_line_size.ann`：`where 0 ≤ l ∧ l ≤ 1` で `abort` への経路を殺す（U11、U13）。
+- `__shiftright128.ann`：`stack 48`。`n` を `sp + 12` に退避して読み戻す。
+- `esp_reset_reason_init.ann`：`global s_reset_reason rw` と `stack 16`、合流点 7 つに `join`。`a3` は `s_reset_reason` へのストアの基底 `0x40809000` で、`join` に `a3: int(1082167296)` と書く。`s0`（ヒントの値）は保存レジスタなので `join` に書けず、書かなくても通った。分岐の木は表を使わない比較だけだった。
+- ROM の 4 つは設計のときの一時ファイルと同じ署名にした（`__lshrdi3` と `__ashldi3` は合流点 2 つに `join`）。
+
+### テスト
+
+- `crates/nocompiler-rv/tests/rv32_elf.rs` の `a_jump_table_entry_is_one_jal_zero`：`__call_Cache_Get_Line_Size` を読み、`0x4000080c`（表の中の `c.unimp`）、`.text` の番地、アプリの ELF を拒否する。
+- `crates/nocompiler-typed/tests/rv32_check.rs`（Lean なし）：固定した sha256 以外の拒否、表の項が実装の署名で集合に入ること（基底、callee、セグメントの重なりなし）、`--rom` なしの文面、ROM の関数を含まない集合に `rom` が付かないこと、実装を仮定した場合、実装が集合にない場合の文面、末尾呼び出しを `__call_software_reset` に向けたアプリの ELF（`0x408051f2` の `jalr` の即値を書き換えたもの）の `[call]`、`software_reset` と `software_reset_cpu` の名指しと仮定の拒否。リセットする関数を呼ぶ実際の関数（`rtc_brownout_isr_handler` など 3 つ）は、どれも先にレジスタを通した呼び出しで拒否されて `[call]` の位置に届かないので、書き換えた ELF で確かめた。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_check_and_prove_refuse_rom_misuse`（Lean なし。違う sha256 で 3、`software_reset` の名指しと仮定で 1、riscv32 でない入力に `--rom` で 2）と `safe_prove_proves_callers_of_rom_functions`（Lean が要る。上の 3 つの集合と仮定の場合。各行の `proved` と `rom` の文面、モジュールのセグメントの数と `0x4000` の基底、`disjoint` と `loaded`、台帳の `rom` と `set`）。手元で 32.8 s（CI の `core` に足される Lean の実行は 4 回）。既存の `safe_prove_refuses_an_assumed_callee_it_cannot_screen` の ROM の例の文面を新しいものに替えた。
+- 手元の結果：`cargo test --locked --release -p nocompiler-typed -p nocompiler-rel -p nocompiler-rv --no-fail-fast` は 192 件成功、1 件失敗。失敗は既知の `decoder_agrees_with_llvm_mc`（手元の LLVM 23 の件、`AGENTS.md` のベースライン）。`NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32` は 34 件すべて成功（2 分 34 秒）。`cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings` は通った。禁止語の数は 4 のまま。
+- フィクスチャの一括証明：`tests/rv32/fixtures/` の 108 個の `.ann` を、`--rom` を付けた `safe prove` で 1 つずつ証明した（集合の外と言われた callee と、表の項の実装を足しながら）。107 個が `proved`。残る 1 個は `nc_sum_contradiction.ann` で、`nc_sum` の矛盾した署名の負例であり、その名前の関数がないので U17a の前の一括証明でも同じ結果だった。新しい 7 個の `.ann` は、ROM の 4 関数を単独で、呼び出し元 3 つを ROM の callee との集合で `proved` にした。
+
+### 計測（`coverage.py`）
+
+`NORETURN_NAMES` を足した前後で、ROM の callee の行の「新しく受理されうる」は 42 のまま、唯一の阻害要因が ROM である関数は 49 から 48、`CALL:noreturn` は 116 から 119 関数、ROM への呼び出し箇所は 312 から 310 になった。自己検査は通った。`coverage.md` は U17d で直す。
+
+### 設計案からの違い
+
+- リセットする関数は、呼び出しだけでなく名指し（`--function`、`--assume`）も拒否した。名指しを許すと、`safe prove --rom … --function software_reset` が「戻る」と `proved` を出す。
+- 表の項は出力に 1 行ずつ並べ、集合の一覧に入れた。定理が表の項についても述べるためである。
+- ROM の関数の `.ann` の `global` を禁じた（上記）。設計案は U17b で ROM の大域を入れるとしたが、U17a の間の扱いを書いていなかった。
+- 表の項の実装が集合になければ、表の項は足さず、呼び出しを `[call]` で拒否する（文面は実装の名前を書く）。設計案はこの場合を書いていなかった。
+- `check::ROM`（`0x40000000..0x40800000`）は文面の判定にだけ使い、変えていない。mask ROM の範囲（`0x40040000` まで）とは違うが、判定には使わない。
+
+### 残ること
+
+- CI。push していないので、`core` で新しいテストが走るかは未確認。
+- ROM-1 の v1.1 のチップ（分からないことの 1 番目）は変わらない。
+- U17b（ROM の大域）、U17c（64 ビットの除算）、U17d（計測と文書）。
+
 ## 出典
 
 - RV32：`lean/NoCompiler/RV32/{Step,Spec,Sem,Call,Check,Adequacy}.lean`、`lean/NoCompiler/RV32/Sound/Prog.lean`、`crates/nocompiler-typed/src/rv32/{check,assume}.rs`、`docs/isa/trust.md`（RV32 の節、IO-1〜IO-3、`--assume`）、[`phase5-widening-design.md`](phase5-widening-design.md)（U9 の P1〜P5、(iii)、U9c）、[`u14-periph-design.md`](u14-periph-design.md)、[`u15-globals-design.md`](u15-globals-design.md)、[`coverage.md`](coverage.md)
