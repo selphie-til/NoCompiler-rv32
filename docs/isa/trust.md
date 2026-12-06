@@ -164,7 +164,7 @@ A callee with no bytes in the ELF (no function symbol, or size 0) is refused (`R
 
 - A `--function` or `--assume` name that the firmware has no `STT_FUNC` symbol of in a section is looked up in the ROM image. The firmware's own names for ROM functions are absolute symbols (`NOTYPE`, or `FUNC` such as `__lshrdi3`) at the ROM's jump-table entries, which name no bytes of the firmware. The ROM function's bytes are a segment of `code` like any other, so `Code.Disjoint`, `Code.exists_loaded`, `Protected` and `pre_sat` cover them, and a closed set with ROM functions is `proved` with no hypothesis, its module stating `disjoint` and `loaded` over segments from both files. An assumed ROM function (`--assume`) is `proved_assuming`, with `hA` about the ROM image's bytes and the same screen.
 - Firmware calls a ROM function through its jump-table entry: the ROM's `.fixed.text` is a table of 4-byte entries `__call_IMPL`, each one `jal zero, IMPL`. A call from a function of the set to an entry whose implementation is in the set, or assumed, adds the entry to the set as a function of its own 4 bytes (refused unless they decode to one 32-bit `jal zero`), with the signature of the implementation's `.ann`. Its `jal zero` is a tail call to the implementation (unit U12), so the entry is checked and proved like any member, and its theorem is about the 4 bytes cut out, whatever the symbol says of their size (the symbol is `NOTYPE` with size 0). The output lists the entries after the functions given.
-- The `.ann` of a ROM function names no symbol (`global`, `__global_pointer$`): the ROM's data objects are not supported yet.
+- (Unit U17b) A `global` line may name an object of the ROM image, in the `.ann` of a ROM function or of a firmware function (the paragraph "The ROM's objects" of "Global variables"). `__global_pointer$` in a ROM function's `.ann` is the firmware's symbol, the value ESP-IDF keeps in gp.
 - `software_reset` and `software_reset_cpu`, and their entries (`__call_software_reset`, `__call_software_reset_cpu`; the firmware's `esp_rom_software_reset_system` and `esp_rom_software_reset_cpu`), are refused by address: named (`REJECTED [set]`), assumed, or called (`[call]`). Their bytes set the reset bit of an LP_AON register and return, so the checker would prove that they return; on the chip they reset it. This is a case where IO-3 ("The peripheral window") is false, closed by name, not by the model.
 - A result whose image holds ROM bytes says `rom esp32c61_rev100_rom.elf sha256 c4ee…` on its line, and its row and ledger entry carry `rom` (file, name, sha256). A set with nothing from the ROM does not, even with `--rom`.
 
@@ -582,13 +582,50 @@ What this says.
   is not trusted: it replaces the line with `borrow ADDR ↦ bytes[SIZE] ro|rw`, the value and size of the
   one `STT_OBJECT` symbol of that name, and the module states the numbers in `fn.sig`. It refuses a
   missing or repeated symbol, size 0, a symbol that is not an object or not inside an allocated section,
-  and `rw` on an object whose section has no `SHF_WRITE` (a store to flash does not change it). Which
+  and `rw` on an object whose section has no `SHF_WRITE` (a store to flash does not change it). The
+  ROM image's objects follow their own rule, by address (unit U17b, below). Which
   memory the numbers are is read from the ELF, not from the theorem. Rust also refuses (as an
   annotation, status 3) a borrow whose base the entry constraint fixes to one address, and a numeric
   base with a length that is not a number (`borrow t ↦ bytes[6] ro` with `where t = 1107369612`): such a
   borrow names a global as an exclusive range, which (h1) does not make shared. This prevents a misuse;
   it is not a soundness fix, since the theorem for it holds under U7's assumption below. A borrow whose
   base the constraint leaves to a few values is not refused.
+
+The ROM's objects (unit U17b, 2026-12-06, question 7 (a′) of docs/rv32/u17-rom-design.md). With
+`--rom`, `global SYM ro|rw` may name an object of the ROM image (`rom::Rom::global`): exactly one
+`STT_OBJECT` symbol of that name with a nonzero size, inside its section, whose bytes are all in one
+of two places. Which, and whether `rw` is allowed, is decided by the address; the ROM image's section
+flags are not read for it, since they do not say what the memory is (its `.data_*` sections, such as
+`.data_ets_delay` with `s_ticks_per_us`, have `SHF_WRITE` but not `SHF_ALLOC`; its
+`.rodata.interface` in the mask ROM has `SHF_WRITE`).
+
+| Place | Range | Mode | Why |
+| --- | --- | --- | --- |
+| The ROM's data, reserved | `0x4084F5C8..0x40850000` | `ro` or `rw` | ESP-IDF keeps it for the ROM after start-up (`dram0_rtos_reserved_start` of the ROM's layout table, the ROM image's `_dram0_rtos_reserved_start`; `memory_layout_utils.c`). `s_ticks_per_us`, written by any task that changes the CPU frequency: (h1) lets every byte change after every step, as for any global |
+| The ROM's data, heap side | `0x4084E670..0x4084F5C8` | `ro` | ESP-IDF gives it to the heap after start-up, so a store there would write the heap's data (`g_offset_of_active_bootloader`). A read is an arbitrary word, as for any global; an object with one byte here is on this side |
+| The mask ROM, outside its code | `0x40000000..0x40040000`, a section without `SHF_EXECINSTR` | `ro` | No store changes it (`__clz_tab` in `.rodata`, the pointers of `.rodata.interface`). Its bytes are not read: under (h1) a read is an arbitrary word |
+
+Anything else of the ROM image is refused (`g_shared_buffers` in `.bss_shared_bufs`, `.stack_pro`,
+`.eh_frame`), as is `rw` where only `ro` is allowed (status 3, with the reason). The theorem is
+unchanged: it states the numbers of the range, as for a firmware object, and which memory they are
+is read from the two ELF files, not from the theorem. After start-up a heap-side ROM object may share
+its address with a buffer the heap gave out, a task stack among them; `Sig.Pre` asks that the stack
+region misses every capability, so a run whose stack covers the object is not one the theorem speaks
+of. That is a real precondition, not a hole. Which image a name is looked up in:
+
+- In a ROM function's `.ann`, the ROM image only: ROM code knows no firmware address.
+- In a firmware function's `.ann`, the firmware's object when the firmware has an `STT_OBJECT` of that
+  name in a section, as a `--function` name is the firmware's function when it has one; otherwise the
+  ROM image's. Both images define `s_intr_handlers` (the firmware's at `0x40808d28`, the ROM's at
+  `0x4084f4c8`): `intr_handler_get.ann` names the firmware's, a ROM function's `.ann` the ROM's. The
+  firmware's absolute symbols for ROM objects (from ESP-IDF's ROM linker scripts, such as
+  `s_tbttstart`) name no bytes of the firmware; if one has the name but another address than the ROM
+  object, the name is refused as ambiguous. Without `--rom`, a firmware absolute symbol of the name in
+  the ROM's memory gets a message that says to give the ROM image.
+
+A callee's ROM object is covered by its caller like any global (unit U15b): `esp_clk_cpu_freq.ann`
+names `s_ticks_per_us ro` for its call to `ets_get_cpu_frequency`. The screen of an assumed callee
+reads the ranges of its signature, so a ROM object named by its `global` line is one of them.
 
 Not in U15a to U15c: the report of the globals a function names and the screen of `--assume` (U15d), and `tp`-relative (thread-local) variables. A
 global cannot carry fields (the profile has none); a value of a global is never a known one.
