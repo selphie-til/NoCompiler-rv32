@@ -440,3 +440,84 @@ U18a の Lean の規則を同じ順序で写した。
 - `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：36 件すべて成功（139 秒）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。禁止語の数は 4 のまま。
 - フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U17c の結果と 1 行ずつ同じ（違うのは時間の数字だけ）で、新しい 8 関数が加わった。124 個が `proved`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。
+
+## U18c の完了
+
+2026-12-06。U18c（拒否表）を入れた。人間の決定（`AGENTS.md` の「U18c の MODEM と監視ブロック」）に従い、設計案の質問 8 の (a)「CPU_APM の範囲から MODEM_SYSCON と MODEM_LPCON を除く」ではなく、語単位の (a′) にした。信頼の根拠で変えたのは `RV32/Step.lean` の `ioDeny` の表とそのコメントだけで、補題（`ioDeny_fits`、`iostore_sound`）は表の要素ごとに働くので、証明は変えていない。CI は走らせていない（push していない）。
+
+### `ioDeny`（15 から 24 の要素）
+
+| 範囲 | 名前 | 変更 |
+| --- | --- | --- |
+| `⟨0x6001A000, 0x1000⟩` | PSARM_MEM_MONITOR | 追加。TRM v1.0 の表 5.3-2 の「Memory Access Monitor 2」。`reg_base.h` にはなく、今までは PVT の禁止しない範囲にあった |
+| `⟨0x60093000, 0x2000⟩` | PAU | 追加。HP_SYSTEM の基底まで。`PAU_REGDMA_CONF_REG`（+0x0）に `PAU_START`、+0xc〜+0x18 に REGDMA の連結リストの番地 |
+| `⟨0x6009A000, 0xFC00⟩` | CPU_APM | 今までの `⟨0x6009A000, 0x16000⟩` を MODEM_SYSCON の基底で切った |
+| `⟨0x600A9C00, 0x4⟩` | MODEM_SYSCON | TEST_CONF |
+| `⟨0x600A9C08, 0xC⟩` | MODEM_SYSCON_CLK_CONF_FORCE_ON | +0x8〜+0x13（MODEM_RST_CONF を含む） |
+| `⟨0x600A9C18, 0x53E8⟩` | MODEM_SYSCON_WIFI_BB_CFG | +0x18 から MODEM_LPCON の基底まで |
+| `⟨0x600AF000, 0x4⟩` | MODEM_LPCON | TEST_CONF |
+| `⟨0x600AF010, 0x8⟩` | MODEM_LPCON_MODEM_SRC_CLK_CONF | +0x10〜+0x17 |
+| `⟨0x600AF01C, 0x7E4⟩` | MODEM_LPCON_CLK_CONF_FORCE_ON | +0x1c から I2C_ANA_MST の基底まで（RST_CONF +0x24 を含む） |
+| `⟨0x600AF800, 0x800⟩` | I2C_ANA_MST | モデムの `reg_base.h` が名指すブロック。PMU の基底まで |
+
+CPU_APM の基底から PMU の基底までで、ストアが書けるのは 24 バイトだけになった。MODEM_SYSCON の +0x4（CLK_CONF）と +0x14（CLK_CONF1）、MODEM_LPCON の +0x4〜+0xF（LP_TIMER_CONF、COEX_LP_CLK_CONF、WIFI_LP_CLK_CONF）と +0x18（CLK_CONF）である。名前は各範囲の最初のレジスタで、Rust の表と出力に同じ名前を使う。I2C_ANA_MST を独立の要素にしたのは指示にない追加で、禁止の範囲は変わらず、拒否のメッセージと出力の名前が正しくなる。
+
+### Rust と道具
+
+- `check::IO_BLOCKS`：51 から 66 の区画。PSARM_MEM_MONITOR とその後の RESERVED、PAU を禁止に、モデムの区画を上の表と書ける 4 つのレジスタの範囲（LPCON の +0x4〜+0xF は 3 つのレジスタに分けた）で並べた。`io_deny()` は 24 の要素を返し、`lean_io_deny_is_the_rust_table` が Lean と `rfl` で一致を確かめる。`--assume` の発見法とストアの規則は `io_deny()` を読むので、そのまま追従する。単体テストは、名前が一度ずつ使われること（出力は区画の番号を名前に写すので、重複すると同じ名前が 2 回出る）、禁止の大きさ、CPU_APM から PMU までで書けるのがちょうど 0x18 バイトであることを確かめる。
+- `witness.rs`：フィールドを持つ 2 つの範囲を離す事実を探索に加えた。`Sig.Pre` は読み出し専用の範囲どうしの重なりを許すが、重なると 2 つのフィールドが 1 つの語に別の値を求める。今までの探索はそういうメモリを選び、2 段の `.ann` はすべて `[sig] the precondition has no satisfying assignment found` になった。探索の手がかりにすぎず、証拠は Lean の `pre_sat` が検査する。今の署名にフィールドを持つ範囲が 2 つあるものはない。
+- `coverage.py`：表の要素数の確認を 24 にした。`PERIPH:store-deny-modem` はモデムの禁止の語へのストアの意味になる。計測では 8 関数から 3 関数に減った。外れた 5 つ（`modem_clock_i2c_master_configure`、`calibrate_ocode`、`regi2c_ctrl_*` の 3 つ。どれも MODEM_LPCON の +0x18 に書く）は callee が阻むので候補にならず、候補は 195（`--rom` で 203）のまま。`PERIPH:store-deny` は 24 関数のままで、定数の番地で PAU か PSARM_MEM_MONITOR に書く関数はない。自己検査は `--rom` の有無とも通った。
+
+### 対象の関数
+
+16 関数の `.ann` を `tests/rv32/fixtures/` に置いた。1 段の 5 つは `borrow h ↦ bytes[8] ro {0: int(0x600A9C00), 4: int(0x600AF000)}`、2 段の 11 は `borrow c ↦ bytes[36] ro {0: int(h)}` とその `h`（36 は `modem_clock_context.0`、8 は `modem_clock_hal.1` の大きさ）。分岐の合流点に `join` を書いた（`wifi_*` の 4 つと `enable_modem_*_fe_clock` の 2 つ）。値は設計案のとおりで、HAL のコンテキストの中身は `.ann` の主張である。
+
+| 関数 | 段 | 書くレジスタ | `safe prove`（手元、1 関数ずつ） |
+| --- | --- | --- | --- |
+| `modem_clock_hal_enable_modem_common_fe_clock` | 1 | SYSCON +0x14 | `proved`、2.8 秒 |
+| `modem_clock_hal_enable_modem_private_fe_clock` | 1 | SYSCON +0x14 | `proved`、4.3 秒 |
+| `modem_clock_hal_deselect_all_ble_rtc_timer_lpclk_source` | 1 | LPCON +0x4 | `proved`、3.9 秒 |
+| `modem_clock_hal_deselect_all_coex_lpclk_source` | 1 | LPCON +0x8 | `proved`、4.1 秒 |
+| `modem_clock_hal_deselect_all_wifi_lpclk_source` | 1 | LPCON +0xc | `proved`、3.9 秒 |
+| `modem_clock_wifi_mac_configure` | 2 | SYSCON +0x14 | `proved`、3.9 秒 |
+| `modem_clock_wifi_bb_configure` | 2 | SYSCON +0x14 | `proved`、3.8 秒 |
+| `modem_clock_wifi_apb_configure` | 2 | SYSCON +0x14 | `proved`、4.0 秒 |
+| `modem_clock_wifi_bb_44m_configure` | 2 | SYSCON +0x14 | `proved`、4.6 秒 |
+| `modem_clock_ble_mac_configure` | 2 | SYSCON +0x14 | `proved`、3.2 秒 |
+| `modem_clock_ble_i154_bb_configure` | 2 | SYSCON +0x14 | `proved`、3.2 秒 |
+| `modem_clock_bt_apb_configure` | 2 | SYSCON +0x14、+0x4 | `proved`、4.8 秒 |
+| `modem_clock_bt_peripheral_configure` | 2 | SYSCON +0x4 | `proved`、20.9 秒 |
+| `modem_clock_etm_configure` | 2 | SYSCON +0x4 | `proved`、3.4 秒 |
+| `modem_clock_data_dump_configure` | 2 | SYSCON +0x4（ビット 31 CLK_DATA_DUMP_EN、21 CLK_DATA_DUMP_MUX） | `proved`、4.5 秒 |
+| `modem_clock_coex_configure` | 2 | LPCON +0x18 | `proved`、9.8 秒 |
+
+時間は `safe prove` が出力する Lean の検査の時間（測定）。`bt_peripheral_configure` が長いのは、窓へのストアが 5 つあり、それぞれ 24 の要素について離れていることを問うためと推定する（Rust の問い合わせは 1019 回で、ほかは 130〜430 回）。
+
+`pau_hal_set_regdma_entry_link_addr` と `pau_hal_set_regdma_wait_timeout` は、PAU のフィールドの `.ann` で `[store] ... is not known to be apart from PAU [0x60093000, 0x60095000)` として拒否される（測定）。フィールドの値だけを HP_SYSTEM（`0x60095000`）にすると `checked` になるので、拒否は PAU の要素による。
+
+### テスト
+
+- `lean/TypedTests/RV32IoStore.lean`：禁止の範囲の並びのすぐ外の語に、モデムの書ける 5 つの範囲と PSARM_MEM_MONITOR、PAU の前後を足した。PAU の REGDMA_CONF と連結リストの番地、2 つのリセットのレジスタ、CPU_APM の 4 KB の後の予約の語、I2C_ANA_MST の語が拒否されることを足した。
+- `crates/nocompiler-typed/tests/io/mod.rs`：`ios_param` の範囲を書ける各レジスタにした変種（受理、`STORE_MODEM`）と、SYSCON +0x10、LPCON +0x10、LPCON +0x24、PAU の先頭、PSARM_MEM_MONITOR の最後の語に届く変種（拒否）。`rv32_check.rs` と、Lean と Rust の判定の一致（`rv32_lean.rs`）の両方で走る。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_the_modem_clock_functions` は 3 関数（2 段で LPCON +0x18、1 段で SYSCON +0x14、LPCON +0xc）を 1 回の実行（Lean は 1 プロセス）で `proved` にし、出力のレジスタ名と証拠の語を確かめる。`safe_prove_refuses_stores_the_deny_list_keeps` は Lean を使わない 4 つの拒否（PAU、LPCON +0x24、SYSCON +0x10、PSARM_MEM_MONITOR。フィールドの値を変えて届かせ、メッセージが範囲を名指す）。
+
+### 文書
+
+- `docs/isa/trust.md`：拒否表の説明を書き直し、U18c で足した、変えた要素の表に出典（TRM の sha256、表 5.3-2 の 208〜209 ページ、ESP-IDF v6.1.1 のモデムの `reg_base.h`、`modem_syscon_reg.h`、`modem_lpcon_reg.h`、`_Static_assert` の 0x2c と 0x50）と理由を書いた。リセットのレジスタと、ヘッダーが名前以上を書かないレジスタは禁止のまま、CLK_DATA_DUMP_EN と CLK_DATA_DUMP_MUX はクロックのビットとして扱うこと、TRM はこの範囲を Reserved としか書かないので許した語はヘッダーとドライバの使い方だけに依ることを書いた。IO-2 に、モデムの電源が切れているときにこれらの語へのロードとストアがどうなるかを述べた資料は見つからず、根拠はヘッダーとドライバの使い方だけであることを足した。
+- `docs/typed/cli.md`：窓へのストアの節と出力の名前、2 段のフィールド、フィールドを使う `.ann` の一覧。
+
+### 設計案からの違い
+
+- (a′) は人間の決定による（上記）。設計案の (a) なら MODEM_SYSCON と MODEM_LPCON の全体を書けた。
+- I2C_ANA_MST を独立の要素にした（禁止の範囲は同じ）。
+- 2 段のフィールドには `witness.rs` の変更が要った（上記）。設計案は 2 段の `.ann` の形だけを書いていた。
+- `coverage.py` の `MEM:loaded-ptr` の扱いと自己検査の名前の表は U18d のまま（変えていない）。
+
+### 手元の確認（2026-12-06、macOS arm64）
+
+- `lake build`：677 ジョブで成功。禁止語の数は 4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：すべて成功（`rv32_check` 75 件、`rv32_lean` 5 件を含む。`SKIPPED` なし。テストのソースを `touch` してから実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：38 件すべて成功（161 秒）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。
+- フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U18b の結果と 1 行ずつ同じ（違うのは時間だけ）で、新しい 16 関数が加わった。140 個が `proved`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。同じ 127 行の時間の合計は 357 秒から 369 秒。最も増えた `Cache_Get_Line_Size`（1.7 秒から 11.8 秒）は窓に触れず、スクリプトが最初に証明する関数で、もう一度測ると 6.6 秒と 5.7 秒だった。Lean のライブラリを読む時間の揺れと推定する。

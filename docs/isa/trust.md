@@ -359,7 +359,7 @@ write may change the peripheral's state. The design and the choices are docs/rv3
 
 ```lean
 def ioWindow : Region := ⟨0x60000000, 0xD0000⟩          -- 0x60000000..0x600CFFFF, TRM v1.0 table 5.3-1
-def ioDeny : List Region := [⟨0x60002000, 0x1000⟩, ...]  -- 15 blocks no store may write
+def ioDeny : List Region := [⟨0x60002000, 0x1000⟩, ...]  -- 24 ranges no store may write
 def ioMem (x : Word) : Prop := ioWindow.mem x
 def ioWritable (x : Word) : Prop := ioMem x ∧ ∀ r ∈ ioDeny, ¬ r.mem x
 
@@ -424,15 +424,54 @@ What this says.
   `VerifiedImg.hwio` state the adequacy theorems for the machine with its peripherals.
 
 The blocks of `ioDeny` are those that fetch instructions or start DMA (MSPI0, MSPI1, CACHE, AHB_DMA,
-SPI2) and those of access permissions, interrupts, the watchdog and bus monitoring (TEE, HP_APM,
-CPU_APM, LP_TEE, LP_APM, INTMTX, INTPRI, LP_WDT, BUS_MONITOR, MEM_MONITOR). Each runs from its base in
-ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h` to the next base in that file, and
-CACHE to the end of the window. That covers any unnamed addresses after a block, so it denies more than
-the block may decode: CPU_APM runs from `0x6009A000` to PMU's base `0x600B0000`, which includes
-`MODEM_SYSCON` (`0x600A9C00`) and `MODEM_LPCON` (`0x600AF000`), two blocks the ELF names that are not in
-`reg_base.h`; SPI2 runs to SHA's base (`0x8000` bytes); INTMTX to SOC_ETM's (`0x3000`). Denying more
-only shrinks what a store may do. The bases were checked against `reg_base.h` (fetched 2026-12-05); the
-block extents were not checked against the TRM.
+SPI2, PAU) and those of access permissions, interrupts, the watchdog and bus or memory monitoring
+(TEE, HP_APM, CPU_APM, LP_TEE, LP_APM, INTMTX, INTPRI, LP_WDT, BUS_MONITOR, MEM_MONITOR,
+PSARM_MEM_MONITOR). Unless the table below says otherwise, each runs from its base in ESP-IDF v6.1.1
+`components/soc/esp32c61/register/soc/reg_base.h` to the next base in that file, and CACHE to the end
+of the window. That covers any unnamed addresses after a block, so it denies more than the block may
+decode: SPI2 runs to SHA's base (`0x8000` bytes), INTMTX to SOC_ETM's (`0x3000`), PAU to HP_SYSTEM's
+(`0x2000`; the TRM gives PAU `0x60093000..0x60093FFF` and the next 4 KB as reserved). Denying more only
+shrinks what a store may do. The bases were checked against `reg_base.h` (fetched 2026-12-05).
+
+Since unit U18c (decided 2026-12-06, docs/rv32/u18-loaded-ptr-design.md) the table has 24 entries.
+The sources are the ESP32-C61 TRM v1.0 (the PDF of sha256
+`98bea704a3913c6bc47519a9fa5ad65ec6026fdccdd19943733bca761e96fec4`), table 5.3-2 "Module/Peripheral
+Address Mapping" on pp. 208–209, and ESP-IDF v6.1.1 `components/soc/esp32c61/include/modem/reg_base.h`
+(MODEM_SYSCON `0x600A9C00`, MODEM_LPCON `0x600AF000`, I2C_ANA_MST `0x600AF800`), `modem_syscon_reg.h`
+and `modem_lpcon_reg.h` (the register offsets; `modem_syscon_struct.h` and `modem_lpcon_struct.h`
+assert the sizes `0x2c` and `0x50` with `_Static_assert`). The entries U18c added or changed:
+
+| Range | Entry | Why |
+| --- | --- | --- |
+| `0x6001A000..0x6001AFFF` | PSARM_MEM_MONITOR | TRM table 5.3-2 "Memory Access Monitor 2", not in `reg_base.h`; before U18c it lay in PVT's undenied range. Memory monitoring, the criterion of MEM_MONITOR (TRM: "Memory Access Monitor 1", TCM_MEM_MONITOR). The TRM marks both "not continuous": the 4 KB are the range the table gives. |
+| `0x60093000..0x60094FFF` | PAU | `PAU_REGDMA_CONF_REG` (+ `0x0`) has `PAU_START`, which starts the REGDMA backup, and `PAU_REGDMA_LINK_0..3_ADDR_REG` (+ `0xC` to + `0x18`) hold the addresses of its linked lists: a block that starts DMA (`pau_reg.h`). |
+| `0x6009A000..0x600A9BFF` | CPU_APM | CPU_APM's 4 KB (TRM) and the reserved addresses up to MODEM_SYSCON. |
+| `0x600A9C00..0x600A9C03` | MODEM_SYSCON | TEST_CONF. |
+| `0x600A9C08..0x600A9C13` | MODEM_SYSCON_CLK_CONF_FORCE_ON | CLK_CONF_FORCE_ON, CLK_CONF_POWER_ST, MODEM_RST_CONF (+ `0x10`, the resets of the blocks inside the modem). |
+| `0x600A9C18..0x600AEFFF` | MODEM_SYSCON_WIFI_BB_CFG | WIFI_BB_CFG, FE_CFG, MEM_RF1_CONF, MEM_RF2_CONF, DATE, and the unnamed bytes to MODEM_LPCON. |
+| `0x600AF000..0x600AF003` | MODEM_LPCON | TEST_CONF. |
+| `0x600AF010..0x600AF017` | MODEM_LPCON_MODEM_SRC_CLK_CONF | MODEM_SRC_CLK_CONF, MODEM_32K_CLK_CONF. |
+| `0x600AF01C..0x600AF7FF` | MODEM_LPCON_CLK_CONF_FORCE_ON | CLK_CONF_FORCE_ON, CLK_CONF_POWER_ST, RST_CONF (+ `0x24`, resets), TICK_CONF, MEM_CONF, the MEM_ and APB_MEM_SEL registers, DCMEM_VALID_0..3, DATE, and the unnamed bytes to I2C_ANA_MST. |
+| `0x600AF800..0x600AFFFF` | I2C_ANA_MST | The master of the analog I2C bus, a block the modem `reg_base.h` names; it stays denied. |
+
+Before U18c one entry denied `0x6009A000..0x600AFFFF`. Between CPU_APM's base and PMU's a store may
+now write exactly 24 bytes, the clock registers the `modem_clock` functions write:
+
+- MODEM_SYSCON + `0x4`, CLK_CONF: clock enables and dividers of the modem blocks. Bits 31 and 21 are
+  CLK_DATA_DUMP_EN and CLK_DATA_DUMP_MUX; `modem_clock_data_dump_configure` writes them. Their names say
+  they are a clock enable and a clock mux, and they are treated as clock bits; the headers do not say
+  more about the data dump.
+- MODEM_SYSCON + `0x14`, CLK_CONF1: clock enables of the Wi-Fi, BLE and front-end blocks.
+- MODEM_LPCON + `0x4` to + `0xF`: LP_TIMER_CONF, COEX_LP_CLK_CONF and WIFI_LP_CLK_CONF, the low-power
+  clock source selects and dividers.
+- MODEM_LPCON + `0x18`, CLK_CONF: clock enables of the low-power modem blocks.
+
+Everything else in the span stays denied: the reset registers (SYSCON + `0x10`, LPCON + `0x24`),
+which are the reset criterion of the table, and every register whose effect the headers do not
+describe beyond its name (TEST_CONF, the FORCE_ON and POWER_ST registers, the MEM_ registers,
+APB_MEM_SEL, DCMEM_VALID). The TRM lists `0x6009B000..0x600AFFFF` as reserved; it describes no
+register of MODEM_SYSCON or MODEM_LPCON. The allowed words rest on the ESP-IDF headers and on how
+ESP-IDF's `modem_clock` driver uses them, not on the TRM.
 
 Assumptions (not part of a theorem; the names are those of the design):
 
@@ -444,7 +483,10 @@ Assumptions (not part of a theorem; the names are those of the design):
 - IO-2 (no fault): an access the theorem allows does not raise a bus error or an exception: the
   address is implemented, the access permission (APM) allows it in the mode ESP-IDF runs in, and the
   register takes a 4-byte access. This is the window's counterpart of "every address of a capability
-  is RAM the hart may access".
+  is RAM the hart may access". For the modem clock registers a store may write (unit U18c), and for
+  every read in MODEM_SYSCON and MODEM_LPCON, there is less behind it: no source we found states what
+  a load or a store to these words does while the modem power domain is off, and the TRM lists the
+  range as reserved. IO-2 for them rests only on the ESP-IDF headers and on the driver's use of them.
 - IO-3 (no stop): a write the function makes does not reset the chip, stop the CPU or put it to sleep
   during the call. `Meets` says the function returns; a write that breaks this has runs on the board
   that do not return. PMU and LP_AON are written by functions the design counted and are not denied.
@@ -462,7 +504,8 @@ nothing; a store into a block of `ioDeny` is `[store]`. Since U14d the `--assume
 `coverage.py` use the window too (the screen refuses only an access at a constant address the model
 has no step for, or a read of the window in a loop), and `safe check` and `safe prove` report the
 blocks each function reads and writes (`; peripheral reads EFUSE0`, `peripherals` in the row and the
-ledger), by the names of `reg_base.h`: a report of the Rust checker, which this theorem does not state. A value read from the window that
+ledger), by the names of `reg_base.h` (since U18c, a range of a modem block by its first register,
+`; peripheral writes MODEM_SYSCON_CLK_CONF1`): a report of the Rust checker, which this theorem does not state. A value read from the window that
 decides a path to a function that never returns, and a loop that polls a status bit, are not covered
 (the design's question 7: recorded, not modelled).
 
