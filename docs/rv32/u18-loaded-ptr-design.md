@@ -556,7 +556,7 @@ CPU_APM の基底から PMU の基底までで、ストアが書けるのは 24 
 ### 手元の確認（2026-12-06、macOS arm64）
 
 - `python3 -I scripts/rv32/coverage.py --no-build` と、`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf` を付けた実行：自己検査は両方とも通った。
-- `--rules lenient` と `--n1-branches eq` の自己検査は U18d の前から通らない（6 件と 11 件）。U18d の後は 6 件と 12 件で、どちらも既定の模型ではないので調べていない。
+- `--rules lenient` と `--n1-branches eq` の自己検査は U18d の前から通らない（6 件と 11 件）。U18d の後は 6 件と 12 件である。増えた 1 件は `--n1-branches eq` の `pau_hal_set_regdma_wait_timeout` で、`abort` への経路を殺す事実が符号つきの比較の分岐（U13）から来るので、U13 の前の模型では候補にならない（予期どおり）。
 - `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。Lean と Rust は変えていないので、`lake build` と Cargo のテストは走らせていない。
 
 ## U18 のまとめ
@@ -587,7 +587,7 @@ CPU_APM の基底から PMU の基底までで、ストアが書けるのは 24 
 - リスト（(a2)）：`uxListRemove` と `vListInsertEnd` は項のフィールドに書くので、変わるフィールドが要る。輪のリストでは `Separated` が実行時にふつうに現れる状態を前提から除く（「L のリスト」）。リストをたどるループ（`LOOP:list`、ファームウェアの 17 関数）は、長さの測度も要る。
 - 大域のフィールド（(d)）：大域から読んだポインタ（`MEM:loaded-ptr-global`、48 関数、単独で +3）。U18 の HAL の関数の呼び出し元は、大域の HAL のコンテキストを渡すので、これも要る（要点 4）。
 - 呼び出し元がフィールドを持つ文脈を渡せない：`calleeSigOk` は callee の借用を大域の範囲に限り、`fieldless` はフィールドを持つ関数の呼び出しを拒否する。`MEM:loaded-ptr-call` は 65 関数で、単独では 0、貪欲な順序の 8 段目（callee に能力を渡す規則とスタックの番地を渡す規則の後）で +50 である。
-- フィールドの値は `.ann` の主張である。SPI の HAL のコンテキストの `spi`（MSPI1 `0x60003000`、SPI2 `0x60081000`）は設計の推定で、ファームウェアの初期化からは読んでいない。PMU と MODEM の値は大域の初期値と `MODEM_CLOCK_instance` から読んだ（「HAL のコンテキストの中身」）。
+- フィールドの値は、PMU と MODEM のものも含めて `.ann` の主張である。PMU と MODEM の値は、ELF の `pmu_hal.2` の初期値と `MODEM_CLOCK_instance` が書く値に一致するが、その後に書き換えられないことは示していない（「HAL のコンテキストの中身」）。SPI の HAL のコンテキストの `spi`（MSPI1 `0x60003000`、SPI2 `0x60081000`）は設計の推定で、ファームウェアからは読んでいない。
 - `RV32/Sem.lean` のコメントは、まだ読み方を暫定とし、「最初の検査器はフィールドを拒否する」と書いている。信頼の根拠のファイルなので変えていない（`trust.md` の 88 行目にその旨がある）。
 - `srl` と `srli` の規則：結果に上限しか与えないので、`__udivdi3` の `__clz_tab` の添字（U17c、2 つの除算を仮定して `proved_assuming`）と `uart_hal_write_txfifo` の長さの上限が出ない。
 - `ets_delay_us` と Zicsr：次に 1 つ足す規則の表で Zicsr が +20 と最も大きい（`--rom`）が、`mcycle` の差を待つループは測度を持たないので、上限である。
