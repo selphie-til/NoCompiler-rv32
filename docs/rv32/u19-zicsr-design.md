@@ -426,3 +426,93 @@ CSR の読み出しを、表 `csrRead` に入った CSR について認める。
 - RISC-V ISA manual（タグ `riscv-isa-release-bbc8ddc-2026-12-02`、2026-12-07 に `raw.githubusercontent.com` から取得）：`src/unpriv/zicsr.adoc`、`src/priv/machine.adoc`
 - ESP-IDF v6.1.1（2026-12-07 に `https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/` から取得）：`components/riscv/include/riscv/{csr_clic.h,rv_utils.h,csr.h}`、`components/freertos/FreeRTOS-Kernel/portable/riscv/port.c`、`components/freertos/FreeRTOS-Kernel/portable/riscv/include/freertos/portmacro.h`、`components/esp_hw_support/cpu.c`、`components/esp_rom/patches/esp_rom_sys.c`
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`、`tests/rv32/fixtures/esp32c61_rev100_rom.elf`、`examples/rv32/esp-idf/sdkconfig.defaults`、`llvm-objdump`、`llvm-nm`、`llvm-mc`（`/opt/homebrew/opt/llvm/bin`、LLVM 23.1.7）
+
+## U19a の完了
+
+2026-12-07。人間の決定（`AGENTS.md` の 2026-12-07「U19 の方式」の行。質問 1〜11 はすべて推奨の答え）に従い、U19a（信頼の根拠の変更。検査器は変えない）を実装した。コミットは `lean(rv32/U19a)`、`rust(rv32/U19a)`、`scripts(rv32/U19a)`、`docs(rv32/U19a)`（`trust.md` とこの記録）。RV64、AArch64、共有の `lean/NoCompiler/Typed/` は変えていない。生成するモジュールの定理の文面と `lean::audit` が固定する文面も変えていない。CI は走らせていない（push していない）。
+
+### 信頼の根拠の変更
+
+`lean/NoCompiler/RV32/Isa.lean`：
+
+- `CsrOp`（`rw`、`rs`、`rc`、57 行目）、`CsrSrc`（`reg rs1`、`imm uimm`、62 行目）、`Instr.csr (op) (rd) (src) (c : BitVec 12)`。
+- `CsrOp.writes`（69 行目）：`rw` は常に書く。`rs` と `rc` は `rs1 ≠ x0` か `uimm ≠ 0` のとき書く。`CsrOp.reads`（76 行目）：`rs` と `rc` は常に読む。`rw` は `rd ≠ x0` のとき読む。どちらも符号化で決め、値では決めない。
+- `decode` の opcode `0x73`（176 行目）：`f3 ∈ {1,2,3}` は `.reg`、`{5,6,7}` は `.imm`。CSR の番号はビット 31..20（`immI`）で、4096 個すべてを復号する。`f3 = 0` と `f3 = 4` は `none` のまま。
+
+`lean/NoCompiler/RV32/Machine.lean`：
+
+- `State.csr : BitVec 12 → Word := fun _ => 0`（39 行目）と `State.setCsr`（56 行目）。
+- `exec` の CSR の場合（186 行目）：古い値 `s.csr c` を読み、源（`s.reg r` か `uimm.setWidth 32`）を `rd` を書く前に読み、`rw` は源、`rs` は `old ||| v`、`rc` は `old &&& ~~~v` を、`op.writes src` のときだけ書く。`rd` に古い値を入れ、pc を 4 進める。
+
+`lean/NoCompiler/RV32/Step.lean`：
+
+- `csrRead := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1]`（205 行目）、`csrWrite := [0x347]`（211 行目）。
+- `InstrOk` の CSR の場合（219 行目）：`(op.reads rd = true → c ∈ csrRead) ∧ (op.writes src = true → c ∈ csrWrite)`。状態に依らない。
+- `Perm.Havoc`、`HwIoStep`、`HwEnvStep` の文面は変えていない。どれも `State.csr` を縛らないので、各ステップの後に CSR はすべて任意になる。`HwStep` は決定的なまま。冒頭の注釈と各定義の注釈にそれを書いた。
+
+`docs/isa/trust.md`：RV32 の表の「Decoding」「Instruction semantics」「The step relations」の行と、「The hardware implements RV32I, M, C and Zicsr」。新しい節「CSR instructions (unit U19a, decided 2026-12-07)」に定義、ハボックの意味、`exec` がハードウェアで例外になる CSR 命令にも結果を返すこと（表だけが証明された実行をそこから遠ざける）、表の出典（TRM v1.0 の 2.5.1 節、ESP-IDF v6.1.1 の `csr_clic.h`）、意味論は読んで確かめただけであること、CSR-1〜CSR-3 を書いた。環境の仮定の最後の行「ECALL, atomics, CSR instructions and fences are not in the model」を直した。
+
+### 設計案からの違い
+
+- 名前：設計案の `CsrSrc.writes op src` は `CsrOp.writes op src` に、読むかどうかは `CsrOp.reads op rd` にした（設計案は「名前は実装時に決める」としていた）。
+- `rs1 ≠ x0` の判定は `rs1.val != 0` で書いた。`Reg`（`Fin 32`）の `!=` は `Classical.choice` を使う `BEq` を通り、`exec` と、それを使う `VerifiedImg.hw` などの公理に `Classical.choice` が加わって、`TypedTests` の `#guard_msgs`（`[propext, Quot.sound]`）が崩れたため。`.val` で比べると公理は増えない。
+- `rv32_dump` は CSR 命令を、設計案の `I` 行ではなく、今までどおり `X` 行で出す。`coverage.py` は `X` 行を `PROFILE:Zicsr` に分類し、データフローで飛ばす。`I` 行にすると、`coverage.py` が知らない種類の命令として扱い、模型の数が U19d より前に変わる。`I` 行への切り替えは、`coverage.py` が CSR の結果を追う U19d で行う。U19a の前後で `coverage.py` の出力（`--rom` の有無とも、`--json` も）が同じことを確かめた（候補は `--rom` なしで 223、ありで 231）。
+- `Perm.Agree`（`Call.lean`、U15a の `havoc_widen`）に `csr` の欄（`u.csr = u'.csr`）を足した。CSR の読み出しは CSR を `rd` に入れるので、CSR が違う 2 つの状態は同じ歩で違うレジスタになる。`Reach.widen` が作る状態は、比べる相手の状態の CSR をとる。`Agree` は信頼の根拠ではなく、`VerifiedImg.call_widen` の主張が少し強くなるだけである。
+
+### 既存の証明の保ち方
+
+- `exec_frame`（`Adequacy.lean`）：CSR の歩はメモリを変えない。
+- `Nest.instrOk`（`Call.lean`）：CSR の場合は許可に依らないので、そのまま渡す。
+- `instrOk_of_regs`、`exec_agree`、`Reach.widen`（`Call.lean`）：状態の分解を 4 つの欄にし、CSR の場合を足した（`Agree.setCsr`）。
+- 戻り（`Sound/Main.lean`）：ハボックの後の状態はメモリだけでなく CSR も違いうるので、`Holds` を移す状態を `{ s with mem := s'.mem, csr := s'.csr }` にした。`Holds` は CSR を見ない。
+- `Instr.effect`（`Check.lean`）に `| .csr .. => .reject`。効果の補題（`Sound/Rules.lean` の 8 つ）に CSR の場合を足した。
+- `State` の欄には既定値があるので、欄の名前で作る箇所（`Sound/Sat.lean`、`TypedTests`、`scripts/rv32/Sim.lean`）は変えていない。適合性の定理の主張は変わらない。
+
+### Rust と道具
+
+- `crates/nocompiler-rv/src/rv32.rs`：`CsrOp`、`CsrSrc`、`Instr::Csr`、opcode `0x73` の復号、`lean()`（`DumpTerm.lean` と同じ項 `.csr .rs 10 (.reg 0) 0x300#12`）、`asm()`（CSR は 16 進の番号）。
+- 検査器（`crates/nocompiler-typed/src/rv32/check.rs`）は `Instr::Csr` を今までどおり `Effect::Reject`（`[profile]`）にする。今までは CSR の parcel が復号できず `starts` で止まっていたので、拒否の文面は変わる。`vPortEnterCritical` は `safe check` で拒否される（最初に出るのは CSR の次の命令での `[annotation]`：推論が `Reject` の命令の後へ進まないため。`Reject` になる他の命令と同じ）。
+- `rv32::assume::screen` は CSR 命令を明示的に拒否する（今までは復号できずに拒否していた）。`--assume vPortEnterCritical=…` は「the CSR instruction `csrrw a5, 0x347, a5` at 0x408047a6 (+0x4): the checker has no rule for CSR instructions」で拒否される。
+- 呼び出し先の発見（`rv32/mod.rs`）：今までは CSR の parcel で走査が止まっていた。CSR 命令の `rd` の定数を忘れて先へ進む。
+- `scripts/rv32/Dump.lean`、`DumpTerm.lean` に CSR 命令の出力を足した。
+- `crates/nocompiler-rv/tests/rv32_semantics.rs`：qemu のユーザーモードは M モードの CSR を実行できないので、生成器は CSR 命令を出さない。それを冒頭の注釈に書き、生成したプログラムに CSR 命令があれば失敗する検査を足した。
+
+### 復号の照合（`check-decode.py`）
+
+4 つ目の群（SYSTEM）を足した。`f3` の 8 通り、CSR の 4096 個、`(rd, rs1)` の 5 組（`(0,0)`、`(0,5)`、`(5,0)`、`(5,5)`、`(15,31)`）の 163,840 語を、`llvm-mc --disassemble -mattr=+m,+zicsr -M no-aliases -M numeric` と比べる。`llvm-mc` が名前で出した CSR は、同じ `llvm-mc` で `csrrs x0, NAME, x0` を組み立てて番号に戻す。戻らない名前は違いとして数える。`f3 = 0` と `f3 = 4` は、Lean が `none` であることだけを確かめる。`0xc0001073`（`csrrw x0, cycle, x0`）を `llvm-mc` は `unimp` と出すので、その 1 語だけ読み替える。3 つ目の群（無作為の 10 万語）の SYSTEM の語は 4 つ目の群に回し、数を出す。
+
+手元の LLVM 23.1.7 の結果：
+
+```text
+32-bit decode: 97093 checked, 0 differ
+    SYSTEM words of the sample left to the SYSTEM group: 2907
+SYSTEM decode: 163840 checked, 0 differ
+    Zicsr forms compared with llvm-mc: 122880; CSR names llvm-mc printed: 441, turned back into numbers: 441
+    funct3 0 or 4, none in Lean: 40960 (llvm-mc's answers: none 40890, sfence.vma 64, ecall 1, ebreak 1, sret 1, wfi 1, mret 1, dret 1)
+    `unimp` read as csrrw x0, cycle, x0: 1
+```
+
+CSR の番号の取り出しをわざと 1 ずらした `Dump.lean` では、61,440 語が違いとして出た（確かめた後に戻した）。CI の LLVM 18 では走らせていない。名前の表の違いは組み立て直しで吸収する作りだが、LLVM 18 が `-mattr=+zicsr` で同じように名前を出し、同じ名前を組み立てられるかは CI で確かめる。
+
+### 新しい TypedTests（`lean/TypedTests/RV32.lean`）
+
+- 復号：`csrrs a0, mstatus, x0`、`csrrw a5, 0x347, a5`、`csrrsi a1, mstatus, 8`、`csrrc a2, 0xfb1, a3`、`csrrs a0, 0x345, x0` の項。`ecall`、`ebreak`、`mret`、`wfi`、`f3 = 4` は `none`（今までの「CSR の読み出しは `none`」の例を置き換えた）。
+- `exec`：`csrrw a0, 0x347, a0` は源を `rd` より先に読む（`a0` は古い CSR、CSR は古い `a0`）。`csrrs a0, 0x347, x0` は CSR を変えない。`csrrw x0, 0x347, a0` は `a0` を変えない。`csrrsi` と `csrrci` はビットを立て、落とす。
+- `InstrOk`：`mtvec` への書き込み、`mnxti` の読み出し、`rs1 ≠ x0` の `csrrs` での `cycle` は許さない。`csrrw a5, mintthresh, a5`、`csrw mintthresh, a0`、`rdcycle` は許す。
+
+### 検査（手元、macOS arm64）
+
+- `(cd lean && lake build)`：677 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。`#guard_msgs` で固定した公理の一覧（`VerifiedImg.hw`、`Twice.twice_not_meets` など）は変わらない。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `scripts/rv32/check-decode.py`（LLVM 23.1.7）：4 つの群とも違い 0（上）。`--self-test` も通る。
+- `cargo test --locked --release -p nocompiler-rv -p nocompiler-typed -p nocompiler-rel`（CI と同じ設定）：失敗は RV64 の `decoder_agrees_with_llvm_mc` だけ（手元の LLVM 23 で起きる既知の失敗。ベースラインと同じ）。`rust_decoder_agrees_with_lean`（Lean を走らせる）、`csr_forms`、`outside_the_profile`、`generated_programs_decode_and_reach_the_whole_profile`、`lean_*` は実行された。qemu との照合（`qemu_*`）は `ld.lld` がないので `SKIPPED`（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：38 件成功。
+- フィクスチャの全 143 の `.ann` を `safe prove`（`--rom` つき、閉じた集合を広げる作業用のスクリプト）で回した：140 が `proved`/`proved_assuming`、`__udivdi3` と `__umoddi3` は予定どおり拒否、`nc_sum_contradiction` は作業用のスクリプトの扱い（ELF にその名前のシンボルがない）で、U18c の時点の結果と同じ。時間の合計は 418 秒（U18c は 462 秒）。関数ごとの増加は最大 0.7 秒。
+- `scripts/rv32/coverage.py --no-build`（`--rom` の有無とも）：出力と `--json` が U19a の前と同じ。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+### 残ること
+
+- 検査器の規則（U19b の読み出し、U19c の `mintthresh` の書き込み）。今は CSR 命令を `.reject` にする。`--assume` の発見法も U19b で表の読み出しを通す。
+- `check-decode.py` の SYSTEM の群を CI の LLVM 18 で走らせること（push の後）。
+- `coverage.py` が CSR 命令の結果を追うことと、`rv32_dump` の `I` 行（U19d）。

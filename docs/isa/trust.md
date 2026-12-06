@@ -81,14 +81,14 @@ What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the 
 
 | What | Where | How it is checked |
 | --- | --- | --- |
-| Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words, in CI's `core` job (LLVM 18; the encodings older llvm-mc decodes against the spec are accepted by class and counted). The Rust mirror (`crates/nocompiler-rv/src/rv32.rs`) is compared with Lean on 1,085,584 inputs (`tests/rv32_decode.rs`). Not proved. |
-| Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Compared with qemu-riscv32 on 48 seeded random programs over the whole profile, compressed forms included, in CI (`crates/nocompiler-rv/tests/rv32_semantics.rs`). Misaligned accesses are not compared: the model has no step for them. |
-| The step relations | `RV32/Step.lean` (`Step`, `HwStep`, `HwIoStep`, `HwEnvStep`, `Perm`, `InstrOk`, `ioWindow`, `ioDeny`) | By reading. The image is a list of segments (`Seg`: a base and 16-bit parcels; U9a): `Code.fetch` is the instruction of the first segment that has one at the pc, and a 32-bit instruction's second parcel is the next parcel of the same segment, never one of another. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). That a result about a function carries over to any image that fetches the same instruction at every pc of the function's code region is proved too (`Meets.congr_fetch`, `Meets.of_seg`, `RV32/Image.lean`), so a function checked on its own segment holds in an image with other segments. The permission is `rd`, `wr` and the stack region `stk` as a field of its own; since unit U8 an access to a byte of `stk` is allowed only if the byte is not below the sp of the state before the instruction, and (U8-5, U8-6) the bytes of `stk` that an instruction moves across the sp, in either direction, may hold any value afterwards (`Perm.lost`, `Perm.gained`, `Perm.Havoc`), and an instruction whose result has sp outside `[base, top]` of the stack region (the entry sp is `top`) is not a step (`Perm.spOk`; see "Accesses below sp" below). Since unit U14a a `lw` may also read a word of the peripheral window and a `sw` may write one outside the blocks of `ioDeny`, every byte of the window may hold any value after every step, `Perm.writable` holds the whole window, and `HwIoStep` is the machine with its peripherals ("The peripheral window" below). Since unit U15a the permission has a fourth field, the shared regions `sh`: every byte of them may hold any value after every step, `Perm.writable` holds them, and `HwEnvStep sh` is the machine with its peripherals and the agents that write them ("Global variables" below). |
+| Decoding | `RV32/Isa.lean`, `RV32/Compressed.lean` (`decodeAt`) | Compared with llvm-mc by `scripts/rv32/check-decode.py`: every 16-bit parcel, and a seeded sample of 100,000 32-bit words, in CI's `core` job (LLVM 18; the encodings older llvm-mc decodes against the spec are accepted by class and counted). Since unit U19a the SYSTEM words of the sample are left to a fourth group, which takes every funct3, all 4096 CSR numbers and five `(rd, rs1)` pairs (163,840 words): the Zicsr forms are compared with llvm-mc, CSR names turned back into numbers with the same llvm-mc, and the forms with funct3 0 or 4 must not decode ("CSR instructions" below). The Rust mirror (`crates/nocompiler-rv/src/rv32.rs`) is compared with Lean on 1,085,584 inputs (`tests/rv32_decode.rs`). Not proved. |
+| Instruction semantics | `RV32/Machine.lean` | By reading against the ISA manual; a few kernel-checked cases and runs of clang output (`TypedTests/RV32.lean`). Compared with qemu-riscv32 on 48 seeded random programs over the whole profile, compressed forms included, in CI (`crates/nocompiler-rv/tests/rv32_semantics.rs`). Misaligned accesses are not compared: the model has no step for them. The CSR instructions (unit U19a) are not compared either: qemu-riscv32's user mode runs no M-mode CSR, so the generator emits none. Their semantics are checked by reading and by the kernel-checked examples in `TypedTests/RV32.lean` only ("CSR instructions" below). |
+| The step relations | `RV32/Step.lean` (`Step`, `HwStep`, `HwIoStep`, `HwEnvStep`, `Perm`, `InstrOk`, `ioWindow`, `ioDeny`) | By reading. The image is a list of segments (`Seg`: a base and 16-bit parcels; U9a): `Code.fetch` is the instruction of the first segment that has one at the pc, and a 32-bit instruction's second parcel is the next parcel of the same segment, never one of another. That the image and a loaded memory fetch the same instruction is proved (`Code.fetchMem_eq`). That a result about a function carries over to any image that fetches the same instruction at every pc of the function's code region is proved too (`Meets.congr_fetch`, `Meets.of_seg`, `RV32/Image.lean`), so a function checked on its own segment holds in an image with other segments. The permission is `rd`, `wr` and the stack region `stk` as a field of its own; since unit U8 an access to a byte of `stk` is allowed only if the byte is not below the sp of the state before the instruction, and (U8-5, U8-6) the bytes of `stk` that an instruction moves across the sp, in either direction, may hold any value afterwards (`Perm.lost`, `Perm.gained`, `Perm.Havoc`), and an instruction whose result has sp outside `[base, top]` of the stack region (the entry sp is `top`) is not a step (`Perm.spOk`; see "Accesses below sp" below). Since unit U14a a `lw` may also read a word of the peripheral window and a `sw` may write one outside the blocks of `ioDeny`, every byte of the window may hold any value after every step, `Perm.writable` holds the whole window, and `HwIoStep` is the machine with its peripherals ("The peripheral window" below). Since unit U15a the permission has a fourth field, the shared regions `sh`: every byte of them may hold any value after every step, `Perm.writable` holds them, and `HwEnvStep sh` is the machine with its peripherals and the agents that write them ("Global variables" below). Since unit U19a the state has the CSRs (`State.csr`), a CSR instruction needs its CSR in the tables `csrRead` and `csrWrite` (`InstrOk`), and every CSR may hold any value after every step of `Step`, `HwIoStep` and `HwEnvStep`, none of which says anything of `State.csr`; `HwStep` is deterministic and keeps a CSR's value ("CSR instructions" below). |
 | Result definitions | `RV32/Spec.lean` (`Dom`, `Reach`, `Exec`, `Entry`, `Preserved`, `Spec`, `Done`, `VerifiedImg`), `Core/Reach.lean` | By reading. A run returns to the entry `ra` (2-aligned, outside the code) with sp, gp, tp and s0 to s11 as on entry (sp 16-aligned at entry); no exit status, so no `onExit`. Not stated in `Spec` (so not trusted): the memory frame. It is a theorem in `RV32/Frame.lean`, `VerifiedImg.frame`: a run of a verified function leaves every byte the permission does not let it write as it was. That is what a caller will use (unit U9); no `proved` result states it yet. |
 | The meaning of a signature | `RV32/Sem.lean` (`Meets`) with `Typed/Lang.lean` and the machine-free definitions of `Typed/Sem.lean` | By reading against D1–D5 of the soundness proof at 32 bits: `int(e)` modulo 2^32, capability ranges in `[0, 2^32]`, a word field is read as a 4-byte aligned little-endian word, and for riscv32 the syntax gives it 4 bytes (question 8 of docs/rv32/phase4-design.md, decided 2026-12-06 as question 2 (a) of docs/rv32/u18-loaded-ptr-design.md; the comment of `RV32/Sem.lean` still calls the reading provisional). The checker accepts word fields on borrowed ranges over parameters since unit U18a (Lean) and U18b (Rust, so `safe prove` gives `proved` with fields; "Word fields" below) and rejects tokens. A hand-written proof (`TypedTests/RV32Spec.lean`) shows `c.jr ra` meets the empty signature. Since unit U14a `Sig.Pre` also says that no capability and no byte of the stack region is in the peripheral window. Since unit U15a `Sig.spec` gives the permission the regions of the constant-range entry capabilities as its shared regions (`Cap.constRange`, `Sig.sharedRegions`, `Spec.shared`, `RV32/Spec.lean`). |
 | The image is in memory and nothing writable overlaps it | `Code.Loaded`, `Protected`, `Code.Aligned` (`RV32/Adequacy.lean`) | Hypotheses of `VerifiedImg.hw`; proved once for every program. Each is a statement about every segment of the image (U9a): `Code.Loaded` says that memory holds each segment (`Seg.Loaded`), `Code.Aligned` that each segment's base is 2-aligned, and `Protected` that no byte of any segment is writable; the gaps between segments are claimed to be nothing and `Protected` does not look at them (an image of a flash function and an IRAM callee does not cover the SRAM between them). Segments may overlap in the model; if two overlapping segments disagree `Code.Loaded` is false, so the hypothesis cannot hold (the theorem would be vacuous for that image, never wrong). The module of a function that calls nothing has one segment. The module of a closed set has one segment per function and states `theorem disjoint : code.Disjoint = true := by decide +kernel` (the segments do not wrap around the address space and are pairwise apart), from which `Code.exists_loaded` gives `theorem loaded : ∃ m, code.Loaded m`: some memory holds the whole image, so `Code.Loaded` is satisfiable and the result is not vacuous for that reason. Both are decided, not assumed. Assumptions about the loader, the caller and the hardware, not checked against the ESP32-C61 TRM. Flash code run in place (XIP): `Code.Loaded` says that the bytes the hart fetches from the segment's base are the bytes of the ELF image and stay so while the function runs; the model does not say what a store to such an address does. Mask ROM code (`--rom`, unit U17a): `Code.Loaded` says that the chip's ROM holds the pinned ROM image's bytes (ROM-1, "The ROM" below). IRAM code: `Code.Loaded` says that the whole segment was in IRAM when the function was entered. `Protected` is a hypothesis that the signature's writable regions and the stack region avoid the code bytes. With a read-write borrow (unit U7) it is a real condition on the caller (the range the caller passes must not overlap the code), not the empty one it was for read-only borrows; `pre_sat` shows that an entry state with it exists, and a read-write range that the precondition pins on the code makes `safe prove` refuse (`no satisfying assignment found`). A read-write borrow also means exclusive: nothing else, including an interrupt handler or another task, may touch the range during the call; `Separated` says only that the borrowed ranges of this call are apart. Writes to the code by anything else (another task, an interrupt handler, DMA) and an instruction cache that misses a write are outside the theorem. |
 | The environment | assumed | See below. |
-| The hardware implements RV32I, M and C | | Outside nocompiler. |
+| The hardware implements RV32I, M, C and Zicsr | | Outside nocompiler. |
 
 ### A closed set of functions (unit U9b, 2026-12-04)
 
@@ -700,6 +700,124 @@ the theorem did not assume. Nothing checks how a caller sets a field. `pmu_hal_h
 `tests/rv32/fixtures/` use fields; the value of a HAL context's pointer is the annotation's claim,
 not read from the firmware's initialization.
 
+### CSR instructions (unit U19a, decided 2026-12-07)
+
+The control and status registers are in the model since unit U19a. The design and the choices are
+docs/rv32/u19-zicsr-design.md (questions 1 to 11, the recommended answers, approved 2026-12-07:
+(b) reads of a table and writes of `mintthresh`, (s1) a CSR table in the state that every step
+leaves arbitrary, all 4096 CSR numbers decoded). The definitions:
+
+```lean
+-- RV32/Isa.lean
+inductive CsrOp | rw | rs | rc
+inductive CsrSrc | reg (rs1 : Reg) | imm (uimm : BitVec 5)
+inductive Instr
+  ...
+  | csr (op : CsrOp) (rd : Reg) (src : CsrSrc) (c : BitVec 12)
+
+def CsrOp.writes : CsrOp → CsrSrc → Bool
+  | .rw, _ => true
+  | _, .reg rs1 => rs1.val != 0
+  | _, .imm u => u != 0
+def CsrOp.reads : CsrOp → Reg → Bool
+  | .rw, rd => rd.val != 0
+  | _, _ => true
+
+-- RV32/Machine.lean
+structure State where
+  regs : Reg → Word
+  pc : Word
+  mem : Word → Byte
+  csr : BitVec 12 → Word := fun _ => 0
+
+  | .csr op rd src c =>                                             -- a case of exec
+    let old := s.csr c
+    let v := match src with | .reg r => s.reg r | .imm u => u.setWidth 32
+    let new := match op with | .rw => v | .rs => old ||| v | .rc => old &&& ~~~v
+    let s' := if op.writes src then s.setCsr c new else s
+    some ((s'.setReg rd old).setPc next)
+
+-- RV32/Step.lean
+def csrRead : List (BitVec 12) := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1]
+  -- cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus
+def csrWrite : List (BitVec 12) := [0x347]                          -- mintthresh
+
+  | .csr op rd src c, _ =>                                          -- a case of InstrOk
+      (op.reads rd = true → c ∈ csrRead) ∧ (op.writes src = true → c ∈ csrWrite)
+```
+
+`decode` gives the six Zicsr instructions for opcode `0x73` with funct3 1 to 3 (register source)
+and 5 to 7 (immediate source), whatever the CSR number; funct3 0 and 4 (ECALL, EBREAK, MRET, WFI,
+the Zimop space) do not decode. Whether an instruction reads or writes its CSR is read from the
+encoding, as the manual says (unprivileged ISA manual, tag riscv-isa-release-bbc8ddc-2026-12-02,
+`src/unpriv/zicsr.adoc`: norm:csrrs_csrrc_rs1_x0, norm:csrrsi_csrrci_uimm_zero,
+norm:csrrwi_rd_x0): `csrrs` with `rs1 ≠ x0` is a write even when `rs1` holds 0, `csrrs` and `csrrc`
+always read, `csrrw` with `rd = x0` does not. `InstrOk` therefore does not depend on the state.
+
+What a run may assume of a CSR is what `Step` gives. `Perm.Havoc` (and `HwIoStep`, `HwEnvStep`)
+constrains the registers, the pc and memory only, so its text is unchanged and its meaning is wider:
+after every step every CSR may hold any value. A read of a CSR is an arbitrary word, two reads of one
+CSR may differ (`cycle` counts, an interrupt handler writes `mepc` and `mcause`, the hardware sets
+status bits), and a write is not read back. `HwStep` is deterministic: it keeps a CSR's value like a
+register's, and since `Step` allows every CSR value afterwards, the machine's result is still among
+those `Step` allows (`HwStep.toStep`, the no-havoc choice). The statements of the adequacy theorems
+(`Exec.hw_*`, `hwio_*`, `hwenv_*`, `VerifiedImg.hw`, `hwio`, `hwenv`) are unchanged; their proofs
+follow the new field. `Sig.Pre` says nothing of the CSRs, so the entry state's CSRs are arbitrary and
+the witness of `pre_sat` keeps the default, 0. The model gives no CSR value any meaning: the
+interrupt threshold does not decide when an interrupt may come, since the theorems already let one
+come between any two instructions, and a property that holds only inside a critical section
+(atomicity) is not provable.
+
+`exec` gives every decoded CSR instruction a result, also those the hardware traps on: an access to
+a CSR number the hart does not implement, a write to a read-only CSR (`csrrw x0, cycle, x0`,
+`unimp`, is one), and on a build with ESP-TEE any M-mode CSR. Only the tables of `InstrOk` keep a
+proved run away from them, so a CSR may be added to a table only when CSR-1 and CSR-2 hold of it.
+The tables are what the functions in view need (questions 3 and 4): `csrRead` holds the CSRs they
+read, each implemented and readable on the ESP32-C61 (ESP32-C61 TRM v1.0, sha256
+`98bea704a3913c6bc47519a9fa5ad65ec6026fdccdd19943733bca761e96fec4`, section 2.5.1 "Register
+Summary": `cycle` 0xC00 read-only, the shadow of `mcycle`; `mhartid` 0xF14 read-only; `mstatus`
+0x300; `mtvec` 0x305; `mintthresh` 0x347 and `mintstatus` 0xFB1, the CLIC CSRs, register 2.17 and
+2.18), and leaves out `mnxti` (0x345), whose read claims an interrupt, and `mscratchcsw` and
+`mscratchcswl` (0x348, 0x349). `csrWrite` holds only `mintthresh`, the CLIC interrupt threshold,
+which ESP-IDF v6.1.1 raises to `0x7f` (`CLIC_INT_THRESH(RVHAL_EXCM_LEVEL - 1)`,
+`components/riscv/include/riscv/csr_clic.h`) for a critical section and writes back afterwards
+(`vPortEnterCritical`, `vPortClearInterruptMaskFromISR`); any value may be written, a raise or a
+lowering. Writes to `mstatus`, `mtvec`, `mtvt`, the PMP and PMA CSRs, the trigger CSRs, `mcycle` and
+`mhcr` stay outside the table: they change which handler runs, which accesses fault, or what the
+privilege of a load is.
+
+The semantics of the CSR instructions are checked by reading against the manual and by the
+kernel-checked examples of `TypedTests/RV32.lean` (`csrrw` reads its source before it writes `rd`;
+`csrrs rd, c, x0` leaves the CSR alone; `csrrw x0, c, rs1` leaves `rd` alone; the immediate forms
+set and clear bits; the tables refuse a write of `mtvec`, a read of `mnxti` and a `csrrs` of `cycle`
+with `rs1 ≠ x0`). They are not compared with qemu. The decoding is compared with llvm-mc
+(`check-decode.py`'s SYSTEM group, above) and the Rust mirror with Lean (`tests/rv32_decode.rs`).
+
+In unit U19a the checker (`RV32/Check.lean`, and the Rust checker) still has no rule for a CSR
+instruction (`Instr.effect` is `.reject`, `[profile]`), and the `--assume` screen refuses a callee
+that has one; the rules for the reads and for `mintthresh` come in units U19b and U19c. So no
+`proved` result yet runs a CSR instruction.
+
+Assumptions about the hardware and the build (question 5 (a)), none of them part of a theorem:
+
+- CSR-1: the function runs in M-mode, and an access the tables allow does not trap: the CSRs of
+  `csrRead` are implemented and readable, and `mintthresh` is writable, on the ESP32-C61 (TRM v1.0,
+  section 2.5.1). False on a build with ESP-TEE, where the application runs in U-mode and an M-mode
+  CSR access traps. That the fixture's build has no ESP-TEE is inferred from
+  `examples/rv32/esp-idf/sdkconfig.defaults`, which has no ESP-TEE item; nothing checks it.
+- CSR-2: reading a CSR of `csrRead` has no side effect. It is assumed, not read from the TRM;
+  `mnxti`, whose read claims an interrupt, is kept out of the table for this reason.
+- CSR-3: lowering `mintthresh` lets in only the interrupts of lines that ESP-IDF enabled after
+  installing their handlers, so a lowered threshold does not lead into a handler that does not
+  return (the default one panics). The interrupt assumptions above then cover the handlers that
+  run. `esp_intr_alloc`'s order of installing and enabling was not read; this is assumed, not
+  checked.
+
+Not known (docs/rv32/u19-zicsr-design.md, "分からないこと"): where the TRM puts the threshold in
+`mintthresh` (register 2.17 draws TH at bits 31..24, ESP-IDF writes the low 8 bits), which does not
+matter here since no value is used; and whether an unimplemented CSR number on the ESP32-C61 traps or
+reads 0, which the tables keep out of a proved run.
+
 Environment assumptions for the ESP32-C61 under ESP-IDF (decided 2026-12-03). None of them
 is part of a theorem:
 
@@ -723,7 +841,8 @@ is part of a theorem:
   and is outside the theorem; a base narrowed to two addresses passes it.
 - Nothing writable holds the code, and the code is not changed while it runs.
 - What a peripheral access may do: IO-1 to IO-3 ("The peripheral window" above). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
-- ECALL, atomics, CSR instructions and fences are not in the model.
+- ECALL, EBREAK, MRET, WFI, atomics and fences are not in the model. The CSR instructions are
+  (unit U19a), with CSR-1 to CSR-3 ("CSR instructions" above).
 
 ## Not trusted
 
