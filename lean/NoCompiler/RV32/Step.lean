@@ -64,21 +64,37 @@ end Region
     The same for every function (docs/rv32/u14-periph-design.md, option (a)). -/
 def ioWindow : Region := ⟨0x60000000, 0xD0000⟩
 
-/-- The blocks of the window no run may write (docs/rv32/u14-periph-design.md, question 3 (iii)): the
-    ones that fetch instructions or start DMA, and those of access permissions, interrupts, the watchdog
-    and bus monitoring. Each runs from its base in ESP-IDF v6.1.1 `soc/esp32c61/register/soc/reg_base.h`
-    to the next base there (CACHE to the end of the window), so a block covers any unnamed addresses
-    after it: CPU_APM runs to PMU's base and covers `MODEM_SYSCON` and `MODEM_LPCON`. -/
+/-- The ranges of the window no run may write (docs/rv32/u14-periph-design.md, question 3 (iii);
+    docs/rv32/u18-loaded-ptr-design.md, unit U18c): the blocks that fetch instructions or start DMA, and
+    those of access permissions, interrupts, the watchdog and bus or memory monitoring. A block runs from
+    its base in ESP-IDF v6.1.1 `soc/esp32c61/register/soc/reg_base.h` to the next base there (CACHE to the
+    end of the window), so it covers any unnamed addresses after it, except where the list below says
+    otherwise:
+    * PSARM_MEM_MONITOR is not in `reg_base.h`; it is the 4 KB of TRM v1.0 table 5.3-2;
+    * CPU_APM runs from its base to MODEM_SYSCON (`soc/esp32c61/include/modem/reg_base.h`); from there to
+      PMU's base every byte is denied except five ranges of clock registers, which a store may write:
+      MODEM_SYSCON + `0x4` (CLK_CONF) and + `0x14` (CLK_CONF1), MODEM_LPCON + `0x4` to + `0xF` (the
+      low-power clock selects) and + `0x18` (CLK_CONF). Each denied range there is named by its first
+      register, and I2C_ANA_MST (`0x600AF800`) runs to PMU. -/
 def ioDeny : List Region :=
   [ ⟨0x60002000, 0x1000⟩    -- MSPI0
   , ⟨0x60003000, 0x1000⟩    -- MSPI1
   , ⟨0x60010000, 0x3000⟩    -- INTMTX
+  , ⟨0x6001A000, 0x1000⟩    -- PSARM_MEM_MONITOR
   , ⟨0x60080000, 0x1000⟩    -- AHB_DMA
   , ⟨0x60081000, 0x8000⟩    -- SPI2
   , ⟨0x60092000, 0x1000⟩    -- MEM_MONITOR
+  , ⟨0x60093000, 0x2000⟩    -- PAU
   , ⟨0x60098000, 0x1000⟩    -- TEE
   , ⟨0x60099000, 0x1000⟩    -- HP_APM
-  , ⟨0x6009A000, 0x16000⟩   -- CPU_APM
+  , ⟨0x6009A000, 0xFC00⟩    -- CPU_APM
+  , ⟨0x600A9C00, 0x4⟩       -- MODEM_SYSCON
+  , ⟨0x600A9C08, 0xC⟩       -- MODEM_SYSCON_CLK_CONF_FORCE_ON
+  , ⟨0x600A9C18, 0x53E8⟩    -- MODEM_SYSCON_WIFI_BB_CFG
+  , ⟨0x600AF000, 0x4⟩       -- MODEM_LPCON
+  , ⟨0x600AF010, 0x8⟩       -- MODEM_LPCON_MODEM_SRC_CLK_CONF
+  , ⟨0x600AF01C, 0x7E4⟩     -- MODEM_LPCON_CLK_CONF_FORCE_ON
+  , ⟨0x600AF800, 0x800⟩     -- I2C_ANA_MST
   , ⟨0x600B1C00, 0xC00⟩     -- LP_WDT
   , ⟨0x600B3400, 0x400⟩     -- LP_TEE
   , ⟨0x600B3800, 0x800⟩     -- LP_APM

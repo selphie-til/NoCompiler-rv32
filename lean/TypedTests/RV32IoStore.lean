@@ -179,11 +179,20 @@ example : (paramFn 0x60097000 0x60098000).check paramCode = true := by decide +k
 example : ioDeny.all (fun r => !disable.ioStoreOk E0 (.lit r.base.toNat) 4 &&
     !disable.ioStoreOk E0 (.lit (r.base.toNat + r.size - 4)) 4) = true := by decide +kernel
 
-/-- The words just before and just after each run of adjacent blocks of `ioDeny` are accepted (the
-    last run, BUS_MONITOR + INTPRI + CACHE, ends at the end of the window). -/
-example : [0x60001FFC, 0x60004000, 0x6000FFFC, 0x60013000, 0x6007FFFC, 0x60089000, 0x60091FFC,
-    0x60093000, 0x60097FFC, 0x600B0000, 0x600B1BFC, 0x600B2800, 0x600B33FC, 0x600B4000,
+/-- The words just before and just after each run of adjacent ranges of `ioDeny` are accepted (the
+    last run, BUS_MONITOR + INTPRI + CACHE, ends at the end of the window). Between CPU_APM and PMU
+    these are the clock registers of MODEM_SYSCON (+ `0x4`, + `0x14`) and MODEM_LPCON (+ `0x4` to
+    + `0xF`, + `0x18`), unit U18c. -/
+example : [0x60001FFC, 0x60004000, 0x6000FFFC, 0x60013000, 0x60019FFC, 0x6001B000, 0x6007FFFC,
+    0x60089000, 0x60091FFC, 0x60095000, 0x60097FFC, 0x600A9C04, 0x600A9C14, 0x600AF004, 0x600AF008,
+    0x600AF00C, 0x600AF018, 0x600B0000, 0x600B1BFC, 0x600B2800, 0x600B33FC, 0x600B4000,
     0x600C1FFC].all (fun (c : Int) => disable.ioStoreOk E0 (.lit c) 4) = true := by decide +kernel
+
+/-- Refused (unit U18c): PAU's start register (REGDMA_CONF) and its REGDMA link addresses, the reset
+    registers of MODEM_SYSCON (+ `0x10`) and MODEM_LPCON (+ `0x24`), the first reserved word after
+    CPU_APM's 4 KB, and a word of I2C_ANA_MST. -/
+example : [0x60093000, 0x6009300C, 0x600A9C10, 0x600AF024, 0x6009B000, 0x600AF800].all
+    (fun (c : Int) => !disable.ioStoreOk E0 (.lit c) 4) = true := by decide +kernel
 
 /-- The first word of the window, and the two targets of the design (HP_SYSTEM, LP_AON + 0x18). -/
 example : [0x60000000, 0x60095000, 0x600B1018].all
