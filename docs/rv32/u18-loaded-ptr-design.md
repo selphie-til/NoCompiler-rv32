@@ -521,3 +521,75 @@ CPU_APM の基底から PMU の基底までで、ストアが書けるのは 24 
 - `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：38 件すべて成功（161 秒）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。
 - フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U18b の結果と 1 行ずつ同じ（違うのは時間だけ）で、新しい 16 関数が加わった。140 個が `proved`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。同じ 127 行の時間の合計は 357 秒から 369 秒。最も増えた `Cache_Get_Line_Size`（1.7 秒から 11.8 秒）は窓に触れず、スクリプトが最初に証明する関数で、もう一度測ると 6.6 秒と 5.7 秒だった。Lean のライブラリを読む時間の揺れと推定する。
+
+## U18d の完了
+
+2026-12-06。U18d（計測と文書）を入れた。設計案の質問 10 の (a) に従い、`scripts/rv32/coverage.py` の模型を変え、[`coverage.md`](coverage.md) に「U18 の後」を書いた。Lean と Rust のファイル、信頼の根拠は変えていない。CI は走らせていない（push していない）。
+
+### 模型（`coverage.py`）
+
+- メモリから読んだ語に、その語を読んだ番地の根（引数から定数のオフセットをたどる道、定数の番地、その他、合流で混ざったもの）を持たせた。設計の「計測の方法」の作業用のスクリプトと同じ考え方である。根を持たせただけの段階で、`--rom` の有無とも出力と `--json` が前と同じであることを確かめた。
+- 引数を根とする道を基底にしたアクセスは阻害要因にしない。フィールドのバイトに書く関数（`MEM:loaded-ptr-store`、(a2)）と、フィールドを持ち生きた経路で呼び出す関数（`MEM:loaded-ptr-call`、`fieldless`）は止める。定数の番地から読んだポインタは `MEM:loaded-ptr-global`（(d)）、根が引数でないものは `MEM:loaded-ptr-other` とした。
+- 読み出したポインタを通して窓の語を待つループを `LOOP:poll-loaded`、運ばれるポインタを自分を通して読むループを `LOOP:list` とした。
+- ポインタの先の番地は模型から見えないので、`ioDeny` に当たる関数は自己検査の名前の表 `FIXTURE_MODEL_ONLY` で扱う。模型の数は構造だけで決め、表の関数は候補に数えたまま、候補であることを確かめる。
+- 自己検査に、U18b と U18c で `proved` にした 24 関数と、38 の分類の 6 関数の阻害要因を足した。
+
+### 結果
+
+| 項目 | U18 の前 | U18 の後 |
+| --- | --- | --- |
+| 受理されうる関数（`--rom` なし） | 195 | 223 |
+| 受理されうる関数（`--rom`） | 203 | 231 |
+
+増えた 28 は、`proved` の 24 と、模型だけの 4（PAU の 2 つ、`spi_flash_hal_gpspi_device_config`、`uart_hal_write_txfifo`）である。`MEM:loaded-ptr-*` と 2 つの `LOOP` を取り除くと、203 から 241（38）になり、この文書の「38 の分類」と行ごとに一致した。大域から読む 6（うち 3 つは `LOOP:list` も持つ）、フィールドに書く 2（`uxListRemove`、`vListInsertEnd`）、読み出したポインタを通した待ち 2 である。
+
+`spi_flash_hal_gpspi_device_config` は、作業用の `.ann`（`{4: int(0x60081000)}` と `join` 2 つ）で `safe check` を走らせ、SPI2 へのストアの `[store]` で拒否されることを測った。設計の表の「できない（SPI2 は禁止のブロック）」は推定だったが、測定になった。`uart_hal_write_txfifo` は走らせていない。
+
+新しい阻害要因を逆アセンブルと照らした関数は、`LOOP:list` が `find_desc_for_int.constprop.0`、`find_entry_and_check_all_reset`、`task_wdt_timer_feed`、`vListInsert`、`heap_caps_enable_nonos_stack_heaps`、`LOOP:poll-loaded` が `spi_flash_hal_poll_cmd_done`、`spi_flash_hal_gpspi_read`、`MEM:loaded-ptr-store` が `uxListRemove` である。`LOOP:list` の最初の版が拾った `SysTickIsrHandler` と `heap_bubble_down` はリストではなかったので、規則を狭めた（[`coverage.md`](coverage.md) の「U18 の後」）。
+
+### 設計案からの違い
+
+- 設計案は U18d で `trust.md` にフィールドの読み方と仮定を、`docs/typed/cli.md` にフィールドの構文を書くとしていた。どちらも U18b と U18c で書いたので、U18d では変えていない。
+- 設計案は「フィールドで受理できる形だけ `MEM:loaded-ptr` を外す」としていた。外さない形を 4 つの名前に分け、次に足す規則の増分を形ごとに数えられるようにした。
+- レジスタ越しのジャンプ（`JUMP:reg`）も、`fieldless` では末尾呼び出しとして数える。フィールドを持つ関数のレジスタ越しのジャンプは、読んだ範囲ではどれも文脈の関数ポインタへの末尾呼び出しだった。
+
+### 手元の確認（2026-12-06、macOS arm64）
+
+- `python3 -I scripts/rv32/coverage.py --no-build` と、`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf` を付けた実行：自己検査は両方とも通った。
+- `--rules lenient` と `--n1-branches eq` の自己検査は U18d の前から通らない（6 件と 11 件）。U18d の後は 6 件と 12 件で、どちらも既定の模型ではないので調べていない。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。Lean と Rust は変えていないので、`lake build` と Cargo のテストは走らせていない。
+
+## U18 のまとめ
+
+2026-12-06。U18a〜d で、引数の借用に全点で同じ語のフィールド（凍ったフィールド、(a1)）を置き、読み出したポインタを基底にしたアクセスを受理するようにした。
+
+### 証明した関数
+
+24 関数を `safe prove` で `proved` にした（測定、手元）。どれも生きた経路で何も呼ばない葉で、単独の定理である。
+
+| 単位 | 関数 | 先 |
+| --- | --- | --- |
+| U18b | `pmu_hal_hp_set_*_backup_{enable,disable}` の 6 | PMU（1 段） |
+| U18b | `spi_flash_hal_check_status`、`spi_flash_hal_gpspi_check_status` | MSPI1、SPI2 の読み出し（1 段） |
+| U18c | `modem_clock_hal_enable_modem_{common,private}_fe_clock`、`modem_clock_hal_deselect_all_{ble_rtc_timer,coex,wifi}_lpclk_source` | MODEM_SYSCON、MODEM_LPCON のクロックのレジスタ（1 段） |
+| U18c | `modem_clock_*_configure` の 11 | 同じ（2 段） |
+
+フィクスチャの一括証明は U17c の 116 から 140 になった（U18b で 124、U18c で 140）。U18a〜c は U18c の CI run `47640508304` で成功した。模型の候補は 195 から 223（`--rom` で 203 から 231）で、そのうち 4 は検査器が拒否する。
+
+### 信頼の根拠の変更
+
+- `RV32/Step.lean` の `ioDeny`：15 から 24 の要素（U18c）。PSARM_MEM_MONITOR と PAU を足し、CPU_APM を MODEM_SYSCON の基底で切り、MODEM_SYSCON と MODEM_LPCON を語単位にした（書けるのはクロックのレジスタの 24 バイト）。I2C_ANA_MST を独立の要素にした（禁止の範囲は同じ）。
+- `docs/isa/trust.md`：語のフィールドの読み方（4 バイト境界の 4 バイトの語、リトルエンディアン）を確定とし（U18b）、環境の仮定 FIELD-1（フィールドを持つ借用には、関数の実行中にほかのタスク、割り込みハンドラ、DMA が書かない。安全性がこれに依る）を足した（U18b）。IO-2 に、モデムの電源が切れているときにモデムの語へのロードとストアがどうなるかを述べた資料は見つからず、根拠はヘッダーとドライバの使い方だけであることを書いた（U18c）。
+- 変えていないもの：`RV32/{Spec,Sem,Isa,Compressed,Machine,Adequacy}.lean` の定義と `Step.lean` の `ioDeny` 以外、共有の `lean/NoCompiler/Typed/`、`check_sound_in`、`pre_sat`、`Prog.sound` の主張。`pre_sat` の証拠はフィールドの語を持つようになった（`Wit.words`）が、主張の文面は同じである。
+
+### 残ること
+
+- リスト（(a2)）：`uxListRemove` と `vListInsertEnd` は項のフィールドに書くので、変わるフィールドが要る。輪のリストでは `Separated` が実行時にふつうに現れる状態を前提から除く（「L のリスト」）。リストをたどるループ（`LOOP:list`、ファームウェアの 17 関数）は、長さの測度も要る。
+- 大域のフィールド（(d)）：大域から読んだポインタ（`MEM:loaded-ptr-global`、48 関数、単独で +3）。U18 の HAL の関数の呼び出し元は、大域の HAL のコンテキストを渡すので、これも要る（要点 4）。
+- 呼び出し元がフィールドを持つ文脈を渡せない：`calleeSigOk` は callee の借用を大域の範囲に限り、`fieldless` はフィールドを持つ関数の呼び出しを拒否する。`MEM:loaded-ptr-call` は 65 関数で、単独では 0、貪欲な順序の 8 段目（callee に能力を渡す規則とスタックの番地を渡す規則の後）で +50 である。
+- フィールドの値は `.ann` の主張である。SPI の HAL のコンテキストの `spi`（MSPI1 `0x60003000`、SPI2 `0x60081000`）は設計の推定で、ファームウェアの初期化からは読んでいない。PMU と MODEM の値は大域の初期値と `MODEM_CLOCK_instance` から読んだ（「HAL のコンテキストの中身」）。
+- `RV32/Sem.lean` のコメントは、まだ読み方を暫定とし、「最初の検査器はフィールドを拒否する」と書いている。信頼の根拠のファイルなので変えていない（`trust.md` の 88 行目にその旨がある）。
+- `srl` と `srli` の規則：結果に上限しか与えないので、`__udivdi3` の `__clz_tab` の添字（U17c、2 つの除算を仮定して `proved_assuming`）と `uart_hal_write_txfifo` の長さの上限が出ない。
+- `ets_delay_us` と Zicsr：次に 1 つ足す規則の表で Zicsr が +20 と最も大きい（`--rom`）が、`mcycle` の差を待つループは測度を持たないので、上限である。
+- 窓の語を待つループ（`LOOP:poll` と `LOOP:poll-loaded`）は、読むたびに任意の語なので測度がない。
+- ROM の `wdt_hal_*` は、模型ではフィールドで候補になる。書く先はフィールドの値で決まり、LP_WDT（`ioDeny`）でありうる。呼び出し元は `CALLEE:cap` で止まる。
