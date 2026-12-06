@@ -311,3 +311,57 @@ G の 6 関数と、146 のうち大域を根とする 26 以上のためのも�
 - RV64 と AArch64：`lean/NoCompiler/Typed/{Lang,Check}.lean`、`lean/NoCompiler/Typed/Sound/{MemLoad,MemStore}.lean`、`lean/NoCompiler/A64/Check.lean`、[`docs/typed/syntax.md`](../typed/syntax.md)、[`docs/typed/checkers.md`](../typed/checkers.md)
 - ESP-IDF v6.1.1（2026-12-06 に `https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/` から取得）：`components/soc/esp32c61/register/soc/reg_base.h`、`components/soc/esp32c61/register/soc/pau_reg.h`、`components/esp_hal_pmu/esp32c61/include/hal/pau_ll.h`
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`、`tests/rv32/fixtures/esp32c61_rev100_rom.elf`、`llvm-objdump`、`llvm-nm`（`/opt/homebrew/opt/llvm/bin`）、`scripts/rv32/coverage.py`
+
+## U18a の完了
+
+2026-12-06。人間が選んだ推奨の答え（`AGENTS.md` の「U18 の方式」）のうち、U18a（Lean の規則と健全性）を入れた。Rust の検査器は変えていない（U18b）。信頼の根拠の `RV32/{Step,Spec,Sem,Isa,Compressed,Machine,Adequacy}.lean`、共有の `lean/NoCompiler/Typed/`、`lean::audit` が固定する文面はどれも変えていない。`check_sound_in`、`pre_sat`、`Prog.sound` の主張も同じ。CI は走らせていない（push していない）。
+
+### 検査器の規則（`RV32/Check.lean`）
+
+- `borrowOk`：定数の範囲でない借用に、語のフィールド（`byte = false`、型の変数は引数）を許す。`outFields` は空か入口のフィールドと同じ。定数の範囲（`Cap.constRange`）の借用にフィールドがあれば拒否する（質問 5 の前提）。
+- `capFactsOf`（`globFacts` の一部）：各フィールドについて `off + 4 ≤ len` と `4 ∣ base + off`。どちらも `Cap.valid` の `Cap.Field.holds` から出る。
+- ロード：4 バイトの `lw` の番地が、あるフィールドの番地と 2^32 を法として等しいこと（`entEq`）を示せれば、結果はそのフィールドの型になる（`fieldTy`、`loadTyOf`）。`lb`、`lbu`、`lh`、`lhu` は今までどおり未知の語。
+- `storeOk`：`rw` の借用に入るストアは、その借用の各フィールドの 4 バイトと交わらないことを含意で示す。ほかの借用のフィールドとは、`rw` の範囲がほかの範囲と交わらないこと（`Separated`）から交わらない。
+- `fieldsOk`（`check` の新しい連言）：各フィールドの 4 バイトが署名のどの定数の範囲とも交わらないことを、大域の事実（`globFacts`）だけから含意で示す（質問 5 の (a)）。問い合わせは点の型を使わず、証明書は `.search` になる。
+- `fieldless`：生きた呼び出し（`callAfter`）と末尾呼び出し（`tailOk`）は、呼び出し元の署名にフィールドがないときだけ受理する（質問 4 の (a)）。callee の署名のフィールドは、今までどおり `calleeSigOk` が拒否する。
+
+フィールドのない記録では、どの問い合わせも内容と順序が前と同じである。フィールドのない関数について、既存の `.table` の証明書と生成するモジュールは変わらない。
+
+### 健全性（`RV32/Sound/`）
+
+- `Basic.lean`：`Holds` に最後の連言 `fields`（入口の評価 `ι0` のもとで、各フィールドの語が `int(ty)`）を足した。`FieldByte`（フィールドの 4 バイトのどれか）と `FieldsClear`（フィールドのバイトはスタック領域、窓、共有の領域のどれにもない）を定義した。
+- `Field.lean`（新規）：`fields_clear`（`Sig.Pre` と `fieldsOk` から `FieldsClear`）、`store_fields`（`storeOk` が通ったストアはどのフィールドのバイトにも触れない。同じ借用は検査器の含意、ほかの借用は `Separated`）、`fieldTy_sound`（`fieldTy` が型を与えたロードの語はその型）、`Holds.field_holds`（任意の点でフィールドが成り立つ）。`fp_params`、`separated_params` を `Ret.lean` から、`mem_nat`、`mem_int` を `Sat.lean` からここへ移した。
+- `Stack.lean`：`FieldsHold.frame`、`FieldsHold.write`。`Holds.havoc`、`Holds.havoc_io`、`Holds.store_out`、`Holds.store_stack`、`store_stack_sound` は、フィールドのバイトが失われる、得られる、窓、共有のどのバイトでもないこと、またはストアがフィールドのバイトに触れないことを仮定に取る。
+- `Entry.lean`：`borrowOk_spec` と `cap_shape` がフィールドの形を返す。`cap_valid_bytes`（フィールドを持つ範囲の `Cap.valid` は範囲とフィールドの連言）、`exitCap_fp`、`exitCap_exclusive`、`exitCaps_eq`（出口の能力は `Borrow.exitCap`）、`separated_exit`。`init_holds` は `Cap.valid` から `fields` を出す。
+- `Ret.lean`：出口の能力の `Cap.valid` は、範囲は入口から、フィールドは `outFields` が空なら空虚に、入口と同じなら `Holds.field_holds` から出す。`Separated` は `separated_exit` で出口の能力に移す。
+- `Rules.lean`：`loadTyOf_holds`（`loadTy_holds` を一般化）。借用のロードは `fieldTy_sound`、借用のストアは `store_fields`、窓とスタックのストアと sp を書く命令のハボックは `FieldsClear` を使う。`succs_sound` は `FieldsClear` と `Separated` を受け取る。
+- `Call.lean`、`Tail.lean`：`fieldsHold_of_fieldless`。`afterCall_holds` は呼び出しの後のフィールドの成立を仮定に取り、`fieldless` から空虚に与える。
+- `Main.lean`：`check_sound_in` が `init_holds` の後に `fields_clear` で `FieldsClear` を作り、`point_sound` と戻りのハボックに渡す。
+
+### `pre_sat`（`RV32/Sound/Sat.lean`）
+
+- `Wit` に `words : List (Word × Word) := []` を足した。`Wit.mem` は各語を 4 バイトのリトルエンディアンで 0 のメモリに書いたもので、`Wit.state` のメモリにする。既定値が空なので、既存の証拠と Rust が出力する証拠はそのまま通る。
+- `satOk` に 2 つの連言を足した。フィールドを持つ能力の範囲が像のどのセグメントとも交わらないこと（`hasFields`、`Protected` の連言に入れた）と、各フィールドが証拠のメモリで成り立つこと（`Cap.Field.holds` の `Decidable` を本体の形で与え、カーネルで決める）。
+- `Cap.valid` の証明は `cap_valid_bytes` に替えた。
+
+### テスト
+
+- `lean/TypedTests/RV32Field.lean`（新規）：手書きの関数（`c.lw a5, 0(a0)`、`c.lw a5, 0(a5)`、`c.sw a0, 0(a5)`、`ret`）。`c` の `+0` が `h`、`h` の `+0` が HP_SYSTEM の語 `w` で、2 段のフィールドを読んで窓に書く。`check_sound` と、語を 2 つ持つ証拠の `pre_sat` をカーネルで検査し、公理は標準の 3 つ。出口のフィールドを入口と同じにした署名も受理する。拒否する場合はそれぞれ受理する対と並べた：入口と違う出口のフィールド、2 つ目のフィールドが成り立たない証拠、フィールドを持つ範囲がコードの先頭の語にある証拠（同じ範囲をコードの直前に置けば受理）、フィールドの番地の `lhu`（型を得ず、次のロードが拒否される）、定数の範囲と交わりうるフィールド（`fieldsOk`）、定数の範囲の借用のフィールド（`structOk`）、フィールドを持つ `flash_init_state`（`RV32Tail.lean`。点 2 の呼び出しと点 5 の末尾呼び出しだけが拒否され、フィールドを外せば受理）。
+- `lean/TypedTests/RV32Store.lean`：フィールドを持つ借用は今まで `structOk` で拒否されていた。今は、オフセット 0 のフィールドはオフセット 16 のストアと交わらず受理し、オフセット 16 のフィールドはストアの点で拒否することを確かめる。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_what_rust_decides` の 2 つの場合（`nc_sum` と `vListInitialiseItem` の「borrow with a field」）は、Lean が受理し Rust が拒否するようになった（Rust のほうが厳しく、健全性は損なわない）。2 つとも「入口と違う出口のフィールド」に替え、両方が構造で拒否することを確かめる形にした。語のフィールドの一致の確認は U18b で戻す。
+- 手元の結果（2026-12-06、macOS arm64）：`lake build` は 677 ジョブで成功。`cargo build --locked --release -p nocompiler-cli` は成功。`cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast` はすべて成功（`rv32_lean` の 5 件を含む）。`NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32` は 34 件すべて成功。`cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings` は通った。禁止語の数は 4 のまま。
+- フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U17c の結果と 1 行ずつ同じ。116 個が `proved`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。
+
+### 設計案からの違い
+
+- `satOk` がコードと比べるのは、フィールドのバイトではなく、フィールドを持つ能力の範囲全体である。質問 3 の (a) は「フィールドの範囲」、U18a の項目は「フィールドのバイト」と書いていた。範囲全体のほうが強く、U15 の `ro` の定数の範囲と同じ形で、証拠を探す側（U18b の `witness.rs`）も単純になる。
+- 定数の範囲の借用にフィールドを許さない規則は `borrowOk` に置いた（`structOk` で拒否）。
+- 生きた呼び出しの拒否は「署名にフィールドがある関数」の全体についてで、呼び出しの点でフィールドがどうかは見ない。
+
+### U18b に残ること
+
+- `rv32/check.rs` に `storeOk` のフィールドの問い合わせ、`fieldTy`、`fieldsOk`、`fieldless`、`borrowOk` の変更を写す。`.table` の証明書では、点の型の問い合わせ（`storeOk` の `apart`、`fieldTy` の `entEq`）を `oks` に入れる。`fieldsOk` は `.search` の空の型で問い合わせるので `oks` は要らない。
+- `witness.rs`：フィールドの語を `Wit.words` に出し、フィールドを持つ範囲をコードから離す。`lean.rs` は `words` を書き出す。
+- riscv32 の語のフィールドの幅を 4 にする（`sig.rs`、`rv32/ann.rs`）。
+- 今の `lean.rs` は `outFields` が `None`（`->` なし）のとき `[]` を出す。構文では `->` がなければ出口は入口と同じなので、出口のフィールドを失う。Lean では `[]` も受理されるので健全だが、U18b で入口と同じものを出すか決める。
+- `rv32_lean.rs` に、語のフィールドを持つ受理の場合と、フィールドに書く拒否の場合を戻す。
