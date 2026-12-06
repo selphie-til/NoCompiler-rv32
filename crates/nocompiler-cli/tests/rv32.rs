@@ -2894,6 +2894,14 @@ fn safe_check_and_prove_refuse_rom_misuse() {
     let reset = dir.path("software_reset.ann");
     std::fs::write(&reset, "#: fn software_reset []\n#:   stack 0\n").unwrap();
     let assume = format!("software_reset={reset}");
+    let heap_rw = dir.path("ets_get_bootloader_offset.ann");
+    let heap_text = std::fs::read_to_string(fixture_ann("ets_get_bootloader_offset"))
+        .unwrap()
+        .replace(
+            "global g_offset_of_active_bootloader ro",
+            "global g_offset_of_active_bootloader rw",
+        );
+    std::fs::write(&heap_rw, heap_text).unwrap();
     for cmd in ["check", "prove"] {
         let run = |extra: &[&str]| {
             let mut args = vec!["safe", cmd, &elf as &str];
@@ -2969,6 +2977,20 @@ fn safe_check_and_prove_refuse_rom_misuse() {
             all.contains("in the ROM: give the ROM image, `--rom esp32c61_rev100_rom.elf`"),
             "{cmd}: {all}"
         );
+        // (unit U17b) `rw` on a ROM object that becomes heap after start-up (3)
+        let (code, all) = run(&[
+            "--rom",
+            &rom,
+            "--function",
+            "ets_get_bootloader_offset",
+            "--ann",
+            &heap_rw,
+        ]);
+        assert_eq!(code, Some(3), "{cmd}: {all}");
+        assert!(
+            all.contains("[annotation] `global g_offset_of_active_bootloader rw`: g_offset_of_active_bootloader [0x4084e67c, 0x4084e680) is ROM data below 0x4084f5c8"),
+            "{cmd}: {all}"
+        );
         // `--rom` with an image that is not riscv32 (an RV64 typed assembly text)
         let text = root().join("examples/typed/sum.s");
         let out = nc(&["safe", cmd, "--rom", &rom, text.to_str().unwrap()]);
@@ -2978,10 +3000,10 @@ fn safe_check_and_prove_refuse_rom_misuse() {
     }
 }
 
-/// The callers of ROM functions of unit U17a, proved with the ROM image (`--rom`): each closed set
-/// holds the firmware functions, the ROM implementations named by `--function`, and the ROM
-/// jump-table entries the callers go through, which `--rom` adds with their implementation's
-/// signature. Every line `proved` and names the ROM image and its sha256; the module's image has
+/// The callers of ROM functions of unit U17a, and (unit U17b) functions that name the ROM's
+/// objects in `global` lines, proved with the ROM image (`--rom`): each closed set holds the
+/// firmware functions, the ROM implementations named by `--function`, and the ROM jump-table
+/// entries the callers go through, which `--rom` adds with their implementation's signature. Every line `proved` and names the ROM image and its sha256; the module's image has
 /// segments of both ELF files and proves them disjoint and loadable. Then the ROM implementation
 /// assumed instead (`proved_assuming`). Needs Lean.
 #[test]
@@ -3009,7 +3031,7 @@ fn safe_prove_proves_callers_of_rom_functions() {
     let elf = fixture_elf();
     let rom = rom_elf();
     const ROM_NOTE: &str = "rom esp32c61_rev100_rom.elf sha256 c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e; ";
-    let sets: [(&[&str], &[&str]); 3] = [
+    let sets: [(&[&str], &[&str]); 4] = [
         (
             &["cache_hal_get_cache_line_size", "Cache_Get_Line_Size"],
             &["__call_Cache_Get_Line_Size"],
@@ -3025,6 +3047,23 @@ fn safe_prove_proves_callers_of_rom_functions() {
                 "rtc_get_reset_reason",
             ],
             &["__call_rtc_get_reset_reason"],
+        ),
+        // (unit U17b) the ROM's objects in `global` lines, of firmware and ROM functions
+        (
+            &[
+                "esp_clk_cpu_freq",
+                "esp_rom_get_bootloader_offset",
+                "multi_heap_in_rom_init",
+                "ets_update_cpu_frequency",
+                "ets_get_cpu_frequency",
+                "ets_get_bootloader_offset",
+                "multi_heap_os_funcs_init",
+            ],
+            &[
+                "__call_ets_get_cpu_frequency",
+                "__call_ets_get_bootloader_offset",
+                "__call_multi_heap_os_funcs_init",
+            ],
         ),
     ];
     let logs = dir.path("logs");
@@ -3079,6 +3118,16 @@ fn safe_prove_proves_callers_of_rom_functions() {
             );
             assert_eq!(f["evidence"]["set"], serde_json::json!(all), "{f}");
         }
+    }
+    // (unit U17b) the theorem states the ROM objects' ranges: s_ticks_per_us (0x4084fb8c) rw for
+    // ets_update_cpu_frequency, g_offset_of_active_bootloader (0x4084e67c) ro
+    let module =
+        std::fs::read_to_string(Path::new(&logs).join("rv32_set_esp_clk_cpu_freq.lean")).unwrap();
+    for range in [
+        "base := (e (1082456972) []), len := (e (4) []), mode := .rw",
+        "base := (e (1082451580) []), len := (e (4) []), mode := .ro",
+    ] {
+        assert!(module.contains(range), "{range}");
     }
     // the ROM implementation assumed: its bytes are the ROM image's, the entry is proved
     let assume = format!("Cache_Get_Line_Size={}", fixture_ann("Cache_Get_Line_Size"));
