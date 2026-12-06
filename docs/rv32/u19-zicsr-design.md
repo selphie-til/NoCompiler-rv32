@@ -471,7 +471,14 @@ CSR の読み出しを、表 `csrRead` に入った CSR について認める。
 ### Rust と道具
 
 - `crates/nocompiler-rv/src/rv32.rs`：`CsrOp`、`CsrSrc`、`Instr::Csr`、opcode `0x73` の復号、`lean()`（`DumpTerm.lean` と同じ項 `.csr .rs 10 (.reg 0) 0x300#12`）、`asm()`（CSR は 16 進の番号）。
-- 検査器（`crates/nocompiler-typed/src/rv32/check.rs`）は `Instr::Csr` を今までどおり `Effect::Reject`（`[profile]`）にする。今までは CSR の parcel が復号できず `starts` で止まっていたので、拒否の文面は変わる。`vPortEnterCritical` は `safe check` で拒否される（最初に出るのは CSR の次の命令での `[annotation]`：推論が `Reject` の命令の後へ進まないため。`Reject` になる他の命令と同じ）。
+- 検査器（`crates/nocompiler-typed/src/rv32/check.rs`）は `Instr::Csr` を今までどおり `Effect::Reject`（`[profile]`）にする。今までは CSR の parcel が復号できず `starts` で止まっていたので、拒否の文面は変わる。`vPortEnterCritical` は、`.ann` に `join` を 2 つ（`+0x8` と `+0x28`）書くと、`safe check` で次のように拒否される：
+
+  ```text
+  vPortEnterCritical: REJECTED vPortEnterCritical+0x4 (0x408047a6): [profile] `csrrw a5, 0x347, a5` is outside the profile (...)
+  ```
+
+  `join` のない `.ann` では、推論が `Reject` の命令の後へ進まないので、先に `+0x8` の `[annotation]` が出る（`Reject` になる他の命令と同じ）。
+- 拒否は到達する命令についてだけになった。今までは関数のどこかに CSR の parcel があれば、実行されない場所（U11 の到達しない点）でも `starts` で拒否した。今は復号できるので、到達しない点の CSR 命令には効果が問われず、関数は通りうる。命令は実行されないので健全で、結果は Lean が決める。
 - `rv32::assume::screen` は CSR 命令を明示的に拒否する（今までは復号できずに拒否していた）。`--assume vPortEnterCritical=…` は「the CSR instruction `csrrw a5, 0x347, a5` at 0x408047a6 (+0x4): the checker has no rule for CSR instructions」で拒否される。
 - 呼び出し先の発見（`rv32/mod.rs`）：今までは CSR の parcel で走査が止まっていた。CSR 命令の `rd` の定数を忘れて先へ進む。
 - `scripts/rv32/Dump.lean`、`DumpTerm.lean` に CSR 命令の出力を足した。
