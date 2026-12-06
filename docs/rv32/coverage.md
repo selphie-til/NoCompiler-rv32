@@ -9,12 +9,12 @@
 ## 方法と再実行
 
 ```sh
-python3 -I scripts/rv32/coverage.py [ELF] [--no-build] [--dump FILE] [--json OUT] [--n1-branches eq|all]
+python3 -I scripts/rv32/coverage.py [ELF] [--rom ROM.elf] [--no-build] [--dump FILE] [--json OUT] [--n1-branches eq|all]
 python3 -I scripts/rv32/coverage.py --list 'RULE:*' [--only 'RULE:*']   # 阻害要因で関数を引く
 python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関数の分類と理由
 ```
 
-全体で約 3 秒（`--no-build` なら 1 秒）。出力は 2 つの模型で別に取れる（`--rules strict|lenient`）。標準出力が本書の表の元である。フィクスチャの ELF を渡したときは、末尾で自己検査（`proved` の 8 関数が候補になること、既知の拒否理由を持つ 6 関数が持つこと）を行い、食い違えば終了コード 1 を返す。
+全体で約 3 秒（`--no-build` なら 1 秒）。出力は 2 つの模型で別に取れる（`--rules strict|lenient`）。標準出力が本書の表の元である。フィクスチャの ELF を渡したときは、末尾で自己検査（`proved` の 8 関数が候補になること、既知の拒否理由を持つ 6 関数が持つこと）を行い、食い違えば終了コード 1 を返す。`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf`（U17d）を付けると ROM の ELF も読み（約 4 秒）、自己検査に U17a と U17b で証明した集合と ROM に関わる拒否理由が加わる（「U17 の後」）。
 
 - `crates/nocompiler-rv/examples/rv32_dump.rs`：ELF の関数シンボルごとに、チェッカーと Lean モデルが使うデコーダ（`nocompiler_rv::rv32::decode_at`）で命令を読み、タブ区切りで出す。逆アセンブラの文字列は使わない。デコードできない parcel は `X` 行で出る。
 - `scripts/rv32/coverage.py`：その出力を読み、関数ごとに阻害要因の集合を作る。`Instr.effect`（`crates/nocompiler-typed/src/rv32/check.rs`）の規則表、`rv32::assume::screen`、U9b/U9c の呼び出しの規則を、Python に書き写した「チェッカーの模型」である。値の流れ（引数のポインタ、定数、sp からのオフセット、メモリから読んだ値）は命令の前向きのデータフロー解析で追う。
@@ -36,6 +36,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `JUMP` | `ret` でないレジスタ越しの `jalr x0`（ジャンプ表か、レジスタの末尾呼び出し） |
 | `CTRL` | シンボルの外への分岐、末尾から外へ落ちる制御 |
 | `FRAME` | スタックの番地が呼び出しに渡る・ストアされる（`addr-escape`）、sp を `addi sp, sp, imm` 以外で書く（`variable`）、sp が入口からの既知のオフセットでない、呼び出し元のフレームや現在の sp より下へのアクセス（`inconsistent`） |
+| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`） |
 | `CALLEE`（導出） | 直接の callee が受理されない（`blocked`）、callee が引数のポインタを通して読み書きする（`cap`。`calleeSigOk` は能力のある署名を拒否する） |
 
 「候補」は、阻害要因が空で、直接の callee がすべて（再帰的に）候補で、callee に能力が要らない関数である。末尾呼び出し先と呼び出し先は同じ扱いで、閉じた集合に入れる。`--assume` で仮定する callee を許した場合の数も別に出す（下記）。
@@ -400,6 +401,62 @@ U15 の前の `GLOBAL` は 64 / 209（最初 / いずれか）だった。後は
 | 周辺レジスタ（全部）、`ioDeny` へのストア | 10、10 | 16、16 | 41、33 |
 
 U15 の後と比べて、ROM の callee の契約が 25 から 42 に、読み出したポインタが 33 から 37 に増えた。どちらも、共有の末尾に止められていた関数が、次にこれらで止まるためである。貪欲な順序は、ROM の callee の契約（+42、累計 237）、読み出したポインタ（+38、275）、レジスタ越しの呼び出し（+35、310）、生きた経路の終わらない callee（+34、344）、Zicsr など（+56、400）。
+
+## U17 の後
+
+2026-12-06。U17a〜c（ROM の関数を呼ぶ関数、[`u17-rom-design.md`](u17-rom-design.md)）に合わせて、`coverage.py` に 2 つを足した（U17d）。
+
+- `--rom ROM.elf`：ROM の ELF の関数と表の項（`rv32_dump` が `rv32_elf::stub` で読んで `S` 行に出す。表の項は `NOTYPE` で大きさ 0 なので `F` 行に出ない）を、ファームウェアの関数と同じ規則で分類する。表の項は実装への末尾呼び出し（U12）である。ROM の大域は `rom::Rom::global` と同じく番地で決める（ROM のデータは `dram0_rtos_reserved_start` 以上なら書き込み可、mask ROM の実行可能でない区画は読み取りだけ）。ROM の callee の阻害要因と能力（引数のポインタを通したアクセス、`CALLEE:cap`）は、ELF の中の callee と同じく呼び出し元に伝わる。表の項でも ROM の関数でもない ROM の番地への呼び出しだけが `CALL:rom` に残る（この ELF では 0）。数はファームウェアの関数のもので、ROM の関数は別に数える。`--rom` がなければ出力は U17d の前と同じ（確かめた）。
+- `LOOP:poll`：呼び出しのないループで、すべての分岐が同じ周回で定数の番地から読んだ語だけを比べるもの。U17b で `rtc_clk_cpu_freq_to_xtal` が `[rank]` で拒否されたのに、模型はループの測度を見ないので候補と数えていた。ファームウェアの 8 関数が持つ（`rtc_clk_cpu_freq_to_xtal`、`rtc_clk_cpu_freq_to_rc_fast`、`rtc_clk_cpu_freq_to_pll_160_mhz`、`rtc_clk_cpu_freq_set_config`、`rtc_clk_cal`、`vPortYield`、`bootloader_flash_execute_command_common`、`system_early_init.isra.0`）。`--rom` なしでは 8 つとも別の阻害要因も持ち、候補の集合は変わらない（195 の集合が同じことを確かめた）。最初の版はループの中に `__assert_func` への呼び出しがある関数（`xTaskGetIdleTaskHandleForCore` など 10）も拾ったので、呼び出しのあるループを外した。
+
+| 項目 | U17 の前（`--rom` なし、`LOOP:poll` あり） | U17 の後（`--rom`） |
+| --- | --- | --- |
+| 受理されうる関数（閉じた呼び出し集合） | 195 | 203 |
+| `--assume` の callee も許したとき | 195 | 203 |
+| ROM の行き先の呼び出し・末尾呼び出し（`CALL:rom`、`TAIL:rom`） | 310、21 | 0、0（すべて表の項へ） |
+| 自己検査 | 通る | 通る |
+
+ROM の ELF の関数は 1659 で、そのうち 283 が ROM の中の閉じた集合で候補になる。表の項は 1362、`global` の行で名指せるオブジェクトは 329（書き込み可は 193）。
+
+### 増えた 8 関数と、設計の 42 の内訳の再現
+
+ROM の関数をすべて受理されるものとみなす（ROM の callee の能力も問わない）と、受理されうる関数は 235 になる。U16 の後の「ROM の callee の契約」の増分 42 から、`LOOP:poll` の 2 関数を引いた 40 である。そのうち今 8 が候補で、32 が ROM の callee に止められる。
+
+- 候補になった 8：`cache_hal_get_cache_line_size`、`__shiftright128`、`esp_reset_reason_init`（U17a）、`esp_clk_cpu_freq`、`esp_rom_get_bootloader_offset`、`multi_heap_in_rom_init`、`__esp_sys_init_fn_init_bootloader_offset`（U17b）、`__dtox_engine`。初めの 7 つは `safe prove --rom` で `proved`（測定、U17a と U17b）。`__dtox_engine`（358 バイト、ループと引数のバッファを持ち、`__ashldi3` と `__ashrdi3` を呼ぶ）は `.ann` を書いていない。
+- 設計の「42 の内訳」で受理されうるとした 10 のうち、残る 2 つ（`rtc_clk_cpu_freq_to_xtal`、`rtc_clk_cpu_freq_to_rc_fast`）は `LOOP:poll` で止まる。前者は U17b で `[rank]` と測定し、後者は同じ PCR の待ちのループを持つ（逆アセンブルからの推定）。
+
+止められる 32 を、ROM の callee の最初の阻害要因で分けた（模型。`coverage.py --rom` の出力の表と同じ）。設計の表と、行ごとの数がすべて一致した。
+
+| ROM の callee の阻害要因 | 関数 | ROM の callee | 設計の表の行 |
+| --- | --- | --- | --- |
+| `PERIPH:store-deny`（CACHE に書く） | 14 | `Cache_Enable_Cache`、`Cache_Freeze_Disable`、`Cache_Freeze_Enable`、`Cache_Suspend_Cache` | キャッシュ（15）のうち 14 |
+| `RULE:jal-link`（`jal t0` の補助関数を呼ぶ） | 2 | `Cache_Invalidate_Addr`、`uart_tx_one_char`、`uart_tx_one_char3` | キャッシュの残り 1（`cache_hal_invalidate_addr`）と UART（1） |
+| `PROFILE:Zicsr` | 6 | `ets_delay_us` | `ets_delay_us`（6） |
+| `MEM:loaded-ptr` と `CALLEE:cap` | 5 | `wdt_hal_*` の 6 つ | ウォッチドッグ（5） |
+| `MEM:unknown-base` | 2 | `__udivdi3`、`__umoddi3` | libgcc の除算（2） |
+| `JUMP:reg`、`CALLEE:cap` | 1、1 | `memset`（`strncpy`）、`systimer_hal_init`（`systimer_hal_init`） | 呼び出し元のバッファ（2） |
+| `CALL:reg` と `CALLEE:cap` | 1 | `multi_heap_aligned_alloc_impl_offs` | ROM のヒープ（1） |
+
+- 除算の 2 関数のうち `rtc_time_us_to_slowclk` は、2 つの除算を `--assume` で仮定して `proved_assuming` にした（U17c、測定）。模型は `__clz_tab` を添字で読むアクセスを出所不明のポインタ（`MEM:unknown-base`）と数え、そのような callee を仮定できるものとも数えないので、`--assume` を許した数（203）にも入っていない。実際の発見法は添字付きのアクセスを見ないので通る。`__ultoa_invert` は仮定しても通らない（U17c）。
+- `ets_delay_us` の阻害要因は模型では `PROFILE:Zicsr` だが、Zicsr の規則を足しても `mcycle` の差を待つループは測度を持たない（設計の要点 3）。下の表の Zicsr の増分は、その 6 関数を含む上限である。
+
+### 次に 1 つ足すと増える数（U17 の後、203 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| 読み出したポインタ（フィールド、Q8） | 38 | 42 | 146 |
+| Zicsr、`fence`、`ecall` | 20 | 14 | 28 |
+| 生きた経路の終わらない callee（n2 か n3） | 15 | 28 | 119 |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 14 | 86 |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 10、10 | 27、20 | 41、33 |
+| 出所不明のポインタの推論 | 6 | 9 | 40 |
+| callee に能力を渡す（スタックの番地を渡すことも含めると） | 3（5） | 67（114） | 205（262） |
+| 呼び出しが返したポインタ | 3 | 11 | 47 |
+| 定数の番地の語を待つループ（`LOOP:poll`） | 2 | 3 | 8 |
+| 大域の残り（全部） | 2 | 2 | 12 |
+| ROM の callee の契約（`CALL:rom`、`TAIL:rom`） | 0 | 0 | 0 |
+
+U16 の後（`LOOP:poll` を入れた模型では、ROM の callee の契約が 40、読み出したポインタが 37、Zicsr が 12）と比べると、Zicsr が 12 から 20 に増えた（`ets_delay_us` の 6 とその呼び出し元）。読み出したポインタの 38 にウォッチドッグの 5 は入らない。ROM の `wdt_hal_*` は引数の構造体も読むので、呼び出し元は `CALLEE:cap` も持つ（書く先が `ioDeny` の LP_WDT でありうることは別の問題として残る。設計の「42 の内訳」）。`ioDeny` へのストアの 10 にも、ROM の CACHE の関数を呼ぶ 15 は入らない。ROM の CACHE の関数は CACHE の状態の語を待つループ（`LOOP:poll`、例：`Cache_Freeze_Enable`）や `RULE:jal-link`、`CALL:reg` も持つためである。貪欲な順序は、読み出したポインタ（+38、累計 241）、レジスタ越しの呼び出し（+29、270）、callee に能力を渡す（+21、291）、Zicsr など（+23、314）、生きた経路の終わらない callee（+44、358）と続く。
 
 ## 規則を 1 つ足すと何が増えるか
 
