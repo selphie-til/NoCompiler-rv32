@@ -23,9 +23,14 @@
 //!   (2, 4, or 2 for a longer encoding, which the decoder cannot size); `lo` and `hi` are the
 //!   first and second parcel in hex (`hi` is `-` for a 2-byte guess). The walk goes on after it.
 //! - `R name addr size`: an absolute symbol in the ROM range `0x40000000..0x407fffff`.
-//! - `O name addr size kind w`: a symbol that is not a function (data), for naming addresses; `w`
-//!   is 1 when its section has `SHF_WRITE` (what `rv32_elf::object` reports as `writable`, which
-//!   decides whether `global NAME rw` is allowed), 0 otherwise.
+//! - `O name addr size kind w x`: a symbol that is not a function (data), for naming addresses;
+//!   `w` is 1 when its section has `SHF_WRITE` (what `rv32_elf::object` reports as `writable`,
+//!   which decides whether `global NAME rw` is allowed for a firmware object), 0 otherwise; `x` is
+//!   1 when its section has `SHF_EXECINSTR` (a ROM image's object in the mask ROM may be named by
+//!   `global` only outside the code, unit U17b), 0 otherwise.
+//! - `S name addr target`: an entry of a ROM image's jump table (unit U17a) that
+//!   `rv32_elf::stub` accepts (what `safe check --rom` adds to a set): the symbol `name`
+//!   (`__call_IMPL`, `NOTYPE` and size 0, so no `F` line) at `addr`, one `jal zero, target`.
 
 use nocompiler_rv::elf::{Elf, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_PROGBITS, STT_FUNC};
 use nocompiler_rv::rv32::{Decoded, Instr, decode_at};
@@ -191,18 +196,39 @@ fn main() {
         if s.shndx == SHN_ABS && (0x4000_0000..0x4080_0000).contains(&s.value) {
             println!("R\t{}\t{:#x}\t{}", s.name, s.value, s.size);
         } else if s.kind != STT_FUNC && s.shndx != 0 && s.shndx < SHN_LORESERVE {
-            let w = elf
-                .sections
-                .get(usize::from(s.shndx))
-                .is_some_and(|x| x.flags & SHF_WRITE != 0);
+            let flag = |f: u64| {
+                elf.sections
+                    .get(usize::from(s.shndx))
+                    .is_some_and(|x| x.flags & f != 0)
+            };
             println!(
-                "O\t{}\t{:#x}\t{}\t{}\t{}",
+                "O\t{}\t{:#x}\t{}\t{}\t{}\t{}",
                 s.name,
                 s.value,
                 s.size,
                 s.kind,
-                u8::from(w)
+                u8::from(flag(SHF_WRITE)),
+                u8::from(flag(SHF_EXECINSTR))
             );
+        }
+    }
+    // the jump table of a ROM image (none in a firmware image)
+    let Some(table) = elf
+        .sections
+        .iter()
+        .position(|x| x.name == rv32_elf::JUMP_TABLE)
+    else {
+        return;
+    };
+    let mut entries: Vec<_> = elf
+        .symbols
+        .iter()
+        .filter(|s| usize::from(s.shndx) == table && s.kind != STT_FUNC && !s.name.is_empty())
+        .collect();
+    entries.sort_by_key(|s| (s.value, s.name.clone()));
+    for s in entries {
+        if let Ok(st) = rv32_elf::stub(&bytes, s.value as u32) {
+            println!("S\t{}\t{:#x}\t{:#x}", st.name, s.value, st.target);
         }
     }
 }

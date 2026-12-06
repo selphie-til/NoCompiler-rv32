@@ -3,7 +3,7 @@
 
 Run from anywhere, with isolated mode:
 
-    python3 -I scripts/rv32/coverage.py [ELF] [--no-build] [--dump FILE] [--json OUT]
+    python3 -I scripts/rv32/coverage.py [ELF] [--rom ROM.elf] [--no-build] [--dump FILE] [--json OUT]
                                           [--list FAMILY] [--show NAME ...]
 
 It builds and runs `crates/nocompiler-rv/examples/rv32_dump.rs`, which reads the ELF with the same
@@ -11,6 +11,15 @@ decoder as the checker and the Lean model (`nocompiler_rv::rv32`), then classifi
 Nothing here checks or proves anything: the classification is a model of the checker's rules written
 out in this file (see `docs/rv32/coverage.md`, "分からないこと"), so it can be wrong in either
 direction. `--dump FILE` reuses a dump instead of running the example.
+
+`--rom ROM.elf` (unit U17d) reads the ROM image too, as `safe check --rom` does (U17a, U17b): its
+functions and jump-table entries join the world as functions of their own, classified by the same
+rules, so a call to a ROM function is a call to a function with blockers and capabilities like any
+other (the jump-table entry is a tail call to its implementation, U12), and the ROM's objects that
+a `global` line may name (U17b: every byte in the ROM's data, read-write from
+`dram0_rtos_reserved_start` up; or in the mask ROM outside its code, read-only) hold accesses at
+constant addresses. A call into the ROM that is no entry and no function stays `CALL:rom`. The
+counts are of the firmware's functions; the ROM's are counted apart.
 
 The blockers a function can have (each is a string `FAMILY:detail`):
 
@@ -211,13 +220,46 @@ class Insn:
 
 
 class Sym:
-    def __init__(self, name, addr, size, status):
+    def __init__(self, name, addr, size, status, rom=False):
         self.name, self.addr, self.size, self.status = name, addr, size, status
         self.insns, self.xs = [], []
+        self.rom = rom  # a function of the ROM image (`--rom`), not of the firmware
+
+
+# The ROM image (`crates/nocompiler-typed/src/rv32/rom.rs`, unit U17b): its data, the part of it that
+# stays the ROM's after start-up, and the mask ROM.
+ROM_DATA = (0x4084_E670, 0x4085_0000)
+ROM_HEAP_END = 0x4084_F5C8
+ROM_MASK = (0x4000_0000, 0x4004_0000)
+
+
+def rom_parts(syms, objs, stubs):
+    """The ROM image's functions, jump-table entries and nameable objects, to join the firmware's world.
+
+    An entry is a 4-byte function of one instruction, `jal zero, target` (U17a), a tail call to its
+    implementation. An object joins when `rom::Rom::global` would accept a `global` line naming it:
+    every byte in the ROM's data, writable when at or above `dram0_rtos_reserved_start`, or every byte
+    in the mask ROM outside an executable section, read-only. The section's flags decide nothing else
+    (U17b: `.rodata.interface` is writable, `.bss_ets` is below the reserved part)."""
+    for s in syms:
+        s.rom = True
+    for name, addr, target in stubs:
+        s = Sym(name, addr, 4, "ok", rom=True)
+        s.insns.append(Insn(["I", f"{addr:#x}", "4", "jal", "jal", "0", "-", "-", str(target - addr)]))
+        syms.append(s)
+    out = []
+    for a, n, name, kind, w, x in objs:
+        if kind != STT_OBJECT or n <= 0:
+            continue
+        if ROM_DATA[0] <= a and a + n <= ROM_DATA[1]:
+            out.append((a, n, name, kind, a >= ROM_HEAP_END, False))
+        elif ROM_MASK[0] <= a and a + n <= ROM_MASK[1] and not x:
+            out.append((a, n, name, kind, False, False))
+    return syms, out
 
 
 def read_dump(path):
-    syms, rom, objs = [], {}, []
+    syms, rom, objs, stubs = [], {}, [], []
     cur = None
     for line in open(path):
         f = line.rstrip("\n").split("\t")
@@ -233,18 +275,24 @@ def read_dump(path):
             rom[int(f[2], 16)] = f[1]
         elif t == "O":
             # name, address, size, symbol type, and (since U15d) whether the section is writable
-            objs.append((int(f[2], 16), int(f[3]), f[1], int(f[4]), len(f) > 5 and f[5] == "1"))
-    return syms, rom, sorted(objs)
+            # name, address, size, symbol type, whether the section is writable (since U15d) and
+            # executable (since U17d)
+            objs.append((int(f[2], 16), int(f[3]), f[1], int(f[4]), len(f) > 5 and f[5] == "1",
+                         len(f) > 6 and f[6] == "1"))
+        elif t == "S":
+            # a ROM jump-table entry (U17a): name, address, the target of its `jal zero`
+            stubs.append((f[1], int(f[2], 16), int(f[3], 16)))
+    return syms, rom, sorted(objs), stubs
 
 
-def run_dump(elf, build):
+def run_dump(elf, build, name="rv32_coverage_dump.tsv"):
     if build:
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "-p", "nocompiler-rv", "--example", "rv32_dump"],
             cwd=ROOT, check=True)
     exe = os.path.join(ROOT, "target/release/examples/rv32_dump")
     out = subprocess.run([exe, elf], check=True, capture_output=True, text=True).stdout
-    path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rv32_coverage_dump.tsv")
+    path = os.path.join(os.environ.get("TMPDIR", "/tmp"), name)
     with open(path, "w") as fh:
         fh.write(out)
     return path
@@ -545,6 +593,7 @@ class Unit:
         self.insns = sym.insns
         self.xs = sym.xs
         self.statuses = [sym.status]
+        self.rom = sym.rom
         self.uses_gp = False  # reads gp (the `.ann` needs `in gp: int(__global_pointer$)`, U15c)
         self.const_reads = []  # the pcs of the loads at a constant address (the window or a global)
         self.globals = set()  # the data objects its constant-address accesses touch (U15a)
@@ -566,6 +615,7 @@ class Unit:
         self.addr_escape = False
         self.screen = None
         self.callee_units = []  # in-ELF direct callees (units), excluding noreturn ones
+        self.cap_callees = []  # those that touch memory through an argument (`CALLEE:cap`)
         self.nonstack = False  # touches memory other than its own stack and the window words it may
         self.io_reads = []  # the pcs of the `lw` of a window word at a constant address (U14b)
         self.io_bad = False  # an access at a constant address in the window that the model gets stuck at
@@ -618,8 +668,8 @@ class World:
         self.rom = rom
         self.objs = objs
         # what a `global SYM ro|rw` line can name (`rv32_elf::object`): data objects with a size
-        self.data = sorted((a, n, name, w) for a, n, name, kind, w in objs if kind == STT_OBJECT and n > 0)
-        gps = [a for a, n, name, kind, w in objs if name == GP_SYM]
+        self.data = sorted((a, n, name, w) for a, n, name, kind, w, _ in objs if kind == STT_OBJECT and n > 0)
+        gps = [a for a, n, name, kind, w, _ in objs if name == GP_SYM]
         self.gp = gps[0] if len(gps) == 1 else None
         by_addr = {}
         for s in syms:
@@ -1108,19 +1158,20 @@ def classify(world, u, noreturn_addrs):
             if cu is u:
                 u.block("CALL:recursive", pc, f"{t:#x}")
                 entry["kind"] = "self"
+            elif cu is not None and exact:
+                # a function of the ELF, or with `--rom` of the ROM image (an entry or a function)
+                entry["kind"] = "rom-fn" if cu.rom else "direct"
+                entry["name"] = cu.name
+                if cu.addr in noreturn_addrs or world.is_noreturn_target(t):
+                    u.block("CALL:noreturn", pc, cu.name)
+                else:
+                    u.callee_units.append(cu)
             elif rng(t, ROM):
                 u.block("CALL:rom", pc, f"{t:#x} {world.rom_name(t)}")
                 entry["kind"] = "rom"
                 entry["name"] = world.rom_name(t)
                 if world.is_noreturn_target(t):
                     u.block("CALL:noreturn", pc, f"{world.rom_name(t)}")
-            elif cu is not None and exact:
-                entry["kind"] = "direct"
-                entry["name"] = cu.name
-                if cu.addr in noreturn_addrs:
-                    u.block("CALL:noreturn", pc, cu.name)
-                else:
-                    u.callee_units.append(cu)
             else:
                 u.block("CALL:unknown", pc, f"{t:#x}")
                 entry["kind"] = "unknown"
@@ -1131,17 +1182,18 @@ def classify(world, u, noreturn_addrs):
     for pc, t, spargs, _ in ev["tails"]:
         entry = {"pc": pc, "target": t}
         cu, exact = world.find_unit(t)
-        if rng(t, ROM):
-            u.block("TAIL:rom", pc, f"{t:#x} {world.rom_name(t)}")
-            entry["kind"] = "rom"
-        elif cu is not None and exact and cu is not u:
-            # U12: checked as a tail call (`Fn.tailOk`), its target a callee of the set
-            entry["kind"] = "direct"
+        if cu is not None and exact and cu is not u:
+            # U12: checked as a tail call (`Fn.tailOk`), its target a callee of the set (with `--rom`, a
+            # ROM entry or function too)
+            entry["kind"] = "rom-fn" if cu.rom else "direct"
             entry["name"] = cu.name
-            if cu.addr in noreturn_addrs:
+            if cu.addr in noreturn_addrs or world.is_noreturn_target(t):
                 u.block("CALL:noreturn", pc, cu.name)
             else:
                 u.callee_units.append(cu)
+        elif rng(t, ROM):
+            u.block("TAIL:rom", pc, f"{t:#x} {world.rom_name(t)}")
+            entry["kind"] = "rom"
         else:
             u.block("TAIL:unknown", pc, f"{t:#x}")
             entry["kind"] = "unknown"
@@ -1449,11 +1501,54 @@ def build(world):
         u.noreturn = u.addr in noreturn
         # a callee that touches memory other than its stack has a signature with capabilities, which the
         # call rule (`calleeSigOk`) refuses
-        for v in u.callee_units:
-            if any(k.startswith("arg") for k in v.mem):
-                u.block("CALLEE:cap", None)
-                u.reasons["CALLEE:cap"].append((0, v.name))
+        u.cap_callees = [v for v in u.callee_units if any(k.startswith("arg") for k in v.mem)]
+        for v in u.cap_callees:
+            u.block("CALLEE:cap", None)
+            u.reasons["CALLEE:cap"].append((0, v.name))
     return world
+
+
+def closure_without_rom(world):
+    """The firmware's units a checker would accept if every ROM function were (U17d): the ROM's units
+    count as accepted and lend nothing (`CALLEE:cap` from a ROM callee is dropped). With `--rom`, what
+    `CALL:rom` and `TAIL:rom` removed meant before it (the design's 42)."""
+    own_r = {}
+    for u in world.units:
+        own = set(u.own)
+        if u.cap_callees and all(v.rom for v in u.cap_callees):
+            own.discard("CALLEE:cap")
+        own_r[u] = own
+    ok = {u for u in world.units if u.rom}
+    changed = True
+    while changed:
+        changed = False
+        for u in world.units:
+            if u not in ok and not own_r[u] and all(v in ok for v in u.callee_units):
+                ok.add(u)
+                changed = True
+    return {u for u in ok if not u.rom}
+
+
+def rom_roots(world, ok_all, u, memo):
+    """Why the ROM functions `u` reaches keep it out (U17d): for each ROM unit on a path of callees that
+    are not accepted, its first own blocker, or `CALLEE:cap` when the caller would lend it a buffer. A
+    ROM unit blocked only through its callees gives theirs."""
+    out = set()
+    for v in u.callee_units:
+        if v.rom and v in u.cap_callees:
+            out.add(("CALLEE:cap", v.name))
+        if v in ok_all:
+            continue
+        if v.rom:
+            if v.addr not in memo:
+                memo[v.addr] = set()  # a cycle gives nothing more
+                own = {b for b in v.own if b != "CALLEE:cap"}
+                memo[v.addr] = {(first_blocker(own, ORDER_HARD), v.name)} if own else \
+                    rom_roots(world, ok_all, v, memo)
+            out |= memo[v.addr]
+        elif not v.own:
+            out |= rom_roots(world, ok_all, v, memo)
+    return out
 
 
 def first_blocker(blockers, order=ORDER):
@@ -1522,11 +1617,100 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on wh
     "fix_cache_generation_overflow": "GLOBAL:value",
     "call_start_cpu0": "GP:write",  # `auipc gp` / `addi gp` at start-up (U15c: gp is never written)
 }
+# With `--rom` (U17d): the sets `safe prove --rom` proves (U17a, U17b; firmware callers and ROM functions),
+# and what keeps the others out
+FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_reset_reason_init",
+                      "esp_clk_cpu_freq", "multi_heap_in_rom_init", "esp_rom_get_bootloader_offset",
+                      "__esp_sys_init_fn_init_bootloader_offset", "Cache_Get_Line_Size", "__lshrdi3", "__ashldi3",
+                      "rtc_get_reset_reason", "ets_get_cpu_frequency", "ets_update_cpu_frequency",
+                      "ets_get_bootloader_offset", "multi_heap_os_funcs_init", "__call_Cache_Get_Line_Size"]
+FIXTURE_BLOCKED_ROM = {
+    "delay_us": "CALLEE:blocked",  # its ROM callee ets_delay_us reads `mcycle`
+    "ets_delay_us": "PROFILE:Zicsr",
+    # U17c: the `__clz_tab` index is a `srl` by a register (`proved_assuming` with both callees assumed; the
+    # model does not see that the screen passes them, so it does not count the caller with --assume either)
+    "__udivdi3": "MEM:unknown-base",
+    "rtc_time_us_to_slowclk": "CALLEE:blocked",
+    "rtc_clk_xtal_freq_get": "CALL:noreturn",
+    "esp_cache_err_clear_active_err": "PERIPH:store-deny",
+}
+
+
+def rom_section(P, world, U, ok_all, ok0, ok_asm, eff, stubs):
+    """The ROM image's part of the report (`--rom`, U17d)."""
+    R = [u for u in world.units if u.rom]
+    entries = {a for _, a, _ in stubs}
+    fns = [u for u in R if u.addr not in entries]
+    objs = [d for d in world.data if rng(d[0], ROM_DATA) or rng(d[0], ROM_MASK)]
+    P("== the ROM image (--rom, U17d) ==")
+    P(f"ROM functions: {len(fns)}, of which candidates (closed sets in the ROM): "
+      f"{sum(1 for u in fns if u in ok_all)}; jump-table entries: {len(entries)}; objects a `global` line may "
+      f"name: {len(objs)} (read-write {sum(1 for d in objs if d[3])})")
+    sites = Counter()
+    for u in U:
+        for c in u.calls + u.tails:
+            if c["kind"] in ("rom-fn", "rom"):
+                cu = world.by_addr.get(c["target"])
+                sites["to an entry" if cu is not None and cu.addr in entries else
+                      "to a ROM function" if cu is not None else "to no entry or function (CALL:rom, TAIL:rom)"] += 1
+    P("firmware call sites into the ROM: " + ", ".join(f"{k} {v}" for k, v in sorted(sites.items())))
+    # the ROM callees of the firmware, through their entries
+    callers, nsites = defaultdict(set), Counter()
+    for u in U:
+        for c in u.calls + u.tails:
+            cu = world.by_addr.get(c["target"]) if c["kind"] == "rom-fn" else None
+            if cu is None:
+                continue
+            imp = cu.callee_units[0] if cu.addr in entries and cu.callee_units else cu
+            callers[imp].add(u)
+            nsites[imp] += 1
+    rows = []
+    for imp in sorted(callers, key=lambda v: (-len(callers[v]), v.name)):
+        st = "candidate" if imp in ok_all else first_blocker(eff[imp], ORDER_HARD)
+        cap = "yes" if any(k.startswith("arg") for k in imp.mem) else ""
+        rows.append((imp.name, nsites[imp], len(callers[imp]), st, cap,
+                     ",".join(sorted(b for b in imp.own if b != "CALLEE:cap")) or "-"))
+    P("ROM callees (implementations, through their entries; `lends` = touches memory through an argument, "
+      "so a caller would lend it a buffer, CALLEE:cap):")
+    P(md_table(["callee", "call sites", "callers", "status", "lends", "own blockers"], rows))
+    # the firmware functions that only the ROM keeps out
+    free = closure_without_rom(world)
+    new = sorted(free - ok0, key=lambda u: u.addr)
+    memo = {}
+    groups = defaultdict(list)
+    for u in new:
+        roots = rom_roots(world, ok_all, u, memo)
+        groups[tuple(sorted({b for b, _ in roots}))].append((u, sorted({n for _, n in roots})))
+    seen = {}
+
+    def via_rom(u):
+        """`u` calls into the ROM, directly or through callees."""
+        if u.addr not in seen:
+            seen[u.addr] = False
+            seen[u.addr] = any(v.rom or via_rom(v) for v in u.callee_units)
+        return seen[u.addr]
+    through = sorted((u for u in ok0 if via_rom(u)), key=lambda u: u.addr)
+    P(f"firmware functions accepted if every ROM function were (CALL:rom and TAIL:rom removed before --rom): "
+      f"{len(free)}; of them accepted now {len(free & ok0)}, kept out by ROM callees {len(new)}")
+    P(f"candidates that call into the ROM (directly or through callees): {len(through)}; more with --assume "
+      f"callees: {sum(1 for u in ok_asm - ok0 if via_rom(u))}")
+    rows = []
+    for key in sorted(groups, key=lambda k: (-len(groups[k]), k)):
+        names = [u.name for u, _ in groups[key]]
+        via = sorted({n for _, ns in groups[key] for n in ns})
+        rows.append((" + ".join(key) or "(none)", len(names), ", ".join(via), ", ".join(names)))
+    P(md_table(["why (the ROM callees' blockers)", "functions", "ROM callees", "functions"], rows))
+    P("candidates that call into the ROM: " + ", ".join(u.name for u in through))
+    P("more with --assume callees: " + ", ".join(sorted(u.name for u in ok_asm - ok0 if via_rom(u))))
+    P("")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("elf", nargs="?", default=DEFAULT_ELF)
+    ap.add_argument("--rom", metavar="ROM.elf",
+                    help="the ROM image (`safe check --rom`): its functions, jump-table entries and objects join "
+                         "the world (unit U17d)")
     ap.add_argument("--no-build", action="store_true", help="do not run cargo build for the dump example")
     ap.add_argument("--dump", help="read this dump instead of running the example")
     ap.add_argument("--json", help="write one record per function to this file")
@@ -1546,26 +1730,37 @@ def main():
     if a.n1_branches == "eq":
         FACT_BRANCHES.difference_update({"blt", "bge", "bltu", "bgeu"})
     dump = a.dump or run_dump(a.elf, not a.no_build)
-    syms, rom, objs = read_dump(dump)
-    world = build(World(syms, rom, objs))
-    U = world.units
+    syms, rom, objs, _ = read_dump(dump)
     total_syms = len(syms)
-    ok0, why0, _ = closure(world, [])
-    ok_task, _, _ = closure(world, ["RULE:*"])
-    ok_asm = closure_assuming(world)
-    eff = {u: (set(u.own) | why0.get(u, set())) for u in U}
+    rom_syms, rom_objs, rom_stubs = [], [], []
+    if a.rom:
+        r_syms, _, r_objs, rom_stubs = read_dump(run_dump(a.rom, not (a.no_build or a.dump), "rv32_coverage_rom.tsv"))
+        rom_syms, rom_objs = rom_parts(r_syms, r_objs, rom_stubs)
+    world = build(World(syms + rom_syms, rom, objs + rom_objs))
+    # the counts are of the firmware's functions; the ROM's are callees, counted apart
+    U = [u for u in world.units if not u.rom]
+
+    def app(ok):
+        return {u for u in ok if not u.rom}
+
+    ok_all, why0, _ = closure(world, [])
+    ok0 = app(ok_all)
+    ok_task = app(closure(world, ["RULE:*"])[0])
+    ok_asm = app(closure_assuming(world))
+    eff = {u: (set(u.own) | why0.get(u, set())) for u in world.units}
     status = {}
-    for u in U:
-        if u in ok0:
+    for u in world.units:
+        if u in ok_all:
             status[u] = "candidate"
         else:
             status[u] = "blocked"
 
     if a.show:
         for name in a.show:
-            for u in U:
+            for u in world.units:
                 if name in u.names:
-                    print(f"{u.name} @ {u.addr:#x} size {u.size} insns {len(u.insns)} aliases {u.names[1:]}")
+                    print(f"{u.name} @ {u.addr:#x} size {u.size} insns {len(u.insns)} aliases {u.names[1:]}"
+                          + (" (ROM image)" if u.rom else ""))
                     print(f"  status: {status[u]}; screen: {u.screen}; noreturn: {u.noreturn} ({u.noreturn_why})")
                     if u.dead_pcs:
                         print(f"  dead under an entry constraint (n1, U11): {len(u.dead_pcs)} instructions from {min(u.dead_pcs):#x}")
@@ -1576,7 +1771,7 @@ def main():
                         print(f"  blocker {b}: {u.reasons.get(b, '')}")
         return 0
     if a.list:
-        for u in U:
+        for u in world.units:
             bs = {b for b in u.own if fnmatch(b, a.list)}
             if bs and (not a.only or all(fnmatch(b, a.only) for b in u.own)):
                 print(f"{u.addr:#x} {u.size:5d} {u.name} {sorted(u.own)}")
@@ -1701,7 +1896,7 @@ def main():
     base = len(ok0)
     rows = []
     for title, pats in GROUPS:
-        okR, _, _ = closure(world, pats)
+        okR = app(closure(world, pats)[0])
         sole = sum(1 for u in U if u.own and all(any(fnmatch(b, p) for p in pats) for b in u.own))
         anyc = sum(1 for u in U if any(fnmatch(b, p) for b in eff[u] for p in pats))
         rows.append((title, len(okR) - base, sole, anyc))
@@ -1715,7 +1910,7 @@ def main():
     for title, pats in GROUPS:
         if title.startswith("rule table"):
             continue
-        okR, _, _ = closure(world, ["RULE:*"] + pats)
+        okR = app(closure(world, ["RULE:*"] + pats)[0])
         rows2.append((title, len(okR) - base_r))
     rows2.sort(key=lambda r: -r[1])
     P(f"== one new rule on top of a complete rule table (accepted now {base_r}) ==")
@@ -1725,7 +1920,7 @@ def main():
     mn = sorted((b for b in any_names if b.startswith("RULE:")), key=lambda b: -any_names[b])
     rr = []
     for b in mn:
-        okR, _, _ = closure(world, [b])
+        okR = app(closure(world, [b])[0])
         rr.append((b, any_names[b], len(okR) - base))
     P("== one missing instruction at a time ==")
     P(md_table(["instruction", "functions using it", "unlock alone"], rr))
@@ -1736,7 +1931,7 @@ def main():
     for _ in range(len(pool)):
         best = None
         for t, pats in pool:
-            okR, _, _ = closure(world, removed + pats)
+            okR = app(closure(world, removed + pats)[0])
             gain = len(okR) - cur
             if best is None or gain > best[0]:
                 best = (gain, t, pats, len(okR))
@@ -1762,17 +1957,23 @@ def main():
             one[next(iter(f))] += 1
     P("functions with exactly one kind: " + ", ".join(f"{k} {v}" for k, v in one.most_common()))
     P("")
+    if a.rom:
+        rom_section(P, world, U, ok_all, ok0, ok_asm, eff, rom_stubs)
     # fixtures
     P("== fixture self-check (the classification against what the checker does with the fixtures) ==")
-    byname = {nm: u for u in U for nm in u.names}
+    # a firmware name before a ROM one
+    byname = {nm: u for u in sorted(world.units, key=lambda u: not u.rom) for nm in u.names}
     bad = 0
+    proved, blocked = FIXTURE_PROVED, FIXTURE_BLOCKED
+    if a.rom:
+        proved, blocked = FIXTURE_PROVED + FIXTURE_PROVED_ROM, {**FIXTURE_BLOCKED, **FIXTURE_BLOCKED_ROM}
     if a.elf == DEFAULT_ELF:
-        for nm in FIXTURE_PROVED:
+        for nm in proved:
             u = byname.get(nm)
-            good = u in ok0
+            good = u in ok_all
             bad += not good
             P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u else 'missing'}")
-        for nm, b in FIXTURE_BLOCKED.items():
+        for nm, b in blocked.items():
             u = byname.get(nm)
             good = bool(u and b in eff[u])
             bad += not good
