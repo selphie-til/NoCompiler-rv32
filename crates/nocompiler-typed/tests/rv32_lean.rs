@@ -246,7 +246,8 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             mutate(&item, "4 ∣ p", "2 ∣ p"),
             false,
         ),
-        // exit fields other than the entry ones are refused by both, structurally (unit U18a)
+        // exit fields other than the entry ones are refused by both, structurally (unit U18a); the
+        // word fields both accept are among the U18b cases at the end
         (
             "vListInitialiseItem",
             "borrow with other exit fields",
@@ -468,6 +469,86 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             false,
         ));
     }
+    // U18b: word fields of borrowed ranges, the same at every point; a `lw` at one gets its value,
+    // which addresses the peripheral window. The witness writes the field words (nonzero here, so
+    // `Wit.words` is what makes them hold)
+    let pmu_name = "pmu_hal_hp_set_sleep_active_backup_enable";
+    let pmu = fixture(pmu_name);
+    let spi = fixture("spi_flash_hal_check_status");
+    let pmu_field = "{0: int(0x600B0000)}";
+    v.extend([
+        (pmu_name, "word field", pmu.clone(), true),
+        (
+            "spi_flash_hal_check_status",
+            "word field",
+            spi.clone(),
+            true,
+        ),
+        (
+            "spi_flash_hal_check_status",
+            "two word fields 4 bytes apart",
+            mutate(
+                &spi,
+                "ro {4: int(0x60003000)}",
+                "ro {0: int(7), 4: int(0x60003000)}",
+            ),
+            true,
+        ),
+        (
+            "vListInitialiseItem",
+            "word field the store misses",
+            mutate(&item, "bytes[20] rw", &format!("bytes[20] rw {pmu_field}")),
+            true,
+        ),
+        (
+            "vListInitialiseItem",
+            "exit fields the entry ones",
+            mutate(
+                &item,
+                "bytes[20] rw",
+                &format!("bytes[20] rw {pmu_field} -> {pmu_field}"),
+            ),
+            true,
+        ),
+        (
+            pmu_name,
+            "word field apart from a global",
+            mutate(
+                &mutate(&pmu, "4 ∣ p", "4 ∣ p ∧ 1082167336 ≤ p"),
+                "#:   stack  0",
+                "#:   global xTickCount ro\n#:   stack  0",
+            ),
+            true,
+        ),
+        (
+            "vListInitialiseItem",
+            "store into a word field",
+            mutate(&item, "bytes[20] rw", "bytes[20] rw {16: int(0)}"),
+            false,
+        ),
+        (
+            pmu_name,
+            "word field removed",
+            mutate(&pmu, &format!(" {pmu_field}"), ""),
+            false,
+        ),
+        (
+            pmu_name,
+            "word field into a denied block",
+            mutate(&pmu, &format!("ro {pmu_field}"), "ro {0: int(0x600B1C00)}"),
+            false,
+        ),
+        (
+            pmu_name,
+            "word field that may meet a global",
+            mutate(
+                &pmu,
+                "#:   stack  0",
+                "#:   global xTickCount ro\n#:   stack  0",
+            ),
+            false,
+        ),
+    ]);
     v
 }
 
@@ -702,6 +783,24 @@ fn lean_decides_what_rust_decides() {
             "Forged2",
         ),
     ));
+    // (unit U18b) a field the witness's memory does not hold (no word written: the bytes are 0),
+    // and a range with fields over the function's code (its field holds in the witness's memory)
+    let pmu_name = "pmu_hal_hp_set_sleep_active_backup_enable";
+    let pmu = fixture(pmu_name);
+    refused.push((
+        "a field its memory does not hold".into(),
+        forge(pmu_name, &pmu, vec![(0, 0)], vec![], "Forged3"),
+    ));
+    refused.push((
+        "a range with fields over the code".into(),
+        forge(
+            pmu_name,
+            &pmu,
+            vec![(0, 0x4080_2dc0)],
+            vec![(0x4080_2dc0, 0x600b_0000)],
+            "Forged4",
+        ),
+    ));
     let contradiction = fixture("nc_sum_contradiction");
     let checked = check_function(&elf, "nc_sum", &contradiction).unwrap();
     assert!(checked.outcome.accepted());
@@ -766,6 +865,7 @@ fn lean_decides_what_rust_decides() {
             + io::STORE_NAMES.len()
             + backtail::NAMES.len()
             + 1
+            + 6 // unit U18b: word fields
     );
     assert!(
         rejected
@@ -779,7 +879,8 @@ fn lean_decides_what_rust_decides() {
                 + io::STORE_REFUSED.len()
                 + io::STORE_REFUSED_CODE.len()
                 + backtail::REFUSED.len()
-                + 3, // gp_restore, gp_load, gp_auipc (unit U15c; gp_write is in the 28)
+                + 3 // gp_restore, gp_load, gp_auipc (unit U15c; gp_write is in the 28)
+                + 4, // unit U18b: a store into a field, no field, a denied block, a global
         "{rejected}"
     );
 }

@@ -2198,3 +2198,128 @@ fn the_roms_division_is_assumed_for_its_caller() {
         "{r}"
     );
 }
+
+// ---- word fields of borrowed ranges (unit U18b) ----
+
+const PMU: &str = "pmu_hal_hp_set_sleep_active_backup_enable";
+
+/// The HAL functions of U18b: the first `lw` reads a field of the context, which gives the
+/// peripheral block's base, and the accesses through it are words of the window. The witness
+/// writes the field's word.
+#[test]
+fn word_fields_give_the_loaded_word() {
+    let names = [
+        "pmu_hal_hp_set_sleep_active_backup_enable",
+        "pmu_hal_hp_set_sleep_active_backup_disable",
+        "pmu_hal_hp_set_sleep_modem_backup_enable",
+        "pmu_hal_hp_set_sleep_modem_backup_disable",
+        "pmu_hal_hp_set_modem_active_backup_enable",
+        "pmu_hal_hp_set_modem_active_backup_disable",
+        "spi_flash_hal_check_status",
+        "spi_flash_hal_gpspi_check_status",
+    ];
+    for name in names {
+        let c = accepted(name);
+        let w = nocompiler_typed::rv32::witness::find(&c.record, &c.code)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(w.words.len(), 1, "{name}");
+    }
+    // the type after `lw a5, 0(a0)` (parcel 1): a5 is the PMU's base, a number
+    let c = accepted(PMU);
+    let (_, t) = &c.record.types[1];
+    let a5 = t.reg(15).unwrap();
+    assert!(a5.is_const() && a5.konst == 0x600b_0000, "{a5:?}");
+    let w = nocompiler_typed::rv32::witness::find(&c.record, &c.code).unwrap();
+    let p = w.vals.iter().find(|(x, _)| *x == 0).unwrap().1 as u32;
+    assert_eq!(w.words, [(p, 0x600b_0000)]);
+}
+
+#[test]
+fn word_fields_refused() {
+    let pmu = ann(PMU);
+    // no field: the address read is an unknown word
+    let (first, rs, _) = rejected(PMU, &mutate(&pmu, " {0: int(0x600B0000)}", ""));
+    assert_eq!(first, First::Instr(5));
+    assert_eq!(rs[0], (Rule::Load, Some(0xa)));
+    // a field that points into LP_WDT, a block no store may write
+    let (first, rs, msg) = rejected(
+        PMU,
+        &mutate(&pmu, "ro {0: int(0x600B0000)}", "ro {0: int(0x600B1C00)}"),
+    );
+    assert_eq!((first, rs[0]), (First::Instr(7), (Rule::Store, Some(0xe))));
+    assert!(msg.contains("LP_WDT"), "{msg}");
+    // a store into the bytes of a field
+    let item = mutate(
+        &ann("vListInitialiseItem"),
+        "bytes[20] rw",
+        "bytes[20] rw {16: int(0)}",
+    );
+    let (first, rs, msg) = rejected("vListInitialiseItem", &item);
+    assert_eq!((first, rs), (First::Instr(0), vec![(Rule::Store, Some(0))]));
+    assert!(msg.contains("not known to miss the word field"), "{msg}");
+    // a field whose bytes may be a global's (`fieldsOk`)
+    let glob = mutate(
+        &pmu,
+        "#:   stack  0",
+        "#:   global xTickCount ro\n#:   stack  0",
+    );
+    let (first, rs, msg) = rejected(PMU, &glob);
+    assert_eq!((first, rs), (First::FieldsOk, vec![(Rule::Sig, None)]));
+    assert!(
+        msg.contains("not known to miss the global variable"),
+        "{msg}"
+    );
+    // ... and accepted when the entry constraint keeps it apart
+    let apart = mutate(&glob, "4 ∣ p", "4 ∣ p ∧ 1082167336 ≤ p");
+    assert!(run(PMU, &apart).unwrap().outcome.accepted());
+    // a field on a global (a constant range)
+    let on_glob = mutate(
+        &pmu,
+        "#:   stack  0",
+        "#:   borrow 1082167332 ↦ bytes[4] ro {0: int(0)}\n#:   stack  0",
+    );
+    let (first, _, msg) = rejected(PMU, &on_glob);
+    assert_eq!(first, First::StructOk);
+    assert!(msg.contains("constant range"), "{msg}");
+    // a function with fields makes no call
+    let caller = mutate(
+        &ann("realtime_getres"),
+        "bytes[12] rw",
+        "bytes[16] rw {12: int(0)}",
+    );
+    let (name, rule, offset, msg) =
+        set_refused(&[("realtime_getres", caller), (CALLEE, ann(CALLEE))]);
+    assert_eq!(
+        (name.as_str(), rule, offset),
+        ("realtime_getres", Rule::Call, Some(0x16))
+    );
+    assert!(msg.contains("makes no call or tail call"), "{msg}");
+}
+
+/// The width and position of a word field on riscv32: 4 bytes, 4-aligned, inside the range.
+#[test]
+fn word_fields_are_4_aligned_bytes() {
+    let spi = ann("spi_flash_hal_check_status");
+    let field = "ro {4: int(0x60003000)}";
+    // two fields 4 bytes apart (8 bytes apart on RV64)
+    let two = mutate(&spi, field, "ro {0: int(7), 4: int(0x60003000)}");
+    assert!(
+        run("spi_flash_hal_check_status", &two)
+            .unwrap()
+            .outcome
+            .accepted()
+    );
+    // two fields that overlap: the annotation is refused
+    let overlap = mutate(&spi, field, "ro {2: int(7), 4: int(0x60003000)}");
+    let (rule, _, msg) = record_error("spi_flash_hal_check_status", &overlap);
+    assert_eq!(rule, Rule::Annotation);
+    assert!(msg.contains("fields 2 and 4 overlap"), "{msg}");
+    // a field that is not 4-aligned when the range is: the facts contradict each other, and there
+    // is no witness (so no `proved`)
+    for to in ["ro {2: int(0x60003000)}", "ro {8: int(0x60003000)}"] {
+        let bad = mutate(&spi, field, to);
+        let c = run("spi_flash_hal_check_status", &bad).unwrap();
+        let e = nocompiler_typed::rv32::witness::find(&c.record, &c.code).unwrap_err();
+        assert!(e.contains("contradict each other"), "{to}: {e}");
+    }
+}
