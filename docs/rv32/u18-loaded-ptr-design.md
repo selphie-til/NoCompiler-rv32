@@ -436,7 +436,7 @@ U18a の Lean の規則を同じ順序で写した。
 
 - `cargo build --locked --release -p nocompiler-cli`：成功。
 - `cargo test --locked --release --workspace --lib --bins --no-fail-fast`（CI と同じ環境変数）：すべて成功。
-- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：すべて成功（`rv32_check` 74 件、`rv32_lean` 5 件）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：すべて成功。ただしこの実行の `rv32_check` と `rv32_lean` は古いバイナリだった（作業用のコピーを `cp` で戻したファイルの更新時刻が古く、Cargo が作り直さなかった）。2 つは `touch` の後に作り直して実行し、`rv32_check` 74 件、`rv32_lean` 5 件が成功した。
 - `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：36 件すべて成功（139 秒）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。禁止語の数は 4 のまま。
 - フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U17c の結果と 1 行ずつ同じ（違うのは時間の数字だけ）で、新しい 8 関数が加わった。124 個が `proved`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。

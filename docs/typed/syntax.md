@@ -92,7 +92,9 @@ TOKEN
 - `@sym` is the address of a data symbol: `borrow @counter ↦ bytes[4] rw`.
 - A TOKEN (a name starting with an upper-case letter, e.g. `Heap`) is an opaque resource.
 - **Fields** state memory contents:
-  - `{k: int(e)}` means the 8-byte word at offset `k` is `e` (mod 2^64).
+  - `{k: int(e)}` means the 8-byte word at offset `k` is `e` (mod 2^64). For riscv32 (unit U18b)
+    it is the 4-byte aligned little-endian word at offset `k`, `e` mod 2^32, and two fields 4 bytes
+    apart do not overlap ([cli.md](cli.md)).
   - `{k: u8(e)}` means the byte at offset `k` is exactly `e`. Only on read-only entry
     capabilities.
   - On a `borrow`, `{…} -> {…}` gives entry fields, then exit fields; without `->` they are the
