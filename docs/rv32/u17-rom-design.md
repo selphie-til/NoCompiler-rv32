@@ -470,6 +470,51 @@ Lean の検査器と定理は、セグメントがどのファイルから来た
 - 手元の結果：`cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast` は 164 件成功、失敗 0、ignored 1。`NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32` は 34 件すべて成功（テストの実行は 126 s）。`cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings` は通った。禁止語の数は 4 のまま。
 - フィクスチャの一括証明：`tests/rv32/fixtures/` の 116 個の `.ann` を、`--rom` を付けた `safe prove` で 1 つずつ証明した（集合の外と言われた callee と、表の項の実装を足しながら）。115 個が `proved`。残る 1 個は U17a と同じ `nc_sum_contradiction.ann`（その名前の関数がない負例）。新しい 8 個も、`s_intr_handlers` を名指す `intr_handler_get.ann` と `intr_handler_set.ann` も `proved`。
 
+## U17c の完了
+
+2026-12-06。質問 8 の (a) のとおり、まず `global __clz_tab ro` で `__udivdi3` と `__umoddi3` の証明を試した。今の規則では通らなかったので、ROM のバイトの上の契約を `--assume` で仮定し、`rtc_time_us_to_slowclk` を `proved_assuming` にした。もう 1 つの対象の `__ultoa_invert` は、2 つを仮定しても検査を通らない。Lean は 1 行も変えていない。検査器の規則も変えていない（`.ann` とテストだけ）。CI は走らせていない（push していない）。
+
+### 除算が証明できない理由（測定）
+
+- `__udivdi3`（862 バイト）と `__umoddi3`（850 バイト）は、ループも呼び出しも持たない。合流点はそれぞれ 18 と 21 あり、検査器はそのすべてに `join` を求める。すべてに `join a0: int, a1: int` を書くと、残る拒否は `__clz_tab` を読む `lbu` の 3 か所だけになる（`__udivdi3` の +0x2e、+0xee、+0x236、`__umoddi3` の +0x2e、+0xe2、+0x1fa）。文面は `[load] the 1-byte access at vN + 1073983808 is not known to end inside the range [1073983808, 1073983808 + 256)` である。
+- 添字は `d >> k` である。`k` は 1 つの経路では `8 × (255 < d)`（`sltu` の後に `slli 3`）、残る 2 つの経路では 16 と 24 で、3 つの経路は `srl` の前で合流する。`Form::Srl` はシフト量が定数のときだけ結果に上限を与え、そうでなければ任意の語にする（`any_ty`）。`sltu` の結果は 0 か 1 で、オペランドとの関係を持たない（`Form::Bool`）。`srl` と `lbu` の間に注釈を置ける合流点はないので、どの `.ann` でも添字の上限を書けない。証明するには検査器の規則（シフト量が変数の `srl` の型か、比較の結果とオペランドの関係）を変える必要があり、U17c の範囲の外なので変えていない。
+- 添字はどの経路でも 256 未満である。除数が 0 でも、`divu` が全ビット 1 を返して `k = 24` になり、添字は 255 になる。これは逆アセンブルを読んだ推定で、検査器も発見法も確かめていない（発見法は定数の番地のアクセスしか見ず、添字付きの `lbu` は見ない）。
+
+### 入れたもの
+
+- `tests/rv32/fixtures/__udivdi3.ann`、`__umoddi3.ann`：`--assume` 用の署名。`[lo, hi, dlo, dhi]`、`in a0..a3`、`global __clz_tab ro`、`out a0: int, a1: int`、`stack 0`。本体は検査できないので、合流点の `join` は書かず、拒否の理由をコメントに書いた。
+- `tests/rv32/fixtures/rtc_time_us_to_slowclk.ann`：`where 1 ≤ p ∧ p < 2^32` で `__assert_func` への経路を殺し（U11）、`global __clz_tab ro`（U15b：callee の大域を呼び出し元も名指す）、合流点 1 つに `join a0: int, a1: int`、`stack 32`。`__clz_tab` はファームウェアに記号がないので ROM の ELF で引く（U17b）。この行がないと `[call] the callee \`__call___udivdi3\` touches a global variable this function does not lend` で拒否される。
+- 発見法は 2 つの除算の ROM のバイトを通した。呼び出しもループも定数の番地のアクセスもないためである。
+- コードの変更はない。`--rom` と `--assume` の組み合わせ（表の項を足し、実装を仮定する）は U17a のまま動いた。
+
+### 証明した関数（測定）
+
+2026-12-06、手元（macOS arm64）、`--mem 4G --timeout 600`。公理はどれも `propext`、`Classical.choice`、`Quot.sound`。
+
+| 集合（与えた関数と、足された表の項） | 仮定 | 結果 | 時間 |
+| --- | --- | --- | --- |
+| `rtc_time_us_to_slowclk`、`__call___udivdi3`、`__call___umoddi3` | `__udivdi3`、`__umoddi3` | 3 つとも `proved_assuming` | 22.3 s |
+| `cache_hal_get_cache_line_size`、`rtc_time_us_to_slowclk` と表の項 3 つ | `Cache_Get_Line_Size`、`__udivdi3`、`__umoddi3` | 5 つとも `proved_assuming` | 16.4 s |
+
+出力の行は、仮定した ROM の関数を番地と署名つきで並べ（`assumes __udivdi3@0x40031036: fn __udivdi3 [lo, hi, dlo, dhi] ... borrow 1073983808 ↦ bytes[256] ro ...`）、`rom esp32c61_rev100_rom.elf sha256 c4ee…` を書く。台帳は `callees_assumed` に 2 つの関数（番地、大きさ、署名）を、`evidence.rom` に ROM の ELF の名前と sha256 を入れる。設計案の終わりの確認（「出力が仮定した ROM の関数と ROM の ELF の sha256 を並べる」）を満たす。
+
+### `__ultoa_invert` が通らない理由
+
+- 測定：数字を書くバッファの位置は `s3` にあり、ループの中で `addi s3, s3, 1` と `sb s2, -1(s3)` に使われる。`s3` は呼び出しをまたいで残る保存レジスタで、`inv` と `join` は保存レジスタの型を書かせない（`s3 cannot be annotated (x0 is 0; ra, sp, gp, tp and s0 to s11 keep their entry values)`）。そのため `s3` はループの頭で任意の語になり、ストアが `[store] the address v35 - 1 is not known to be at or above the range's start s` で拒否される。試した `inv` は 1 つの形（`inv [m] where 0 ≤ m ∧ m < 64 decreases 64 − m`）だけである。
+- 推定：`s3` に型を書けても、ループは前の商が基数以上のあいだ回る。商は `__udivdi3` の出力で、安全性だけの契約では `int` である。基数は変数（`a3 & 31`）なので、商が値の半分以下であることは線形の式で書けず、桁の数（基数 2 以上で 64 以下）は対数なので測度にも添字の上限にもならない。基数が 0 か 1 なら実際に終わらないので、署名には `2 ≤ b` も要る。
+
+### 設計案からの違い
+
+- 設計案は `rtc_time_us_to_slowclk` が `__udivdi3` を 3 回呼ぶとした。呼び出し箇所は 3 つで合っているが、上位語が `0x2000` 以上の経路はその前に `__umoddi3` も 1 回呼ぶ（逆アセンブル）。そのため 2 つの関数を仮定した。
+- `__ultoa_invert` は `proved` にも `proved_assuming` にもならなかった（上記）。
+- CLI のテストは、U17a の `Cache_Get_Line_Size` を仮定する実行に `rtc_time_us_to_slowclk` を足して 1 回にまとめた。CI の `core` で Lean を走らせる回数は増えない。
+
+### テスト
+
+- `crates/nocompiler-typed/tests/rv32_check.rs` の `the_roms_division_is_assumed_for_its_caller`（Lean なし）：2 つを仮定した `rtc_time_us_to_slowclk` が受理され、表の項 `__call___udivdi3` と `__call___umoddi3` が集合に入り、仮定の基底が `0x40031036` と `0x40031394` であること。呼び出し元から `global __clz_tab ro` を除くと、`borrows bytes [0x4003b140, 0x4003b240) ro` の文面で拒否されること。
+- `crates/nocompiler-cli/tests/rv32.rs` の `safe_prove_proves_callers_of_rom_functions`：U17a の `Cache_Get_Line_Size` を仮定する実行に `rtc_time_us_to_slowclk` と 2 つの除算の仮定を足した。5 行が `proved_assuming` で、仮定の並び（番地と署名）、`rom` の文面、台帳の `callees_assumed` の名前と `evidence.rom` の sha256 を確かめる。Lean の実行の回数は変わらない（このテストは手元で 45 s）。
+- 手元の結果は U17d の完了に書く。
+
 ## 出典
 
 - RV32：`lean/NoCompiler/RV32/{Step,Spec,Sem,Call,Check,Adequacy}.lean`、`lean/NoCompiler/RV32/Sound/Prog.lean`、`crates/nocompiler-typed/src/rv32/{check,assume}.rs`、`docs/isa/trust.md`（RV32 の節、IO-1〜IO-3、`--assume`）、[`phase5-widening-design.md`](phase5-widening-design.md)（U9 の P1〜P5、(iii)、U9c）、[`u14-periph-design.md`](u14-periph-design.md)、[`u15-globals-design.md`](u15-globals-design.md)、[`coverage.md`](coverage.md)
