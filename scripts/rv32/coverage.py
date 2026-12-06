@@ -118,6 +118,11 @@ NORETURN_NAMES = {
     "abort", "__assert_func", "__assert", "esp_system_abort", "panic_abort", "_exit", "exit",
     "esp_restart", "esp_restart_noos", "esp_restart_noos_dig", "__stack_chk_fail",
     "xt_unhandled_exception", "panic_restart", "esp_panic_handler", "panicHandler", "_panic_handler",
+    # (unit U17a) the ROM functions that reset the chip: their bytes return, the chip does not, and
+    # `safe check --rom` refuses them by name (crates/nocompiler-typed/src/rv32/rom.rs); the firmware
+    # names their jump-table entries `esp_rom_software_reset_system` and `esp_rom_software_reset_cpu`
+    "software_reset", "software_reset_cpu", "esp_rom_software_reset_system",
+    "esp_rom_software_reset_cpu",
 }
 
 # The instructions `Instr.effect` (crates/nocompiler-typed/src/rv32/check.rs) has a rule for: since U10
