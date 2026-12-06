@@ -48,7 +48,17 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               no `__global_pointer$`. An access an object holds is no blocker, indexed or not (the `.ann`
               bounds the index, as for an argument pointer)
     GP        an instruction that writes gp (`[gp]`, unit U15c: gp is never written)
-    MEM       a load or store whose base is a pointer read from memory, or of unknown origin
+    MEM       a load or store whose base is a pointer a callee returned (`MEM:returned-ptr`), or of unknown
+              origin (`MEM:unknown-base`), or a pointer read from memory that no word field types (unit
+              U18d): read at a constant address (`MEM:loaded-ptr-global`: a global, whose bytes may change
+              after any step, so it has no fields, the design's (d)), or rooted at no argument
+              (`MEM:loaded-ptr-other`: a stack slot the model lost, a returned pointer, an indexed address,
+              two roots met at a join). A pointer read through a chain of words at constant offsets from an
+              argument is no blocker: frozen word fields of the argument's borrow type it (U18a, U18b),
+              unless the function stores into such a word (`MEM:loaded-ptr-store`: fields that change, (a2))
+              or makes a live call or tail call (`MEM:loaded-ptr-call`: `fieldless`; the caller cannot lend
+              fields either, `calleeSigOk`). Where the pointer points (`ioDeny`, U18c) the model does not
+              see: `FIXTURE_MODEL_ONLY`
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
               (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`)
     TAIL      a jump out of the symbol without linking, to the ROM or to no function of the ELF (a tail
@@ -60,9 +70,13 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               calls the tail's points a tail, `Fn.tails`, and the edge needs no loop; counted as
               `back_tails`)
     LOOP      a loop whose every branch compares only words read at a constant address (the window or a
-              global) in the same pass, through masks and shifts by constants (, unit U17d): a
+              global) in the same pass, through masks and shifts by constants (`LOOP:poll`, unit U17d): a
               wait for a status bit or a flag. The model reads every such word as arbitrary, so no measure
-              exists and the checker refuses the back edge (, )
+              exists and the checker refuses the back edge (`[rank]`, `rtc_clk_cpu_freq_to_xtal`). The same
+              wait through a pointer read from memory that the loop does not write (`LOOP:poll-loaded`,
+              U18d: `spi_flash_hal_poll_cmd_done`). A loop that carries a pointer and reads it through itself
+              (`p = p->next`), branching on it or on a word read through it (`LOOP:list`, U18d): its length
+              is a property of memory, no measure of the point's variables
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
     CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
               variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
@@ -166,7 +180,13 @@ GROUPS = [
     ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
     ("callees with capabilities (passing borrows)", ["CALLEE:cap"]),
     ("lending borrows to callees: the line above and stack addresses", ["CALLEE:cap", "FRAME:addr-escape"]),
-    ("loaded pointers (fields, Q8)", ["MEM:loaded-ptr"]),
+    ("loaded pointers read at a constant address (fields of globals, (d))", ["MEM:loaded-ptr-global"]),
+    ("loaded pointers through fields the function writes (fields that change, (a2))", ["MEM:loaded-ptr-store"]),
+    ("word fields in a function that calls (fieldless, calleeSigOk)", ["MEM:loaded-ptr-call"]),
+    ("loaded pointers rooted at no argument (stack slots, joins, returned pointers)", ["MEM:loaded-ptr-other"]),
+    ("loaded pointers, all that remain", ["MEM:loaded-ptr-*"]),
+    ("loops that wait for a word read through a loaded pointer", ["LOOP:poll-loaded"]),
+    ("loops that walk a list (p = p->next)", ["LOOP:list"]),
     ("pointers a callee returned (postconditions with capabilities)", ["MEM:returned-ptr"]),
     ("pointers of unknown origin (more inference)", ["MEM:unknown-base"]),
     ("variable or inconsistent sp", ["FRAME:variable", "FRAME:inconsistent"]),
@@ -180,7 +200,11 @@ GREEDY = {
     "peripheral registers, all",
     "globals, all that remain", "ROM callee contracts",
     "register calls and jump tables", "noreturn callees on a live path (n2 or n3)", "stack address escaping (Frame.addr)",
-    "callees with capabilities (passing borrows)", "loaded pointers (fields, Q8)",
+    "callees with capabilities (passing borrows)",
+    "loaded pointers read at a constant address (fields of globals, (d))",
+    "loaded pointers through fields the function writes (fields that change, (a2))",
+    "word fields in a function that calls (fieldless, calleeSigOk)",
+    "loaded pointers rooted at no argument (stack slots, joins, returned pointers)",
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
     "profile: Zicsr / fence / ecall",
@@ -365,12 +389,17 @@ def classify_x(lo_s, hi_s):
 #   CONST v   a known 32-bit constant (an address when addr_like)
 #   CONSTX v  a known address plus an index
 #   GP, GPX   gp plus a constant / plus an index
-#   LOADED    a word read from memory (a pointer that has a field)
+#   LOADED r  a word read from memory (a pointer that has a field), with the root `r` of the address
+#             it was read from (U18d): a path `("arg", i, off1, ..., offk)` (the word at `off1` of
+#             argument i, then the word at `off2` of that, ...; the fields of a borrow of the signature
+#             can give it a type, U18), "glob" (a constant address: a global, the ROM, gp), "other" (a
+#             stack slot the model lost, a returned pointer, an indexed address) or "mixed" (two roots
+#             met at a join, or a path deeper than `MAX_PATH`)
 #   RET       a0 or a1 after a call
 #   RA        the entry ra
 #   UNK       anything else
 UNK = ("UNK", None)
-LOADED = ("LOADED", None)
+MAX_PATH = 3
 RETV = ("RET", None)
 TY = ("TY", None)  # a number the type system knows: a linear form of typed values
 # A fresh bounded word that `Form.tyx` relates to no operand: `slt*`, a mask other than the low bits,
@@ -480,9 +509,9 @@ def typed(k):
 
 def fresh_of(a, b):
     """The kind of a result that has a fresh operand: a loaded or returned pointer stays that."""
-    for k in (a, b):
-        if k[0] == "LOADED":
-            return LOADED
+    lds = [k for k in (a, b) if k[0] == "LOADED"]
+    if lds:
+        return lds[0] if lds[0] == lds[-1] else ("LOADED", "mixed")
     for k in (a, b):
         if k[0] == "RET":
             return RETV
@@ -513,11 +542,28 @@ def join_kind(a, b):
         return ("GPX", None)
     if ta in ("CONST", "CONSTX") and tb in ("CONST", "CONSTX") and addr_like(a[1]) and addr_like(b[1]):
         return ("CONSTX", a[1])
+    if ta == "LOADED" and tb == "LOADED":
+        return ("LOADED", "mixed")
     if STRICT and a == TYF and b == TYF:
         return TYF
     if STRICT and scalar_like(a) and scalar_like(b):
         return TY  # a loop counter: an annotation types it
     return UNK
+
+
+def loaded_from(b, off):
+    """The kind of the word a `lw` reads at `off` from a base of kind `b` (U18d): its root."""
+    t = b[0]
+    if t == "ARG":
+        return ("LOADED", ("arg", b[1], off))
+    if t == "LOADED":
+        r = b[1]
+        if isinstance(r, tuple):
+            return ("LOADED", r + (off,) if len(r) - 2 < MAX_PATH else "mixed")
+        return b
+    if t in ("CONST", "CONSTX", "GP", "GPX"):
+        return ("LOADED", "glob")
+    return ("LOADED", "other")
 
 
 def add_kinds(a, b):
@@ -629,6 +675,9 @@ class Unit:
         self.nonstack = False  # touches memory other than its own stack and the window words it may
         self.io_reads = []  # the pcs of the `lw` of a window word at a constant address (U14b)
         self.io_bad = False  # an access at a constant address in the window that the model gets stuck at
+        self.fields = set()  # the argument-rooted paths it uses as addresses: the word fields it needs (U18)
+        self.field_pcs = []  # the accesses through them (no blocker since U18)
+        self.loaded_reads = []  # the pcs of the loads through a loaded pointer (any root)
         self.has_call = False
 
     @property
@@ -871,10 +920,10 @@ def analyse(world, u, noreturn_addrs):
             b = K[i.rs1]
             v = UNK
             if i.op == "lw":
-                v = LOADED
+                v = loaded_from(b, i.imm)
                 if i.rs1 == SP and b[0] == "SPA":
                     c = b[1] + i.imm
-                    v = dict(slots).get(c, LOADED)
+                    v = dict(slots).get(c, v)
             setr(i.rd, v)
         elif kind == "st":
             b = K[i.rs1]
@@ -1085,6 +1134,7 @@ def classify(world, u, noreturn_addrs):
     u.callee_units = []
     u.nonstack = False
     u.io_reads, u.io_bad = [], False
+    u.fields, u.field_pcs, u.loaded_reads = set(), [], []
     u.uses_gp, u.const_reads = False, []
     u.globals, u.glob_indexed, u.glob_bad = set(), [], False
     u.addr_taken = u.addr_escape = False
@@ -1309,7 +1359,17 @@ def classify(world, u, noreturn_addrs):
         elif t == "LOADED":
             u.mem["loaded_ptr"] += 1
             u.nonstack = True
-            u.block("MEM:loaded-ptr", pc)
+            r = b[1]
+            if kd == "ld":
+                u.loaded_reads.append(pc)
+            if isinstance(r, tuple):
+                # U18: a frozen word field of an argument's borrow types the pointer (`fieldTy`); checked below
+                u.fields.add(r)
+                u.field_pcs.append(pc)
+            elif r == "glob":
+                u.block("MEM:loaded-ptr-global", pc, "a pointer read at a constant address (a global: no fields, (d))")
+            else:
+                u.block("MEM:loaded-ptr-other", pc, f"a pointer read from memory, root {r}")
         elif t in ("TY", "TYF"):
             u.mem["unknown_base"] += 1
             u.nonstack = True
@@ -1322,6 +1382,23 @@ def classify(world, u, noreturn_addrs):
             u.mem["unknown_base"] += 1
             u.nonstack = True
             u.block("MEM:unknown-base", pc, t)
+    # U18 (a1): a field is frozen, so no store may touch its word (`storeOk`); a container is the root path of
+    # the base (`ARG i` is `("arg", i)`), a field the word at `p[-1]` of the container `p[:-1]`. Writing a
+    # field needs fields that change ((a2), deferred). A function whose signature has fields makes no live
+    # call or tail call (`fieldless`)
+    for pc, kd, w, off, base, b, spk in ev["mem"]:
+        if kd != "st" or base == SP:
+            continue
+        box = ("arg", b[1]) if b[0] == "ARG" else b[1] if b[0] == "LOADED" and isinstance(b[1], tuple) else None
+        hit = [p for p in u.fields if p[:-1] == box and off < p[-1] + 4 and p[-1] < off + w]
+        if hit:
+            u.block("MEM:loaded-ptr-store", pc, f"a {w}-byte store into the field at +{hit[0][-1]:#x} of a{box[1]}"
+                    + "".join(f"->+{x:#x}" for x in box[2:]))
+    # (a jump through a register, `JUMP:reg`, counts as a tail call: in these functions it is `jr a5` to a
+    # function pointer of the context, `spi_flash_hal_resume`; the model cannot tell a jump table from it)
+    out = [c[0] for c in ev["calls"] + ev["tails"]] + ev["jumpreg"]
+    if u.field_pcs and out:
+        u.block("MEM:loaded-ptr-call", min(out), "a function with word fields calls (`fieldless`)")
     # GLOBAL:value: an indexed access to a global inside a loop (a backward branch or jump and its target)
     # that a branch comparing a word read from memory with an index (a loop counter, an indexed address)
     # closes or leaves:
@@ -1350,26 +1427,34 @@ def classify(world, u, noreturn_addrs):
     # a wait for a status bit or a flag. Every such read is an arbitrary word in the model (U14b, U15 (h1)),
     # so nothing the loop changes can be a measure (`decreases`), and the checker refuses the back edge
     # (`[rank]`; `rtc_clk_cpu_freq_to_xtal`, U17b). A backward edge into a shared tail is no loop (U16)
+    # LOOP:poll-loaded (U18d): the same wait through a pointer read from memory that the loop does not
+    # change (`spi_flash_hal_poll_cmd_done` waits for a bit of `host->spi`, a field's window block)
     reads = set(u.const_reads)
+    lreads = set(u.loaded_reads)
     idx = {i.pc: k for k, i in enumerate(insns)}
     writes = ("lui", "auipc", "iop", "sh", "rop", "ld")
+    via = set()
 
-    def polled(r, j, t):
-        """The value of `r` before instruction `j` comes from a read at a constant address made at or
-        after `t`, through instructions with constant other operands."""
+    def polled(r, j, t, kept):
+        """The value of `r` before instruction `j` comes from a read at a constant address, or through a
+        loaded pointer in a register of `kept` (one the loop does not write), made at or after `t`, through
+        instructions with constant other operands."""
         if r == ZERO:
             return True
         for m in range(j - 1, t - 1, -1):
             d = insns[m]
             if d.kind in writes and d.rd == r:
                 if d.kind == "ld":
+                    if d.pc in lreads and d.rs1 in kept:
+                        via.add(d.pc)
+                        return True
                     return d.pc in reads
                 if d.kind in ("iop", "sh"):
-                    return polled(d.rs1, m, t)
+                    return polled(d.rs1, m, t, kept)
                 if d.kind == "rop" and in_state[m] is not None:
                     ks = [(x, in_state[m][0][x]) for x in (d.rs1, d.rs2)]
                     var = [x for x, k in ks if not is_const(k)]
-                    return bool(var) and all(polled(x, m, t) for x in var)
+                    return bool(var) and all(polled(x, m, t, kept) for x in var)
                 return False
         return False
     for k, i in enumerate(insns):
@@ -1384,8 +1469,68 @@ def classify(world, u, noreturn_addrs):
         if any(insns[j].kind in ("jal", "jalr") and insns[j].rd == RA for j in body):
             continue  # a call in the body: not the simple wait this models (often a jump back to an assert)
         brs = [j for j in body if insns[j].kind == "br" and insns[j].pc not in u.dead_pcs]
-        if brs and all(polled(insns[j].rs1, j, t) and polled(insns[j].rs2, j, t) for j in brs):
-            u.block("LOOP:poll", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read at a constant address")
+        kept = set(range(32)) - {insns[j].rd for j in body if insns[j].kind in writes}
+        via.clear()
+        if brs and all(polled(insns[j].rs1, j, t, kept) and polled(insns[j].rs2, j, t, kept) for j in brs):
+            if via:
+                u.block("LOOP:poll-loaded", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read through "
+                        "a loaded pointer")
+            else:
+                u.block("LOOP:poll", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read at a constant address")
+    # LOOP:list (U18d): a loop that carries a pointer round and reads it through itself (`lw r, k(r)`,
+    # `p = p->next`), and branches on it or on a word read through it (a test for NULL, or for an item,
+    # `vListInsert`): its length is a property of memory, which no measure of the checker (a Presburger
+    # term of the point's variables) describes. The pointer at the chase is a loaded word, or unknown (an
+    # argument met a loaded word at the loop head). The loop is what the back edge's target reaches and what
+    # reaches the back edge (a loop entered in its middle, `vListInsert`, keeps its entry out)
+    live = [in_state[j] is not None and insns[j].pc not in u.dead_pcs for j in range(len(insns))]
+    preds = defaultdict(list)
+    for j in range(len(insns)):
+        if live[j]:
+            for x in succ_of(j, insns[j], in_state[j]):
+                preds[x].append(j)
+
+    def chases(j):
+        d = insns[j]
+        return d.op == "lw" and d.rd == d.rs1 and d.rd != ZERO
+
+    def through(x, j, t, chase):
+        """The value of `x` before `j` is a carried pointer of `chase`, or read through one, in this pass."""
+        for m in range(j - 1, t - 1, -1):
+            d = insns[m]
+            if d.kind in writes and d.rd == x:
+                if d.kind == "ld":
+                    return d.rs1 in chase or through(d.rs1, m, t, chase)
+                if d.kind in ("iop", "sh"):
+                    return through(d.rs1, m, t, chase)
+                return False
+        return x in chase
+    for k, i in enumerate(insns):
+        if not live[k] or i.pc in u.back_tails or not (i.kind == "br" or (i.kind == "jal" and i.rd == 0)):
+            continue
+        t = idx.get((i.pc + i.imm) & M32)
+        if t is None or t > k:
+            continue
+        back, todo = {t}, [k]
+        while todo:
+            x = todo.pop()
+            if x not in back:
+                back.add(x)
+                todo += preds[x]
+        body, todo = set(), [t]
+        while todo:
+            x = todo.pop()
+            if x in back and x not in body:
+                body.add(x)
+                todo += succ_of(x, insns[x], in_state[x])
+        # carried: in the loop only chases write it (`lw a5, 4(a0); lw a5, 0(a5)` each pass reads a field of a
+        # field, no list)
+        chase = {insns[j].rd for j in body if chases(j) and in_state[j][0][insns[j].rd][0] in ("LOADED", "UNK")}
+        chase = {r for r in chase if not any(insns[m].kind in writes and insns[m].rd == r and not chases(m) for m in body)}
+        if chase and any(insns[j].kind == "br" and (through(insns[j].rs1, j, t, chase) or through(insns[j].rs2, j, t, chase))
+                         for j in sorted(body) if j >= t):
+            r = min(chase)
+            u.block("LOOP:list", i.pc, f"a loop from {insns[t].pc:#x} that walks a list (x{r} = *(x{r} + k))")
     for pc, spk in ev["rets"]:
         if spk != ("SPA", 0):
             u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
@@ -1477,14 +1622,14 @@ def screen_ok(u, ev, in_state, reach):
 
 # ---------------------------------------------------------------- the closure
 
-def closure(world, removed):
+def closure(world, removed, extra=None):
     """The units a checker without the blockers matching `removed` would accept (least fixpoint).
 
     Returns (ok, why) where `why[u]` is the set of derived CALLEE blockers for a unit whose own
     blockers are all removed but which still is not accepted."""
     def gone(b):
         return any(fnmatch(b, p) for p in removed)
-    own_r = {u: {b for b in u.own if not gone(b)} for u in world.units}
+    own_r = {u: {b for b in u.own if not gone(b)} | (extra or {}).get(u, set()) for u in world.units}
     ok = set()
     changed = True
 
@@ -1657,7 +1802,21 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   # U16: backward edges into a shared tail
                   "charge_pump_enable", "s_update_cache_state", "spi_flash_chip_gd_detect_size",
                   "spi_flash_chip_generic_detect_size", "esp_ptr_executable", "memspi_host_read_data_slicer",
-                  "memspi_host_write_data_slicer", "__bufio_setvbuf", "vTaskGetSnapshot", "panic_soc_fill_info"]
+                  "memspi_host_write_data_slicer", "__bufio_setvbuf", "vTaskGetSnapshot", "panic_soc_fill_info",
+                  # U18b: word fields of an argument's borrow (one level)
+                  "pmu_hal_hp_set_sleep_active_backup_enable", "pmu_hal_hp_set_sleep_active_backup_disable",
+                  "pmu_hal_hp_set_sleep_modem_backup_enable", "pmu_hal_hp_set_sleep_modem_backup_disable",
+                  "pmu_hal_hp_set_modem_active_backup_enable", "pmu_hal_hp_set_modem_active_backup_disable",
+                  "spi_flash_hal_check_status", "spi_flash_hal_gpspi_check_status",
+                  # U18c: the clock registers of MODEM_SYSCON and MODEM_LPCON, through one or two levels of fields
+                  "modem_clock_hal_enable_modem_common_fe_clock", "modem_clock_hal_enable_modem_private_fe_clock",
+                  "modem_clock_hal_deselect_all_ble_rtc_timer_lpclk_source",
+                  "modem_clock_hal_deselect_all_coex_lpclk_source", "modem_clock_hal_deselect_all_wifi_lpclk_source",
+                  "modem_clock_wifi_mac_configure", "modem_clock_wifi_bb_configure", "modem_clock_wifi_apb_configure",
+                  "modem_clock_wifi_bb_44m_configure", "modem_clock_ble_mac_configure",
+                  "modem_clock_ble_i154_bb_configure", "modem_clock_bt_apb_configure",
+                  "modem_clock_bt_peripheral_configure", "modem_clock_etm_configure",
+                  "modem_clock_data_dump_configure", "modem_clock_coex_configure"]
 FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
     # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
@@ -1668,6 +1827,22 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on wh
     # U15c: the loop bound is `s_log_cache_entry_count`, a value read from memory
     "fix_cache_generation_overflow": "GLOBAL:value",
     "call_start_cpu0": "GP:write",  # `auipc gp` / `addi gp` at start-up (U15c: gp is never written)
+    # U18d: what the word fields leave out (the design's "38 の分類")
+    "spi_flash_hal_poll_cmd_done": "LOOP:poll-loaded",  # waits for `host->spi` + 0 to clear
+    "spi_flash_hal_gpspi_poll_cmd_done": "LOOP:poll-loaded",
+    "uxListRemove": "MEM:loaded-ptr-store",  # clears the item's own `pvContainer` (+0x10)
+    "vListInsertEnd": "MEM:loaded-ptr-store",  # writes `pxIndex->pxPrevious`, a field it reads
+    "pvTaskIncrementMutexHeldCount": "MEM:loaded-ptr-global",  # `pxCurrentTCBs`, read three times
+    "find_desc_for_int.constprop.0": "LOOP:list",  # walks `vector_desc_head` to NULL
+}
+# Candidates of the model that the checker refuses (U18d): where a field points is the `.ann`'s value, which
+# the model does not see, and the model does not check an index against its bound. Name -> why
+FIXTURE_MODEL_ONLY = {
+    "pau_hal_set_regdma_entry_link_addr": "stores to PAU, a block of `ioDeny` (U18c, measured `[store]`)",
+    "pau_hal_set_regdma_wait_timeout": "stores to PAU, a block of `ioDeny` (U18c, measured `[store]`)",
+    "spi_flash_hal_gpspi_device_config": "stores to SPI2, a block of `ioDeny` (U18d, measured `[store]`)",
+    "uart_hal_write_txfifo": "`slli 16; srli 16` leaves the length only an upper bound, so the index of `lbu` "
+                             "has no bound (the design's estimate, not run)",
 }
 # With `--rom` (U17d): the sets `safe prove --rom` proves (U17a, U17b; firmware callers and ROM functions),
 # and what keeps the others out
@@ -1798,6 +1973,8 @@ def main():
         return {u for u in ok if not u.rom}
 
     ok_all, why0, _ = closure(world, [])
+    # before U18: no word fields, so every access through a loaded pointer blocks (U18d)
+    ok_nofield = app(closure(world, [], {u: {"MEM:loaded-ptr-field"} for u in world.units if u.field_pcs})[0])
     ok0 = app(ok_all)
     ok_task = app(closure(world, ["RULE:*"])[0])
     ok_asm = app(closure_assuming(world))
@@ -1845,6 +2022,9 @@ def main():
     P(f"candidate now (closed call sets, every rule the checker has): {len(ok0)}")
     P(f"candidate if the rule table had every instruction (ignoring RULE:*): {len(ok_task)}")
     P(f"candidate now, also allowing --assume callees (screen-passing leaves): {len(ok_asm)}")
+    P(f"candidate without word fields (before U18, every access through a loaded pointer blocks): {len(ok_nofield)}; "
+      f"functions with an access the fields accept: {sum(1 for u in U if u.field_pcs)}")
+    P("candidates through word fields: " + ", ".join(sorted(u.name for u in ok0 - ok_nofield)))
     dead_us = [u for u in U if u.dead_pcs]
     P(f"paths to a noreturn call that an entry constraint can rule out (n1, U11; branches: "
       f"{', '.join(sorted(FACT_BRANCHES))}): {len(dead_us)} functions, {sum(len(u.dead_pcs) for u in dead_us)} "
@@ -2032,6 +2212,11 @@ def main():
             good = bool(u and b in eff[u])
             bad += not good
             P(f"{nm}: {'has ' + b if good else 'does NOT have ' + b + ': ' + (str(sorted(eff[u])) if u else 'missing')}")
+        for nm, why in FIXTURE_MODEL_ONLY.items():
+            u = byname.get(nm)
+            good = u in ok_all
+            bad += not good
+            P(f"{nm}: {'candidate the checker refuses: ' + why if good else 'NOT a candidate (the table is stale): ' + (str(sorted(eff[u])) if u else 'missing')}")
         P("self-check: " + ("ok" if not bad else f"{bad} MISMATCHES"))
     else:
         P("(skipped: not the fixture ELF)")
