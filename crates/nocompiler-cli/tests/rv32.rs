@@ -1201,6 +1201,138 @@ fn safe_prove_refuses_word_fields_it_cannot_prove() {
     }
 }
 
+/// U18c: the modem clock registers that `ioDeny` leaves open (docs/rv32/u18-loaded-ptr-design.md).
+/// Three of the `modem_clock` functions in one run (one Lean process): a two-level field to
+/// MODEM_LPCON + 0x18, a one-level field to MODEM_SYSCON + 0x14, and one to MODEM_LPCON + 0xc. Each
+/// line `proved` with its register in the report, and the witness writes the HAL context's two words.
+/// Needs Lean (see the tests above).
+#[test]
+fn safe_prove_proves_the_modem_clock_functions() {
+    const TEST: &str = "safe_prove_proves_the_modem_clock_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-modem");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let set = [
+        ("modem_clock_coex_configure", "MODEM_LPCON_CLK_CONF"),
+        (
+            "modem_clock_hal_enable_modem_common_fe_clock",
+            "MODEM_SYSCON_CLK_CONF1",
+        ),
+        (
+            "modem_clock_hal_deselect_all_wifi_lpclk_source",
+            "MODEM_LPCON_WIFI_LP_CLK_CONF",
+        ),
+    ];
+    let anns: Vec<String> = set.iter().map(|(n, _)| fixture_ann(n)).collect();
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut args = vec!["safe", "prove", &elf as &str, "--log-dir", &logs];
+    for ((n, _), a) in set.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), set.len(), "{text}");
+    for ((n, block), line) in set.iter().zip(&lines) {
+        assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+        assert!(
+            line.contains(&format!(
+                "peripheral reads {block}; peripheral writes {block}; theorem "
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    let module =
+        std::fs::read_to_string(Path::new(&logs).join("rv32_set_modem_clock_coex_configure.lean"))
+            .unwrap();
+    // every witness writes MODEM_SYSCON's and MODEM_LPCON's bases into its HAL context
+    for word in ["#32, 0x600a9c00#32)", "#32, 0x600af000#32)"] {
+        assert_eq!(module.matches(word).count(), 3, "{word}: {module}");
+    }
+}
+
+/// U18c: stores the narrowed `ioDeny` still refuses, through the same fields with another value:
+/// PAU's REGDMA link addresses (`pau_hal_set_regdma_entry_link_addr`), MODEM_LPCON + 0x24 (its
+/// reset register), MODEM_SYSCON + 0x10 (its reset register) and a word of PSARM_MEM_MONITOR. Each
+/// message names the denied range. Status 1, and Lean is not needed.
+#[test]
+fn safe_prove_refuses_stores_the_deny_list_keeps() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("refuse-deny");
+    let read = |n: &str| std::fs::read_to_string(fixture_ann(n)).unwrap();
+    let edit = |n: &str, from: &str, to: &str| {
+        let t = read(n);
+        assert!(t.contains(from), "{n}: {from}");
+        t.replacen(from, to, 1)
+    };
+    let pau = "#: fn pau_hal_set_regdma_entry_link_addr [h, l]\n#:   in     a0: int(h)\n#:   in     a1: int(l)\n#:   borrow h ↦ bytes[4] ro {0: int(0x60093000)}\n#:   borrow l ↦ bytes[12] ro\n#:   where  4 ∣ h ∧ 4 ∣ l\n#:   stack  0\n";
+    let coex = "modem_clock_coex_configure";
+    let fe = "modem_clock_hal_enable_modem_common_fe_clock";
+    let cases: [(&str, String, &str); 4] = [
+        (
+            "pau_hal_set_regdma_entry_link_addr",
+            pau.to_string(),
+            "+0x4 (0x420084e6): [store] there is no borrowed read-write byte range; and it is not a word of the peripheral window a store may write: the 4-byte store at 1611214860 is not known to be apart from PAU [0x60093000, 0x60095000)",
+        ),
+        (
+            coex,
+            edit(coex, "4: int(0x600AF000)", "4: int(0x600AF00C)"),
+            "is not known to be apart from MODEM_LPCON_CLK_CONF_FORCE_ON [0x600af01c, 0x600af800)",
+        ),
+        (
+            fe,
+            edit(fe, "0: int(0x600A9C00)", "0: int(0x600A9BFC)"),
+            "is not known to be apart from MODEM_SYSCON_CLK_CONF_FORCE_ON [0x600a9c08, 0x600a9c14)",
+        ),
+        (
+            fe,
+            edit(fe, "0: int(0x600A9C00)", "0: int(0x6001A000)"),
+            "is not known to be apart from PSARM_MEM_MONITOR [0x6001a000, 0x6001b000)",
+        ),
+    ];
+    for (i, (name, text, want)) in cases.iter().enumerate() {
+        let ann = dir.path(&format!("{i}.ann"));
+        std::fs::write(&ann, text).unwrap();
+        let out = nc(&[
+            "safe",
+            "prove",
+            &elf as &str,
+            "--function",
+            name,
+            "--ann",
+            &ann,
+        ]);
+        let all = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{i}: {all}{}", stderr(&out));
+        assert!(all.contains(&format!("{name}: REJECTED")), "{i}: {all}");
+        assert!(all.contains(want), "{i}: {all}");
+        assert!(!all.contains(": proved ("), "{i}: {all}");
+    }
+}
+
 /// The functions `scripts/rv32/coverage.py` found provable, proved by hand and run here: four
 /// leaves given as one closed set (a set need not be connected, and one Lean run costs far less than
 /// four), `__esp_sys_init_fn_init_libc_stdio` with its callee, and three leaves that need the U10
