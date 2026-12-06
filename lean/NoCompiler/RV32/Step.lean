@@ -72,9 +72,9 @@ def ioWindow : Region := ⟨0x60000000, 0xD0000⟩
     otherwise:
     * PSARM_MEM_MONITOR is not in `reg_base.h`; it is the 4 KB of TRM v1.0 table 5.3-2;
     * CPU_APM runs from its base to MODEM_SYSCON (`soc/esp32c61/include/modem/reg_base.h`); from there to
-      PMU's base every byte is denied except five ranges of clock registers, which a store may write:
-      MODEM_SYSCON + `0x4` (CLK_CONF) and + `0x14` (CLK_CONF1), MODEM_LPCON + `0x4` to + `0xF` (the
-      low-power clock selects) and + `0x18` (CLK_CONF). Each denied range there is named by its first
+      PMU's base every byte is denied except four ranges of clock registers (24 bytes), which a store
+      may write: MODEM_SYSCON + `0x4` (CLK_CONF) and + `0x14` (CLK_CONF1), MODEM_LPCON + `0x4` to + `0xF`
+      (the low-power clock selects) and + `0x18` (CLK_CONF). Each denied range there is named by its first
       register, and I2C_ANA_MST (`0x600AF800`) runs to PMU. -/
 def ioDeny : List Region :=
   [ ⟨0x60002000, 0x1000⟩    -- MSPI0

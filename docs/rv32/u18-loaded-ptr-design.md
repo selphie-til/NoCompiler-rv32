@@ -497,7 +497,7 @@ CPU_APM の基底から PMU の基底までで、ストアが書けるのは 24 
 
 ### テスト
 
-- `lean/TypedTests/RV32IoStore.lean`：禁止の範囲の並びのすぐ外の語に、モデムの書ける 5 つの範囲と PSARM_MEM_MONITOR、PAU の前後を足した。PAU の REGDMA_CONF と連結リストの番地、2 つのリセットのレジスタ、CPU_APM の 4 KB の後の予約の語、I2C_ANA_MST の語が拒否されることを足した。
+- `lean/TypedTests/RV32IoStore.lean`：禁止の範囲の並びのすぐ外の語に、モデムの書ける 4 つの範囲（LPCON の +0x4〜+0xF は 3 語）と PSARM_MEM_MONITOR、PAU の前後を足した。PAU の REGDMA_CONF と連結リストの番地、2 つのリセットのレジスタ、CPU_APM の 4 KB の後の予約の語、I2C_ANA_MST の語が拒否されることを足した。
 - `crates/nocompiler-typed/tests/io/mod.rs`：`ios_param` の範囲を書ける各レジスタにした変種（受理、`STORE_MODEM`）と、SYSCON +0x10、LPCON +0x10、LPCON +0x24、PAU の先頭、PSARM_MEM_MONITOR の最後の語に届く変種（拒否）。`rv32_check.rs` と、Lean と Rust の判定の一致（`rv32_lean.rs`）の両方で走る。
 - `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_the_modem_clock_functions` は 3 関数（2 段で LPCON +0x18、1 段で SYSCON +0x14、LPCON +0xc）を 1 回の実行（Lean は 1 プロセス）で `proved` にし、出力のレジスタ名と証拠の語を確かめる。`safe_prove_refuses_stores_the_deny_list_keeps` は Lean を使わない 4 つの拒否（PAU、LPCON +0x24、SYSCON +0x10、PSARM_MEM_MONITOR。フィールドの値を変えて届かせ、メッセージが範囲を名指す）。
 
