@@ -29,9 +29,10 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     PERIPH    an access to the peripheral window 0x60000000..0x600cffff (TRM v1.0, table 5.3-1) through a
               constant base that the checker refuses: a store that is not a 4-aligned word inside the window
               or whose address has an index (`PERIPH:store`), a `sw` of such a word in a block of `ioDeny`
-              (`PERIPH:store-deny`; `PERIPH:store-deny-modem` for MODEM_SYSCON and MODEM_LPCON,
-              0x600a9c00..0x600affff, and `PERIPH:store-deny-gap` for 0x6009b000..0x600a9bff, the two parts
-              of the CPU_APM block past its first 0x1000 bytes), or a load that is not a 4-aligned word inside
+              (`PERIPH:store-deny`; `PERIPH:store-deny-modem` for the denied words of MODEM_SYSCON,
+              MODEM_LPCON and I2C_ANA_MST, 0x600a9c00..0x600affff, all but the clock registers U18c opened,
+              and `PERIPH:store-deny-gap` for 0x6009b000..0x600a9bff, the reserved bytes between CPU_APM's
+              4 KB and MODEM_SYSCON), or a load that is not a 4-aligned word inside
               the window or whose address has an index (`PERIPH:load`). A `lw` of a word of the window at a
               constant address is not a blocker (U14b, `ioLoadOk`), nor is a `sw` of one outside `ioDeny`
               (U14c, `ioStoreOk`), nor a `lui` or `auipc` that builds a window constant (the checker types it
@@ -97,14 +98,16 @@ def read_io_deny():
     body = body[:body.index("\n\n")]
     blocks = [(m.group(3), int(m.group(1), 16), int(m.group(2), 16))
               for m in re.finditer(r"⟨(0x[0-9A-Fa-f]+), (0x[0-9A-Fa-f]+)⟩\s*\]?\s*-- (\w+)", body)]
-    assert len(blocks) == 15, blocks
+    assert len(blocks) == 24, blocks
     return blocks
 
 
 IO_DENY = read_io_deny()
-# Parts of the CPU_APM block of `ioDeny` (0x6009a000..0x600affff, to PMU's base), counted apart: the ELF
-# names MODEM_SYSCON (0x600a9c00) and MODEM_LPCON (0x600af000), which `reg_base.h` does not have; the
-# addresses between CPU_APM's first 0x1000 bytes (the size of TEE and HP_APM) and MODEM_SYSCON have no name.
+# Parts of the span of `ioDeny` from CPU_APM to PMU's base (0x6009a000..0x600affff), counted apart: the
+# denied ranges of MODEM_SYSCON (0x600a9c00), MODEM_LPCON (0x600af000) and I2C_ANA_MST (0x600af800), the
+# bases of `soc/esp32c61/include/modem/reg_base.h` (since U18c a store may write their clock registers,
+# which no entry covers, so `deny_of` gives them no blocker); and the reserved addresses between CPU_APM's
+# 4 KB (TRM table 5.3-2) and MODEM_SYSCON, which the CPU_APM entry covers.
 DENY_MODEM = (0x600A_9C00, 0x600B_0000)
 DENY_GAP = (0x6009_B000, 0x600A_9C00)
 
@@ -149,7 +152,7 @@ RULE_ROP = {"add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"
 GROUPS = [
     ("peripheral loads the checker refuses (indexed, not a word)", ["PERIPH:load"]),
     ("peripheral stores the checker refuses (indexed, not a word)", ["PERIPH:store"]),
-    ("peripheral stores to MODEM_SYSCON and MODEM_LPCON (in CPU_APM's ioDeny block)", ["PERIPH:store-deny-modem"]),
+    ("peripheral stores to the denied words of MODEM_SYSCON, MODEM_LPCON and I2C_ANA_MST", ["PERIPH:store-deny-modem"]),
     ("peripheral stores to ioDeny, all", ["PERIPH:store-deny*"]),
     ("peripheral registers, all", ["PERIPH:*"]),
     ("globals outside the data objects (ROM-used SRAM words, ROM, unnamed bytes)", ["GLOBAL:outside"]),
