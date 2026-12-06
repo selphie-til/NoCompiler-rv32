@@ -206,16 +206,16 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
       have hsp0 : ∀ x, f.spVar = some x → f.entryVal ιp s0 x = (s0.reg Reg.sp).toNat := fun x hx => by
         have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
         simpa using this
-      let u : State := { s with mem := s'.mem }
+      let u : State := { s with mem := s'.mem, csr := s'.csr }
       have hu : Holds f (f.entryVal ιp s0) S u ι :=
         (h.setPc (s.reg Reg.ra)).havoc_io hh rfl hsp0 hpre.2.2.2.2.2.1 (stk_clear hpre) hfc |>.of_regs
           (fun r => by simp only [State.reg, hh.regs, State.setPc, u]) rfl
       have e : s' = u.setPc (u.reg Reg.ra) := by
-        obtain ⟨regs', pc', mem'⟩ := s'
+        obtain ⟨regs', pc', mem', csr'⟩ := s'
         have hr := hh.regs; have hp := hh.pc
         simp only [State.setPc] at hr hp
         simp only [State.setPc, State.reg, u, State.mk.injEq] at hr hp ⊢
-        exact ⟨hr, hp, trivial⟩
+        exact ⟨hr, hp, trivial, trivial⟩
       rw [e]
       exact .inl (ret_sound hst he hpre hu hi0)
     · cases hsu : f.succs k S d with

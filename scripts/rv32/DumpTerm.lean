@@ -36,6 +36,11 @@ def tI : Instr → String
   | .iop op rd rs i => tm "iop" [opn op, rg rd, rg rs, txt i]
   | .shift op rd rs sh => tm "shift" [opn op, rg rd, rg rs, txt sh]
   | .rop op rd a b => tm "rop" [opn op, rg rd, rg a, rg b]
+  | .csr op rd src c =>
+    let t := match src with
+      | .reg r => s!"(.reg {rg r})"
+      | .imm i => s!"(.imm {txt i})"
+    tm "csr" [opn op, rg rd, t, txt c]
 
 def tC : CInstr → String
   | .addi4spn rd i => tm "addi4spn" [rg rd, txt i]

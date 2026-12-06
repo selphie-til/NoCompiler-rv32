@@ -123,6 +123,7 @@ theorem Nest.instrOk (h : Pg.Nest P) {i : Instr} {s : State} (hok : InstrOk Pg i
   cases i with
   | load op rd rs1 off => exact hok.imp_left fun hok j hj => h.readableAt (hok j hj)
   | store op rs1 rs2 off => exact hok.imp_left fun hok j hj => h.writableAt (hok j hj)
+  | csr op rd src c => exact hok
   | _ => trivial
 
 /-- The sp bounds of the callee are the caller's. -/
@@ -240,13 +241,15 @@ structure Agree (P : Perm) (hs : List Region) (u u' : State) : Prop where
   regs : u.regs = u'.regs
   pc : u.pc = u'.pc
   mem : ∀ x, ¬ P.New hs x → u.mem x = u'.mem x
+  /-- (unit U19a) A CSR read puts the CSR into a register. -/
+  csr : u.csr = u'.csr
 
 variable {P : Perm} {hs : List Region}
 
-theorem Agree.refl (u : State) : P.Agree hs u u := ⟨rfl, rfl, fun _ _ => rfl⟩
+theorem Agree.refl (u : State) : P.Agree hs u u := ⟨rfl, rfl, fun _ _ => rfl, rfl⟩
 
 theorem Agree.symm {u u' : State} (h : P.Agree hs u u') : P.Agree hs u' u :=
-  ⟨h.regs.symm, h.pc.symm, fun x hx => (h.mem x hx).symm⟩
+  ⟨h.regs.symm, h.pc.symm, fun x hx => (h.mem x hx).symm, h.csr.symm⟩
 
 theorem Agree.reg {u u' : State} (h : P.Agree hs u u') (r : Reg) : u.reg r = u'.reg r := by
   simp only [State.reg, h.regs]
@@ -256,10 +259,14 @@ theorem Agree.setReg {u u' : State} (h : P.Agree hs u u') {r : Reg} {v : Word} :
   unfold State.setReg
   split
   · exact h
-  · exact ⟨by simp only [h.regs], h.pc, h.mem⟩
+  · exact ⟨by simp only [h.regs], h.pc, h.mem, h.csr⟩
 
 theorem Agree.setPc {u u' : State} (h : P.Agree hs u u') {p : Word} :
-    P.Agree hs (u.setPc p) (u'.setPc p) := ⟨h.regs, rfl, h.mem⟩
+    P.Agree hs (u.setPc p) (u'.setPc p) := ⟨h.regs, rfl, h.mem, h.csr⟩
+
+theorem Agree.setCsr {u u' : State} (h : P.Agree hs u u') {c : BitVec 12} {v : Word} :
+    P.Agree hs (u.setCsr c v) (u'.setCsr c v) :=
+  ⟨h.regs, h.pc, h.mem, by simp only [State.setCsr, h.csr]⟩
 
 theorem Agree.jumpTo {u u' v : State} (h : P.Agree hs u u') {t : Word}
     (hj : NoCompiler.RV32.jumpTo u t = some v) :
@@ -286,8 +293,8 @@ end Perm
 /-- What an instruction may do depends on the registers only. -/
 theorem instrOk_of_regs {P : Perm} {i : Instr} {s s' : State} (h : s.regs = s'.regs)
     (hok : InstrOk P i s) : InstrOk P i s' := by
-  obtain ⟨regs, pc, m⟩ := s
-  obtain ⟨regs', pc', m'⟩ := s'
+  obtain ⟨regs, pc, m, cs⟩ := s
+  obtain ⟨regs', pc', m', cs'⟩ := s'
   dsimp only at h
   subst h
   cases i <;> exact hok
@@ -314,32 +321,32 @@ theorem exec_agree {P : Perm} {hs : List Region}
     (hX : ∀ x, P.New hs x → (¬ ∃ r ∈ P.rd ++ P.wr, r.mem x) ∧ ¬ P.stk.mem x ∧ ¬ ioMem x)
     {i : Instr} {len : Nat} {u u' v : State} (hag : P.Agree hs u u') (hok : InstrOk P i u)
     (h : exec i len u = some v) : ∃ v', exec i len u' = some v' ∧ P.Agree hs v v' := by
-  obtain ⟨regs, pc, m⟩ := u
-  obtain ⟨regs', pc', m'⟩ := u'
-  obtain ⟨hr, hp, hm⟩ := hag
-  dsimp only at hr hp hm
-  subst hr hp
-  have hag : P.Agree hs ⟨regs, pc, m⟩ ⟨regs, pc, m'⟩ := ⟨rfl, rfl, hm⟩
+  obtain ⟨regs, pc, m, cs⟩ := u
+  obtain ⟨regs', pc', m', cs'⟩ := u'
+  obtain ⟨hr, hp, hm, hc⟩ := hag
+  dsimp only at hr hp hm hc
+  subst hr hp hc
+  have hag : P.Agree hs ⟨regs, pc, m, cs⟩ ⟨regs, pc, m', cs⟩ := ⟨rfl, rfl, hm, rfl⟩
   cases i with
   | lui rd imm => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
   | auipc rd imm => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
   | jal rd off => exact hag.setReg.jumpTo h
   | jalr rd rs1 off => exact hag.setReg.jumpTo h
   | branch op rs1 rs2 off =>
-    have e : ∀ mm : Word → Byte, exec (.branch op rs1 rs2 off) len ⟨regs, pc, mm⟩ =
-        if evalBr op (State.reg ⟨regs, pc, m⟩ rs1) (State.reg ⟨regs, pc, m⟩ rs2) then
-          jumpTo ⟨regs, pc, mm⟩ (pc + off.signExtend 32)
-        else some (State.setPc ⟨regs, pc, mm⟩ (pc + BitVec.ofNat 32 len)) := fun _ => rfl
+    have e : ∀ mm : Word → Byte, exec (.branch op rs1 rs2 off) len ⟨regs, pc, mm, cs⟩ =
+        if evalBr op (State.reg ⟨regs, pc, m, cs⟩ rs1) (State.reg ⟨regs, pc, m, cs⟩ rs2) then
+          jumpTo ⟨regs, pc, mm, cs⟩ (pc + off.signExtend 32)
+        else some (State.setPc ⟨regs, pc, mm, cs⟩ (pc + BitVec.ofNat 32 len)) := fun _ => rfl
     rw [e] at h
     rw [e]
-    by_cases hc : evalBr op (State.reg ⟨regs, pc, m⟩ rs1) (State.reg ⟨regs, pc, m⟩ rs2) = true
+    by_cases hc : evalBr op (State.reg ⟨regs, pc, m, cs⟩ rs1) (State.reg ⟨regs, pc, m, cs⟩ rs2) = true
     · rw [if_pos hc] at h ⊢
       exact hag.jumpTo h
     · rw [if_neg hc] at h ⊢
       cases h
       exact ⟨_, rfl, hag.setPc⟩
   | load op rd rs1 off =>
-    have hl : loadVal op m (ea ⟨regs, pc, m⟩ rs1 off) = loadVal op m' (ea ⟨regs, pc, m⟩ rs1 off) := by
+    have hl : loadVal op m (ea ⟨regs, pc, m, cs⟩ rs1 off) = loadVal op m' (ea ⟨regs, pc, m, cs⟩ rs1 off) := by
       refine loadVal_congr fun j hj => hm _ fun hn => ?_
       rcases hok with hok | ⟨hw, hio⟩
       · rcases hok j hj with hrd | hst
@@ -359,11 +366,17 @@ theorem exec_agree {P : Perm} {hs : List Region}
     split at h
     · rename_i hal
       cases h
-      exact ⟨_, if_pos hal, rfl, rfl, fun x hx => writeLE_congr (hm x hx) _ _ _⟩
+      exact ⟨_, if_pos hal, rfl, rfl, fun x hx => writeLE_congr (hm x hx) _ _ _, rfl⟩
     · cases h
   | iop op rd rs1 imm => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
   | shift op rd rs1 sh => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
   | rop op rd rs1 rs2 => cases h; exact ⟨_, rfl, hag.setReg.setPc⟩
+  | csr op rd src c =>
+    cases h
+    refine ⟨_, rfl, ?_⟩
+    cases op.writes src
+    · exact hag.setReg.setPc
+    · exact hag.setCsr.setReg.setPc
 
 /-- **Widening the havoc (the lemma `havoc_widen`, unit U15a).** A run under `P` gives a run under `P`
     with the regions `hs` added to its shared bytes, when `P` does not let the run read the bytes this
@@ -396,7 +409,7 @@ theorem Reach.widen {c : Code} {P : Perm} {hs : List Region} {D : Dom} {Q : Stat
         -- the first run's havoc: the second's result on the bytes both may havoc, `v₁` elsewhere
         let free : Word → Prop := fun x => P.lost (s.reg Reg.sp) (v₁.reg Reg.sp) x ∨
           P.gained (s.reg Reg.sp) (v₁.reg Reg.sp) x ∨ ioMem x ∨ P.shMem x
-        let t : State := ⟨v₁.regs, v₁.pc, fun x => if free x then t'.mem x else v₁.mem x⟩
+        let t : State := ⟨v₁.regs, v₁.pc, fun x => if free x then t'.mem x else v₁.mem x, t'.csr⟩
         have hht : P.Havoc s v₁ t := ⟨rfl, rfl, fun x h1 h2 h3 h4 => by
           show (if free x then t'.mem x else v₁.mem x) = v₁.mem x
           rw [if_neg (by rintro (h | h | h | h) <;> contradiction)]⟩
@@ -406,7 +419,7 @@ theorem Reach.widen {c : Code} {P : Perm} {hs : List Region} {D : Dom} {Q : Stat
           .exec (by rw [ha.pc]; exact hf') (instrOk_of_regs ha.symm.regs hok0) hx1
             (by rw [← hspv]; exact hsp') hht
         refine ih t hst t' ⟨hag1.regs.symm.trans hh'.regs.symm, hag1.pc.symm.trans hh'.pc.symm,
-          fun x hx => ?_⟩
+          fun x hx => ?_, rfl⟩
         show (if free x then t'.mem x else v₁.mem x) = t'.mem x
         by_cases hfr : free x
         · rw [if_pos hfr]

@@ -30,11 +30,18 @@ and one makes it larger:
 * (unit U15a) after every step every byte of the shared regions of the permission (`Perm.sh`: the
   constant ranges a signature names, the global variables) may hold any value (`Perm.Havoc`). Another
   task or an interrupt handler may write a global variable between any two instructions, so a read of
-  one returns an arbitrary value, two reads may differ, and what a store wrote may be gone.
+  one returns an arbitrary value, two reads may differ, and what a store wrote may be gone;
+* (unit U19a) a CSR instruction has to access only the CSRs of two tables: it may read a CSR of
+  `csrRead` and write one of `csrWrite` (`InstrOk`). After every step every CSR may hold any value:
+  `Perm.Havoc` says nothing of `State.csr`. A CSR changes between instructions (a counter counts, an
+  interrupt handler writes `mepc` and `mcause`, the hardware sets status bits), so a read returns an
+  arbitrary word, two reads may differ, and what a write left is not read back.
 
 `HwIoStep` is the machine with its peripherals: a `HwStep`, after which the window may hold anything.
 `HwEnvStep sh` is the machine with its peripherals and the other agents that write the regions `sh`: a
-`HwStep`, after which the window and the bytes of `sh` may hold anything.
+`HwStep`, after which the window and the bytes of `sh` may hold anything. (unit U19a) Neither says
+anything of `State.csr` either, so after each of their steps every CSR may hold any value; `HwStep`
+itself is deterministic and keeps a CSR's value as `exec` leaves it.
 
 `HwStep`'s result is always one of the results `Step` allows when `Step` allows the instruction at
 all (`HwStep.toStep`).
@@ -187,15 +194,34 @@ theorem writable_of_at {P : Perm} {sp x : Word} (h : P.writableAt sp x) : P.writ
   h.elim Or.inl fun h => Or.inr (Or.inl h.1)
 end Perm
 
+/-! ## The CSRs a run may access (unit U19a) -/
+
+/-- The CSRs an instruction may read (docs/rv32/u19-zicsr-design.md, question 4 (a)): those the
+    functions in view read, each readable on the ESP32-C61 (TRM v1.0, section 2.5.1) without a side
+    effect. `cycle` (`0xC00`, the read-only shadow of `mcycle`), `mhartid` (`0xF14`), `mstatus`
+    (`0x300`), `mtvec` (`0x305`), and the CLIC CSRs `mintthresh` (`0x347`) and `mintstatus`
+    (`0xFB1`). `mnxti` (`0x345`), whose read claims an interrupt, and `mscratchcsw` and
+    `mscratchcswl` (`0x348`, `0x349`) are not here. -/
+def csrRead : List (BitVec 12) := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1]
+
+/-- The CSRs an instruction may write (docs/rv32/u19-zicsr-design.md, question 3 (a)): `mintthresh`
+    (`0x347`), the CLIC interrupt threshold, with any value, raised or lowered. It changes which
+    interrupts may interrupt, not which handler runs or where the run goes; the theorems already let
+    an interrupt come between any two instructions (docs/isa/trust.md, CSR-3). -/
+def csrWrite : List (BitVec 12) := [0x347]
+
 /-- What an instruction at state `s` needs from the permission: the accesses lie in it for the sp of
     `s`, the state before the instruction, or (unit U14a) the access is a word (`lw`, `sw`: width 4) of
     the peripheral window, outside the blocks of `ioDeny` for a store. `exec` has no result for a
-    misaligned access, so a word of the window that a step reads or writes is 4-aligned. -/
+    misaligned access, so a word of the window that a step reads or writes is 4-aligned. (unit U19a)
+    A CSR instruction that reads its CSR (`CsrOp.reads`) needs it in `csrRead`, and one that writes
+    it (`CsrOp.writes`) needs it in `csrWrite`; the encoding decides both, not the values. -/
 def InstrOk (P : Perm) : Instr → State → Prop
   | .load op _ rs1 off, s => P.canRead (s.reg Reg.sp) (ea s rs1 off) op.width ∨
       (op.width = 4 ∧ ∀ i, i < 4 → ioMem (ea s rs1 off + BitVec.ofNat 32 i))
   | .store op rs1 _ off, s => P.canWrite (s.reg Reg.sp) (ea s rs1 off) op.width ∨
       (op.width = 4 ∧ ∀ i, i < 4 → ioWritable (ea s rs1 off + BitVec.ofNat 32 i))
+  | .csr op rd src c, _ => (op.reads rd = true → c ∈ csrRead) ∧ (op.writes src = true → c ∈ csrWrite)
   | _, _ => True
 
 /-! ## The code image -/
@@ -252,15 +278,15 @@ def fetchMem (m : Word → Byte) (pc : Word) : Option Decoded :=
 /-- `s'` is `s₁`, the state `s` steps to, except that the bytes of the stack region that this step
     moved across the stack pointer, in either direction (`Perm.lost` and `Perm.gained`, for the sp of
     `s` and the sp of `s₁`), every byte of the peripheral window (`ioMem`, unit U14a) and every byte of a
-    shared region (`Perm.shMem`, unit U15a) may hold any value. Only memory differs: the registers and
-    the pc are `s₁`'s. -/
+    shared region (`Perm.shMem`, unit U15a) may hold any value. The registers and the pc are `s₁`'s;
+    (unit U19a) nothing is said of the CSRs, so every CSR of `s'` may hold any value. -/
 structure Perm.Havoc (P : Perm) (s s₁ s' : State) : Prop where
   regs : s'.regs = s₁.regs
   pc : s'.pc = s₁.pc
   mem : ∀ x, ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) x → ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) x →
     ¬ ioMem x → ¬ P.shMem x → s'.mem x = s₁.mem x
 
-/-- The machine. -/
+/-- The machine. It is deterministic: (unit U19a) a CSR keeps the value `exec` leaves in it. -/
 inductive HwStep : State → State → Prop
   | exec {s s' : State} {d : Decoded} :
       aligned s.pc 2 → fetchMem s.mem s.pc = some d → exec d.instr d.len s = some s' → HwStep s s'

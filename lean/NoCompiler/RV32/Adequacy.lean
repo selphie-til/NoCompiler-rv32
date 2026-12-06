@@ -29,8 +29,9 @@ program. This file is not part of the trusted base: the definitions a reader che
 
 `HwStep` is deterministic and has no interrupts and no peripherals. `Step` also lets the bytes of the
 stack region that an instruction moves across the sp, the bytes of the peripheral window and the bytes
-of the shared regions (`Perm.shMem`) take any value (`Perm.Havoc`, RV32/Step.lean), and has no result whose sp is above the top of the stack region
-(`Perm.spOk`). Where `Step` allows an instruction at all, the machine's result is one of the results
+of the shared regions (`Perm.shMem`) take any value (`Perm.Havoc`, RV32/Step.lean), and (unit U19a) every
+CSR too, since `Perm.Havoc` says nothing of `State.csr`; and it has no result whose sp is above the top of
+the stack region (`Perm.spOk`). `HwIoStep` and `HwEnvStep` also leave every CSR free. Where `Step` allows an instruction at all, the machine's result is one of the results
 it allows (`HwStep.toStep`: the no-havoc choice), and so is every result of `HwIoStep`
 (`HwIoStep.toStep`: the window's bytes are among those the havoc frees) and of `HwEnvStep`
 (`HwEnvStep.toStep`), so the theorems above hold of all three; and a `Step` is a machine step but for those bytes (`Step.toHw`). The frame (`Step.frame`) does
@@ -166,6 +167,11 @@ theorem exec_frame {P : Perm} {i : Instr} {len : Nat} {s s' : State} (hok : Inst
   | iop op rd rs1 imm => cases h; exact mem_eq (State.setReg_mem ..)
   | shift op rd rs1 sh => cases h; exact mem_eq (State.setReg_mem ..)
   | rop op rd rs1 rs2 => cases h; exact mem_eq (State.setReg_mem ..)
+  | csr op rd src c =>
+    simp only [exec] at h
+    cases h
+    refine mem_eq ((State.setReg_mem ..).trans ?_)
+    split <;> rfl
 
 /-- A step changes only bytes `P` lets it write. The bytes it may havoc (`Perm.lost`, `Perm.gained`,
     `ioMem`, `Perm.shMem`) are bytes of the stack region, of the peripheral window and of the shared

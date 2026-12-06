@@ -227,6 +227,8 @@ def Instr.effect : Instr → Effect
   | .auipc rd imm => .auipc rd imm
   | .load op rd rs1 off => .load op rd rs1 off
   | .store op rs1 rs2 off => .store op rs1 rs2 off
+  -- (unit U19a) the model decodes CSR instructions; the checker has no rule for them yet
+  | .csr .. => .reject
 
 /-- The instruction writes gp (2026-12-05): a register write, a load or an `auipc` into gp. `jal` and
     `jalr` into gp are `reject` already. -/

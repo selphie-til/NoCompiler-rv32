@@ -43,6 +43,12 @@ def asm : Instr → String
       | .mul => "mul" | .mulh => "mulh" | .mulhsu => "mulhsu" | .mulhu => "mulhu"
       | .div => "div" | .divu => "divu" | .rem => "rem" | .remu => "remu"
     s!"{m} {x rd}, {x a}, {x b}"
+  -- the CSR as a number: check-decode.py turns llvm-mc's CSR names into numbers
+  | .csr op rd src c =>
+    let m := match op with | .rw => "csrrw" | .rs => "csrrs" | .rc => "csrrc"
+    match src with
+    | .reg r => s!"{m} {x rd}, {u c}, {x r}"
+    | .imm i => s!"{m}i {x rd}, {u c}, {u i}"
 
 def casm : CInstr → String
   | .addi4spn rd i => s!"c.addi4spn {x rd}, x2, {u i}"

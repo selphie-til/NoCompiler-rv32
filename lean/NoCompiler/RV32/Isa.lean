@@ -1,5 +1,5 @@
 /-
-nocompiler instruction set for 32-bit RISC-V: RV32IM in user mode (the compressed
+nocompiler instruction set for 32-bit RISC-V: RV32IM and Zicsr (the compressed
 instructions are NoCompiler/RV32/Compressed.lean), as an abstract syntax with a
 decoder from the 32-bit instruction word. The target is the ESP32-C61
 (docs/rv32/phase0.md).
@@ -8,9 +8,15 @@ The decoder is part of the trusted base: it is what turns the bytes of a binary
 into the instructions a proof talks about. It is compared with llvm-mc by
 scripts/rv32/check-decode.py; no property of it is proved.
 
+(unit U19a) The six Zicsr instructions decode, for every one of the 4096 CSR
+numbers (docs/rv32/u19-zicsr-design.md, question 9): which CSRs a run may read or
+write is not the decoder's business but the tables `csrRead` and `csrWrite` of
+`InstrOk` (RV32/Step.lean).
+
 Not in the profile, so `decode` returns `none` for them and a proof can never
-step over one: ECALL, EBREAK, CSR instructions, FENCE, FENCE.I, the A, F, D, V
-and Zb extensions, Zcb, Zcmp, Zcmt, and every reserved encoding.
+step over one: ECALL, EBREAK, MRET, WFI and the rest of the SYSTEM opcode with
+funct3 0 or 4, FENCE, FENCE.I, the A, F, D, V and Zb extensions, Zcb, Zcmp,
+Zcmt, and every reserved encoding.
 
 This subtree imports nothing from the RV64 model: `Word` here is `BitVec 32`.
 -/
@@ -46,6 +52,31 @@ inductive ROp
   | mul | mulh | mulhsu | mulhu | div | divu | rem | remu
   deriving DecidableEq, Repr
 
+/-- (unit U19a) The operation of a CSR instruction: write the source (`csrrw`), set the bits of the
+    source (`csrrs`), clear them (`csrrc`). -/
+inductive CsrOp | rw | rs | rc
+  deriving DecidableEq, Repr
+
+/-- (unit U19a) The source of a CSR instruction: register `rs1` (`csrrw`, `csrrs`, `csrrc`) or the
+    5-bit unsigned immediate in the same field (`csrrwi`, `csrrsi`, `csrrci`). -/
+inductive CsrSrc | reg (rs1 : Reg) | imm (uimm : BitVec 5)
+  deriving DecidableEq, Repr
+
+/-- The instruction writes the CSR. The encoding decides, not the value (unprivileged ISA manual,
+    Zicsr, norm:csrrs_csrrc_rs1_x0 and norm:csrrsi_csrrci_uimm_zero): `csrrw` and `csrrwi` always;
+    `csrrs` and `csrrc` unless `rs1` is x0, even when `rs1` holds 0; `csrrsi` and `csrrci` unless the
+    immediate is 0. -/
+def CsrOp.writes : CsrOp → CsrSrc → Bool
+  | .rw, _ => true
+  | _, .reg rs1 => rs1.val != 0
+  | _, .imm u => u != 0
+
+/-- The instruction reads the CSR (norm:csrrwi_rd_x0): `csrrs`, `csrrc` and their immediate forms
+    always, whatever `rd` is; `csrrw` and `csrrwi` unless `rd` is x0. -/
+def CsrOp.reads : CsrOp → Reg → Bool
+  | .rw, rd => rd.val != 0
+  | _, _ => true
+
 inductive Instr
   | lui (rd : Reg) (imm : BitVec 20)
   | auipc (rd : Reg) (imm : BitVec 20)
@@ -57,6 +88,8 @@ inductive Instr
   | iop (op : IOp) (rd rs1 : Reg) (imm : BitVec 12)
   | shift (op : ShOp) (rd rs1 : Reg) (shamt : BitVec 5)
   | rop (op : ROp) (rd rs1 rs2 : Reg)
+  /-- (unit U19a) `csrr{w,s,c}[i] rd, c, src`: `rd` gets the old value of CSR `c`. -/
+  | csr (op : CsrOp) (rd : Reg) (src : CsrSrc) (c : BitVec 12)
   deriving DecidableEq, Repr
 
 /-! ## Decoding the 32-bit forms -/
@@ -140,6 +173,18 @@ def decode (w : BitVec 32) : Option Instr :=
       else none
     | _ => none
   | 0x33 => (decodeR f7 f3).map fun op => .rop op rd rs1 rs2
+  | 0x73 =>
+    -- the CSR number is bits 31..20, the field `immI` reads; the immediate forms read the
+    -- `rs1` field as a 5-bit unsigned value
+    let uimm := BitVec.ofNat 5 (bits w 15 5)
+    match f3 with
+    | 1 => some (.csr .rw rd (.reg rs1) (immI w))
+    | 2 => some (.csr .rs rd (.reg rs1) (immI w))
+    | 3 => some (.csr .rc rd (.reg rs1) (immI w))
+    | 5 => some (.csr .rw rd (.imm uimm) (immI w))
+    | 6 => some (.csr .rs rd (.imm uimm) (immI w))
+    | 7 => some (.csr .rc rd (.imm uimm) (immI w))
+    | _ => none
   | _ => none
 
 end NoCompiler.RV32

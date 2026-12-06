@@ -2,12 +2,11 @@ import NoCompiler.RV32.Compressed
 
 /-
 Machine state of one RV32 hart and what one instruction does to the registers,
-the program counter and memory.
+the program counter, memory and the control and status registers.
 
 Part of the trusted base. The semantics follow the RISC-V unprivileged ISA
-manual (tag riscv-isa-release-bbc8ddc-2026-12-02) for RV32I, M and Zca,
-restricted to user mode. Two choices narrow it, as NoCompiler/Machine.lean does
-for RV64:
+manual (tag riscv-isa-release-bbc8ddc-2026-12-02) for RV32I, M, Zca and Zicsr.
+Two choices narrow it, as NoCompiler/Machine.lean does for RV64:
 
 * A misaligned load or store has no successor. The ESP32-C61 may perform it in
   pieces; the profile excludes it, so a proof has to show every access is
@@ -16,9 +15,19 @@ for RV64:
   multiple of 2. Every offset is even and JALR clears bit 0, so from an even pc
   the condition always holds.
 
-There is no ECALL, no CSR and no exit status: those instructions do not decode.
-Interrupts, other tasks and DMA are not modelled; what a result assumes about
-them is in docs/isa/trust.md.
+(unit U19a) A CSR is a 32-bit value in the state (`State.csr`), one for each of
+the 4096 numbers, read and written by the Zicsr instructions as the manual says
+and changed by nothing else here: the machine of this file (`HwStep`) keeps a
+CSR's value like a register's. On the hardware a CSR changes between
+instructions (a counter counts, a trap writes `mepc`), and an access to a
+number the hart lacks, or a write to a read-only CSR, traps; `exec` has a
+result for every CSR instruction. What a proof may assume of a CSR is what
+`Step` gives (RV32/Step.lean): any value after every step, and only the
+accesses of the tables `csrRead` and `csrWrite`.
+
+There is no ECALL, no MRET, no WFI and no exit status: those instructions do not
+decode. Interrupts, other tasks and DMA are not modelled; what a result assumes
+about them is in docs/isa/trust.md.
 -/
 namespace NoCompiler.RV32
 
@@ -26,6 +35,8 @@ structure State where
   regs : Reg → Word
   pc : Word
   mem : Word → Byte
+  /-- (unit U19a) The control and status registers, by number. -/
+  csr : BitVec 12 → Word := fun _ => 0
 
 namespace State
 
@@ -41,6 +52,9 @@ def setReg (s : State) (r : Reg) (v : Word) : State :=
 
 def setPc (s : State) (p : Word) : State := { s with pc := p }
 def setMem (s : State) (m : Word → Byte) : State := { s with mem := m }
+/-- (unit U19a) CSR write. -/
+def setCsr (s : State) (c : BitVec 12) (v : Word) : State :=
+  { s with csr := fun x => if x = c then v else s.csr x }
 
 end State
 
@@ -169,5 +183,12 @@ def exec (i : Instr) (len : Nat) (s : State) : Option State :=
   | .iop op rd rs1 imm => some ((s.setReg rd (evalI op (s.reg rs1) (imm.signExtend 32))).setPc next)
   | .shift op rd rs1 sh => some ((s.setReg rd (evalSh op (s.reg rs1) sh.toNat)).setPc next)
   | .rop op rd rs1 rs2 => some ((s.setReg rd (evalR op (s.reg rs1) (s.reg rs2))).setPc next)
+  | .csr op rd src c =>
+    -- The source is read before rd is written (rd may equal rs1); rd gets the old value.
+    let old := s.csr c
+    let v := match src with | .reg r => s.reg r | .imm u => u.setWidth 32
+    let new := match op with | .rw => v | .rs => old ||| v | .rc => old &&& ~~~v
+    let s' := if op.writes src then s.setCsr c new else s
+    some ((s'.setReg rd old).setPc next)
 
 end NoCompiler.RV32
