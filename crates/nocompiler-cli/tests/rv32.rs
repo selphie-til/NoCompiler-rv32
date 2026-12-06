@@ -3005,7 +3005,8 @@ fn safe_check_and_prove_refuse_rom_misuse() {
 /// firmware functions, the ROM implementations named by `--function`, and the ROM jump-table
 /// entries the callers go through, which `--rom` adds with their implementation's signature. Every line `proved` and names the ROM image and its sha256; the module's image has
 /// segments of both ELF files and proves them disjoint and loadable. Then the ROM implementation
-/// assumed instead (`proved_assuming`). Needs Lean.
+/// assumed instead (`proved_assuming`), in the same run as libgcc's 64-bit division in the ROM
+/// (unit U17c), which the checker cannot check, assumed for `rtc_time_us_to_slowclk`. Needs Lean.
 #[test]
 fn safe_prove_proves_callers_of_rom_functions() {
     const TEST: &str = "safe_prove_proves_callers_of_rom_functions";
@@ -3129,39 +3130,65 @@ fn safe_prove_proves_callers_of_rom_functions() {
     ] {
         assert!(module.contains(range), "{range}");
     }
-    // the ROM implementation assumed: its bytes are the ROM image's, the entry is proved
-    let assume = format!("Cache_Get_Line_Size={}", fixture_ann("Cache_Get_Line_Size"));
-    let caller = fixture_ann("cache_hal_get_cache_line_size");
-    let out = nc(&[
-        "safe",
-        "prove",
-        &elf,
-        "--rom",
-        &rom,
-        "--function",
-        "cache_hal_get_cache_line_size",
-        "--ann",
-        &caller,
-        "--assume",
-        &assume,
-    ]);
+    // the ROM implementation assumed: its bytes are the ROM image's, the entry is proved. In the
+    // same run (unit U17c), libgcc's 64-bit division in the ROM, which the checker cannot check
+    // (`__udivdi3.ann`), assumed for `rtc_time_us_to_slowclk`; their signatures name a ROM object
+    let assumed: Vec<String> = ["Cache_Get_Line_Size", "__udivdi3", "__umoddi3"]
+        .iter()
+        .map(|n| format!("{n}={}", fixture_ann(n)))
+        .collect();
+    let callers = ["cache_hal_get_cache_line_size", "rtc_time_us_to_slowclk"];
+    let caller_anns: Vec<String> = callers.iter().map(|n| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str, "--rom", &rom];
+    for (n, a) in callers.iter().zip(&caller_anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    for a in &assumed {
+        args.extend(["--assume", a]);
+    }
+    let ledger = dir.path("assumed.ledger.json");
+    args.extend(["--ledger", &ledger]);
+    let out = nc(&args);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2, "{text}");
-    for (name, line) in [
+    let all = [
         "cache_hal_get_cache_line_size",
+        "rtc_time_us_to_slowclk",
         "__call_Cache_Get_Line_Size",
-    ]
-    .iter()
-    .zip(&lines)
-    {
+        "__call___udivdi3",
+        "__call___umoddi3",
+    ];
+    assert_eq!(lines.len(), all.len(), "{text}");
+    const CLZ: &str = "borrow 1073983808 ↦ bytes[256] ro out a0: int, a1: int stack 0";
+    for (name, line) in all.iter().zip(&lines) {
         assert!(
             line.starts_with(&format!(
-                "{name}: proved_assuming (assumes Cache_Get_Line_Size@0x4002ae14: fn Cache_Get_Line_Size [t] in a0: int(t) out a0: int(32) stack 0; proved set of 2: cache_hal_get_cache_line_size, __call_Cache_Get_Line_Size; "
+                "{name}: proved_assuming (assumes Cache_Get_Line_Size@0x4002ae14: fn Cache_Get_Line_Size [t] in a0: int(t) out a0: int(32) stack 0; __udivdi3@0x40031036: fn __udivdi3 [lo, hi, dlo, dhi] in a0: int(lo), a1: int(hi), a2: int(dlo), a3: int(dhi) {CLZ}; __umoddi3@0x40031394: fn __umoddi3 [lo, hi, dlo, dhi] in a0: int(lo), a1: int(hi), a2: int(dlo), a3: int(dhi) {CLZ}; proved set of 5: {}; ",
+                all.join(", ")
             )),
             "{line}"
         );
         assert!(line.contains(ROM_NOTE), "{line}");
+    }
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    for f in led["files"][0]["functions"].as_array().unwrap() {
+        assert_eq!(f["status"], "proved_assuming", "{f}");
+        let names: Vec<&str> = f["evidence"]["callees_assumed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["Cache_Get_Line_Size", "__udivdi3", "__umoddi3"],
+            "{f}"
+        );
+        assert_eq!(
+            f["evidence"]["rom"]["sha256"],
+            "c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e"
+        );
     }
 }

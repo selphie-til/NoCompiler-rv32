@@ -2152,3 +2152,44 @@ fn the_screen_holds_an_assumed_rom_function_to_its_rom_globals() {
         Ok(_) => panic!("accepted"),
     }
 }
+
+// ---- unit U17c: libgcc's 64-bit division in the ROM ----
+
+#[test]
+fn the_roms_division_is_assumed_for_its_caller() {
+    let caller = ann("rtc_time_us_to_slowclk");
+    let (div, rem) = (ann("__udivdi3"), ann("__umoddi3"));
+    let assumed = [("__udivdi3", div.as_str()), ("__umoddi3", rem.as_str())];
+    let s = with_rom(
+        &elf(),
+        &[("rtc_time_us_to_slowclk", caller.as_str())],
+        &assumed,
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert_eq!(s.stubs, ["__call___udivdi3", "__call___umoddi3"]);
+    assert!(s.rom.is_some());
+    assert!(
+        s.members.iter().all(|m| m.outcome.accepted()),
+        "{:?}",
+        s.members
+            .iter()
+            .map(|m| &m.outcome.rejects)
+            .collect::<Vec<_>>()
+    );
+    let bases: Vec<u32> = s.assumed.iter().map(|a| a.code.base).collect();
+    assert_eq!(bases, [0x4003_1036, 0x4003_1394]);
+    // the callees read __clz_tab, a ROM object: the caller lends it (unit U15b)
+    let bare = mutate(&caller, "#:   global __clz_tab ro\n", "");
+    let s = with_rom(
+        &elf(),
+        &[("rtc_time_us_to_slowclk", bare.as_str())],
+        &assumed,
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    let r = format!("{:?}", s.members[0].outcome.rejects);
+    assert!(!s.members[0].outcome.accepted());
+    assert!(
+        r.contains("borrows bytes [0x4003b140, 0x4003b240) ro"),
+        "{r}"
+    );
+}

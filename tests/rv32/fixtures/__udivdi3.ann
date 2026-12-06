@@ -1,0 +1,20 @@
+# __udivdi3 from esp32c61_rev100_rom.elf (0x40031036, 862 bytes, mask ROM): libgcc's unsigned 64-bit
+# division, (hi:lo) / (dhi:dlo). Firmware calls it through the ROM's jump-table entry
+# `__call___udivdi3` (0x40000970). Unit U17c.
+#
+# This signature is for `--assume __udivdi3=__udivdi3.ann`: the checker cannot check the body. The
+# body has no loop and no call; it reads `__clz_tab` (0x4003b140, 256 bytes, the mask ROM's
+# `.rodata`) three times, at +0x2e, +0xee and +0x236, with `lbu` at `__clz_tab + (d >> k)`. `k` is
+# 8 * (255 < d) on one path and 16 or 24 on two others, and the paths meet before the `srl`. A
+# `srl` by a register that is not a constant gives an unknown word (`Form::Srl`), and there is no
+# point between the `srl` and the `lbu` to annotate, so the checker refuses the three loads
+# ("not known to end inside the range"). The index is below 256 on every path, the divisor 0
+# included (`divu` by 0 is all ones, and then k = 24); that is read from the disassembly, not
+# checked. The 18 join points (any `.ann` of the body needs a `join` at each) are not written here.
+#
+# Safety only. A caller names `global __clz_tab ro` too (unit U15b).
+#: fn __udivdi3 [lo, hi, dlo, dhi]
+#:   in     a0: int(lo), a1: int(hi), a2: int(dlo), a3: int(dhi)
+#:   global __clz_tab ro
+#:   out    a0: int, a1: int
+#:   stack  0
