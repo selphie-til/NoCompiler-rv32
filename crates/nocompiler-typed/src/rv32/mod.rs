@@ -294,7 +294,7 @@ pub fn check_set_rom(
         .iter()
         .zip(&in_rom)
         .map(|((n, text), r)| {
-            parse_ann(elf, *r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))
+            parse_ann(elf, rom, *r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))
         })
         .collect::<Result<_, _>>()?;
     // the header the `.ann` of each member is for (a jump-table entry's is its implementation's)
@@ -331,7 +331,7 @@ pub fn check_set_rom(
         if r && noreturn.contains(&c.base) {
             return Err(resets(n));
         }
-        let a = parse_ann(elf, r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
+        let a = parse_ann(elf, rom, r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
         let sig = infer::signature(n, &a).map_err(|rejects| {
             (
                 n.to_string(),
@@ -639,27 +639,42 @@ fn read_function(elf: &[u8], rom: Option<&rom::Rom>, name: &str) -> Result<(Code
 
 /// Read the `.ann` text of the function `sym`, with its `global SYM ro|rw` lines expanded from the
 /// data objects of the ELF32 image `elf` (unit U15a, [`ann::expand_globals`]) and `__global_pointer$`
-/// replaced with its address (unit U15c, [`ann::expand_gp`]). The `.ann` of a ROM function
-/// (`in_rom`, unit U17a) names neither: the ROM's data objects are unit U17b.
-fn parse_ann(elf: &[u8], in_rom: bool, text: &str, sym: &str) -> Result<ann::Ann, ann::AnnError> {
+/// replaced with its address in `elf` (unit U15c, [`ann::expand_gp`]), the value gp holds at run time
+/// for a ROM function too. (Unit U17b) A name the firmware has no object of is looked up in the ROM
+/// image ([`rom::firmware_global`]); the `.ann` of a ROM function (`in_rom`) names the ROM image's
+/// objects only ([`rom::Rom::global`]).
+fn parse_ann(
+    elf: &[u8],
+    rom: Option<&rom::Rom>,
+    in_rom: bool,
+    text: &str,
+    sym: &str,
+) -> Result<ann::Ann, ann::AnnError> {
     let mut a = ann::parse(text, sym)?;
-    if in_rom {
-        const NO_SYM: &str = "the .ann of a ROM function names no symbol of an image (the ROM's data objects are not supported yet); write the address as a number";
-        ann::expand_gp(&mut a, || Err(NO_SYM.into()))?;
-        ann::expand_globals(&mut a, |_| Err(NO_SYM.into()))?;
-        return Ok(a);
-    }
     ann::expand_gp(&mut a, || {
         nocompiler_rv::rv32_elf::symbol_addr(elf, ann::GP_SYM)
     })?;
-    ann::expand_globals(&mut a, |name| {
-        let o = nocompiler_rv::rv32_elf::object(elf, name)?;
-        Ok(ann::GlobalObj {
-            addr: o.addr,
-            size: o.size,
-            writable: o.writable,
-            section: o.section,
-        })
+    ann::expand_globals(&mut a, |name| match rom {
+        Some(r) if in_rom => r.global(name),
+        _ => {
+            let firmware = || {
+                let o = nocompiler_rv::rv32_elf::object(elf, name)?;
+                Ok(ann::GlobalObj {
+                    addr: o.addr,
+                    size: o.size,
+                    ro_only: (!o.writable).then(|| {
+                        format!(
+                            "{name} is in {}, which is not writable (no SHF_WRITE); a store to it does not change it as a store to RAM does",
+                            o.section
+                        )
+                    }),
+                })
+            };
+            match nocompiler_rv::rv32_elf::defined_symbols(elf, name) {
+                Ok(defined) => rom::firmware_global(name, firmware, &defined, rom),
+                Err(_) => firmware(),
+            }
+        }
     })?;
     Ok(a)
 }

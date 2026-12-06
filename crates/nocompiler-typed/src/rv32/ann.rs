@@ -185,14 +185,14 @@ pub fn parse(text: &str, sym: &str) -> Result<Ann, AnnError> {
     Ok(ann)
 }
 
-/// A data object as [`expand_globals`] needs it: address, size, and whether its section is writable.
+/// A data object as [`expand_globals`] needs it: address, size, and whether `rw` may name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalObj {
     pub addr: u32,
     pub size: u32,
-    pub writable: bool,
-    /// Where it is, for the messages.
-    pub section: String,
+    /// Why a store may not write it, when it is `ro` only: a firmware section without `SHF_WRITE`,
+    /// or (unit U17b, `rom::Rom::global`) the ROM's data that becomes heap, or the mask ROM.
+    pub ro_only: Option<String>,
 }
 
 /// Replace each clause `global SYM ro|rw` of the header with `borrow ADDR ↦ bytes[SIZE] ro|rw`,
@@ -243,11 +243,10 @@ pub fn expand_globals(
             }
             seen.push(sym);
             let o = lookup(sym).map_err(|m| err(format!("`global {sym}`: {m}")))?;
-            if *mode == "rw" && !o.writable {
-                return Err(err(format!(
-                    "`global {sym} rw`: {sym} is in {}, which is not writable (no SHF_WRITE); a store to it does not change it as a store to RAM does",
-                    o.section
-                )));
+            if *mode == "rw"
+                && let Some(why) = &o.ro_only
+            {
+                return Err(err(format!("`global {sym} rw`: {why}")));
             }
             out.push(format!("borrow {} ↦ bytes[{}] {mode}", o.addr, o.size));
             ann.globals.push((sym.to_string(), o.addr, o.size));
@@ -321,8 +320,7 @@ mod tests {
         let obj = |w: bool| GlobalObj {
             addr: 0x40809024,
             size: 4,
-            writable: w,
-            section: ".dram0.bss".into(),
+            ro_only: (!w).then(|| "x is in .flash.rodata, which is not writable".into()),
         };
         let t = "#: fn f []\n#:   global xTickCount ro\n#:   out a0: int\n#:   stack 0\n";
         let mut a = parse(t, "f").unwrap();

@@ -179,6 +179,10 @@ pub struct Object {
     pub section: String,
     /// Its section has `SHF_WRITE`: a store to it is a store to RAM the program owns.
     pub writable: bool,
+    /// Its section has `SHF_ALLOC` (the image loads it). The ROM image's `.data_*` sections lack it.
+    pub allocated: bool,
+    /// Its section has `SHF_EXECINSTR`.
+    pub executable: bool,
 }
 
 /// The data object `name` of an `ET_EXEC` RV32 image: exactly one `STT_OBJECT` symbol of that
@@ -189,6 +193,20 @@ pub struct Object {
 /// offsets, not addresses); no symbol of that name, one that is not `STT_OBJECT`, or more than one;
 /// size 0; not defined in a section, or in one that is not allocated or does not hold its bytes.
 pub fn object(elf_bytes: &[u8], name: &str) -> Result<Object, String> {
+    let o = object_in_section(elf_bytes, name)?;
+    if !o.allocated {
+        return Err(format!(
+            "object {name} is in section {}, which is not allocated",
+            o.section
+        ));
+    }
+    Ok(o)
+}
+
+/// [`object`] without the condition that the section is allocated (unit U17b): the ROM image's
+/// `.data_*` sections have `SHF_WRITE` but not `SHF_ALLOC`, and which of its objects a `global`
+/// line may name is decided by address (`nocompiler_typed::rv32::rom`), not by section flags.
+pub fn object_in_section(elf_bytes: &[u8], name: &str) -> Result<Object, String> {
     let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
     if elf.class != Class::Elf32 {
         return Err("not ELFCLASS32; RV32 code is in a 32-bit ELF file".into());
@@ -245,12 +263,6 @@ pub fn object(elf_bytes: &[u8], name: &str) -> Result<Object, String> {
         .sections
         .get(usize::from(sym.shndx))
         .ok_or_else(|| format!("symbol section index {} is out of range", sym.shndx))?;
-    if sec.flags & SHF_ALLOC == 0 {
-        return Err(format!(
-            "object {name} is in section {}, which is not allocated",
-            sec.name
-        ));
-    }
     if !(sec.addr <= sym.value && sym.value + sym.size <= sec.addr + sec.size) {
         return Err(format!(
             "object {name} [{:#x}, {:#x}) is not inside its section {}",
@@ -264,7 +276,36 @@ pub fn object(elf_bytes: &[u8], name: &str) -> Result<Object, String> {
         size: sym.size as u32,
         section: sec.name.clone(),
         writable: sec.flags & SHF_WRITE != 0,
+        allocated: sec.flags & SHF_ALLOC != 0,
+        executable: sec.flags & SHF_EXECINSTR != 0,
     })
+}
+
+/// A defined symbol of an `ET_EXEC` RV32 image, as [`defined_symbols`] lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Defined {
+    pub addr: u64,
+    /// `STT_OBJECT` defined in a section of the image (not absolute).
+    pub object_in_section: bool,
+}
+
+/// The defined symbols named `name` (in a section or absolute), of any type and size (unit U17b):
+/// for a `global` line, whether the firmware has an object of that name or only names an address
+/// (the absolute symbols ESP-IDF's ROM linker scripts give the ROM's objects).
+pub fn defined_symbols(elf_bytes: &[u8], name: &str) -> Result<Vec<Defined>, String> {
+    let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
+    if elf.class != Class::Elf32 || elf.machine != EM_RISCV || elf.e_type != ET_EXEC {
+        return Err("not an ELFCLASS32 RISC-V executable".into());
+    }
+    Ok(elf
+        .symbols
+        .iter()
+        .filter(|s| s.name == name && s.shndx != 0)
+        .map(|s| Defined {
+            addr: s.value,
+            object_in_section: s.kind == STT_OBJECT && s.shndx < SHN_LORESERVE,
+        })
+        .collect())
 }
 
 /// The address of the symbol `name` of an `ET_EXEC` RV32 image, whatever its type and size: exactly
