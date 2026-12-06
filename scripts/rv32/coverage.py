@@ -58,6 +58,10 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               branch or jump to a shared tail that cannot reach it is no blocker (unit U16: the record
               calls the tail's points a tail, `Fn.tails`, and the edge needs no loop; counted as
               `back_tails`)
+    LOOP      a loop whose every branch compares only words read at a constant address (the window or a
+              global) in the same pass, through masks and shifts by constants (, unit U17d): a
+              wait for a status bit or a flag. The model reads every such word as arbitrary, so no measure
+              exists and the checker refuses the back edge (, )
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
     CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
               variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
@@ -152,6 +156,7 @@ GROUPS = [
     ("globals whose index a value read from memory bounds (invariants on global values)", ["GLOBAL:value"]),
     ("globals, all that remain", ["GLOBAL:*"]),
     ("writes to gp", ["GP:*"]),
+    ("loops that wait for a word read at a constant address (a measure on hardware or another task)", ["LOOP:poll"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
     ("noreturn callees on a live path (n2 or n3)", ["CALL:noreturn"]),
@@ -177,8 +182,10 @@ GREEDY = {
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
     "profile: Zicsr / fence / ecall",
 }
-ORDER = ["PROFILE", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE"]
-ORDER_HARD = ["PROFILE", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "CALLEE", "RULE"]
+ORDER = ["PROFILE", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
+         "CALLEE"]
+ORDER_HARD = ["PROFILE", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
+              "CALLEE", "RULE"]
 STT_OBJECT = 1
 GP_SYM = "__global_pointer$"
 
@@ -1334,6 +1341,48 @@ def classify(world, u, noreturn_addrs):
             m = idx[pc]
             if any(t <= m <= k and any(by_value(j) for j in range(t, k + 1)) for t, k in loops):
                 u.block("GLOBAL:value", pc, "an indexed global in a loop bounded by a value read from memory")
+    # LOOP:poll (U17d): a loop all of whose branches compare only words read at a constant address in the
+    # same pass (the peripheral window or a global, `const_reads`), through masks and shifts by constants, and
+    # that calls nothing:
+    # a wait for a status bit or a flag. Every such read is an arbitrary word in the model (U14b, U15 (h1)),
+    # so nothing the loop changes can be a measure (`decreases`), and the checker refuses the back edge
+    # (`[rank]`; `rtc_clk_cpu_freq_to_xtal`, U17b). A backward edge into a shared tail is no loop (U16)
+    reads = set(u.const_reads)
+    idx = {i.pc: k for k, i in enumerate(insns)}
+    writes = ("lui", "auipc", "iop", "sh", "rop", "ld")
+
+    def polled(r, j, t):
+        """The value of `r` before instruction `j` comes from a read at a constant address made at or
+        after `t`, through instructions with constant other operands."""
+        if r == ZERO:
+            return True
+        for m in range(j - 1, t - 1, -1):
+            d = insns[m]
+            if d.kind in writes and d.rd == r:
+                if d.kind == "ld":
+                    return d.pc in reads
+                if d.kind in ("iop", "sh"):
+                    return polled(d.rs1, m, t)
+                if d.kind == "rop" and in_state[m] is not None:
+                    ks = [(x, in_state[m][0][x]) for x in (d.rs1, d.rs2)]
+                    var = [x for x, k in ks if not is_const(k)]
+                    return bool(var) and all(polled(x, m, t) for x in var)
+                return False
+        return False
+    for k, i in enumerate(insns):
+        if i.pc in u.dead_pcs or in_state[k] is None or i.pc in u.back_tails:
+            continue
+        if not (i.kind == "br" or (i.kind == "jal" and i.rd == 0)):
+            continue
+        t = idx.get((i.pc + i.imm) & M32)
+        if t is None or t > k:
+            continue
+        body = range(t, k + 1)
+        if any(insns[j].kind in ("jal", "jalr") and insns[j].rd == RA for j in body):
+            continue  # a call in the body: not the simple wait this models (often a jump back to an assert)
+        brs = [j for j in body if insns[j].kind == "br" and insns[j].pc not in u.dead_pcs]
+        if brs and all(polled(insns[j].rs1, j, t) and polled(insns[j].rs2, j, t) for j in brs):
+            u.block("LOOP:poll", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read at a constant address")
     for pc, spk in ev["rets"]:
         if spk != ("SPA", 0):
             u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
@@ -1631,6 +1680,8 @@ FIXTURE_BLOCKED_ROM = {
     # model does not see that the screen passes them, so it does not count the caller with --assume either)
     "__udivdi3": "MEM:unknown-base",
     "rtc_time_us_to_slowclk": "CALLEE:blocked",
+    # U17b: waits for a PCR bit after it writes the clock source ( at +0x5e)
+    "rtc_clk_cpu_freq_to_xtal": "LOOP:poll",
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
     "esp_cache_err_clear_active_err": "PERIPH:store-deny",
 }
