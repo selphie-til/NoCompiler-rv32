@@ -408,12 +408,16 @@ pub fn const_range(c: &crate::sig::SigCap) -> bool {
 }
 
 /// The facts that keep the read-write ranges apart from the other ranges; them, the constant ranges
-/// and (unit U18b) the ranges with fields apart from every segment; and every range off the
+/// and (unit U18b) the ranges with fields apart from every segment; every range off the
 /// peripheral window, as disjunctions of integer intervals (`Separated`, `Protected` and the window
-/// conjunct of `Sig.Pre`).
+/// conjunct of `Sig.Pre`); and (unit U18c) the ranges with fields apart from each other. `Sig.Pre`
+/// lets two read-only ranges share bytes, but two fields at one word ask it two values unless they
+/// agree, so a witness search that let them meet would pick a memory no witness can write
+/// (`modem_clock_coex_configure`: `c`'s field at + 0 is `h`, `h`'s is MODEM_SYSCON's base). This
+/// only steers the search; Lean's `pre_sat` checks the witness found.
 fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
     let segs = segments(image);
-    let ranges: Vec<(&Lin, &Lin, bool, bool)> = f
+    let ranges: Vec<(&Lin, &Lin, bool, bool, bool)> = f
         .sig
         .borrow
         .iter()
@@ -426,19 +430,20 @@ fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
                 len,
                 *mode == Mode::Rw,
                 *mode == Mode::Rw || const_range(c) || has_fields(c),
+                has_fields(c),
             )),
             CapKind::Token(_) => None,
         })
         .collect();
     let mut out = Vec::new();
-    for &(b, n, _, _) in &ranges {
+    for &(b, n, ..) in &ranges {
         out.push(Formula::or(vec![
             Formula::Eq(n.clone()),
             Formula::le(&b.add(n)?, &Lin::konst(IO_LO))?,
             Formula::le(&Lin::konst(IO_HI), b)?,
         ]));
     }
-    for (i, &(b, n, rw, prot)) in ranges.iter().enumerate() {
+    for (i, &(b, n, rw, prot, fields)) in ranges.iter().enumerate() {
         if !prot {
             continue;
         }
@@ -450,11 +455,8 @@ fn apart_facts(f: &Fn, image: &Image) -> Option<Vec<Formula>> {
                 Formula::le(&Lin::konst(cb + cn), b)?,
             ]));
         }
-        if !rw {
-            continue;
-        }
-        for (j, &(b2, n2, _, _)) in ranges.iter().enumerate() {
-            if i != j {
+        for (j, &(b2, n2, _, _, fields2)) in ranges.iter().enumerate() {
+            if i != j && (rw || fields && fields2) {
                 out.push(Formula::or(vec![
                     Formula::Eq(n.clone()),
                     Formula::Eq(n2.clone()),
