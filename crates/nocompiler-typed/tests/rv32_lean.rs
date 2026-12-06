@@ -453,6 +453,14 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     for name in io::STORE_NAMES {
         v.push((name, "peripheral store", io::ann(name), true));
     }
+    for (name, from, to) in io::STORE_MODEM {
+        v.push((
+            name,
+            "a modem clock register",
+            mutate(&io::ann(name), from, to),
+            true,
+        ));
+    }
     for (name, from, to, _) in io::STORE_REFUSED {
         v.push((
             name,
@@ -863,6 +871,7 @@ fn lean_decides_what_rust_decides() {
             + io::NAMES.len()
             + 2
             + io::STORE_NAMES.len()
+            + io::STORE_MODEM.len()
             + backtail::NAMES.len()
             + 1
             + 6 // unit U18b: word fields

@@ -1520,6 +1520,18 @@ fn a_word_of_the_window_outside_the_deny_list_may_be_written() {
 }
 
 #[test]
+fn the_clock_registers_of_the_modem_blocks_may_be_written() {
+    for (name, from, to) in io::STORE_MODEM {
+        let c = io_check(name, &mutate(&io::ann(name), from, to));
+        assert!(
+            c.outcome.accepted(),
+            "{name}: {to}: {:?}",
+            c.outcome.rejects
+        );
+    }
+}
+
+#[test]
 fn a_store_whose_range_may_reach_a_denied_block_is_refused() {
     for (name, from, to, at) in io::STORE_REFUSED {
         let c = io_check(name, &mutate(&io::ann(name), from, to));

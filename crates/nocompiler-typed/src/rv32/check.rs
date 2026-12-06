@@ -53,13 +53,19 @@ pub const IO_HI: i128 = 0x600D_0000;
 
 /// The blocks of the peripheral window, `(name, base, denied)`, in address order: the bases of
 /// ESP-IDF v6.1.1 `components/soc/esp32c61/register/soc/reg_base.h` inside the window, by the names
-/// of docs/rv32/u14-periph-design.md (its table of `reg_base.h`). A block runs from its base to the
-/// next one (CACHE, the last, to [`IO_HI`]), so every word of the window is in exactly one block;
-/// CPU_APM covers MODEM_SYSCON (`0x600A9C00`) and MODEM_LPCON (`0x600AF000`), which `reg_base.h`
-/// does not list. `denied`: no store may write the block, the table `ioDeny` of `RV32/Step.lean`
-/// (unit U14a), which [`io_deny`] lists and `rv32_lean.rs` checks against Lean. The other blocks
-/// are only names, for the report of the blocks a function touches ([`io_block_at`]).
-pub const IO_BLOCKS: [(&str, i128, bool); 51] = [
+/// of docs/rv32/u14-periph-design.md (its table of `reg_base.h`), with the entries of unit U18c
+/// (docs/rv32/u18-loaded-ptr-design.md). A block runs from its base to the next one (CACHE, the
+/// last, to [`IO_HI`]), so every word of the window is in exactly one block, and every name is used
+/// once. U18c adds PSARM_MEM_MONITOR (TRM v1.0 table 5.3-2; RESERVED after it is the TRM's reserved
+/// range to AHB_DMA) and splits the span from CPU_APM to PMU at MODEM_SYSCON (`0x600A9C00`),
+/// MODEM_LPCON (`0x600AF000`) and I2C_ANA_MST (`0x600AF800`), the bases of
+/// `soc/esp32c61/include/modem/reg_base.h`, and around the clock registers a store may write: each
+/// range of a modem block is named by its first register (`modem_syscon_reg.h`,
+/// `modem_lpcon_reg.h`). `denied`: no store may write the block, the table `ioDeny` of
+/// `RV32/Step.lean` (units U14a and U18c), which [`io_deny`] lists and `rv32_lean.rs` checks
+/// against Lean. The other blocks are only names, for the report of the blocks a function touches
+/// ([`io_block_at`]).
+pub const IO_BLOCKS: [(&str, i128, bool); 66] = [
     ("UART0", 0x6000_0000, false),
     ("UART1", 0x6000_1000, false),
     ("MSPI0", 0x6000_2000, true),
@@ -79,6 +85,8 @@ pub const IO_BLOCKS: [(&str, i128, bool); 51] = [
     ("SLC", 0x6001_7000, false),
     ("HOST", 0x6001_8000, false),
     ("PVT", 0x6001_9000, false),
+    ("PSARM_MEM_MONITOR", 0x6001_A000, true),
+    ("RESERVED", 0x6001_B000, false),
     ("AHB_DMA", 0x6008_0000, true),
     ("SPI2", 0x6008_1000, true),
     ("SHA", 0x6008_9000, false),
@@ -88,12 +96,25 @@ pub const IO_BLOCKS: [(&str, i128, bool); 51] = [
     ("GPIO", 0x6009_1000, false),
     ("GPIO_EXT", 0x6009_1E00, false),
     ("MEM_MONITOR", 0x6009_2000, true),
-    ("PAU", 0x6009_3000, false),
+    ("PAU", 0x6009_3000, true),
     ("HP_SYSTEM", 0x6009_5000, false),
     ("PCR", 0x6009_6000, false),
     ("TEE", 0x6009_8000, true),
     ("HP_APM", 0x6009_9000, true),
     ("CPU_APM", 0x6009_A000, true),
+    ("MODEM_SYSCON", 0x600A_9C00, true),
+    ("MODEM_SYSCON_CLK_CONF", 0x600A_9C04, false),
+    ("MODEM_SYSCON_CLK_CONF_FORCE_ON", 0x600A_9C08, true),
+    ("MODEM_SYSCON_CLK_CONF1", 0x600A_9C14, false),
+    ("MODEM_SYSCON_WIFI_BB_CFG", 0x600A_9C18, true),
+    ("MODEM_LPCON", 0x600A_F000, true),
+    ("MODEM_LPCON_LP_TIMER_CONF", 0x600A_F004, false),
+    ("MODEM_LPCON_COEX_LP_CLK_CONF", 0x600A_F008, false),
+    ("MODEM_LPCON_WIFI_LP_CLK_CONF", 0x600A_F00C, false),
+    ("MODEM_LPCON_MODEM_SRC_CLK_CONF", 0x600A_F010, true),
+    ("MODEM_LPCON_CLK_CONF", 0x600A_F018, false),
+    ("MODEM_LPCON_CLK_CONF_FORCE_ON", 0x600A_F01C, true),
+    ("I2C_ANA_MST", 0x600A_F800, true),
     ("PMU", 0x600B_0000, false),
     ("LP_CLKRST", 0x600B_0400, false),
     ("LP_TIMER", 0x600B_0C00, false),
@@ -3033,13 +3054,28 @@ mod tests {
         assert_eq!(IO_BLOCKS[0].1, IO_LO);
         assert!(IO_BLOCKS.windows(2).all(|w| w[0].1 < w[1].1));
         assert_eq!(io_block_at(0x600B_484C), Some("EFUSE0"));
-        assert_eq!(io_block_at(0x600A_F018), Some("CPU_APM"));
+        assert_eq!(io_block_at(0x600A_F018), Some("MODEM_LPCON_CLK_CONF"));
+        assert_eq!(
+            io_block_at(0x600A_9C10),
+            Some("MODEM_SYSCON_CLK_CONF_FORCE_ON")
+        );
         assert_eq!(io_block_at(0x600C_FFFC), Some("CACHE"));
         assert_eq!(io_block_at(IO_HI), None);
         assert_eq!(io_block_at(IO_LO - 4), None);
-        // the denied blocks and their sizes (base to the next base), as U14a fixed them
+        // one name per block, so the report of a function's blocks has no name twice
+        let names: BTreeSet<_> = IO_BLOCKS.iter().map(|b| b.0).collect();
+        assert_eq!(names.len(), IO_BLOCKS.len());
+        // the denied blocks and their sizes (base to the next base), as U14a and U18c fixed them
         let deny: Vec<_> = io_deny().map(|(n, _, size)| (n, size)).collect();
-        assert_eq!(deny.len(), 15);
-        assert!(deny.contains(&("CPU_APM", 0x16000)) && deny.contains(&("CACHE", 0x8000)));
+        assert_eq!(deny.len(), 24);
+        assert!(deny.contains(&("CPU_APM", 0xFC00)) && deny.contains(&("CACHE", 0x8000)));
+        assert!(deny.contains(&("PAU", 0x2000)) && deny.contains(&("PSARM_MEM_MONITOR", 0x1000)));
+        // between CPU_APM and PMU a store may write the modem clock registers only: 24 bytes
+        let open: i128 = io_blocks()
+            .zip(IO_BLOCKS)
+            .filter(|((_, b, _), d)| (0x6009_A000..0x600B_0000).contains(b) && !d.2)
+            .map(|((_, b, end), _)| end - b)
+            .sum();
+        assert_eq!(open, 0x18);
     }
 }

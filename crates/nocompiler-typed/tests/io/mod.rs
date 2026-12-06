@@ -191,6 +191,70 @@ pub const STORE_REFUSED: &[(&str, &str, &str, u32)] = &[
     ),
     // p may be misaligned
     ("ios_param", " ∧ 4 ∣ p", "", 0),
+    // unit U18c: p may be MODEM_SYSCON + 0x10 (MODEM_RST_CONF), between the two clock registers
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611308036 ≤ p ∧ p + 4 ≤ 1611308056",
+        0,
+    ),
+    // p may be MODEM_LPCON + 0x10 (MODEM_SRC_CLK_CONF), just after the low-power clock selects
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611329540 ≤ p ∧ p + 4 ≤ 1611329556",
+        0,
+    ),
+    // p may be MODEM_LPCON + 0x24 (RST_CONF)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611329572 ≤ p ∧ p + 4 ≤ 1611329576",
+        0,
+    ),
+    // p may be 0x60093000, PAU's REGDMA_CONF (PAU_START)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611214848 ≤ p ∧ p + 4 ≤ 1611214852",
+        0,
+    ),
+    // p may be 0x6001affc, the last word of PSARM_MEM_MONITOR
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1610723324 ≤ p ∧ p + 4 ≤ 1610723328",
+        0,
+    ),
+];
+
+/// (name, from, to): a variant of `ios_param`'s `.ann` whose range for `p` lies in the clock
+/// registers of the modem blocks a store may write (unit U18c); the checker accepts it.
+pub const STORE_MODEM: &[(&str, &str, &str)] = &[
+    // MODEM_SYSCON + 0x4 (CLK_CONF)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611308036 ≤ p ∧ p + 4 ≤ 1611308040",
+    ),
+    // MODEM_SYSCON + 0x14 (CLK_CONF1)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611308052 ≤ p ∧ p + 4 ≤ 1611308056",
+    ),
+    // MODEM_LPCON + 0x4 to + 0xF (LP_TIMER_CONF, COEX_LP_CLK_CONF, WIFI_LP_CLK_CONF)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611329540 ≤ p ∧ p + 4 ≤ 1611329552",
+    ),
+    // MODEM_LPCON + 0x18 (CLK_CONF)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611329560 ≤ p ∧ p + 4 ≤ 1611329564",
+    ),
 ];
 
 /// (name, byte offset): store programs refused at the store with their `ann`.
