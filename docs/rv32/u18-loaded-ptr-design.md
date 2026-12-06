@@ -366,3 +366,77 @@ G の 6 関数と、146 のうち大域を根とする 26 以上のためのも�
 - 今の `lean.rs` は `outFields` が `None`（`->` なし）のとき `[]` を出す。構文では `->` がなければ出口は入口と同じなので、出口のフィールドを失う。Lean では `[]` も受理されるので健全だが、U18b で入口と同じものを出すか決める。
 - `rv32_lean.rs` に、語のフィールドを持つ受理の場合と、フィールドに書く拒否の場合を戻す。
 - `trust.md`：質問 6 の (a) の仮定（フィールドを持つ引数の借用には、実行中にほかのタスク、割り込みハンドラ、DMA が書かない）は、設計案では U18d で書く。`safe prove` がフィールドを持つ署名に `proved` を出すのは U18b からなので、遅くとも U18b で書く（順序は人間が決める）。`trust.md` の 88 行目（「the first checker rejects fields」）と 685 行目（RV32 の対象に「none with fields」、拒否するものに「fields」）は、Lean の検査器については U18a で古くなった。Rust はまだフィールドを拒否するので、出力される結果については今も正しい。
+
+## U18b の完了
+
+2026-12-06。U18b（Rust の検査器と 1 段の HAL の関数）を入れた。Lean のファイルと信頼の根拠（`RV32/{Step,Spec,Sem,Isa,Compressed,Machine,Adequacy}.lean`、共有の `lean/NoCompiler/Typed/`、`lean::audit` が固定する文面）は変えていない。CI は走らせていない（push していない）。
+
+### 検査器（`crates/nocompiler-typed/src/rv32/check.rs`）
+
+U18a の Lean の規則を同じ順序で写した。
+
+- `borrow_ok`（`borrowOk`）：定数の範囲でない借用に、パラメータだけを使う語のフィールドを許す。出口のフィールドは、なし、空、入口と同じのどれか。バイトのフィールド（`u8`）は今までどおり拒否する。
+- `sig_facts`（`globFacts` の `capFactsOf`）：各フィールドの `off + 4 ≤ len` と `4 ∣ base + off` を足した。証拠を探す側もこの事実の下で値を選ぶ。
+- ロード：借用の範囲に入る `lw` の番地が、あるフィールドの番地と 2^32 を法として等しいと出れば、結果はそのフィールドの式になる（`field_ty`、`load_ty_of`）。探す順は借用の順、その中はオフセットの順で、Lean の `findSome?` と同じ。
+- `store_ok`：`rw` の借用に入るストアは、その借用の各フィールドの 4 バイトと交わらないことを含意で示す。示せなければその借用は使わず、次の借用を見る（Lean の `any`）。
+- `fields_ok`（`fieldsOk`）：`struct_ok` と `points_ok` の間に置いた。空の型（大域の事実だけ）で問い合わせる。拒否は `[sig]`、`First::FieldsOk` で、生成するモジュールは `fn.structOk = true` と `fn.fieldsOk = false` を述べる。
+- `fieldless`：生きた呼び出し（`call_after` の側条件）と末尾呼び出し（`tail_ok`）を、署名にフィールドがあれば `[call]` で拒否する。
+
+`.table` の証明書の `oks` は書いていない。RV32 のモジュールは型に `certs` を書かず、どの問い合わせも探索（`.search`）で決めるので、写すものがない。
+
+### 証拠と生成するモジュール
+
+- `witness.rs`：`Witness` に `words`（番地と値）を足した。値はフィールドの式を評価して 2^32 で割った余り、番地は `base + off`（`field_words`）。`check_in` は `satOk` の 2 つの連言を写した。フィールドを持つ範囲は書き込める範囲と同じくコードのどのセグメントとも交わらないこと（`apart_facts` にも足したので、値はその下で選ばれる）と、各フィールドが証拠のメモリ（先に書いた語が勝つ、`Wit.mem` と同じ）で成り立つことである。
+- `lean.rs`：`Wit` に `words := [...]` を書く。出口のフィールドは `->` がなければ入口のフィールドを書く（`SigCap::exit_fields`）。構文の意味どおりで、Lean はどちらも受理する。フィールドのない借用では今までと同じ `[]` になるので、既存のモジュールは変わらない。
+
+### 語のフィールドの幅（`crates/nocompiler-typed/src/sig.rs`）
+
+`resolve_for` が riscv32 のときだけ、語のフィールドの重なりを 4 バイトで調べる。riscv64 と aarch64 は 8 バイトのまま。`rv32/ann.rs` は署名を解決しない（`rv32/infer.rs` が `resolve_for(.., Target::Riscv32)` を呼ぶ）ので、変えていない。フィールドの幅は Lean に出力しない（RV32 の `Cap.Field.holds` は 4 バイトの語を読む）。
+
+### 対象の関数
+
+8 関数の `.ann` を `tests/rv32/fixtures/` に置いた。値は設計案のとおりで、HAL のコンテキストのポインタの値はファームウェアの初期化からは読んでいない（`.ann` の主張である）。
+
+| 関数 | 借用 | 窓 | `safe prove`（手元、1 関数ずつ） |
+| --- | --- | --- | --- |
+| `pmu_hal_hp_set_sleep_active_backup_enable` | `bytes[4] ro {0: int(0x600B0000)}` | PMU の読み書き | `proved`、11.2 秒（最初の実行） |
+| `pmu_hal_hp_set_sleep_active_backup_disable` | 同じ | 同じ | `proved`、2.3 秒 |
+| `pmu_hal_hp_set_sleep_modem_backup_enable` | 同じ | 同じ | `proved`、1.8 秒 |
+| `pmu_hal_hp_set_sleep_modem_backup_disable` | 同じ | 同じ | `proved`、1.8 秒 |
+| `pmu_hal_hp_set_modem_active_backup_enable` | 同じ | 同じ | `proved`、1.8 秒 |
+| `pmu_hal_hp_set_modem_active_backup_disable` | 同じ | 同じ | `proved`、1.9 秒 |
+| `spi_flash_hal_check_status` | `bytes[8] ro {4: int(0x60003000)}` | MSPI1 の読み出し | `proved`、2.1 秒 |
+| `spi_flash_hal_gpspi_check_status` | `bytes[8] ro {4: int(0x60081000)}` | SPI2 の読み出し | `proved`、1.8 秒 |
+
+時間は `safe prove` が出力する Lean の検査の時間（測定）。最初の 1 つだけ長いのは、Lean のライブラリをディスクから読む時間が入ったためと推定する。モジュールの `fn.sig` の借用には `1611333632`（`0x600B0000`）のフィールドが入口と出口に出て、`wit` はその語を 1 つ持つ（CLI のテストで確かめる）。
+
+設計案の終わりの確認のうち、フィールドの値を `0x600B1C00`（LP_WDT）にした `.ann` は `[store]`（`+0xe` のストアが LP_WDT から離れると示せない）、フィールドを外した `.ann` は `[load]`（`+0xa`、番地が未知の語）で拒否される。
+
+### テスト
+
+- `sig.rs` の単体テスト：同じ節を riscv32、riscv64、aarch64 で解決し、4 バイト離れた 2 つのフィールドが riscv32 だけで通り、2 バイト離れたものはどれでも重なりとして拒否されることを確かめる。
+- `tests/rv32_check.rs`：8 関数の受理と証拠の語、`lw` の後の a5 が PMU の基底になること。拒否：フィールドなし（`[load]`）、LP_WDT（`[store]`）、フィールドへのストア、大域と交わりうるフィールド（`FieldsOk`）とそれを `where` で離した受理、定数の範囲のフィールド、フィールドを持つ関数の呼び出し（`realtime_getres`、`[call]`）。幅と位置：4 バイト離れた 2 つは受理、重なる 2 つは注釈の誤り、4 の倍数でないオフセットと範囲をはみ出すフィールドは事実が矛盾して証拠がない。U18a まで「フィールドは範囲外」を確かめていた 2 つのテストは、バイトのフィールドと違う出口のフィールドの拒否、ストアがよけるフィールドの受理に替えた。
+- `tests/rv32_lean.rs`：Lean と Rust が同じ判定をする場合に、語のフィールドの受理 6 つ（値が 0 でないので、`Wit.words` が成り立たせる）と拒否 4 つを足した。`pre_sat` を Lean が拒否する場合に、フィールドの語を書かない証拠と、フィールドを持つ範囲をコードに置いた証拠（フィールドはメモリで成り立つ）を足した。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_functions_with_word_fields` は 3 関数（`pmu_hal_hp_set_sleep_active_backup_enable`、2 つの `spi_flash_hal_*check_status`）を 1 回の実行（Lean は 1 プロセス）で `proved` にし、モジュールのフィールドと証拠の語を読む。`safe_prove_refuses_word_fields_it_cannot_prove` は Lean を使わない 6 つの拒否（LP_WDT、フィールドなし、フィールドへのストア、大域、呼び出し、4 の倍数でないオフセット）を確かめる。
+- `lean_decides_a_closed_set` にはフィールドを持つ関数の呼び出しを足していない。Rust が先に拒否して Lean に渡らない。Lean の拒否は U18a の `TypedTests/RV32Tail.lean`（`flash_init_state`）が確かめている。
+
+### 文書
+
+- `docs/isa/trust.md`：フィールドの読み方を確定とし（88 行目）、「Word fields」の節を足した。`pre_sat` の証拠がフィールドの語を持つこと、環境の仮定 FIELD-1（質問 6 の (a)：フィールドを持つ借用には、実行中にほかのタスク、割り込みハンドラ、DMA が書かない。安全性がこれに依る理由と、`fixed_borrows` の拒否が定理の外であること）、フィールドを拒否すると書いていた行（大域の節、既知の穴の RV32 の項）を直した。
+- `docs/typed/cli.md`：riscv32 の語のフィールドの構文、拒否、使っている `.ann` を書いた。
+
+### 設計案からの違い
+
+- `.table` の `oks` は写していない（上の「検査器」）。
+- 出口のフィールドは、`->` がなければ入口のものを出すことにした。
+- `RV32/Sem.lean` のコメントはまだ読み方を「暫定」と書いている。信頼の根拠のファイルなので U18b では変えず、`trust.md` にその旨を書いた。
+- 設計案は CLI のテストを 1 つの実行としていたが、Lean を使う証明と、Lean を使わない拒否の 2 つのテストに分けた。
+
+### 手元の確認（2026-12-06、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release --workspace --lib --bins --no-fail-fast`（CI と同じ環境変数）：すべて成功。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`：すべて成功（`rv32_check` 74 件、`rv32_lean` 5 件）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：36 件すべて成功（139 秒）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。禁止語の数は 4 のまま。
+- フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U17c の結果と 1 行ずつ同じ（違うのは時間の数字だけ）で、新しい 8 関数が加わった。124 個が `proved`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。
