@@ -1,0 +1,342 @@
+# U17 の設計案：ROM の関数を呼ぶ関数（mask ROM の callee）
+
+2026-12-06 時点。対象はブランチ `feat/rv32-esp32c61` の `0c0db60b`。これは設計案で、コードは変更していない。選択肢によっては RV32 の信頼の根拠（`RV32/Step.lean`、`RV32/Spec.lean`、`RV32/Adequacy.lean` の前提の読み方、`docs/isa/trust.md`）か `proved_assuming` の意味を変えるので、実装は人間の決定の後に始める（`AGENTS.md` の「解釈、範囲の拡大、破壊的変更は、選択肢と推奨案を示して人間の決定を待つ」）。共有の `Typed`（`lean/NoCompiler/Typed/`）は、どの推奨の答えでも変えない。
+
+関数の数は `scripts/rv32/coverage.py`（`0c0db60b`、`--no-build`、既定の `--rules strict` と `--n1-branches all`）の模型と、それをモジュールとして読み込む作業用のスクリプトで数えた。スクリプトはコミットしていない（方法は「計測の方法」）。模型の数は上限で、「模型」と書く。`safe check` と `safe prove` を実際に走らせた結果は「測定」、ソースや逆アセンブルから読んだが走らせていないことは「推定」と書く。
+
+## 目的
+
+人間は、U16 の次に広げる規則として ROM の callee の契約を選んだ（`AGENTS.md` の 2026-12-06「U16 の後に広げる規則」）。`coverage.py` は、ROM への呼び出し（`CALL:rom`）と ROM への末尾呼び出し（`TAIL:rom`）を許せば受理されうる関数が 42 増えると見積もる。今は ROM への呼び出しを拒否する（U9 の決定）。ROM の関数にはイメージの中のバイトがなく、`--assume` が仮定する契約は「イメージの中の callee 自身のバイトの上の `Meets`」だからである。
+
+この文書は、ROM の callee を定理にどう入れるかの選択肢を比べ、推奨案、作業単位、人間が決めることを示す。
+
+## 要点
+
+調べて分かったことのうち、設計の前提を変えるものを先に書く。
+
+1. **42 のうち 23 は、今の決定の下ではどの選択肢でも受理できない（模型と逆アセンブル）。** `coverage.py` は ROM の callee を能力のない関数として数える（`build()` は ELF の中の callee の借用しか見ない）。42 を ROM の callee の種類で分けると、キャッシュの操作（`ioDeny` の CACHE ブロックに書く）が 15、ウォッチドッグの HAL（構造体の中のデバイスのポインタを読んで書く）が 5、呼び出し元のバッファを渡すもの（`memset`、`rom_systimer_hal_init`）が 2、ROM のヒープが 1 である。これらは今の決定（U14 の拒否表、Q8 の読み出したポインタ、借用を渡す callee の拒否）のどれかに当たり、ROM の扱いを決めても受理されない。残る 19 が U17 の対象で、選択肢ごとの増分は +6 から +19 である（「42 の内訳」）。
+2. **ROM のバイト列は公開されていて、今のツールでそのまま証明できる（測定）。** Espressif は ROM の ELF を `esp-rom-elfs` のリリースで配る。ESP-IDF v6.1.1 の `tools/tools.json` は版 `20260528` を sha256 つきで固定している。その中の `esp32c61_rev100_rom.elf` に対して、`safe prove` は `__lshrdi3`、`rtc_get_reset_reason`、`ets_get_bootloader_offset`、`Cache_Get_Line_Size` を `proved` にした。コードの変更はしていない。U9 で ROM を拒否した理由（バイトがない）は、ROM の ELF を入力にすればなくなる。
+3. **最も多く呼ばれる `ets_delay_us` は、バイトの上のどの選択肢でも空虚になる（逆アセンブル）。** 本体は `csrrs a4, mcycle` で始まり、`mcycle` の差が目標に届くまで回るループである。CSR の命令はモデルにないので `Step` が詰まる。CSR を任意の値の読み出しとして足しても、カウンタが進むことを言えないので停止を示せない。したがって、そのバイトの上の `Meets` は、証明できないだけでなく、仮定すればモデルの中で偽になる。`ets_delay_us` の 6 関数は、ROM の関数を走らせずに契約を 1 回の遷移として扱う (a) か、その特殊形の (c) でしか受理できない。
+4. **チップをリセットする ROM の関数は、バイトを検査すると「戻る」と証明される（逆アセンブルと模型）。** `software_reset`（`esp_rom_software_reset_system`）は LP_AON の `0x600B1034` のビット 31 を立てて `ret` する 5 命令である。LP_AON は `ioDeny` にないので、今の検査器はこれを受理する。実機ではチップがリセットされ、関数は戻らない。これは U14 の仮定 IO-3（書き込みはチップをリセットしない）が偽になる具体例で、バイトを検査する選択肢では名前で拒否する必要がある（質問 6）。
+5. **ROM の大域の一部は、起動の後にヒープへ渡される（ソースと ROM の ELF）。** ROM のデータは `0x4084E670..0x40850000` にある。ESP-IDF は ROM のレイアウト表の `dram0_rtos_reserved_start`（この ROM では `0x4084F5C8`）から上だけを予約し続け、その下は起動の後にヒープにする。`ets_delay_us` が読む `s_ticks_per_us`（`0x4084FB8C`）は予約側にあり、`ets_get_bootloader_offset` が読む `g_offset_of_active_bootloader`（`0x4084E67C`）はヒープ側にある。
+6. **ROM の ELF はチップの版 v1.0 のものしかない（測定）。** `esp-rom-elfs` の `20260528` に入っている ESP32-C61 の ROM は `esp32c61_rev100_rom.elf` だけである。ESP-IDF は最小の版を v1.1 にしたビルドで `esp32c61.rom.eco4.ld` を使う。v1.1 の ROM のバイトが v1.0 と同じかは分からない。フィクスチャは既定の最小版 v1.0 でビルドしている（推定、`sdkconfig.defaults` に指定がない）。
+
+## 現状
+
+### ROM の呼び出しの今の扱い
+
+| 層 | 今の扱い | 場所 |
+| --- | --- | --- |
+| Lean の検査器 | ROM という概念がない。呼び出しの行き先は callee の表（`Fn.callees`）にある関数でなければならず、表の項は `Prog.ok` か `Prog.okA` が閉じた集合か仮定の一覧と照合する | `RV32/Check.lean` の `Fn.callAfter`、`Fn.tailOk`、`Prog.okA` |
+| Rust の検査器 | 行き先が `0x40000000..0x40800000` なら `[call]` で拒否する（「a ROM function has no bytes or size in the image」） | `crates/nocompiler-typed/src/rv32/check.rs` の `ROM`（756 行）と 1753 行 |
+| `--assume` | callee のバイトを ELF のシンボルから読む。関数シンボルがないか大きさ 0 なら `[assume] its bytes cannot be read from the image` | `crates/nocompiler-typed/src/rv32/assume.rs`、`docs/isa/trust.md` の 159 行 |
+| `Prog.soundA` | 仮定 `hA : ∀ p ∈ A, Meets c p.2.2 p.1 T p.2.1` は、`code` のセグメントにある callee のバイトについての命題 | `RV32/Sound/Prog.lean` |
+| 計測 | 行き先が `0x40000000..0x40800000` の呼び出しを `CALL:rom`、末尾呼び出しを `TAIL:rom` にする。ROM の callee の借用は見ない | `scripts/rv32/coverage.py` の `ROM`、`build()` |
+
+ROM の拒否は Rust だけにある（測定：`lean/NoCompiler/RV32/` に ROM の番地の定数はない）。Lean から見れば、ROM の関数は「表にない行き先」にすぎない。
+
+### 契約を仮定する経路が ROM に使えない理由
+
+U9 の設計（[`phase5-widening-design.md`](phase5-widening-design.md) の「U9：呼び出し」）は、callee の契約が空虚になる経路を P1〜P5 として挙げた。ROM に関係するのは次の 3 つである。
+
+- P2（切り出したイメージ）：callee のバイトがイメージにないと、callee の番地で `Step` が命令を取れない。callee の `Meets` は偽になり、それを仮定した呼び出し元の定理は空虚になる。
+- P3（ROM）：ROM の関数はアプリの ELF ではバイトがなく、シンボルの大きさが 0 で、スタックの使用量も分からない。
+- P4（終わらない callee）、P5（周辺レジスタ）：callee が終わらないか、署名の外に触れれば、その `Meets` はモデルの中で偽になる。
+
+`Prog.okA` の仮定 `hA` はモデルの命題である。callee のバイトがイメージにあり、そのバイトの実行が `Step` の上で契約を満たすときだけ真になりうる。
+
+## ROM の事実
+
+### 番地と区画
+
+| 事実 | 出典 | 確かめた範囲 |
+| --- | --- | --- |
+| mask ROM は `0x40000000..0x40040000`（256 KiB、命令とデータで同じ番地） | ESP-IDF v6.1.1 `components/soc/esp32c61/include/soc/soc.h` の `SOC_IROM_MASK_LOW/HIGH`、`SOC_DROM_MASK_LOW/HIGH` | 取得して読んだ |
+| ROM の ELF の `.fixed.text`（`0x40000000..0x40001610`）は飛び先の表で、`0x40000018` から先の 1363 語がすべて `jal zero, 実装`。アプリの ELF の ROM のシンボル（`esp_rom_delay_us = 0x4000003c` など）はこの表の番地を指す | `esp32c61_rev100_rom.elf` の逆アセンブル（`llvm-objdump`）、`components/esp_rom/esp32c61/ld/esp32c61.rom.ld` | 実行した。表の中の `jal` 以外は `0x4000080c` の 2 つの `c.unimp` だけ |
+| 表の項のシンボル（`__call_ets_delay_us` など）は `NOTYPE`、大きさ 0 なので、今の `--function` は選べない（「not a function (symbol type 0, not 2)」） | `llvm-readelf -s`、`safe prove` | 実行した |
+| 実装の本体は `.text`（`0x40001830..0x40038D78`）、定数の表は `.rodata`（`0x4003B000..`、`__clz_tab` など） | `llvm-readelf -S` | 実行した |
+| ROM のデータは `0x4084E670..0x40850000`、ROM のスタックは `0x4084C670..0x4084E670`（`SOC_ROM_STACK_START = 0x4084e670`、`SOC_ROM_STACK_SIZE = 0x2000`） | `soc.h`、ROM の ELF の区画 | 取得して読み、区画と照合した |
+| 起動の後、ESP-IDF は ROM のレイアウト表の `dram0_rtos_reserved_start` から `0x40850000` までを予約し、それより下の `0x4084C670..` をヒープにする。この ROM の表（`ets_rom_layout`、`0x4003C934`）では `dram0_rtos_reserved_start = 0x4084F5C8` | `components/heap/port/memory_layout_utils.c` の `s_prepare_reserved_regions`、`components/heap/port/esp32c61/memory_layout.c`、`heap_caps_init.c`、ROM の ELF の `.rodata` | 取得して読み、ROM の ELF の値を読んだ |
+| アプリの ELF の `LOAD` は `0x408090B0` までで、ROM のデータと重ならない | `llvm-readelf -l` | 実行した |
+| ROM の ELF の属性は `rv32i2p0_m2p0_a2p0_c2p0`。Zcmp はない。関数の退避と復帰に `-msave-restore` の補助関数（`jal t0, __riscv_save_3`、`jal zero, __riscv_restore_3`）を使う | `llvm-readelf -A`、逆アセンブル | 実行した |
+
+### ESP-IDF が ROM の関数を差し替えるか
+
+| 対象 | ESP-IDF v6.1.1 の扱い | 出典 |
+| --- | --- | --- |
+| `memcpy`、`memmove`、`memcmp`、`strcpy`、`strncpy`、`strcmp`、`strncmp` | ROM 版は使わない（`ESP_ROM_HAS_SUBOPTIMAL_NEWLIB_ON_MISALIGNED_MEMORY`）。フィクスチャの `memcpy`、`memcmp`、`strcmp` はアプリの関数 | `esp_rom_caps.h`、`esp32c61.rom.libc-suboptimal_for_misaligned_mem.ld`、フィクスチャの記号 |
+| `memset`、`strlen`、`strcat`、`itoa` など | ROM 版を使う（`esp32c61.rom.libc.ld`） | 同上 |
+| ウォッチドッグの HAL | 既定で ROM 版（`CONFIG_HAL_WDT_USE_ROM_IMPL`、既定 y）。`wdt_hal_init` と `wdt_hal_deinit` だけ、ROM 版を呼んでから設定を足す版に差し替える | `components/esp_hal_wdt/Kconfig.hal_wdt`、`rom_patch.c` |
+| systimer の HAL、TLSF のヒープ | ROM 版がある（`ESP_ROM_HAS_HAL_SYSTIMER`、`ESP_ROM_HAS_HEAP_TLSF`）。ヒープは `multi_heap_in_rom_init` で ROM 版を初期化する | `esp_rom_caps.h`、`heap_caps_init.c` |
+| `ets_delay_us` | TEE を使い最小版が v1.0 以下のときだけ差し替える（`ESP_ROM_DELAY_US_PATCH`）。フィクスチャでは `esp_rom_delay_us = 0x4000003c`（ROM） | `components/esp_rom/CMakeLists.txt` の 358 行、フィクスチャの記号 |
+| 最小版 v1.1 のビルド | `esp32c61.rom.eco4.ld` を足す。その中に `ets_delay_us = 0x4000003c` がある | `CMakeLists.txt` の 302 行、`esp32c61.rom.eco4.ld` |
+| libgcc の 64 ビット演算 | ROM 版を使う（`esp32c61.rom.libgcc.ld`、`__udivdi3 = 0x40000970` など） | `esp32c61.rom.libgcc.ld` |
+
+### ROM のバイト列の入手
+
+- `https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz`。sha256 `caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54fe46` は ESP-IDF v6.1.1 の `tools/tools.json` の値と一致した（測定）。
+- 中の `esp32c61_rev100_rom.elf` は 452,980 バイト、sha256 `c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e`、記号 3,879 個（関数シンボル 1,702）。
+- リポジトリのライセンスは Apache-2.0（GitHub API の `license`）。ELF そのものに別の条項があるかは読んでいない。
+- 他のチップには複数の版がある（`esp32c3_rev0`、`rev3`、`rev101` など）。ESP32-C61 は `rev100` だけである。
+
+## 呼ばれている ROM の関数
+
+アプリの ELF には ROM の番地の絶対記号が 867 個ある。呼び出しは 312 箇所、末尾呼び出しは 21 箇所、行き先は 72 個（模型）。ROM への呼び出しか末尾呼び出しを持つ関数は 163 で、それが唯一の自分の阻害要因である関数は 49、閉じた集合で新しく受理されうる関数は 42 である（模型、[`coverage.md`](coverage.md) の「U16 の後」と同じ実行）。
+
+### 順位
+
+「新」は、ROM の阻害要因を除いたとき新しく受理されうる 42 関数のうち、その行き先を直接呼ぶものの数。「実装の模型」は、ROM の ELF に `coverage.py` を走らせたときの実装の判定である。ROM の ELF の中の呼び出しはすべて ROM 番地なので、ROM の中で別の関数を呼ぶ実装はすべて `CALL:rom` か `TAIL:rom` になる。
+
+| 行き先（アプリの記号） | 実装（ROM） | 箇所 | 関数 | 新 | 中身（逆アセンブル） | 実装の模型 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `esp_rom_delay_us` | `ets_delay_us`（28 バイト） | 15 | 13 | 6 | `csrrs mcycle` の差が `us × s_ticks_per_us` に届くまで回る。読むのは `s_ticks_per_us` だけ | `PROFILE:Zicsr` |
+| `wdt_hal_write_protect_disable` / `_enable` | 同名（22、18 バイト） | 19 / 19 | 13 / 13 | 4 / 4 | 構造体の `inst` と `mwdt_dev` か `rwdt_dev` を読み、そのデバイスの保護レジスタに書く | `MEM:loaded-ptr` |
+| `wdt_hal_feed` | 同名（24 バイト） | 8 | 5 | 3 | 同上 | `MEM:loaded-ptr` |
+| `__udivdi3` / `__umoddi3` | 同名（862、850 バイト） | 15 / 5 | 9 / 5 | 2 / 2 | 64 ビットの除算。`__clz_tab`（`.rodata`、256 バイト）を添字で読む | `MEM:unknown-base` |
+| `__ashldi3` / `__lshrdi3` / `__ashrdi3` | 同名（42〜44 バイト） | 5 / 13 / 1 | 5 / 11 / 1 | 2 / 1 / 1 | レジスタだけの 64 ビットのシフト | 候補 |
+| `ets_update_cpu_frequency` / `esp_rom_get_cpu_ticks_per_us` | `ets_update_cpu_frequency` / `ets_get_cpu_frequency`（10 バイト） | 3 / 2 | 3 / 2 | 2 / 1 | `s_ticks_per_us` に書く / 読む | 候補 |
+| `memset` | 同名（168 バイト） | 52 | 50 | 1 | 展開したストアの途中へレジスタで跳ぶ | `CALL:reg`、`JUMP:reg`、`MEM:unknown-base` |
+| `wdt_hal_config_stage`、`wdt_hal_enable`、`wdt_hal_handle_intr` | 同名 | 9、3、1 | 5、3、1 | 1、1、1 | ウォッチドッグ（上と同じ形） | `MEM:loaded-ptr` |
+| `esp_rom_get_reset_reason` | `rtc_get_reset_reason`（12 バイト） | 3 | 3 | 1 | LP_CLKRST の `0x600B0410` を `lw` して `andi 0x1f` | 候補 |
+| `ets_get_bootloader_offset` | 同名（10 バイト） | 1 | 1 | 1 | `g_offset_of_active_bootloader` を読む | 候補 |
+| `Cache_Get_Line_Size` | 同名（6 バイト） | 1 | 1 | 1 | `li a0, 32; ret` | 候補 |
+| `Cache_Suspend_Cache`、`Cache_Resume_Cache`、`Cache_Freeze_Enable`、`Cache_Freeze_Disable`、`Cache_Invalidate_Addr` | 同名 | 各 1 | 各 1 | 各 1 | CACHE ブロック（`0x600C8000..`、`ioDeny`）に書く。`Cache_Invalidate_Addr` は ROM の中の callee を経由するので推定 | `PERIPH:store-deny` ほか |
+| `rom_systimer_hal_init` | `systimer_hal_init`（26 バイト） | 1 | 1 | 1 | 引数の構造体に `0x6000A000` を書き、SYSTIMER のレジスタに書く | 候補 |
+| `multi_heap_os_funcs_init` | 同名（10 バイト） | 1 | 1 | 1 | 引数を ROM の大域 `0x4084FB44` に書く | 候補 |
+| `multi_heap_aligned_alloc_impl_offs` | 同名（118 バイト） | 1 | 1 | 1 | ヒープの割り当て | `CALL:reg`、`MEM:loaded-ptr` ほか |
+| `uart_tx_one_char`、`uart_tx_one_char3` | 同名（70、40 バイト） | 各 1 | 各 1 | 1 | `__riscv_save_3` を `jal t0` で呼び、USB シリアルの FIFO を待つ ROM の関数を呼ぶ | `RULE:jal-link`、`CALL:rom` |
+| `ets_printf` | 同名（100 バイト） | 54 | 30 | 0 | 可変長引数。出力は `ets_install_putc1` でアプリが登録した関数を呼ぶ | `CALL:reg`、`FRAME:addr-escape` |
+| `esp_rom_software_reset_system` | `software_reset`（16 バイト） | 9 | 3 | 0 | LP_AON の `0x600B1034` のビット 31 を立てて `ret` | 候補（実機では戻らない） |
+| 他の 44 個 | | 70 | | 0 | `esprv_intc_*`、`systimer_hal_*`、`multi_heap_*`、`strlen`、`qsort`、`MD5*` など | |
+
+### 42 の内訳
+
+新しく受理されうる 42 関数を、推移的に呼ぶ ROM の関数の種類で分けた（模型）。合計は 42 である。
+
+| 種類 | 関数 | 数 | 受理の見込み |
+| --- | --- | --- | --- |
+| libgcc（レジスタだけ） | `__shiftright128`、`__dtox_engine`（シフト）、`__ultoa_invert`、`rtc_time_us_to_slowclk`（除算） | 4 | (b)。シフトの 2 つは今のツールで ROM 側が `proved`、除算の 2 つは未確認 |
+| `ets_delay_us` | `rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set`、`pvt_func_enable`、`pvt_auto_dbias_init` | 6 | (a) か (c) だけ（要点 3） |
+| ROM の大域 | `esp_clk_cpu_freq`、`rtc_clk_cpu_freq_to_xtal`、`rtc_clk_cpu_freq_to_rc_fast`（`s_ticks_per_us`）、`esp_rom_get_bootloader_offset`、`__esp_sys_init_fn_init_bootloader_offset`（`g_offset_of_active_bootloader`）、`multi_heap_in_rom_init`（`0x4084FB44`） | 6 | (b) と、ROM の ELF の大域を `global` で名指すこと（質問 7） |
+| 周辺レジスタを読むか定数を返す | `esp_reset_reason_init`（`rtc_get_reset_reason`）、`cache_hal_get_cache_line_size`（`Cache_Get_Line_Size`） | 2 | (b)。ROM 側は今のツールで `proved` |
+| UART | `esp_system_console_put_char` | 1 | (a) だけ。ROM 側は `jal t0` の補助関数と FIFO の待ちを持つ |
+| キャッシュ（`ioDeny`） | `cache_hal_suspend`、`cache_hal_resume`、`cache_hal_freeze`、`cache_hal_unfreeze`、`cache_hal_invalidate_addr`、`esp_cache_suspend_ext_mem_cache`、`esp_cache_resume_ext_mem_cache`、`esp_cache_freeze_ext_mem_cache`、`esp_cache_unfreeze_ext_mem_cache`、`spi_flash_disable_cache`、`spi_flash_disable_cache.constprop.0`、`spi_flash_restore_cache`、`spi_flash_restore_cache.constprop.0`、`spi_flash_enable_cache`、`panic_enable_cache` | 15 | 受理しない。CACHE ブロックへの書き込みは U14 の拒否表が除いたもので、命令の取得（`Code.Loaded` の XIP の読み方）を変える |
+| ウォッチドッグ | `reconfigure_ticks`、`tick_hook`、`esp_task_wdt_impl_timer_feed`、`esp_task_wdt_impl_timeout_triggered`、`esp_task_wdt_impl_timer_restart` | 5 | 受理しない（今は）。ROM は構造体から読んだポインタの先に書く。どのデバイスに書くかは構造体の中身で決まり、RWDT なら `ioDeny` の LP_WDT である。`esp_task_wdt_impl_*` は引数のポインタを渡す |
+| 呼び出し元のバッファ | `strncpy`（`memset`）、`systimer_hal_init`（`rom_systimer_hal_init`） | 2 | 受理しない（今は）。借用を渡す callee の規則（`CALLEE:cap`）が要る |
+| ROM のヒープ | `multi_heap_aligned_alloc_offs` | 1 | 受理しない |
+
+### 今のツールで証明できた ROM の関数（測定）
+
+2026-12-06 に手元（macOS arm64）で、ROM の ELF を `safe check` と `safe prove` の入力にした。`.ann` は作業用の一時ファイルで、コミットしていない。
+
+| 関数 | `.ann` の要点 | `safe check` | `safe prove` |
+| --- | --- | --- | --- |
+| `__lshrdi3` | `[lo, hi, n]`、`in a0, a1, a2`、`out a0, a1`、`stack 0`、合流点 2 つに `join` | `checked` | `proved`（13.1 s、冷えた初回） |
+| `__ashldi3`、`__ashrdi3` | 同上 | `checked` | 走らせていない |
+| `rtc_get_reset_reason` | `[c]`、`in a0: int(c)`、`out a0: int` | `checked`（peripheral reads LP_CLKRST） | `proved`（1.6 s） |
+| `ets_get_bootloader_offset` | `global g_offset_of_active_bootloader ro`、`out a0: int` | `checked` | `proved`（1.5 s） |
+| `Cache_Get_Line_Size` | `[t]`、`in a0: int(t)`、`out a0: int(32)` | `checked` | `proved`（1.6 s） |
+| `ets_get_cpu_frequency`、`ets_update_cpu_frequency` | `global s_ticks_per_us ro` / `rw` | 拒否：`object s_ticks_per_us is in section .data_ets_delay, which is not allocated` | |
+| `__call_rtc_get_reset_reason`（表の項）と `rtc_get_reset_reason` の閉じた集合 | | | 拒否：`the symbol __call_rtc_get_reset_reason is not a function (symbol type 0, not 2)` |
+
+公理はどれも `propext`、`Classical.choice`、`Quot.sound` だった。ROM の ELF の大域の区画のうち、`.bss_*`（`g_offset_of_active_bootloader` の `.bss_ets` など）は `WA` だが、`.data_*`（`s_ticks_per_us` の `.data_ets_delay` など）は `W` だけで `A` がない（ROM の起動処理が初期値を書くため、と推定）。
+
+### 計測の方法
+
+- `coverage.py` の実行：`python3 -I scripts/rv32/coverage.py --no-build --json OUT`（既定の ELF）。ROM の ELF にも同じ引数で走らせた。
+- 作業用のスクリプト 3 つ（コミットしていない）。`romstat.py` は `coverage.py` をモジュールとして読み込み、`closure(world, ["CALL:rom", "TAIL:rom"])` で新しい 42 を求め、行き先ごとの箇所と関数の数を数える。`romsets.py` は、許す ROM の関数の集合を与えると、その集合の外の ROM を呼ぶ関数の `CALL:rom` と `TAIL:rom` を残したまま閉包を取る（選択肢ごとの増分）。`romimpl.py` は ROM の ELF の `.fixed.text` の逆アセンブルから表の項と実装の対応を作り、実装の模型の判定を引く。
+- 逆アセンブル：`llvm-objdump -d -M no-aliases --mattr=+c,+m,+a,+zicsr`（`/opt/homebrew/opt/llvm/bin`）、`nocompiler safe disasm`。
+
+選択肢ごとの増分（模型、閉じた集合、ROM の callee の借用は見ない）：
+
+| 許す ROM の関数 | 増分 | 対応する選択肢 |
+| --- | --- | --- |
+| シフト 3 つ、`rtc_get_reset_reason`、`Cache_Get_Line_Size`、`ets_get_bootloader_offset`（今のツールで ROM 側が `checked`） | +6 | (b)、質問 7 の (a) |
+| 上に `ets_get_cpu_frequency`、`ets_update_cpu_frequency`、`multi_heap_os_funcs_init` | +10 | (b)、質問 7 の (a) |
+| 上に `__udivdi3`、`__umoddi3` | +12 | (b)、質問 8 |
+| 上に `ets_delay_us` | +18 | (b) と (a) |
+| 上に `uart_tx_one_char`、`uart_tx_one_char3` | +19 | (b) と (a) |
+| libgcc の 5 つと `ets_delay_us`（組み込みの表） | +10 | (c) |
+
++6 のうち `esp_rom_get_bootloader_offset` と `__esp_sys_init_fn_init_bootloader_offset` は、呼び出し元の `.ann` が ROM の ELF の大域を名指す必要がある（U15b：大域の能力を持つ callee は呼び出し元が覆う）。それを除くと +4 である。
+
+## 選択肢
+
+### (a) 抽象的な契約：ROM の呼び出しを 1 回の遷移にする
+
+U9 の設計の (iii) である。ROM の関数を走らせず、ROM の入口からの 1 ステップで、契約を満たす戻りの状態へ移る。
+
+- `Code` に ROM の入口と契約の一覧を足す（`ext : List (Word × Contract)`）。`Contract` は署名の意味（`Sig.spec σ T` の前提、権限、`Done`）を持つ。
+- `Step` に構成子を足す。`pc` が `ext` の入口で、ある論理引数 `a` について契約の前提が成り立ち、契約の権限が呼び出し元の権限に入れ子になり（`Perm.Nest`）、契約のスタックが呼び出し元のスタックの範囲に入るとき、次の状態は `Done a s s'`（`pc` は入口の `ra`、`Preserved`、事後条件）と枠（契約の権限が書けないバイトは変わらない。窓と共有の範囲は任意）を満たす任意の状態である。
+- 契約の事後条件を満たす状態がないと、そのステップは存在せず、`Reach` が要る後続がない。生成するモジュールに、各契約について「前提を満たすどの状態にも戻りの状態がある」（`ext_sat`）を定理として入れる。事後条件が偽の契約（終わらない関数、P4）は `ext_sat` が通らないので使えない。
+- 機械の側にも同じ遷移が要る。`HwStep` は ROM の命令（CSR を含む）を表せないので、`HwExtStep`（ROM の入口では契約の遷移、それ以外では `HwStep`）を定義し、`Exec.hwext_safe` などを証明する。実機との対応は名前つきの仮定にする。
+
+  - ROM-C（契約ごと）：契約の前提を満たす状態で入口に入った実機の実行は、有限の時間で入口の `ra` に戻り、契約の権限、周辺レジスタの窓、そのときの sp より下のスタックにだけ触れ、戻った状態は契約の事後条件を満たす。窓への書き込みは IO-1〜IO-3 を満たし、`ioDeny` のブロックに書かない。
+
+- `.ann` と CLI：`--assume-rom SYM=FILE.ann`。結果の語は `proved_assuming` に ROM の契約を並べるか、別の語にする（質問 4）。
+- 信頼の根拠の変更：`Step`、`Code`、`Spec` の `Reach` の読み方、`Adequacy` の機械（`HwExtStep`）、`trust.md` の仮定 ROM-C。前例はない（RV64 と AArch64 は ROM を呼ばない）。
+- 空虚にならないか：契約はモデルの中の命題ではないので、モデルの都合で偽になることはない。`ext_sat` が P4 を除く。契約が実機で偽なら（ROM の関数が契約の外に書く、戻らない）、定理はその実機について何も言わない。道具は ROM-C の真偽を確かめない。ROM の ELF があれば、発見法でバイトを読んで明らかな食い違い（呼び出し、署名の外の定数番地、`ioDeny` への書き込み）を拒否できる。
+- 受理できるもの：`ets_delay_us`（契約は `in a0: int`、能力なし、`stack 0`、ROM の大域を読む）と UART の 2 つ。増分は (b) の上に +7（模型）。
+- 見積もり：`Step` と `Adequacy` の変更、合成の補題（`VerifiedImg.call` に当たるもの）、`ext_sat` の生成と監査。U14a と U15a を合わせた程度（Lean 600〜1,000 行）と推定する。前例がないので幅は大きい。
+
+#### (a′) 未知のセグメントとして `Prog.okA` の仮定を流用する
+
+`Step` を変えず、ROM のバイトを未知のセグメントの列 `R` にして、「`R` の上で ROM の関数が `Meets` を満たすなら、呼び出し元は `code ++ R` の上で `Meets` を満たす」と述べる案である。`Prog.soundA` はイメージについて一般的なので、証明はほぼそのまま通る見込み（推定）。
+
+この仮定はモデルの命題で、機械の定理（`Code.Loaded`）では `R` が実際の ROM のバイトになる。`ets_delay_us` の実際のバイトの上の `Meets` は偽である（CSR で詰まり、停止も言えない）。`uart_tx_one_char` は FIFO の状態を読むループを持ち、窓の値は任意なので停止を言えない。つまり (a′) は、受理を増やしたい関数で空虚になる。ROM の ELF のバイトが手に入る以上、`R` を未知にしておく利点もない。(b) の `--assume` が同じ仮定をバイトつきで述べ、発見法で確かめ、後で証明に置き換えられる。(a′) は採らない。
+
+### (b) ROM の ELF のバイトをイメージのセグメントにする（推奨の土台）
+
+ROM の ELF を 2 つ目の入力にし、ROM の関数をアプリの関数と同じく `--function`（証明する）か `--assume`（バイトの上で仮定する）で与える。
+
+- CLI：`safe check|prove ELF --rom ROM.elf --function A --ann A.ann --function __lshrdi3 --ann __lshrdi3.ann ...`。名前はアプリの ELF で引き、なければ ROM の ELF で引く（Rust）。
+- 表の項（`__call_X`）：アプリが呼ぶのは表の項の番地である。Rust は、ROM の ELF の `.fixed.text` にある表の項を 4 バイトの関数として切り出す。中身が `jal zero, 実装` の 1 命令であることを確かめ、署名は実装と同じ `.ann` を使う（質問 5）。表の項は実装への末尾呼び出し（U12、`Fn.tailOk`）なので、`{呼び出し元, 表の項, 実装}` が閉じた集合になる。表の項の大きさはシンボルにないが、定理は切り出した 4 バイトについてのもので、検査器はそれが 1 つの関数として閉じていることを確かめる。大きさを誤っても誤った定理にはならない。
+- 結果：閉じた集合なら `proved`。`Prog.ok` と `Prog.sound` は変わらない。`--assume` の callee が ROM にあれば `proved_assuming` で、`hA` は ROM の ELF のバイトについての命題になる。発見法（`rv32::assume::screen`）は ROM のバイトにもそのまま走る。
+- 信頼の根拠の変更：Lean は変えない（推定。Lean の検査器と定理はセグメントがどの ELF から来たかを見ない）。機械の定理の前提 `Code.Loaded` の読み方が 1 つ増える。名前つきの仮定にする。
+
+  - ROM-1：チップの mask ROM の番地には、ROM のセグメントとして与えた `esp32c61_rev100_rom.elf`（sha256 `c4ee94d3…`）のバイトがある。フラッシュの XIP の「書き込んだイメージが ELF と同じ」と同じ種類の仮定で、ROM は書き換えられないので「実行中に変わらない」は物理的に成り立つ。チップの版が v1.0 でないときは確かめていない（要点 6）。
+
+- `Protected`、`Code.Disjoint`、`pre_sat`：ROM のセグメントもイメージのセグメントなので、今の生成物の `disjoint`、`loaded`、`pre_sat` がそのまま覆う（呼び出し元のスタックと能力が ROM のバイトと交わらないことは証拠が示す）。
+- 空虚にならないか：閉じた集合では仮定がない。ROM の関数の `stack`、触れる範囲、停止はすべて証明される。`--assume` の場合は今と同じで、P4 と P5 の callee では仮定が偽になりうる。発見法は CSR（`ets_delay_us`）、呼び出し（UART、`Cache_*` の多く）、窓の値を読むループを拒否する。
+- 新しく分かった穴：`software_reset` と `software_reset_cpu` は検査を通り、「戻る」と証明される（要点 4）。IO-3 は今も人が判断する仮定だが、ROM を開くとこの関数が直接の対象になる。Rust で名前を拒否する（質問 6）。
+- ROM の大域：`s_ticks_per_us` などは ROM の ELF の大きさのあるオブジェクトで、`global` で名指せる形にする（U15 の質問 6 の (a) の変更、質問 7）。ROM の ELF の `.data_*` の区画には `A` がないので、Rust の「allocated な区画」の条件を ROM の ELF のデータの範囲（`0x4084E670..0x40850000`）に限って緩める。呼び出し元の `.ann` も ROM の ELF の大域を名指せる必要がある（U15b）。
+- 受理できるもの：+6〜+12（模型、「計測の方法」の表）。`ets_delay_us` と UART は受理できない。
+- 見積もり：Rust の ELF の読み込み（2 つの ELF からセグメントを作る、表の項の切り出し）、`check.rs` の ROM の拒否の条件、`kernel/rv32.rs` の出力と台帳、`ann.rs` の大域の名前の解決、テスト。Rust 300〜600 行、Lean 0 行（`TypedTests` に ROM のバイトの例を足すなら 50 行程度）と推定する。
+
+### (c) 組み込みの小さな表
+
+ROM の入口と契約の表を Lean の定数として信頼の根拠に置き、その表の関数への呼び出しだけを (a) の遷移で扱う。表は人が読んで決める（libgcc の 5 つと `ets_delay_us` など）。`.ann` は要らない。
+
+- 信頼の根拠の変更：(a) と同じ `Step` の構成子と `HwExtStep` に加え、表そのもの。仮定は表の行ごとの ROM-C。
+- 受理できるもの：libgcc と `ets_delay_us` で +10（模型）。
+- (b) と比べると、libgcc は (b) なら証明できるものを仮定に回すことになる。(a) と比べると、契約の書き方が表に固定される分だけ誤りの入る所が少ない。
+
+### (d) 拒否を続ける
+
+今のまま。増分は 0。U9 の決定の理由（バイトがない）は ROM の ELF で解消できるので、これを選ぶ理由は「ROM-1 を受け入れない」ことになる。
+
+### 共通の論点
+
+- **受理しない種類（4 つの選択肢に共通）。** キャッシュの操作（15）は U14 の拒否表の CACHE ブロックに書く。ROM の契約として許すと U14 の決定を迂回する。ウォッチドッグの HAL（5）は、構造体の中身で書き込み先が決まる（RWDT なら `ioDeny` の LP_WDT）。U15 の (h1) で大域のバイトは各ステップの後に任意なので、呼び出し元は構造体の中身を前提として示せない。`memset` と `rom_systimer_hal_init`（2）は借用を渡す callee の規則が要る。`memset` の ROM 版は展開したストアの途中へレジスタで跳ぶので、(b) で証明するには飛び先の表の規則も要る。`ets_printf` はアプリが登録した出力関数を呼ぶ。
+- **ROM の関数のスタック。** (b) では `.ann` の `stack` が証明される。ROM の関数は `jal t0, __riscv_save_N` で退避するので、大きな ROM の関数を (b) で証明するには `jal t0` の呼び出し（`RULE:jal-link`）の規則が要る。(a) と (c) では `stack` は契約の一部で、仮定になる。
+- **割り込み。** (b) では ROM の命令もアプリの命令と同じ環境の仮定（割り込みは sp より下にだけ書く）の下にある。(a) と (c) では、ROM の実行中の割り込みも ROM-C の中で述べる。
+- **ROM の大域の持ち主。** 予約側（`0x4084F5C8..0x40850000`）は起動の後も ROM のもので、`s_ticks_per_us` は周波数を変える関数（どのタスクからも呼ばれる）が書く。U15 の (h1) の扱い（各ステップの後に任意）で安全性は保たれる。ヒープ側（`0x4084E670..0x4084F5C8`）は起動の後にヒープになるので、そこへの書き込みはヒープのデータを壊す。`ro` だけを許す（質問 7）。
+- **出力。** (b) の閉じた集合の結果は `proved` のままにし、ROM の ELF の名前と sha256 を出力と台帳（`evidence`）に書く（質問 4）。ROM の関数は `proved set of N` に並ぶ。
+- **計測の誤り。** `coverage.py` は ROM の callee を能力なしで数えるので、42 は 23 だけ多い。U17 の最後に、ROM の ELF を読んで実装の判定を使う形に直す（U17d）。
+
+### 比較
+
+| 選択肢 | 信頼の根拠の変更 | Lean の変更 | 結果の語 | 増分（模型） | 空虚の扱い |
+| --- | --- | --- | --- | --- | --- |
+| (a) 抽象的な契約 | `Step`、`Code`、`Adequacy`（`HwExtStep`）、仮定 ROM-C | 大（前例なし） | `proved_assuming` か新しい語 | (b) の上に +7 | `ext_sat` で P4 を除く。契約の真偽は確かめない |
+| (a′) 未知のセグメント | なし（`hA` の流用） | 小 | `proved_assuming` | 名目 +19 | `ets_delay_us` と UART で空虚になる。採らない |
+| (b) ROM の ELF | 仮定 ROM-1（`Code.Loaded` の読み方） | なし | `proved`（閉じた集合）、`proved_assuming`（`--assume`） | +6〜+12 | 閉じた集合では仮定なし。`--assume` は今と同じ発見法 |
+| (c) 組み込みの表 | (a) と同じに表を加える | 大 | `proved_assuming` か新しい語 | +10 | 表の行を人が読む |
+| (d) 拒否 | なし | なし | | 0 | |
+
+## 推奨
+
+(b) を先に入れ、(a) は U17 の結果を見てから別の設計案にする。
+
+1. U17a：ROM の ELF を入力にし、表の項を切り出し、ROM の関数を閉じた集合で証明する。仮定は ROM-1 だけで、Lean は変えない。戻らない ROM の関数を名前で拒否する。
+2. U17b：ROM の ELF の大域を `global` で名指せるようにする（予約側は `ro` と `rw`、ヒープ側と mask ROM の `.rodata` は `ro` だけ）。
+3. U17c：`__udivdi3` と `__umoddi3`。U17b の名前の解決を使うので U17b の後に行う。まず `global __clz_tab ro` で証明を試し、通らなければ ROM のバイトの上の `--assume`（`proved_assuming`）にする。
+4. U17d：`coverage.py` が ROM の ELF を読み、ROM の callee を実装の判定と借用で数える。文書と数を直す。
+5. `ets_delay_us`（6 関数）と UART（1 関数）は、U17 の後に (a) の設計案を出すか決める（質問 9）。
+
+理由：(b) は ROM の関数をアプリの関数と同じ規則で証明するので、新しい種類の仮定は「チップの ROM が公開された ELF と同じ」1 つだけである。Lean の定理の形も、`proved` の意味も変わらない。今のツールが ROM の 4 関数をすでに `proved` にしたので、実現性は測定で確かめてある。(a) は `ets_delay_us` を受理できる唯一の道だが、信頼の根拠に前例のない遷移と、真偽を確かめられない契約を入れる。(b) の後に残る増分は 7 関数で、その設計は (b) の結果（ROM-1 の扱い、表の項、ROM の大域）を前提にできる。(a′) は欲しい関数で空虚になる。(c) は (b) で証明できる libgcc を仮定に回す。
+
+## 作業単位
+
+### U17a：ROM の ELF、表の項、閉じた集合
+
+- 内容：`--rom ROM.elf`（`safe check` と `safe prove`）。名前の解決（アプリ、次に ROM）。`.fixed.text` の表の項を 4 バイトの関数として切り出し、`jal zero, 実装` の 1 命令でなければ拒否する。`check.rs` の ROM の拒否を「ROM の ELF のどの関数でもない行き先」に狭める。ROM の ELF の sha256 を出力と台帳に書き、`--rom` の sha256 が既知の値と違えば終了コード 3（質問 2 の (a)）。`software_reset`、`software_reset_cpu`（と、その表の項の名前 `esp_rom_software_reset_system`、`esp_rom_software_reset_cpu`）を `[call]` で拒否する（質問 6）。`trust.md` に ROM-1、`cli.md` に `--rom`。ROM の ELF をテスト用ファイルとして置く（質問 3）。
+- 実際の関数（`safe prove`、閉じた集合）：
+  - `cache_hal_get_cache_line_size`（`0x408051DC`、30 バイト）：`a0` が 1 より大きい（符号なし）と `abort` を呼ぶ（U11 の型の事実か入口の制約 `a0 ≤ 1` で殺す）。`a0 = 1` なら `auipc t1` + `jalr zero` で `Cache_Get_Line_Size` の表の項へ末尾呼び出し、それ以外は `li a0, 0; ret`。集合は表の項と `Cache_Get_Line_Size`（`li a0, 32; ret`）。
+  - `__shiftright128`（`0x4200A8C8`、76 バイト）：48 バイトのフレームに `ra`、`s0`〜`s3` と引数を退避し、`__lshrdi3` と `__ashldi3` の表の項を `auipc ra` + `jalr ra` で呼び、結果を `or` で合わせる。集合は表の項 2 つと実装 2 つ。
+  - `esp_reset_reason_init`（`0x4200B194`、228 バイト）：`esp_reset_reason_get_hint`（既存のフィクスチャ）を `jal ra` で、`esp_rom_get_reset_reason`（`rtc_get_reset_reason`、LP_CLKRST の読み出し）の表の項を `auipc ra` + `jalr ra` で呼び、理由で分岐して `s_reset_reason`（`global`）に書き、LP_AON の `0x600B1018` に 0 を書く。`.ann` の `join` は試していない。
+- 終わりの確認：上の 3 つが `proved`。負例：表の項の中身が `jal zero` でない番地、`--rom` の sha256 の違い、`esp_rom_software_reset_system` を呼ぶ関数、ROM の ELF にない ROM の番地。既存の RV32 のテストと CI の `proved` が変わらない。
+
+### U17b：ROM の大域
+
+- 内容：`global SYM` の名前を ROM の ELF でも引く。ROM の ELF のデータの範囲（`0x4084E670..0x40850000`）の区画の大きさのあるオブジェクトを許す。`A` のない `W` の区画（`.data_*`）も含める。`dram0_rtos_reserved_start`（`0x4084F5C8`）より下は `ro` だけ。`--assume` の発見法の大域の範囲も同じに。`trust.md` の「Global variables」に ROM の大域の節を足す。
+- 実際の関数：
+  - `esp_clk_cpu_freq`（`0x4080096E`、30 バイト）：`ra` を退避して `esp_rom_get_cpu_ticks_per_us`（`ets_get_cpu_frequency`、`s_ticks_per_us` を読む）を呼び、結果に 1,000,000 を掛ける。呼び出し元の `.ann` は `global s_ticks_per_us ro`。
+  - `rtc_clk_cpu_freq_to_xtal`（`0x40800CFE`、108 バイト）：周辺レジスタを読み書きし、最後に `ets_update_cpu_frequency` へ末尾呼び出し（`s_ticks_per_us` に書く、`rw`）。
+  - `multi_heap_in_rom_init`（`0x4080582A`、12 バイト）：`addi a0, gp, -2008` の後、`multi_heap_os_funcs_init` へ末尾呼び出し（ROM の大域 `0x4084FB44` に `a0` を書く、`rw`、予約側）。`in gp` が要る。
+  - `esp_rom_get_bootloader_offset`（`0x40804432`、36 バイト）：`gp` 相対のキャッシュが `-1` なら `ets_get_bootloader_offset`（ヒープ側の `g_offset_of_active_bootloader` を読む、`ro`）を呼んでキャッシュに書く。
+- 終わりの確認：上の 4 つが `proved`。負例：ヒープ側の ROM の大域に `rw`、ROM の ELF にない名前。
+
+### U17c：64 ビットの除算
+
+- 前提：U17b（ROM の ELF の名前を呼び出し元の `.ann` で引く）と質問 7 の (a′)。`__clz_tab` は mask ROM の中の語なので、U15 の質問 6 の (a) が対象外にした「ROM の中の語」に当たる。呼び出し元（`rtc_time_us_to_slowclk` など）も U15b により同じ `global` の行を持つ。
+- 内容：`__udivdi3` と `__umoddi3` を `global __clz_tab ro`（`0x4003B140`、256 バイト、`.rodata`）で検査する。ROM の ELF の中では、今の Rust はこの行を受け付け、最初の拒否は合流点の `join` だった（測定：`REJECTED __udivdi3+0xd8 ... add a join`）。U15 の (h1) により、表の読み出しは任意の値になる。値はシフト量と比較にしか使われないので、安全性はそれに依らない見込み（推定）。通らなければ、通らない理由（添字の上限、`join`、ループ）を記録し、`--assume`（ROM のバイトの上、発見法つき）で `proved_assuming` にする。
+- 実際の関数：`rtc_time_us_to_slowclk`（`0x40803EA2`、150 バイト。`__udivdi3` を 3 回呼ぶ）、`__ultoa_invert`（`0x42009254`、142 バイト。`__udivdi3` と `__umoddi3` をループの中で呼ぶ）。
+- 終わりの確認：2 つが `proved` か `proved_assuming`。`proved_assuming` なら出力が仮定した ROM の関数と ROM の ELF の sha256 を並べる。
+
+### U17d：計測と文書
+
+- 内容：`coverage.py` に `--rom ROM.elf` を足し、ROM の行き先を実装の判定と借用で数える（`CALL:rom` を `CALL:rom-csr`、`CALL:rom-deny`、`CALL:rom-cap` などに分ける）。`coverage.md` に「U17 の後」。この文書に各単位の完了を記録する。
+- 終わりの確認：`coverage.py` の自己検査が通り、42 の内訳の表が再現される。
+
+## 人間が決めること
+
+1. 方式
+   - (a) 抽象的な契約（`Step` の新しい遷移、`HwExtStep`、仮定 ROM-C）
+   - (b) ROM の ELF のバイトをセグメントにする。閉じた集合は `proved`、`--assume` は `proved_assuming`（推奨。先に入れる）
+   - (c) 組み込みの表
+   - (d) 拒否を続ける
+2. ROM-1 とチップの版
+   - (a) ROM-1 を受け入れ、`esp32c61_rev100_rom.elf` の sha256 を道具に固定する。v1.1 のチップについて ROM のバイトが同じかは分からないと `trust.md` に書く（推奨）
+   - (b) (a) に加え、Phase 6 の後半で実機の ROM を読み出して（`esptool` の `dump_mem` などで）ELF と比べる。実機を使うので人間が行う
+   - (c) v1.1 の ROM の ELF が公開されるまで待つ
+3. ROM の ELF の置き方
+   - (a) `tests/rv32/fixtures/` に `git add -f` で置く（452,980 バイト、Apache-2.0）。フィクスチャの ELF と同じ扱いで、CI はネットワークに依らない（推奨）
+   - (b) CI が `tools.json` の URL から取り、sha256 を確かめる
+4. 結果の語
+   - (a) (b) の閉じた集合は `proved` のまま。出力と台帳に ROM の ELF の名前と sha256 を書く（推奨。フラッシュのバイトについての `Code.Loaded` と同じ種類の仮定のため）
+   - (b) ROM を含む結果に新しい語（`proved_rom` など）を使う
+5. 表の項（`__call_X`）
+   - (a) Rust が 4 バイトの関数として切り出し、`jal zero` の 1 命令であることを確かめる。署名は実装の `.ann` をそのまま使う（推奨）
+   - (b) 表の項にも `.ann` を書かせる
+   - (c) 表の項と実装を 1 つの関数（2 つの範囲）にする。`Fn` の形が変わる
+6. 戻らない ROM の関数（IO-3）
+   - (a) `software_reset`、`software_reset_cpu` とその別名を Rust で拒否し、`coverage.py` の `NORETURN_NAMES` にも足す（推奨）
+   - (b) LP_AON のリセットの語を拒否表に足す。拒否表はブロック単位なので語単位の項が要り、RV32 の信頼の根拠の変更になる。LP_AON の他の語に書く既存の `proved` の関数（`esp_reset_reason_set_hint` など）を壊さない形にする必要がある
+   - (c) (a) と (b) の両方
+7. ROM の大域（U15 の質問 6 の (a) を変える）
+   - (a) ROM の ELF のデータの範囲（`0x4084E670..0x40850000`）の大きさのあるオブジェクトを `global` で名指せる。`0x4084F5C8` より下（起動の後にヒープになる）は `ro` だけ
+   - (a′) (a) に加え、mask ROM の `.rodata` の大きさのあるオブジェクト（`__clz_tab` など）を `ro` だけで名指せる。U15 の (h1) により読み出しは任意の値になる（推奨。(a) を含み、質問 8 の (a) の前提）
+   - (b) 予約側（`0x4084F5C8..0x40850000`）だけ。増分 −2（`ets_get_bootloader_offset` の 2 関数）
+   - (c) U15 の決定のまま、ROM の大域は名指せない。増分 −6
+8. 64 ビットの除算
+   - (a) `global __clz_tab ro` で証明を試し、通らなければ `--assume` で `proved_assuming`。質問 7 の (a′) が前提（推奨）
+   - (b) 証明できるまで扱わない。増分 −2
+9. `ets_delay_us` と UART（(a) の時期）
+   - (a) U17 の後に (a) の設計案を出して決める（推奨）
+   - (b) U17 に含める
+   - (c) 扱わない。`ets_delay_us` を呼ぶ 6 関数は拒否のまま
+10. 受理しない種類の記録
+    - (a) キャッシュ（`ioDeny`）、ウォッチドッグ（構造体のポインタ）、借用を渡すもの、ヒープ、`ets_printf` を拒否のままにし、`coverage.py` で別の阻害要因として数える（推奨）
+    - (b) キャッシュの `Cache_*` を契約で許すかを別に議論する（U14 の拒否表の変更）
+
+## 分からないこと
+
+- v1.1 のチップの mask ROM が `esp32c61_rev100_rom.elf` と同じか。`eco4.ld` の「eco4 fixed」が ROM のバイトの違いを意味するのか、ROM の外の修正を意味するのかを読んでいない。M5Stack Core Matrix のチップの版も確かめていない。
+- フィクスチャの最小版が v1.0 であること。`sdkconfig.defaults` に指定がないことと Kconfig の既定から推定した。
+- ROM の ELF の `.data_*` の区画に `A` がない理由。ROM の起動処理が初期値を書くと推定したが、ROM のソースは読んでいない。
+- 表の項の行き先がすべて `.text` の関数の先頭か。表の 1363 項がすべて `jal zero` であることは数えたが、行き先は数えていない。
+- `__udivdi3` が今の規則で証明できるか。`global __clz_tab ro` の行は受け付けられ、最初の拒否は `+0xd8` の合流点だった（測定）。`join` を書き足した先（添字の上限、他の合流点）は試していない。
+- (b) で Lean を変えなくてよいこと。Lean の検査器と定理がセグメントの出所を見ないことからの推定で、2 つの ELF のセグメントを持つモジュールは作っていない。
+- (a) の Lean の量。前例がなく、設計の筋だけを書いた。
+- 42 の内訳の「受理の見込み」は ROM の実装の逆アセンブルと模型の判定によるもので、呼び出し元の `.ann` は書いていない。+6〜+19 は模型の上限である。
+- `wdt_hal_*` の呼び出し元のうち、どれが MWDT（TIMG、拒否表にない）でどれが RWDT（LP_WDT、拒否表にある）かは数えていない。
+- `esp-rom-elfs` の ELF に、リポジトリの Apache-2.0 と別の条項があるか。
+
+## 出典
+
+- RV32：`lean/NoCompiler/RV32/{Step,Spec,Sem,Call,Check,Adequacy}.lean`、`lean/NoCompiler/RV32/Sound/Prog.lean`、`crates/nocompiler-typed/src/rv32/{check,assume}.rs`、`docs/isa/trust.md`（RV32 の節、IO-1〜IO-3、`--assume`）、[`phase5-widening-design.md`](phase5-widening-design.md)（U9 の P1〜P5、(iii)、U9c）、[`u14-periph-design.md`](u14-periph-design.md)、[`u15-globals-design.md`](u15-globals-design.md)、[`coverage.md`](coverage.md)
+- ESP-IDF v6.1.1（2026-12-06 に `https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/` から取得）：`components/esp_rom/esp32c61/ld/esp32c61.rom{,.api,.eco4,.libc,.libc-suboptimal_for_misaligned_mem,.libgcc,.newlib,.newlib-nano,.version}.ld`、`components/esp_rom/esp32c61/esp_rom_caps.h`、`components/esp_rom/CMakeLists.txt`、`components/esp_rom/include/esp_rom_sys.h`、`components/esp_rom/esp32c61/include/esp32c61/rom/rom_layout.h`、`components/esp_hal_wdt/{Kconfig.hal_wdt,rom_patch.c}`、`components/esp_hw_support/port/esp32c61/Kconfig.hw_support`、`components/soc/esp32c61/include/soc/soc.h`、`components/soc/esp32c61/register/soc/reg_base.h`、`components/heap/{heap_caps_init.c,port/memory_layout_utils.c,port/esp32c61/memory_layout.c}`、`tools/tools.json`。ディレクトリの一覧は GitHub API（`/repos/espressif/esp-idf/contents/...?ref=v6.1.1`）
+- ROM：`https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz`（sha256 は上記）の `esp32c61_rev100_rom.elf`。リリースの一覧とライセンスは GitHub API
+- ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-nm`、`llvm-readelf`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`nocompiler safe disasm`、`scripts/rv32/coverage.py`
+- 実行（2026-12-06、手元、macOS arm64）：ROM の ELF に対して `safe check` を 9 関数に（6 つ `checked`、2 つ `global` で拒否、`__udivdi3` は `join` を求めて拒否）、`safe prove` を 4 関数に（すべて `proved`）、表の項の閉じた集合に（シンボルの型で拒否）
