@@ -15,7 +15,14 @@
 //! `proved_i` and `proved` under the hypothesis `hA : ∀ p ∈ assumed, Meets code p.2.2 p.1 T
 //! p.2.1`. The result is `proved_assuming (assumes SYM@ADDR: SIG;
 //! ...)`, the row's `result` is `proved_assuming` and the ledger lists `callees_assumed`; nothing
-//! checks the hypothesis. What follows is the one-function case.
+//! checks the hypothesis.
+//!
+//! `--rom ROM.elf` (unit U17a) gives the ESP32-C61 mask ROM (`nocompiler_typed::rv32::rom`, only
+//! the file of the pinned sha256): ROM functions join the set or are assumed by name, the ROM
+//! jump-table entries the set calls join it with their implementation's signature (listed after
+//! the functions given), and a result whose image holds ROM bytes says `rom esp32c61_rev100_rom.elf
+//! sha256 …`, and its row and ledger entry carry `rom` (file, name, sha256). What follows is the
+//! one-function case.
 //!
 //! The Rust checker (`nocompiler_typed::rv32`) decides the function first and is only a filter:
 //! a function it rejects is not sent to Lean (for a set, none of the set is). For an accepted one a witness is looked for
@@ -62,7 +69,7 @@ use super::{Args, Opts, ident, rel, run_job};
 use nocompiler_typed::{
     lean_runtime,
     prove::{AxiomPolicy, Evidence},
-    rv32::{Checked, cli, lean, witness},
+    rv32::{Checked, cli, lean, rom, witness},
     target::Target,
 };
 use serde_json::{Map, Value, json};
@@ -71,7 +78,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const TARGET_NOTE: &str =
-    "--target, --function, --ann and --assume name functions of a riscv32 ELF32 image";
+    "--target, --function, --ann, --assume and --rom name functions of a riscv32 ELF32 image";
 
 fn is_rv32_elf(file: &str) -> bool {
     std::fs::read(file).ok().and_then(|b| Target::of_elf(&b)) == Some(Target::Riscv32)
@@ -85,7 +92,11 @@ fn usage(msg: impl std::fmt::Display) -> Option<ExitCode> {
 /// `None` when the arguments are not about a riscv32 image (the other targets go on as before).
 pub(super) fn run(a: &Args, o: &Opts) -> Option<ExitCode> {
     if !a.files.iter().any(|f| is_rv32_elf(f)) {
-        if !a.function.is_empty() || !a.ann.is_empty() || !a.assume.is_empty() || a.target.is_some()
+        if !a.function.is_empty()
+            || !a.ann.is_empty()
+            || !a.assume.is_empty()
+            || a.rom.is_some()
+            || a.target.is_some()
         {
             return usage(format!(
                 "{TARGET_NOTE}; {} is not one",
@@ -130,16 +141,20 @@ struct Entry<'a> {
 }
 
 fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
-    let set = match cli::load_set(file, &a.function, &a.ann, &a.assume) {
+    let set = match cli::load_set(file, a.rom.as_deref(), &a.function, &a.ann, &a.assume) {
         Ok(s) => s,
         Err(code) => return code,
     };
-    // the functions in the order they were given
-    let given: Vec<&Checked> = a
-        .function
+    // the functions in the order they were given, then the ROM jump-table entries (unit U17a)
+    let names: Vec<String> = a.function.iter().chain(&set.stubs).cloned().collect();
+    let given: Vec<&Checked> = names
         .iter()
         .filter_map(|n| set.members.iter().find(|m| &m.record.name == n))
         .collect();
+    let rom = set
+        .rom
+        .as_deref()
+        .map(|path| json!({ "file": rel(path), "name": rom::FILE, "sha256": rom::SHA256 }));
     let entries: Vec<Entry> = given
         .iter()
         .map(|m| Entry {
@@ -267,7 +282,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                 ("function".into(), json!(e.name)),
                 ("target".into(), json!("riscv32")),
                 ("theorem".into(), json!(theorem)),
-                ("set".into(), json!(a.function)),
+                ("set".into(), json!(names)),
                 ("callees".into(), json!(e.callees)),
                 (
                     "globals".into(),
@@ -278,6 +293,9 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     json!({ "reads": e.io.reads, "writes": e.io.writes }),
                 ),
             ]);
+            if let Some(r) = &rom {
+                row.insert("rom".into(), r.clone());
+            }
             row.extend(result.clone());
             rows.push(("checked", row));
         }
@@ -314,7 +332,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     format!(
                         "{} set of {n}: {}{}; ",
                         if assuming { "proved" } else { "closed" },
-                        a.function.join(", "),
+                        names.join(", "),
                         if e.callees.is_empty() {
                             String::new()
                         } else {
@@ -322,7 +340,12 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                         }
                     )
                 };
-                let notes = format!("{}{}", cli::globals_note(&e.globals), cli::io_note(&e.io));
+                let notes = format!(
+                    "{}{}{}",
+                    cli::rom_note(&set),
+                    cli::globals_note(&e.globals),
+                    cli::io_note(&e.io)
+                );
                 let notes = notes
                     .strip_prefix("; ")
                     .map_or(String::new(), |t| format!("{t}; "));
@@ -458,7 +481,11 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
             e.insert(
                 "evidence".into(),
                 json!({
-                    "lean_module": "nocompiler safe prove --target riscv32 (the functions' bytes from the ELF)",
+                    "lean_module": if row.get("rom").is_some() {
+                        "nocompiler safe prove --target riscv32 (the functions' bytes from the ELF and the ROM image)"
+                    } else {
+                        "nocompiler safe prove --target riscv32 (the functions' bytes from the ELF)"
+                    },
                     "theorem": format!(
                         "{} : {}for every function of the set, Meets code fn.fullDom fn.entry T fn.sig ∧ (∃ a s, Entry fn.fullDom fn.entry s ∧ (Sig.spec fn.sig T).pre a s ∧ Protected code ..) ∧ (∃ m, code.Loaded m)",
                         row["theorem"].as_str().unwrap_or(""),
@@ -472,6 +499,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
                     "set": row.get("set"),
                     "callees_proved": row.get("callees"),
                     "callees_assumed": row.get("assumes").cloned().unwrap_or(json!([])),
+                    "rom": row.get("rom"),
                 }),
             );
         }
@@ -480,7 +508,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature)",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature)",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;

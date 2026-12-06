@@ -84,6 +84,11 @@ pub struct CheckArgs {
     /// its signature). The result then depends on that contract holding for the callee's bytes.
     #[arg(long, value_name = "SYM=FILE.ann")]
     assume: Vec<String>,
+    /// riscv32: the ESP32-C61 mask ROM image (`esp32c61_rev100_rom.elf`, checked by its sha256):
+    /// a `--function` or `--assume` name the firmware has no function of is looked up there, and a
+    /// call through the ROM's jump table reaches the implementation named in the set.
+    #[arg(long, value_name = "ROM.elf")]
+    rom: Option<String>,
 }
 
 impl CheckArgs {
@@ -284,9 +289,13 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
         .and_then(|b| Target::of_elf(&b))
         == Some(Target::Riscv32);
     if !is_rv32_elf {
-        if !args.function.is_empty() || !args.ann.is_empty() || !args.assume.is_empty() {
+        if !args.function.is_empty()
+            || !args.ann.is_empty()
+            || !args.assume.is_empty()
+            || args.rom.is_some()
+        {
             eprintln!(
-                "--function, --ann and --assume name a function of a riscv32 ELF32 image; {} is not one",
+                "--function, --ann, --assume and --rom name functions of a riscv32 ELF32 image; {} is not one",
                 args.file
             );
             return Some(ExitCode::from(2));
@@ -328,6 +337,7 @@ fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
         functions: &args.function,
         anns: &args.ann,
         assumes: &args.assume,
+        rom: args.rom.as_deref(),
         export_lean: args.export_lean.as_deref(),
     }))
 }

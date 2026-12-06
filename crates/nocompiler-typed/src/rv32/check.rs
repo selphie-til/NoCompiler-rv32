@@ -751,8 +751,8 @@ pub struct Callee {
     pub dom: Dom,
 }
 
-/// The ROM is mapped below the IRAM (`0x40800000`) in the ESP32-C61 address space; a call into
-/// it is refused, because the ROM's bytes, sizes and stack use are not in the ELF.
+/// The ROM is mapped below the IRAM (`0x40800000`) in the ESP32-C61 address space. A call into it
+/// needs the ROM image (`--rom`, unit U17a): the firmware ELF has no bytes there.
 pub const ROM: std::ops::Range<u32> = 0x4000_0000..0x4080_0000;
 
 /// What `Lean`'s `Fn` has, with the names of the variables for diagnostics.
@@ -777,11 +777,22 @@ pub struct Fn {
     /// The functions a call may go to (`callees`): the ones of the closed set that this
     /// function calls, each with its full code region.
     pub callees: Vec<Callee>,
-    /// The names of the function symbols of the image, for the diagnostics of a refused call.
-    pub symbols: Vec<(u32, String)>,
+    /// What the image says of addresses outside the set, for the diagnostics of a refused call.
+    pub call_names: CallNames,
     /// The tails (unit U16, `tails`): sets of points that no edge leaves. A backward edge into a
     /// tail that does not hold its source needs no loop.
     pub tails: Vec<Vec<usize>>,
+}
+
+/// What a refused call's message may say of its target (nothing here changes a verdict).
+#[derive(Clone, Debug, Default)]
+pub struct CallNames {
+    /// The function symbols of the image (and of the ROM image, unit U17a) by address.
+    pub symbols: Vec<(u32, String)>,
+    /// (unit U17a) Why a call to a ROM address cannot go there, when the set knows more than the
+    /// symbols do: a jump-table entry whose implementation is not in the set, a function that
+    /// resets the chip, an address that is no ROM function.
+    pub rom: BTreeMap<u32, String>,
 }
 
 type R<T> = Result<T, Reject>;
@@ -1741,8 +1752,14 @@ impl Fn {
     fn outside_msg(&self, t: u32) -> String {
         // a call that is never made needs no callee (U11)
         const DEAD: &str = ". A call on a path that the facts rule out is accepted without it: if the call is never made (an `assert` on an argument), say so in the entry constraint (`where`), with the bounds of the word (`0 < p ∧ p < 2^32`, not `p ≠ 0`); a comparison (`bltu`, `bge`, ...) tells only of operands inside its window (`0 ≤ x ∧ x ≤ 5`, not `x ≤ 5`)";
-        let named = self.symbols.iter().find(|(a, _)| *a == t).map(|(_, n)| n);
+        let named = self
+            .call_names
+            .symbols
+            .iter()
+            .find(|(a, _)| *a == t)
+            .map(|(_, n)| n);
         let msg = match named {
+            _ if self.call_names.rom.contains_key(&t) => self.call_names.rom[&t].clone(),
             Some(n) if n == &self.name => format!(
                 "the call goes to {t:#010x}, this function itself; a recursive call is not supported (the closed set has no cycle)"
             ),
@@ -1750,8 +1767,10 @@ impl Fn {
                 "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run, or `--assume {n}=FILE.ann` to assume its contract (the result is then `proved_assuming`)"
             ),
             None if ROM.contains(&t) => format!(
-                "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): a ROM function has no bytes or size in the image, so a call to it can neither be proved nor assumed",
-                ROM.start, ROM.end
+                "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): give the ROM image (`--rom {}`) and add the ROM function to the set (`--function IMPL --ann FILE.ann`) or assume it (`--assume IMPL=FILE.ann`)",
+                ROM.start,
+                ROM.end,
+                super::rom::FILE
             ),
             None => format!(
                 "the call goes to {t:#010x}, which is not the entry of a function symbol of the image, and not in the closed set"

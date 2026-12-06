@@ -21,6 +21,7 @@ pub mod check;
 pub mod cli;
 pub mod infer;
 pub mod lean;
+pub mod rom;
 pub mod witness;
 
 use nocompiler_rv::rv32_elf::{Code, Image};
@@ -98,6 +99,12 @@ pub struct SetChecked {
     /// The callees whose contracts are assumed (U9c), in the order given. Their segments follow
     /// the members' in `image`.
     pub assumed: Vec<Assumed>,
+    /// (unit U17a) The members that no `--function` named: the ROM jump-table entries the given
+    /// functions call, each with its implementation's signature.
+    pub stubs: Vec<String>,
+    /// (unit U17a) The `--rom` image's path, when some segment of `image` is its bytes: the result
+    /// then rests on ROM-1 (docs/isa/trust.md), and says so.
+    pub rom: Option<String>,
 }
 
 /// A callee whose contract is assumed, not proved (unit U9c): its bytes are a segment of the
@@ -233,24 +240,72 @@ pub fn check_set_assuming(
     fns: &[(&str, &str)],
     assumed: &[(&str, &str)],
 ) -> Result<SetChecked, SetError> {
+    check_set_rom(elf, None, fns, assumed)
+}
+
+/// Where the `.ann` of a jump-table entry comes from: the function of the set, or the assumed
+/// callee, that the entry's `jal zero` goes to.
+#[derive(Clone, Copy)]
+enum Impl {
+    Member(usize),
+    Assumed(usize),
+}
+
+/// [`check_set_assuming`] with the ROM image (unit U17a, [`rom`]). A name the firmware has no
+/// function of is looked up in the ROM image, and its bytes there are a segment of the image like
+/// any other. A call from a function of the set to a jump-table entry of the ROM
+/// (`rv32_elf::stub`) whose implementation is in the set, or assumed, adds the entry to the set: a
+/// 4-byte function with the implementation's `.ann` (its header; the entry has one instruction),
+/// whose `jal zero` is a tail call to the implementation. The functions that reset the chip
+/// ([`rom::NORETURN`]) are refused, named or called.
+pub fn check_set_rom(
+    elf: &[u8],
+    rom: Option<&rom::Rom>,
+    fns: &[(&str, &str)],
+    assumed: &[(&str, &str)],
+) -> Result<SetChecked, SetError> {
     let set = |m: String| (String::new(), Failure::Set(m));
-    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let noreturn: Vec<u32> = rom.map(rom::Rom::noreturn).unwrap_or_default();
+    let mut names: BTreeSet<String> = BTreeSet::new();
     for (n, _) in fns {
-        if !names.insert(n) {
+        if !names.insert(n.to_string()) {
             return Err(set(format!("`{n}` is named twice")));
         }
     }
+    let resets = |n: &str| {
+        set(format!(
+            "`{n}` resets the chip, so it never returns on the chip, though its bytes return; it is refused by name (docs/isa/trust.md, \"The ROM\")"
+        ))
+    };
+    // the members: the functions given, then the jump-table entries they call
+    let mut mnames: Vec<String> = Vec::new();
     let mut codes: Vec<Code> = Vec::new();
+    let mut in_rom: Vec<bool> = Vec::new();
     for (n, _) in fns {
-        let c = nocompiler_rv::rv32_elf::function(elf, n)
-            .map_err(|e| (n.to_string(), Failure::Elf(e)))?;
+        let (c, r) = read_function(elf, rom, n).map_err(|e| (n.to_string(), Failure::Elf(e)))?;
+        if r && noreturn.contains(&c.base) {
+            return Err(resets(n));
+        }
+        mnames.push(n.to_string());
         codes.push(c);
+        in_rom.push(r);
     }
+    let mut anns: Vec<ann::Ann> = fns
+        .iter()
+        .zip(&in_rom)
+        .map(|((n, text), r)| {
+            parse_ann(elf, *r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))
+        })
+        .collect::<Result<_, _>>()?;
+    // the header the `.ann` of each member is for (a jump-table entry's is its implementation's)
+    let mut sig_names: Vec<String> = mnames.clone();
     // the assumed callees: their bytes, the screen, and the signature of the `.ann`
     let mut acodes: Vec<Code> = Vec::new();
+    let mut a_in_rom: Vec<bool> = Vec::new();
+    let mut aanns: Vec<ann::Ann> = Vec::new();
     let mut asigs: Vec<(crate::sig::Sig, String)> = Vec::new();
     for (n, text) in assumed {
-        if !names.insert(n) {
+        if !names.insert(n.to_string()) {
             return Err((
                 n.to_string(),
                 Failure::Assume {
@@ -268,12 +323,15 @@ pub fn check_set_assuming(
                 },
             )
         };
-        let c = nocompiler_rv::rv32_elf::function(elf, n).map_err(|e| {
+        let (c, r) = read_function(elf, rom, n).map_err(|e| {
             refuse(format!(
-                "its bytes cannot be read from the image ({e}); an assumed callee needs its own bytes in the ELF, which a ROM function does not have"
+                "its bytes cannot be read from the image ({e}); an assumed callee needs its own bytes in the ELF, or in the ROM image (`--rom`) for a ROM function"
             ))
         })?;
-        let a = parse_ann(elf, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
+        if r && noreturn.contains(&c.base) {
+            return Err(resets(n));
+        }
+        let a = parse_ann(elf, r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
         let sig = infer::signature(n, &a).map_err(|rejects| {
             (
                 n.to_string(),
@@ -292,11 +350,93 @@ pub fn check_set_assuming(
             .collect::<Vec<_>>()
             .join(" ");
         acodes.push(c);
+        a_in_rom.push(r);
+        aanns.push(a);
         asigs.push((sig, sig_text));
     }
-    let all: Vec<(&str, &Code)> = fns
+    // (unit U17a) the ROM addresses the members call: a jump-table entry to a function of the set
+    // or an assumed one joins the set; any other gets the message of its refused call
+    let mut rom_calls: BTreeMap<u32, String> = BTreeMap::new();
+    if let Some(r) = rom {
+        let rom_fns = nocompiler_rv::rv32_elf::function_symbols(&r.bytes).unwrap_or_default();
+        let fn_at = |a: u32| rom_fns.iter().find(|(b, _, _)| *b == a).map(|(_, _, n)| n);
+        let given = codes.len();
+        for k in 0..given {
+            for t in call_targets(&codes[k]) {
+                let known = codes.iter().chain(&acodes).any(|c| c.base == t);
+                if !check::ROM.contains(&t) || known || rom_calls.contains_key(&t) {
+                    continue;
+                }
+                let st = nocompiler_rv::rv32_elf::stub(&r.bytes, t);
+                let resets_at = |a: u32| noreturn.contains(&a);
+                let msg = match &st {
+                    Ok(s) if resets_at(t) || resets_at(s.target) => Some(format!(
+                        "the call goes to `{}` ({t:#010x}), the ROM's jump-table entry of `{}`, which resets the chip: it never returns on the chip, though its bytes return, and it is refused by name (docs/isa/trust.md, \"The ROM\")",
+                        s.name,
+                        fn_at(s.target).map_or("?", String::as_str)
+                    )),
+                    Ok(s) => {
+                        let im = codes[..given]
+                            .iter()
+                            .position(|c| c.base == s.target)
+                            .map(Impl::Member)
+                            .or_else(|| {
+                                acodes
+                                    .iter()
+                                    .position(|c| c.base == s.target)
+                                    .map(Impl::Assumed)
+                            });
+                        match im {
+                            Some(im) => {
+                                let (sig_name, a) = match im {
+                                    Impl::Member(i) => (mnames[i].clone(), anns[i].clone()),
+                                    Impl::Assumed(j) => {
+                                        (assumed[j].0.to_string(), aanns[j].clone())
+                                    }
+                                };
+                                if !names.insert(s.name.clone()) {
+                                    return Err(set(format!("`{}` is named twice", s.name)));
+                                }
+                                mnames.push(s.name.clone());
+                                codes.push(s.code.clone());
+                                in_rom.push(true);
+                                sig_names.push(sig_name);
+                                anns.push(ann::Ann {
+                                    blocks: Vec::new(),
+                                    ..a
+                                });
+                                None
+                            }
+                            None => {
+                                let im = fn_at(s.target)
+                                    .map_or_else(|| format!("{:#010x}", s.target), String::clone);
+                                Some(format!(
+                                    "the call goes to `{}` ({t:#010x}), the ROM's jump-table entry of `{im}` ({:#010x}): add `--function {im} --ann FILE.ann` (the entry then joins the set with that signature) or `--assume {im}=FILE.ann`",
+                                    s.name, s.target
+                                ))
+                            }
+                        }
+                    }
+                    Err(_) if resets_at(t) => Some(format!(
+                        "the call goes to `{}` ({t:#010x}), which resets the chip: it never returns on the chip, though its bytes return, and it is refused by name (docs/isa/trust.md, \"The ROM\")",
+                        fn_at(t).map_or("?", String::as_str)
+                    )),
+                    Err(_) if fn_at(t).is_some() => None,
+                    Err(e) => Some(format!(
+                        "the call goes to {t:#010x}, in the ROM region, which is neither a jump-table entry ({e}) nor the entry of a function of the ROM image {}",
+                        r.path
+                    )),
+                };
+                if let Some(m) = msg {
+                    rom_calls.insert(t, m);
+                }
+            }
+        }
+    }
+    let stubs: Vec<String> = mnames[fns.len()..].to_vec();
+    let all: Vec<(&str, &Code)> = mnames
         .iter()
-        .map(|(n, _)| *n)
+        .map(String::as_str)
         .chain(assumed.iter().map(|(n, _)| *n))
         .zip(codes.iter().chain(&acodes))
         .collect();
@@ -313,10 +453,6 @@ pub fn check_set_assuming(
             )
         }));
     }
-    let anns: Vec<ann::Ann> = fns
-        .iter()
-        .map(|(n, text)| parse_ann(elf, text, n).map_err(|e| (n.to_string(), Failure::Ann(e))))
-        .collect::<Result<_, _>>()?;
     // the call graph on the set's functions
     let by_entry: BTreeMap<u32, usize> =
         codes.iter().enumerate().map(|(i, c)| (c.base, i)).collect();
@@ -362,29 +498,40 @@ pub fn check_set_assuming(
     let order = callee_first_order(&edges).map_err(|cyc| {
         set(format!(
             "the functions call each other in a cycle: {}; recursion is not supported (the closed set has no cycle)",
-            cyc.iter().map(|j| fns[*j].0).collect::<Vec<_>>().join(" -> ")
+            cyc.iter()
+                .map(|j| mnames[*j].as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ")
         ))
     })?;
-    let mut symbols: Vec<(u32, String)> = fns
+    let mut symbols: Vec<(u32, String)> = mnames
         .iter()
         .zip(&codes)
-        .map(|((n, _), c)| (c.base, n.to_string()))
+        .map(|(n, c)| (c.base, n.clone()))
         .collect();
     symbols.extend(
         nocompiler_rv::rv32_elf::function_symbols(elf)
             .unwrap_or_default()
             .into_iter()
+            .chain(
+                rom.and_then(|r| nocompiler_rv::rv32_elf::function_symbols(&r.bytes).ok())
+                    .unwrap_or_default(),
+            )
             .map(|(a, _, n)| (a, n)),
     );
+    let call_names = check::CallNames {
+        symbols,
+        rom: rom_calls,
+    };
     let mut done: BTreeMap<usize, Checked> = BTreeMap::new();
     for &i in &order {
-        let (name, _) = fns[i];
+        let name = mnames[i].as_str();
         let mut callees: Vec<check::Callee> = edges[i]
             .iter()
             .map(|j| {
                 let m = &done[j];
                 check::Callee {
-                    name: fns[*j].0.to_string(),
+                    name: mnames[*j].clone(),
                     entry: m.record.entry,
                     sig: m.record.sig.clone(),
                     dom: m.record.full_dom(),
@@ -398,17 +545,23 @@ pub fn check_set_assuming(
             dom: assume::dom(&acodes[*j]),
         }));
         let code = codes[i].clone();
-        let record = infer::build_in(&code, name, &anns[i], callees, symbols.clone()).map_err(
-            |rejects| {
-                (
-                    name.to_string(),
-                    Failure::Record {
-                        entry: code.base,
-                        rejects,
-                    },
-                )
-            },
-        )?;
+        let record = infer::build_as(
+            &code,
+            name,
+            &sig_names[i],
+            &anns[i],
+            callees,
+            call_names.clone(),
+        )
+        .map_err(|rejects| {
+            (
+                name.to_string(),
+                Failure::Record {
+                    entry: code.base,
+                    rejects,
+                },
+            )
+        })?;
         let outcome = record.check(&code);
         done.insert(
             i,
@@ -425,6 +578,7 @@ pub fn check_set_assuming(
         .rev()
         .map(|i| done.remove(i).expect("every function was checked"))
         .collect();
+    let uses_rom = in_rom.iter().chain(&a_in_rom).any(|r| *r);
     let assumed: Vec<Assumed> = assumed
         .iter()
         .zip(acodes)
@@ -447,14 +601,54 @@ pub fn check_set_assuming(
         image,
         members,
         assumed,
+        stubs,
+        rom: if uses_rom {
+            rom.map(|r| r.path.clone())
+        } else {
+            None
+        },
     })
+}
+
+/// The bytes of the function `name`, and whether they are the ROM image's: the firmware's
+/// function of that name, or (unit U17a) when the firmware has none in a section, the ROM image's.
+/// The firmware's names for ROM functions are absolute symbols (`NOTYPE`, or `FUNC` such as
+/// `__lshrdi3`) at their jump-table entries, which name no bytes of the firmware.
+fn read_function(elf: &[u8], rom: Option<&rom::Rom>, name: &str) -> Result<(Code, bool), String> {
+    let app_err = match nocompiler_rv::rv32_elf::function(elf, name) {
+        Ok(c) => return Ok((c, false)),
+        Err(e) => e,
+    };
+    let own = nocompiler_rv::rv32_elf::function_symbols(elf).map_err(|_| app_err.clone())?;
+    if own.iter().any(|(_, _, n)| n == name) {
+        return Err(app_err);
+    }
+    let Some(r) = rom else {
+        return Err(match nocompiler_rv::rv32_elf::symbol_addr(elf, name) {
+            Ok(a) if check::ROM.contains(&a) => format!(
+                "{app_err}; it is at {a:#010x}, in the ROM: give the ROM image, `--rom {}`",
+                rom::FILE
+            ),
+            _ => app_err,
+        });
+    };
+    nocompiler_rv::rv32_elf::function(&r.bytes, name)
+        .map(|c| (c, true))
+        .map_err(|e| format!("{app_err}; in the ROM image {}: {e}", r.path))
 }
 
 /// Read the `.ann` text of the function `sym`, with its `global SYM ro|rw` lines expanded from the
 /// data objects of the ELF32 image `elf` (unit U15a, [`ann::expand_globals`]) and `__global_pointer$`
-/// replaced with its address (unit U15c, [`ann::expand_gp`]).
-fn parse_ann(elf: &[u8], text: &str, sym: &str) -> Result<ann::Ann, ann::AnnError> {
+/// replaced with its address (unit U15c, [`ann::expand_gp`]). The `.ann` of a ROM function
+/// (`in_rom`, unit U17a) names neither: the ROM's data objects are unit U17b.
+fn parse_ann(elf: &[u8], in_rom: bool, text: &str, sym: &str) -> Result<ann::Ann, ann::AnnError> {
     let mut a = ann::parse(text, sym)?;
+    if in_rom {
+        const NO_SYM: &str = "the .ann of a ROM function names no symbol of an image (the ROM's data objects are not supported yet); write the address as a number";
+        ann::expand_gp(&mut a, || Err(NO_SYM.into()))?;
+        ann::expand_globals(&mut a, |_| Err(NO_SYM.into()))?;
+        return Ok(a);
+    }
     ann::expand_gp(&mut a, || {
         nocompiler_rv::rv32_elf::symbol_addr(elf, ann::GP_SYM)
     })?;

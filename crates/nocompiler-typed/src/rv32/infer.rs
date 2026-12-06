@@ -25,7 +25,9 @@
 //! so that the checker can say why.
 
 use super::ann::{Ann, AnnText};
-use super::check::{Callee, Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of};
+use super::check::{
+    CallNames, Callee, Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of,
+};
 use crate::formula::Formula;
 use crate::isa::Reg;
 use crate::lin::{Lin, Names, Var};
@@ -190,25 +192,38 @@ pub fn signature(name: &str, ann: &Ann) -> Result<sig::Sig, Rejects> {
 /// Build the record of the function `name` (code `code`) from its `.ann`, for a function that
 /// calls nothing (a call is then refused: no function is in its table).
 pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
-    build_in(code, name, ann, vec![], vec![])
+    build_in(code, name, ann, vec![], CallNames::default())
 }
 
 /// Build the record of the function `name` (code `code`) from its `.ann`, with the table of the
-/// functions it may call (`callees`) and the names of the image's function symbols (`symbols`,
+/// functions it may call (`callees`) and what the image says of other addresses (`call_names`,
 /// for the message of a refused call).
 pub fn build_in(
     code: &Code,
     name: &str,
     ann: &Ann,
     callees: Vec<Callee>,
-    symbols: Vec<(u32, String)>,
+    call_names: CallNames,
+) -> Result<Fn, Rejects> {
+    build_as(code, name, name, ann, callees, call_names)
+}
+
+/// [`build_in`] for a function whose `.ann` is another function's (unit U17a): a ROM jump-table
+/// entry `name` has the signature of its implementation `sig_name`, the function the header names.
+pub fn build_as(
+    code: &Code,
+    name: &str,
+    sig_name: &str,
+    ann: &Ann,
+    callees: Vec<Callee>,
+    call_names: CallNames,
 ) -> Result<Fn, Rejects> {
     let size = code.halves.len();
     let entry = code.base;
     let mut errs: Rejects = Vec::new();
 
     // ---- the signature ----
-    let (sig, mut names) = header_sig(name, ann)?;
+    let (sig, mut names) = header_sig(sig_name, ann)?;
     let sig_scope: Scope = sig
         .params
         .iter()
@@ -476,7 +491,7 @@ pub fn build_in(
         names,
         queries: Cell::new(0),
         callees,
-        symbols,
+        call_names,
         tails,
     };
 

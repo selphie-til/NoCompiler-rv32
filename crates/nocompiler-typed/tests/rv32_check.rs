@@ -1357,7 +1357,7 @@ fn flash_variant(at: usize, patch: &[u16]) -> Vec<nocompiler_typed::rv32::check:
         })
         .collect();
     let a = ann_::parse(&ann("flash_init_state"), "flash_init_state").unwrap();
-    match infer::build_in(&code, "flash_init_state", &a, callees, vec![]) {
+    match infer::build_in(&code, "flash_init_state", &a, callees, Default::default()) {
         Ok(f) => f.check(&code).rejects,
         Err(rejects) => rejects,
     }
@@ -1724,4 +1724,200 @@ fn the_globals_a_function_reads_and_writes_are_reported() {
     let c = run("vTaskSuspendAll", &no_rw).unwrap();
     assert!(!c.outcome.accepted());
     assert_eq!(globals(&c), (s(&[]), s(&[])));
+}
+
+// ---- unit U17a: the ROM image (`--rom`) ----
+
+fn rom() -> nocompiler_typed::rv32::rom::Rom {
+    let p = root().join("tests/rv32/fixtures/esp32c61_rev100_rom.elf");
+    nocompiler_typed::rv32::rom::Rom::read(p.to_str().unwrap()).unwrap()
+}
+
+fn with_rom(
+    elf: &[u8],
+    fns: &[(&str, &str)],
+    assumed: &[(&str, &str)],
+) -> Result<SetChecked, SetError> {
+    nocompiler_typed::rv32::check_set_rom(elf, Some(&rom()), fns, assumed)
+}
+
+/// `elf` with the 32-bit word at the address `addr` of its code replaced by `word`.
+fn patched(elf: &[u8], addr: u32, word: u32) -> Vec<u8> {
+    let e = nocompiler_rv::elf::Elf::parse(elf).unwrap();
+    let a = u64::from(addr);
+    let s = e
+        .sections
+        .iter()
+        .find(|s| s.addr <= a && a + 4 <= s.addr + s.size && s.flags & 0x4 != 0)
+        .unwrap();
+    let off = (s.offset + a - s.addr) as usize;
+    let mut out = elf.to_vec();
+    out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    out
+}
+
+#[test]
+fn only_the_pinned_rom_image_is_read() {
+    let p = root().join("tests/rv32/fixtures/esp32c61.elf");
+    let e = nocompiler_typed::rv32::rom::Rom::read(p.to_str().unwrap())
+        .err()
+        .unwrap();
+    assert!(
+        e.contains("[rom] sha256 ") && e.contains(nocompiler_typed::rv32::rom::SHA256),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_rom_function_joins_the_set_through_its_jump_table_entry() {
+    let (caller, imp) = (
+        ann("cache_hal_get_cache_line_size"),
+        ann("Cache_Get_Line_Size"),
+    );
+    let fns = [
+        ("cache_hal_get_cache_line_size", caller.as_str()),
+        ("Cache_Get_Line_Size", imp.as_str()),
+    ];
+    let s = with_rom(&elf(), &fns, &[]).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert_eq!(s.stubs, ["__call_Cache_Get_Line_Size"]);
+    assert!(s.rom.is_some());
+    let names: Vec<&str> = s.members.iter().map(|m| m.record.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "cache_hal_get_cache_line_size",
+            "__call_Cache_Get_Line_Size",
+            "Cache_Get_Line_Size"
+        ]
+    );
+    for m in &s.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+    // the entry: 4 bytes at 0x40000614, the implementation's signature, a tail call to it
+    let stub = &s.members[1].record;
+    assert_eq!((stub.entry, stub.size), (0x4000_0614, 2));
+    assert_eq!(
+        format!("{:?}", stub.sig),
+        format!("{:?}", s.members[2].record.sig)
+    );
+    assert_eq!(stub.callees.len(), 1);
+    assert_eq!(
+        (stub.callees[0].name.as_str(), stub.callees[0].entry),
+        ("Cache_Get_Line_Size", 0x4002_ae14)
+    );
+    // segments from both images, apart
+    let bases: Vec<u32> = s.image.segs.iter().map(|c| c.base).collect();
+    assert_eq!(bases, [0x4080_51dc, 0x4000_0614, 0x4002_ae14]);
+    assert_eq!(s.image.overlap(), None);
+    // without the ROM image the implementation has no bytes: the firmware's symbol of that name is
+    // an absolute one at the jump-table entry
+    let e = check_set(&elf(), &fns).err().unwrap();
+    assert!(
+        matches!(&e, (n, Failure::Elf(m)) if n == "Cache_Get_Line_Size" && m.contains("--rom esp32c61_rev100_rom.elf")),
+        "{e:?}"
+    );
+    // a set with nothing from the ROM does not rest on it
+    let leaf = ann("esp_reset_reason_get_hint");
+    let s = with_rom(&elf(), &[("esp_reset_reason_get_hint", leaf.as_str())], &[]).unwrap();
+    assert!(s.rom.is_none() && s.stubs.is_empty());
+}
+
+#[test]
+fn a_rom_implementation_may_be_assumed_behind_its_entry() {
+    let (caller, imp) = (
+        ann("cache_hal_get_cache_line_size"),
+        ann("Cache_Get_Line_Size"),
+    );
+    let s = with_rom(
+        &elf(),
+        &[("cache_hal_get_cache_line_size", caller.as_str())],
+        &[("Cache_Get_Line_Size", imp.as_str())],
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert_eq!(s.stubs, ["__call_Cache_Get_Line_Size"]);
+    assert_eq!(s.members.len(), 2);
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    assert_eq!(s.assumed.len(), 1);
+    assert_eq!(s.assumed[0].code.base, 0x4002_ae14);
+}
+
+#[test]
+fn rom_calls_that_cannot_join_the_set_are_refused() {
+    let caller = ann("cache_hal_get_cache_line_size");
+    let msg = |s: &SetChecked| {
+        let m = s
+            .members
+            .iter()
+            .find(|m| m.record.name == "cache_hal_get_cache_line_size")
+            .unwrap();
+        assert!(!m.outcome.accepted());
+        let r = &m.outcome.rejects[0];
+        assert_eq!((r.rule, r.offset), (Rule::Call, Some(0x16)));
+        r.msg.clone()
+    };
+    // the implementation is not in the set: the message names it
+    let s = with_rom(
+        &elf(),
+        &[("cache_hal_get_cache_line_size", caller.as_str())],
+        &[],
+    )
+    .unwrap();
+    assert!(s.stubs.is_empty());
+    let m = msg(&s);
+    assert!(
+        m.contains("`__call_Cache_Get_Line_Size` (0x40000614), the ROM's jump-table entry of `Cache_Get_Line_Size` (0x4002ae14): add `--function Cache_Get_Line_Size --ann FILE.ann`"),
+        "{m}"
+    );
+    // the tail call redirected to `__call_software_reset` (0x40000094): `jalr zero, -346(t1)`
+    let reset = patched(&elf(), 0x4080_51f2, 0xea63_0067);
+    let imp = ann("Cache_Get_Line_Size");
+    let s = with_rom(
+        &reset,
+        &[
+            ("cache_hal_get_cache_line_size", caller.as_str()),
+            ("Cache_Get_Line_Size", imp.as_str()),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(s.stubs.is_empty());
+    let m = msg(&s);
+    assert!(
+        m.contains("`__call_software_reset` (0x40000094), the ROM's jump-table entry of `software_reset`, which resets the chip"),
+        "{m}"
+    );
+    // without the ROM image: give it
+    let s = check_set(
+        &elf(),
+        &[("cache_hal_get_cache_line_size", caller.as_str())],
+    )
+    .unwrap();
+    let m = msg(&s);
+    assert!(
+        m.contains("in the ROM region") && m.contains("`--rom esp32c61_rev100_rom.elf`"),
+        "{m}"
+    );
+    // the functions that reset the chip cannot be named, proved or assumed
+    let any = "#: fn F []\n#:   stack 0\n";
+    for n in ["software_reset", "software_reset_cpu"] {
+        let a = any.replace('F', n);
+        let e = with_rom(&elf(), &[(n, a.as_str())], &[]).err().unwrap();
+        assert!(
+            matches!(&e, (_, Failure::Set(m)) if m.contains(&format!("`{n}` resets the chip"))),
+            "{e:?}"
+        );
+        let e = with_rom(
+            &elf(),
+            &[("cache_hal_get_cache_line_size", caller.as_str())],
+            &[(n, a.as_str())],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(&e, (_, Failure::Set(_))), "{e:?}");
+    }
 }

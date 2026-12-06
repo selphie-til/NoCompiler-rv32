@@ -500,6 +500,7 @@ dependencies = [
  "nocompiler-core",
  "nocompiler-rv",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

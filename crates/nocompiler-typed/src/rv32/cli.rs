@@ -9,6 +9,11 @@
 //! nc_sum: REJECTED nc_sum+0x12 (0x42006266): [load] the 4-byte access at ...
 //! ```
 //!
+//! (unit U17a) `--rom ROM.elf` gives the ESP32-C61 mask ROM ([`super::rom`]): a name the image has
+//! no function of is looked up there, the ROM jump-table entries the functions call join the set
+//! (each gets its own line after the functions given), and a set with ROM bytes says `; rom
+//! esp32c61_rev100_rom.elf sha256 …`. A file with another sha256 is invalid input (3).
+//!
 //! A function that reads or writes the peripheral window gets `; peripheral reads EFUSE0` and
 //! `; peripheral writes ...` inside the parentheses ([`io_note`]), and one that reads or writes a
 //! global variable `; global reads xTickCount` and `; global writes ...` before them
@@ -42,6 +47,8 @@ pub struct Request<'a> {
     pub anns: &'a [String],
     /// `SYM=FILE.ann` for each callee whose contract is assumed (U9c).
     pub assumes: &'a [String],
+    /// The ROM image (unit U17a, `--rom`).
+    pub rom: Option<&'a str>,
     pub export_lean: Option<&'a str>,
 }
 
@@ -74,6 +81,7 @@ fn print_reject(name: &str, entry: u32, r: &check::Reject) {
 /// message is already printed).
 pub fn load_set(
     file: &str,
+    rom: Option<&str>,
     functions: &[String],
     anns: &[String],
     assumes: &[String],
@@ -84,6 +92,10 @@ pub fn load_set(
     let elf = match std::fs::read(file) {
         Ok(b) => b,
         Err(e) => return Err(invalid(format!("{file}: {e}"))),
+    };
+    let rom = match rom.map(super::rom::Rom::read).transpose() {
+        Ok(r) => r,
+        Err(e) => return Err(invalid(e)),
     };
     let mut texts = Vec::new();
     for ann in anns {
@@ -132,7 +144,7 @@ pub fn load_set(
             })
             .unwrap_or("")
     };
-    match super::check_set_assuming(&elf, &pairs, &assumed_pairs) {
+    match super::check_set_rom(&elf, rom.as_ref(), &pairs, &assumed_pairs) {
         Ok(c) => Ok(c),
         Err((function, Failure::Elf(e))) => Err(invalid(format!("{file}: {function}: {e}"))),
         Err((function, Failure::Ann(e))) => Err(invalid(format!(
@@ -180,6 +192,16 @@ pub fn assumes_note(assumed: &[super::Assumed]) -> String {
     format!("; assumes {}", list.join("; "))
 }
 
+/// `; rom esp32c61_rev100_rom.elf sha256 …` when some segment of the set's image is the ROM's
+/// (unit U17a; the result then rests on ROM-1), or nothing.
+pub fn rom_note(set: &super::SetChecked) -> String {
+    if set.rom.is_some() {
+        format!("; {}", super::rom::note())
+    } else {
+        String::new()
+    }
+}
+
 /// `; peripheral reads B, ...; peripheral writes B, ...` for the blocks of the peripheral window a
 /// function reads and writes (the parts that are empty are left out), or nothing. It is a report
 /// of the Rust checker's view, not part of `checked` or `proved`.
@@ -215,7 +237,7 @@ pub fn print_rejects(function: &str, checked: &super::Checked) {
 
 pub fn run(req: &Request) -> ExitCode {
     let started = std::time::Instant::now();
-    let set = match load_set(req.file, req.functions, req.anns, req.assumes) {
+    let set = match load_set(req.file, req.rom, req.functions, req.anns, req.assumes) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -225,17 +247,18 @@ pub fn run(req: &Request) -> ExitCode {
     {
         return code;
     }
-    // the lines come in the order the functions were given
+    // the lines come in the order the functions were given, then the ROM jump-table entries
     let mut ok = true;
-    for name in req.functions {
+    for name in req.functions.iter().chain(&set.stubs) {
         let Some(m) = set.members.iter().find(|m| &m.record.name == name) else {
             continue;
         };
         if m.outcome.accepted() {
             println!(
-                "{name}: checked ({} queries, {micros} µs{}{}{})",
+                "{name}: checked ({} queries, {micros} µs{}{}{}{})",
                 m.record.queries.get(),
                 assumes_note(&set.assumed),
+                rom_note(&set),
                 globals_note(&m.globals()),
                 io_note(&m.io_blocks())
             );

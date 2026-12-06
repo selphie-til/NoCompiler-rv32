@@ -81,6 +81,12 @@ pub struct Args {
     /// signature, which nothing checks.
     #[arg(long, value_name = "SYM=FILE.ann")]
     assume: Vec<String>,
+    /// riscv32: the ESP32-C61 mask ROM image (`esp32c61_rev100_rom.elf`, checked by its sha256):
+    /// a `--function` or `--assume` name the image has no function of is looked up there, and a
+    /// call through the ROM's jump table reaches the implementation named in the set. A result
+    /// with ROM bytes rests on the chip's ROM being that file (docs/isa/trust.md, ROM-1).
+    #[arg(long, value_name = "ROM.elf")]
+    rom: Option<String>,
     /// riscv32: the target, checked against the image's (it is read from the image).
     #[arg(long, value_parser = |v: &str| nocompiler_typed::target::Target::parse(v).ok_or("expected riscv64, aarch64 or riscv32"))]
     target: Option<nocompiler_typed::target::Target>,

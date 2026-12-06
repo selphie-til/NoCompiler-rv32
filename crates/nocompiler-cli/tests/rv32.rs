@@ -2386,7 +2386,7 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
             "{cmd}: {all}"
         );
         assert!(!all.contains("proved"), "{cmd}: {all}");
-        // a ROM function: no bytes in the image
+        // a ROM function without the ROM image (`--rom`, unit U17a): no bytes in the image
         let a = ann_for("esp_rom_printf");
         let (code, all) = run(
             cmd,
@@ -2403,7 +2403,7 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         assert!(
             all.contains(
                 "esp_rom_printf: REJECTED [assume] its bytes cannot be read from the image"
-            ) && all.contains("a ROM function does not have"),
+            ) && all.contains("give the ROM image, `--rom esp32c61_rev100_rom.elf`"),
             "{cmd}: {all}"
         );
         // a callee that passes the screen but that no function of the set calls
@@ -2868,4 +2868,232 @@ fn safe_prove_proves_backward_edges_into_a_tail() {
         text.contains("axioms propext, Classical.choice, Quot.sound; "),
         "{text}"
     );
+}
+
+fn rom_elf() -> String {
+    root()
+        .join("tests/rv32/fixtures/esp32c61_rev100_rom.elf")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// What `--rom` refuses, without Lean (unit U17a): a ROM image other than the pinned one (3), the
+/// option on an image that is not riscv32 (2), and the ROM functions that reset the chip, named as
+/// a function of the set or assumed (1).
+#[test]
+fn safe_check_and_prove_refuse_rom_misuse() {
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let caller = fixture_ann("cache_hal_get_cache_line_size");
+    let dir = Scratch::new("rom-misuse");
+    let other = dir.path("other_rom.elf");
+    let mut bytes = std::fs::read(&rom).unwrap();
+    bytes.push(0);
+    std::fs::write(&other, bytes).unwrap();
+    let reset = dir.path("software_reset.ann");
+    std::fs::write(&reset, "#: fn software_reset []\n#:   stack 0\n").unwrap();
+    let assume = format!("software_reset={reset}");
+    for cmd in ["check", "prove"] {
+        let run = |extra: &[&str]| {
+            let mut args = vec!["safe", cmd, &elf as &str];
+            args.extend_from_slice(extra);
+            let out = nc(&args);
+            (
+                out.status.code(),
+                format!("{}{}", stdout(&out), stderr(&out)),
+            )
+        };
+        let (code, all) = run(&[
+            "--rom",
+            &other,
+            "--function",
+            "cache_hal_get_cache_line_size",
+            "--ann",
+            &caller,
+        ]);
+        assert_eq!(code, Some(3), "{cmd}: {all}");
+        assert!(
+            all.contains("[rom] sha256 ")
+                && all.contains("is not that of esp32c61_rev100_rom.elf (c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e)"),
+            "{cmd}: {all}"
+        );
+        let (code, all) = run(&[
+            "--rom",
+            &rom,
+            "--function",
+            "software_reset",
+            "--ann",
+            &reset,
+        ]);
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("REJECTED [set] `software_reset` resets the chip"),
+            "{cmd}: {all}"
+        );
+        let (code, all) = run(&[
+            "--rom",
+            &rom,
+            "--function",
+            "cache_hal_get_cache_line_size",
+            "--ann",
+            &caller,
+            "--assume",
+            &assume,
+        ]);
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("`software_reset` resets the chip"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains("proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+        // `--rom` with an image that is not riscv32 (an RV64 typed assembly text)
+        let text = root().join("examples/typed/sum.s");
+        let out = nc(&["safe", cmd, "--rom", &rom, text.to_str().unwrap()]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(2), "{cmd}: {all}");
+        assert!(all.contains("--rom"), "{cmd}: {all}");
+    }
+}
+
+/// The callers of ROM functions of unit U17a, proved with the ROM image (`--rom`): each closed set
+/// holds the firmware functions, the ROM implementations named by `--function`, and the ROM
+/// jump-table entries the callers go through, which `--rom` adds with their implementation's
+/// signature. Every line `proved` and names the ROM image and its sha256; the module's image has
+/// segments of both ELF files and proves them disjoint and loadable. Then the ROM implementation
+/// assumed instead (`proved_assuming`). Needs Lean.
+#[test]
+fn safe_prove_proves_callers_of_rom_functions() {
+    const TEST: &str = "safe_prove_proves_callers_of_rom_functions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-rom");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    const ROM_NOTE: &str = "rom esp32c61_rev100_rom.elf sha256 c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e; ";
+    let sets: [(&[&str], &[&str]); 3] = [
+        (
+            &["cache_hal_get_cache_line_size", "Cache_Get_Line_Size"],
+            &["__call_Cache_Get_Line_Size"],
+        ),
+        (
+            &["__shiftright128", "__lshrdi3", "__ashldi3"],
+            &["__call___ashldi3", "__call___lshrdi3"],
+        ),
+        (
+            &[
+                "esp_reset_reason_init",
+                "esp_reset_reason_get_hint",
+                "rtc_get_reset_reason",
+            ],
+            &["__call_rtc_get_reset_reason"],
+        ),
+    ];
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    for (k, (given, stubs)) in sets.iter().enumerate() {
+        let anns: Vec<String> = given.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str, "--rom", &rom];
+        for (n, a) in given.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let ledger = dir.path(&format!("rom{k}.ledger.json"));
+        args.extend(["--ledger", &ledger, "--log-dir", &logs]);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        let all: Vec<&str> = given.iter().chain(stubs.iter()).copied().collect();
+        assert_eq!(lines.len(), all.len(), "{text}");
+        let n = all.len();
+        for (name, line) in all.iter().zip(&lines) {
+            assert!(
+                line.starts_with(&format!(
+                    "{name}: proved (closed set of {n}: {}",
+                    all.join(", ")
+                )),
+                "{line}"
+            );
+            assert!(line.contains(ROM_NOTE), "{line}");
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+        let module =
+            std::fs::read_to_string(Path::new(&logs).join(format!("rv32_set_{}.lean", given[0])))
+                .unwrap();
+        assert_eq!(module.matches("{ base := 0x").count(), n, "{n} segments");
+        assert!(module.contains("{ base := 0x4000"), "a jump-table entry");
+        assert!(module.contains("theorem disjoint : code.Disjoint = true := by decide +kernel"));
+        assert!(module.contains("theorem loaded : ∃ m, code.Loaded m"));
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        for f in led["files"][0]["functions"].as_array().unwrap() {
+            assert_eq!(f["status"], "proved", "{f}");
+            assert_eq!(
+                f["evidence"]["rom"]["name"], "esp32c61_rev100_rom.elf",
+                "{f}"
+            );
+            assert_eq!(
+                f["evidence"]["rom"]["sha256"],
+                "c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e"
+            );
+            assert_eq!(f["evidence"]["set"], serde_json::json!(all), "{f}");
+        }
+    }
+    // the ROM implementation assumed: its bytes are the ROM image's, the entry is proved
+    let assume = format!("Cache_Get_Line_Size={}", fixture_ann("Cache_Get_Line_Size"));
+    let caller = fixture_ann("cache_hal_get_cache_line_size");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--rom",
+        &rom,
+        "--function",
+        "cache_hal_get_cache_line_size",
+        "--ann",
+        &caller,
+        "--assume",
+        &assume,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (name, line) in [
+        "cache_hal_get_cache_line_size",
+        "__call_Cache_Get_Line_Size",
+    ]
+    .iter()
+    .zip(&lines)
+    {
+        assert!(
+            line.starts_with(&format!(
+                "{name}: proved_assuming (assumes Cache_Get_Line_Size@0x4002ae14: fn Cache_Get_Line_Size [t] in a0: int(t) out a0: int(32) stack 0; proved set of 2: cache_hal_get_cache_line_size, __call_Cache_Get_Line_Size; "
+            )),
+            "{line}"
+        );
+        assert!(line.contains(ROM_NOTE), "{line}");
+    }
 }

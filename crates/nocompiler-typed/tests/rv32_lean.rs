@@ -1101,7 +1101,7 @@ fn lean_decides_tail_calls() {
             "flash_init_state",
             &a,
             m.record.callees.clone(),
-            vec![],
+            Default::default(),
         )
         .unwrap();
         m.outcome = record.check(&code);
