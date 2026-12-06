@@ -405,6 +405,64 @@ Lean の検査器と定理は、セグメントがどのファイルから来た
 - ROM-1 の v1.1 のチップ（分からないことの 1 番目）は変わらない。
 - U17b（ROM の大域）、U17c（64 ビットの除算）、U17d（計測と文書）。
 
+## U17b の完了
+
+2026-12-06。質問 7 の (a′) のとおり、ROM の ELF の大きさのあるオブジェクトを `global` の行で名指せるようにした。U17a で入れた「ROM の関数の `.ann` は `global` と `__global_pointer$` を使えない」という制限は外した。U17c と U17d はしていない。Lean は 1 行も変えていない（信頼の根拠、共有の `Typed`、`lean::audit` が固定する文面のどれも）。RV64 と AArch64 の経路も変えていない。CI は走らせていない（push していない）。
+
+### 入れたもの
+
+- `rom::Rom::global`（`crates/nocompiler-typed/src/rv32/rom.rs`）。ROM の ELF の、その名前のただ 1 つの `STT_OBJECT` で、大きさが 0 でなく区画からはみ出さないもの。バイトがすべて ROM のデータ（`rom::DATA`、`0x4084E670..0x40850000`）にあるか、すべて mask ROM（`rom::MASK`、`0x40000000..0x40040000`）の実行可能でない区画にあるときだけ受け付ける。ROM のデータでは、すべてのバイトが `rom::HEAP_END`（`0x4084F5C8`）以上なら `rw` も許し、1 バイトでもそれより下なら `ro` だけ。mask ROM は `ro` だけ。それ以外（`.bss_shared_bufs` の `g_shared_buffers`、`.stack_pro`、番地 0 の `.eh_frame`）は拒否する。
+- 判定は番地だけで行い、ROM の ELF の区画の属性は見ない。設計のときに見つけた `.data_*`（`W` だけで `A` がない、`s_ticks_per_us` の `.data_ets_delay`）はこれで受け付ける。逆に、属性で判定すると誤る例が 2 つあった。mask ROM の中の `.rodata.interface`（`0x4003FD40..`）は `W` を持つので、`SHF_WRITE` で判定すると `global crc16_le_table_ptr rw` が通る。ヒープ側の `.bss_ets` は `WA` なので、`g_offset_of_active_bootloader rw` が通る。
+- `rv32_elf::object_in_section`（`object` から「割り当てられる区画」の条件を外したもの）、`Object` の `allocated` と `executable`、`rv32_elf::defined_symbols`（その名前の定義された記号の一覧）。`object` の判定と文面は変えていない。
+- `ann::GlobalObj` の `writable` と `section` を `ro_only: Option<String>`（`rw` を拒否する理由）に替えた。ファームウェアの区画に `SHF_WRITE` がないときの文面は前と同じ。
+- 名前の解決（`mod.rs` の `parse_ann`、`rom::firmware_global`）。
+  - ROM の関数の `.ann`：ROM の ELF だけで引く。ROM のコードはファームウェアの番地を知らない。
+  - ファームウェアの関数の `.ann`：ファームウェアに区画の中の `STT_OBJECT` がその名前であれば、それを使う（`object` が拒否するものでも ROM には行かない）。`--function` の名前の解決（アプリ、次に ROM）と同じ。なければ ROM の ELF で引く。そのとき、ファームウェアにその名前の別の記号（ESP-IDF の ROM のリンカスクリプトが作る絶対記号など）があり、番地が ROM のオブジェクトと違えば、曖昧として拒否する。
+  - `--rom` がなく、ファームウェアのその名前の絶対記号が ROM のデータか mask ROM を指すときは、ROM の ELF を渡すよう文面に書く。
+  - `__global_pointer$` は、ROM の関数の `.ann` でもファームウェアの ELF で引く。実行時の gp はファームウェアが入れた値である。
+- `--assume` の発見法は署名の定数の範囲を読むので、ROM の大域を名指した `.ann` の範囲もそのまま使う。コードの変更は要らなかった（テストで確かめた）。
+- `docs/isa/trust.md`：「The ROM」の U17a の行を直し、「Global variables」に ROM の大域の節（2 つの範囲と表、番地で決めること、名前の解決、ヒープ側のオブジェクトと `Sig.Pre`）を足した。`docs/typed/cli.md` の `--rom` の節の行を直した。
+
+### 名前の解決についての判断（指示からの違い）
+
+指示は「両方で引けたら曖昧として拒否する」だった。調べると、ファームウェアと ROM の ELF の両方に大きさのあるオブジェクトがある名前が 11 個あった（`s_intr_handlers`、`esp_flash_default_chip`、`__lock___*` の 9 個）。そのうち `s_intr_handlers` は既存のフィクスチャ `intr_handler_get.ann` と `intr_handler_set.ann` が名指している（ファームウェアの `0x40808d28`、ROM の `0x4084f4c8`）。両方で引けたら拒否すると、この 2 つは `--rom` を付けた一括証明で通らなくなり、ROM の関数と同じ集合にも入れられない。そこで上のとおり、関数の名前と同じ「ファームウェアに定義があればそれ」の規則にした。ファームウェアのコードからその名前が指すのはファームウェアのオブジェクトであり、定理は範囲を数で述べるので、どちらを選んでも誤った定理にはならない（意図と違えばアクセスが範囲の外に出て拒否されるか、U15b の覆いが通らない）。ROM の側を数で書くこともできる（`borrow 1082455240 ↦ bytes[256] ro`）。ファームウェアの絶対記号が ROM のオブジェクトと違う番地を指すものは、両方の ELF を比べて 0 個だった（同じ名前の絶対記号 152 個はすべて同じ番地）。この場合の拒否は単体テストで、ROM の ELF と作った記号の一覧で確かめた。
+
+### 証明した関数（測定）
+
+2026-12-06、手元（macOS arm64）、`--mem 4G --timeout 600`。公理はどれも `propext`、`Classical.choice`、`Quot.sound`。
+
+| 集合（与えた関数と、足された表の項） | 結果 | 時間 |
+| --- | --- | --- |
+| `esp_clk_cpu_freq`、`ets_get_cpu_frequency`、`__call_ets_get_cpu_frequency` | 3 つとも `proved` | 12.8 s（この日の最初の Lean の実行） |
+| `multi_heap_in_rom_init`、`multi_heap_os_funcs_init`、`__call_multi_heap_os_funcs_init` | 3 つとも `proved` | 1.7 s |
+| `esp_rom_get_bootloader_offset`、`ets_get_bootloader_offset`、`__call_ets_get_bootloader_offset` | 3 つとも `proved` | 2.9 s |
+| `ets_update_cpu_frequency`（単独） | `proved` | 1.5 s |
+| 上の 4 つを 1 つにしたもの（10 関数） | 10 とも `proved` | 6.5 s |
+| `__esp_sys_init_fn_init_bootloader_offset`、`esp_rom_get_bootloader_offset`、`ets_get_bootloader_offset`、`__call_ets_get_bootloader_offset` | 4 つとも `proved` | 3.8 s |
+
+生成したモジュールの `fn.sig` には、`s_ticks_per_us` が `base := 1082456972`（`0x4084FB8C`）、`len := 4`、`mode := .rw`（`ets_update_cpu_frequency`）か `.ro` で、`g_offset_of_active_bootloader` が `1082451580`（`0x4084E67C`）の `.ro` で出る。
+
+`.ann` は `tests/rv32/fixtures/` に置いた（呼び出し元 4 つと ROM の関数 4 つ）。
+
+- `esp_clk_cpu_freq.ann`：`global s_ticks_per_us ro`、`stack 16`。ファームウェアに `s_ticks_per_us` の記号はないので ROM の ELF で引く。
+- `multi_heap_in_rom_init.ann`：`in gp: int(__global_pointer$)`、`global s_multi_heap_os_funcs rw`（`0x4084FB44`、予約側）。`a0 = gp - 2008` はファームウェアの `multi_heap_os_funcs` の番地だが、callee はそれを語として書くだけなので能力は要らない。
+- `esp_rom_get_bootloader_offset.ann`：`in gp`、`global offset_of_active_bootloader.0 rw`（`gp - 2028`、ファームウェアのキャッシュ）、`global g_offset_of_active_bootloader ro`（ヒープ側）、`+0x1c` に `join a0: int`。
+- `__esp_sys_init_fn_init_bootloader_offset.ann`：同じ 2 つの `global` と `stack 48`（自分の 32 と callee の 16）。設計の対象ではないが、ヒープ側の ROM の大域を孫の callee が読む例として足した。
+- ROM の関数 4 つ（`ets_get_cpu_frequency`、`ets_update_cpu_frequency`、`multi_heap_os_funcs_init`、`ets_get_bootloader_offset`）は、どれも `lui a5` と `lw`/`sw` と `ret` の 3 命令で、`global` の行 1 つ。
+
+### 対象のうち証明できなかったもの
+
+- `rtc_clk_cpu_freq_to_xtal`：`ets_update_cpu_frequency` を集合に入れ、`global s_ticks_per_us rw` と `where 0 < d ∧ d < 2^32`（`abort` への経路を殺す）を書くと、残る拒否は `+0x5e` の `[rank]` だけになった（測定）。これは PCR の `0x60096120` のビット 0 が落ちるまで回る待ちのループで、窓の読み出しは毎回任意の語なので `decreases` が書けない。ROM の大域とは関係がなく、U17b では扱わない。`rtc_clk_cpu_freq_to_rc_fast` も同じ待ちのループを持つ。設計の「42 の内訳」はこの 2 つを受理されうると数えた。模型（`coverage.py`）がこの待ちのループをどう扱うかは確かめていない。U17d で計測を直すときに確かめる。
+- その代わりに、`A` のない `.data_*` の区画のオブジェクトへの `rw` は、`ets_update_cpu_frequency` を単独で証明して確かめた。
+
+### テスト
+
+- `crates/nocompiler-typed/src/rv32/rom.rs` の単体テスト：`HEAP_END` が ROM の ELF の `_dram0_rtos_reserved_start` と等しいこと。名前の解決（ファームウェアのオブジェクトが優先、ROM の番地の絶対記号なら ROM、違う番地なら曖昧、`--rom` なしの文面）。番地による判定（`.data_*` の予約側は `rw` 可、`.bss_ets` のヒープ側、`__clz_tab`、`.rodata.interface` は `ro` だけ、`.bss_shared_bufs` と大きさのない記号の拒否）。
+- `crates/nocompiler-typed/tests/rv32_check.rs`（Lean なし）：8 関数の閉じた集合がすべて受理され、`global_names` が ROM の番地を持つこと。同じ名前 `s_intr_handlers` がファームウェアの関数ではファームウェアの、ROM の関数では ROM のオブジェクトになり、後者の `rw` がヒープ側の理由で拒否されること。`rw` の拒否（ヒープ側、`.rodata`、`.rodata.interface`）と `ro` の受理、範囲の外、大きさのない名前、ない名前（ROM の関数とファームウェアの関数）、`--rom` なしの `s_ticks_per_us`。仮定した `ets_get_cpu_frequency` が `global` の行があれば発見法を通り、なければ `reads 0x4084fb8c ... in no global variable of the signature` で拒否されること。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_callers_of_rom_functions` に上の 10 関数の集合を 1 つ足した（Lean の実行は 1 回増える）。モジュールに ROM の大域の範囲が出ることも確かめる。`safe_check_and_prove_refuse_rom_misuse` にヒープ側の `rw`（終了コード 3）を足した。
+- 手元の結果：`cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast` は 164 件成功、失敗 0、ignored 1。`NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32` は 34 件すべて成功（テストの実行は 126 s）。`cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings` は通った。禁止語の数は 4 のまま。
+- フィクスチャの一括証明：`tests/rv32/fixtures/` の 116 個の `.ann` を、`--rom` を付けた `safe prove` で 1 つずつ証明した（集合の外と言われた callee と、表の項の実装を足しながら）。115 個が `proved`。残る 1 個は U17a と同じ `nc_sum_contradiction.ann`（その名前の関数がない負例）。新しい 8 個も、`s_intr_handlers` を名指す `intr_handler_get.ann` と `intr_handler_set.ann` も `proved`。
+
 ## 出典
 
 - RV32：`lean/NoCompiler/RV32/{Step,Spec,Sem,Call,Check,Adequacy}.lean`、`lean/NoCompiler/RV32/Sound/Prog.lean`、`crates/nocompiler-typed/src/rv32/{check,assume}.rs`、`docs/isa/trust.md`（RV32 の節、IO-1〜IO-3、`--assume`）、[`phase5-widening-design.md`](phase5-widening-design.md)（U9 の P1〜P5、(iii)、U9c）、[`u14-periph-design.md`](u14-periph-design.md)、[`u15-globals-design.md`](u15-globals-design.md)、[`coverage.md`](coverage.md)
