@@ -4,7 +4,16 @@
   1. every 16-bit parcel (low bits not 11): decodeC against llvm-mc's disassembly;
   2. the same parcels: the expansion, assembled by llvm-mc with C on, must give a
      parcel that expands the same way (the original one, or an equivalent);
-  3. a seeded sample of 32-bit words: decode against llvm-mc with C off.
+  3. a seeded sample of 32-bit words: decode against llvm-mc with C off (the SYSTEM words
+     among them are left to group 4, which covers every one of their forms);
+  4. (unit U19a) the SYSTEM opcode: every funct3, every one of the 4096 CSR numbers and five
+     (rd, rs1) pairs. Where funct3 is 1-3 or 5-7 (the Zicsr instructions) Lean is compared with
+     llvm-mc with Zicsr on; where it is 0 or 4 (ECALL, EBREAK, MRET, WFI, Zimop, ...) Lean must
+     answer none, whatever llvm-mc says. llvm-mc prints a CSR it knows by name and the others as
+     numbers, and the names differ between LLVM versions, so each name is turned back into its
+     number by assembling `csrrs x0, NAME, x0` with the same llvm-mc and reading the encoding: the
+     comparison does not depend on the version's table. A name that does not assemble back is a
+     difference.
 
 Run from anywhere after `lake build NoCompiler`. LLVM_MC and LAKE override the tools.
 
@@ -13,8 +22,9 @@ The differences are the point of the script, so every group prints its count, a 
 front: a run on another LLVM than the one the exceptions below were chosen under (LLVM 23)
 shows where they differ without a second run. The exceptions are the instructions llvm-mc
 knows and the profile excludes (C.EBREAK, the all-zero parcel c.unimp, the base opcodes outside
-RV32IM), the Zicbop prefetch hints, and the one equivalence in `same_effect`. Nothing else is
-ignored.
+RV32IM and Zicsr, the SYSTEM forms with funct3 0 or 4), the Zicbop prefetch hints, the one
+equivalence in `same_effect`, and `unimp`, llvm-mc's name for csrrw x0, cycle, x0. Nothing else
+is ignored.
 """
 import collections, os, random, re, shutil, subprocess, sys
 from pathlib import Path
@@ -232,6 +242,96 @@ def self_test():
             n[("c.slli/c.srli/c.srai shamt[5]=1", "c.srai")]) == (1024, 256, 256)
     print("self-test ok")
 
+SYSTEM_PAIRS = [(0, 0), (0, 5), (5, 0), (5, 5), (15, 31)]
+CSR_OPS = {"csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"}
+UNIMP = 0xc0001073   # csrrw x0, cycle, x0: the canonical unimp, which llvm-mc names so
+
+def csr_numbers(names):
+    """The number of each CSR name, by assembling `csrrs x0, NAME, x0` with llvm-mc (Zicsr on)
+    and reading bits 31..20 of the encoding. A name that does not assemble is left out."""
+    out = {}
+    def assemble(batch):
+        r = run([MC, "-triple=riscv32", "-mattr=+m,+zicsr", "-M", "no-aliases", "-M", "numeric",
+                 "-show-encoding"], "".join(f"csrrs x0, {n}, x0\n" for n in batch))
+        got = []
+        for line in r.stdout.splitlines():
+            w, text = encoding(line)
+            if w is not None:
+                got.append((text.split(",")[1].strip(), w >> 20))
+        return got
+    for printed, num in assemble(sorted(names)):
+        out[printed] = num
+    # a name the printer spells differently from the parser's canonical name: one at a time
+    for n in sorted(set(names) - set(out)):
+        got = assemble([n])
+        if len(got) == 1:
+            out[n] = got[0][1]
+    return out
+
+def csr_text(want, numbers):
+    """llvm-mc's `csrrX rd, CSR, src` with the CSR as a decimal number, or None when the name
+    has no number."""
+    m = re.match(r"^(csrr[wsc]i?) (x\d+), ([^,]+), (\S+)$", want)
+    if not m:
+        return want
+    op, rd, c, src = m.groups()
+    if re.fullmatch(r"\d+", c):
+        num = int(c)
+    elif re.fullmatch(r"0x[0-9a-fA-F]+", c):
+        num = int(c, 16)
+    elif c in numbers:
+        num = numbers[c]
+    else:
+        return None
+    return f"{op} {rd}, {num}, {src}"
+
+def system_group():
+    """Group 4. Returns True when there is a difference."""
+    words = sorted({(c << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x73
+                    for f3 in range(8) for c in range(4096) for rd, rs1 in SYSTEM_PAIRS})
+    mine = lean("w", words)
+    theirs = disassemble(words, 4, "+m,+zicsr")
+    names = set()
+    for w in words:
+        want = theirs.get(w)
+        m = want and re.match(r"^csrr[wsc]i? x\d+, ([^,]+), \S+$", want)
+        if m and not re.fullmatch(r"\d+|0x[0-9a-fA-F]+", m.group(1)):
+            names.add(m.group(1))
+    numbers = csr_numbers(names)
+    unnamed = sorted(names - set(numbers))
+    diffs, compared, nones, unimp, other = [], 0, 0, 0, collections.Counter()
+    for w, a in zip(words, mine):
+        f3 = (w >> 12) & 7
+        got = None if a == "-" else a
+        if f3 in (0, 4):
+            # outside the profile: Lean must have no instruction, whatever llvm-mc decodes
+            nones += 1
+            other[kind(theirs.get(w))] += 1
+            if got is not None:
+                diffs.append((f"{w:#010x}: lean {got!r}, funct3 {f3} is outside the profile", got, None))
+            continue
+        want = theirs.get(w)
+        if w == UNIMP and want == "unimp":
+            unimp += 1
+            want = "csrrw x0, cycle, x0"
+        if want is not None and want.split()[0] not in CSR_OPS:
+            diffs.append((f"{w:#010x}: lean {got!r}, llvm {want!r} (not a Zicsr instruction)", got, want))
+            continue
+        norm_want = csr_text(want, numbers) if want is not None else None
+        if want is not None and norm_want is None:
+            diffs.append((f"{w:#010x}: lean {got!r}, llvm {want!r} (the name does not assemble back)", got, want))
+            continue
+        compared += 1
+        if got != norm_want:
+            diffs.append((f"{w:#010x}: lean {got!r}, llvm {norm_want!r}", got, norm_want))
+    bad = report("SYSTEM decode", diffs, len(words))
+    print(f"    Zicsr forms compared with llvm-mc: {compared}; CSR names llvm-mc printed: {len(names)}, "
+          f"turned back into numbers: {len(numbers)}" + (f", not: {unnamed[:10]}" if unnamed else ""))
+    print(f"    funct3 0 or 4, none in Lean: {nones} (llvm-mc's answers: "
+          f"{', '.join(f'{k} {n}' for k, n in other.most_common(8))})")
+    print(f"    `unimp` read as csrrw x0, cycle, x0: {unimp}")
+    return bad or bool(unnamed)
+
 def main():
     if "--self-test" in sys.argv:
         return self_test()
@@ -309,7 +409,8 @@ def main():
         w = rng.getrandbits(32) | 3
         if (w >> 2) & 7 != 7:
             words.add(w)
-    words = sorted(words)
+    system = {w for w in words if w & 0x7f == 0x73}
+    words = sorted(words - system)
     mine = lean("w", words)
     theirs = disassemble(words, 4, "+m")
     diffs, prefetches, accepted = [], 0, collections.Counter()
@@ -332,6 +433,9 @@ def main():
     bad |= report("32-bit decode", diffs, len(words))
     accepted_report("32-bit", accepted, major)
     print(f"    in the profile: {sum(a != '-' for a in mine)}; prefetch hints read as ORI x0: {prefetches}")
+    print(f"    SYSTEM words of the sample left to the SYSTEM group: {len(system)}")
+
+    bad |= system_group()
     sys.exit(1 if bad else 0)
 
 if __name__ == "__main__":
