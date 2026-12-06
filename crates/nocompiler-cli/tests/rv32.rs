@@ -2950,6 +2950,25 @@ fn safe_check_and_prove_refuse_rom_misuse() {
             !all.contains("proved") && !all.contains(": checked"),
             "{cmd}: {all}"
         );
+        // without `--rom`: a call through the ROM's jump table (1) and a ROM function's name (3)
+        let (code, all) = run(&[
+            "--function",
+            "cache_hal_get_cache_line_size",
+            "--ann",
+            &caller,
+        ]);
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("`--rom esp32c61_rev100_rom.elf`"),
+            "{cmd}: {all}"
+        );
+        let imp = fixture_ann("Cache_Get_Line_Size");
+        let (code, all) = run(&["--function", "Cache_Get_Line_Size", "--ann", &imp]);
+        assert_eq!(code, Some(3), "{cmd}: {all}");
+        assert!(
+            all.contains("in the ROM: give the ROM image, `--rom esp32c61_rev100_rom.elf`"),
+            "{cmd}: {all}"
+        );
         // `--rom` with an image that is not riscv32 (an RV64 typed assembly text)
         let text = root().join("examples/typed/sum.s");
         let out = nc(&["safe", cmd, "--rom", &rom, text.to_str().unwrap()]);

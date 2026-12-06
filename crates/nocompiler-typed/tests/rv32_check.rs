@@ -1891,6 +1891,25 @@ fn rom_calls_that_cannot_join_the_set_are_refused() {
         m.contains("`__call_software_reset` (0x40000094), the ROM's jump-table entry of `software_reset`, which resets the chip"),
         "{m}"
     );
+    // the tail call redirected to 0x4000080c, the `c.unimp` parcels of the table: `jalr zero,
+    // 1566(t1)`, neither a jump-table entry nor a ROM function
+    let unimp = patched(&elf(), 0x4080_51f2, 0x61e3_0067);
+    let s = with_rom(
+        &unimp,
+        &[("cache_hal_get_cache_line_size", caller.as_str())],
+        &[],
+    )
+    .unwrap();
+    assert!(s.stubs.is_empty());
+    let m = msg(&s);
+    assert!(
+        m.contains(
+            "the call goes to 0x4000080c, in the ROM region, which is neither a jump-table entry"
+        ) && m.contains("nor the entry of a function of the ROM image"),
+        "{m}"
+    );
+    // the four addresses of the reset functions and their entries
+    assert_eq!(rom().noreturn().len(), 4);
     // without the ROM image: give it
     let s = check_set(
         &elf(),
