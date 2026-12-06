@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Sound.Entry
+import NoCompiler.RV32.Sound.Field
 
 /-
 Lemma 3 for RV32: `jalr x0, 0(ra)` at a point whose type passes `retOk` leaves the code with the
@@ -27,31 +27,6 @@ theorem exec_ret (s : State) (len : Nat) (h : aligned (s.reg 1) 2) :
     simpa [e] using and_clear (s.reg 1) h
   simp only [exec, State.setReg, hr, jumpTo]
   simp [h]
-
-/-- The footprint of a capability of the signature depends on the parameters only. -/
-theorem fp_params {f : Fn} (hs : f.sigOk = true) {ι ι' : Val}
-    (h : ∀ y ∈ f.sig.params, ι y = ι' y) (F : TokFp) {c : Typed.Cap} (hc : c ∈ f.sig.entryCaps)
-    (x : Word) : Cap.fp ι F c x ↔ Cap.fp ι' F c x := by
-  rw [entryCaps_eq hs] at hc
-  obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
-  obtain ⟨hg, y, hk, -, -, -, hbv, hlv⟩ := cap_shape hs hb
-  have hreg : ∀ ι : Val, Cap.regions ι F b.cap = [BytesCap.region ι y] := by
-    intro ι
-    simp [Cap.regions, hg, hk, Typed.Constr.eval]
-  have e : BytesCap.region ι y = BytesCap.region ι' y := by
-    unfold BytesCap.region
-    rw [eval_params hbv h, eval_params hlv h]
-  unfold Cap.fp
-  rw [hreg ι, hreg ι', e]
-
-/-- A valuation that agrees with another on the parameters keeps the capabilities separated:
-    they mention parameters only. -/
-theorem separated_params {f : Fn} (hs : f.sigOk = true) {ι ι' : Val}
-    (h : ∀ y ∈ f.sig.params, ι y = ι' y) {F : TokFp} (hsep : Separated ι F f.sig.entryCaps) :
-    Separated ι' F f.sig.entryCaps := by
-  intro i j hi hj hne hex x hx hy
-  exact hsep i j hi hj hne hex x ((fp_params hs h F (List.getElem_mem hi) x).2 hx)
-    ((fp_params hs h F (List.getElem_mem hj) x).2 hy)
 
 /-- The kept registers hold their entry values where `retOk` says so. -/
 theorem kept_eq {f : Fn} (hst : f.structOk = true) {ιp : Val} {s0 : State} {S : Ty} {s : State}
@@ -123,16 +98,32 @@ theorem exit_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {
       · exact (hpar y hy).symm
       · simp [ι', hy])
   · intro c hc
-    rw [exitCaps_eq hs, entryCaps_eq hs] at hc
+    rw [exitCaps_eq hs] at hc
     obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
-    obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hb
+    obtain ⟨hg, x, hk, hh, -, -, hbv, hlv⟩ := cap_shape hs hb
+    obtain ⟨-, x', hk', -, ho, -⟩ := borrowOk_spec ((sigOk_spec hs).1 b hb)
+    rw [hk] at hk'
+    cases hk'
     have hv := hcaps b.cap (by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hb, rfl⟩)
-    rw [cap_valid_iff hg hk hf hh] at hv ⊢
+    rw [cap_valid_bytes hg hk hh] at hv
+    obtain ⟨⟨v1, v2, v3⟩, -⟩ := hv
+    have hgx : b.exitCap.guard = .tt := by
+      unfold Typed.Borrow.exitCap; rw [hk]; exact hg
+    have hkx : b.exitCap.kind = .bytes { x with fields := b.outFields } := by
+      unfold Typed.Borrow.exitCap; rw [hk]
+    rw [cap_valid_bytes hgx hkx hh]
     have e1 : x.base.eval ι' = x.base.eval ιp := eval_params hbv hpar'
     have e2 : x.len.eval ι' = x.len.eval ιp := eval_params hlv hpar'
-    omega
+    refine ⟨by simp only; omega, fun fl hfl => ?_⟩
+    -- (unit U18a) the exit fields are none, or the entry ones, which hold at every point
+    rcases ho with ho | ho
+    · simp [ho] at hfl
+    · simp only [ho] at hfl
+      exact h.field_holds hs (fun y hy => (entryVal_param hn ιp s0 hy).trans (hpar' y hy).symm)
+        hb hk hfl
   · rw [exitCaps_eq hs]
-    exact separated_params hs (fun y hy => (hpar' y hy).symm) hsep
+    exact separated_exit (by
+      rw [← entryCaps_eq hs]; exact separated_params hs (fun y hy => (hpar' y hy).symm) hsep)
   · intro c hc; rw [fresh_nil hs] at hc; cases hc
 
 theorem ret_sound {f : Fn} {D : Dom} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {F : TokFp}

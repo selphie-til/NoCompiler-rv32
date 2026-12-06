@@ -5,12 +5,10 @@ Stores to a borrowed read-write byte range: an instruction the checker accepts t
 writes only bytes the permission lets it write, at an aligned address, so that the machine does not
 get stuck on it.
 
-What a store does to the invariant: nothing. `Holds` speaks of registers, facts and protected
-variables, and a store changes none of them (it changes the memory and the pc). A borrowed range has
-no fields (`borrowOk`), so its validity (`Cap.valid`, `cap_valid_iff`) does not read the memory
-either, and the loads' results are unknown words whatever the memory holds. That is the fieldless
-route of the AArch64 checker (A64/Sound/Store.lean), and why no `Holds.mem` is needed
-(phase5-widening-design.md, U7).
+What a store does to the invariant: the memory `Holds` reads is the words of the stack slots and
+(unit U18a) the words of the fields of the borrowed ranges. A store into a borrowed range is clear of
+the stack region (`Sig.Pre`) and of every field (`storeOk`, `store_fields`, RV32/Sound/Field.lean), so
+both carry over (`Holds.store_out`, RV32/Sound/Stack.lean).
 
 Stores to the peripheral window (unit U14c): an instruction accepted through `ioStoreOk` is a `sw` of
 a word of the window in no block of `ioDeny`, which `InstrOk` allows whatever the permission.
@@ -35,7 +33,7 @@ theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
   obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hb
   rw [hk] at hcov
   simp only [Bool.and_eq_true, beq_iff_eq] at hcov
-  obtain ⟨⟨hm, h1⟩, h2⟩ := hcov
+  obtain ⟨⟨⟨hm, h1⟩, h2⟩, -⟩ := hcov
   have c1 := h.ent h1
   have c2 := h.ent h2
   have hmem : ∀ p, p ∈ Fn.capFactsOf b → p ∈ f.globFacts := fun p hp =>

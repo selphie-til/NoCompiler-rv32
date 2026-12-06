@@ -15,19 +15,21 @@ theorem vars_lit (c : Int) : (IExpr.lit c).vars = [] := rfl
 /-! ### The structural conditions, unpacked -/
 
 /-- What `Fn.borrowOk` says of a borrow: an unguarded byte range (read-only or read-write) over
-    parameters, not on the heap, without fields (on entry or on exit). -/
+    parameters, not on the heap, with no exit fields or the entry ones, and (unit U18a) word fields
+    over parameters. -/
 theorem borrowOk_spec {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b = true) :
-    b.cap.guard = .tt ∧ b.outFields = [] ∧ ∃ x, b.cap.kind = .bytes x ∧
-      x.heap = false ∧ x.fields = [] ∧ (∀ y ∈ x.base.vars, y ∈ σ.params) ∧
-      (∀ y ∈ x.len.vars, y ∈ σ.params) := by
+    b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false ∧
+      (b.outFields = [] ∨ b.outFields = x.fields) ∧
+      (∀ fl ∈ x.fields, fl.byte = false ∧ ∀ y ∈ fl.ty.vars, y ∈ σ.params) ∧
+      (∀ y ∈ x.base.vars, y ∈ σ.params) ∧ (∀ y ∈ x.len.vars, y ∈ σ.params) := by
   unfold Fn.borrowOk at h
   cases hk : b.cap.kind with
   | token t => simp [hk] at h
   | bytes x =>
     simp only [hk, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff, Bool.not_eq_true',
-      List.all_eq_true, List.contains_iff_mem, and_assoc] at h
-    obtain ⟨hg, ho, hh, hf, hb, hl⟩ := h
-    exact ⟨hg, ho, x, rfl, hh, hf, hb, hl⟩
+      List.all_eq_true, List.contains_iff_mem, Bool.or_eq_true, and_assoc] at h
+    obtain ⟨hg, hh, ho, -, hf, hb, hl⟩ := h
+    exact ⟨hg, x, rfl, hh, ho, hf, hb, hl⟩
 
 theorem sigOk_spec {f : Fn} (h : f.sigOk = true) :
     (∀ b ∈ f.sig.borrow, Fn.borrowOk f.sig b = true) ∧ f.sig.take = [] ∧ f.sig.give = [] ∧
@@ -100,12 +102,21 @@ theorem globFacts_vars {f : Fn} (hs : f.sigOk = true) :
         List.not_mem_nil, or_false] at hy
       obtain rfl : y = x := by simpa using hy
       exact hxp
-  · obtain ⟨-, -, x, hk, -, -, hbv, hlv⟩ := borrowOk_spec (hb b hbm)
+  · obtain ⟨-, x, hk, -, -, -, hbv, hlv⟩ := borrowOk_spec (hb b hbm)
     apply param_protected
     unfold Fn.capFactsOf at hp
     rw [hk] at hp
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-    rcases hp with rfl | rfl | rfl <;>
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false, List.mem_flatMap] at hp
+    rcases hp with (rfl | rfl | rfl) | ⟨fl, -, hp⟩
+    rotate_right
+    · -- (unit U18a) where a field lies
+      simp only [Fn.fieldPosFacts, Fn.fieldAt, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl <;>
+        simp only [Typed.Constr.vars, vars_add, vars_lit, List.nil_append, List.append_nil,
+          List.mem_append] at hy
+      · exact hlv y hy
+      · exact hbv y hy
+    all_goals
       simp only [Typed.Constr.vars, vars_add, vars_lit, List.nil_append, List.append_nil, List.mem_append] at hy
     · exact hbv y hy
     · exact hlv y hy
@@ -117,31 +128,44 @@ theorem entryCaps_eq {f : Fn} (hs : f.sigOk = true) : f.sig.entryCaps = f.sig.bo
   obtain ⟨-, ht, -⟩ := sigOk_spec hs
   simp [Typed.Sig.entryCaps, ht]
 
-theorem exitCap_eq {σ : Typed.Sig} {b : Typed.Borrow} (h : Fn.borrowOk σ b = true) :
-    b.exitCap = b.cap := by
-  obtain ⟨hg, ho, x, hk, -, hf, -⟩ := borrowOk_spec h
-  obtain ⟨⟨g, k⟩, out⟩ := b
-  simp only at hk ho
-  subst hk ho
-  obtain ⟨xb, xl, xm, xh, xf⟩ := x
-  simp only at hf
-  subst hf
-  rfl
+/-- (unit U18a) A borrowed capability comes back with the same footprint (the exit fields change
+    nothing of its range). -/
+theorem exitCap_fp (ι : Val) (F : TokFp) (b : Typed.Borrow) :
+    Cap.fp ι F b.exitCap = Cap.fp ι F b.cap := by
+  unfold Typed.Borrow.exitCap
+  cases hk : b.cap.kind with
+  | token t => rfl
+  | bytes x =>
+    funext a
+    simp [Cap.fp, Cap.regions, hk, BytesCap.region]
 
-theorem exitCaps_eq {f : Fn} (hs : f.sigOk = true) : f.sig.exitCaps = f.sig.entryCaps := by
-  obtain ⟨hb, -, hg, -⟩ := sigOk_spec hs
-  rw [entryCaps_eq hs]
+theorem exitCap_exclusive (b : Typed.Borrow) : b.exitCap.exclusive = b.cap.exclusive := by
+  unfold Typed.Borrow.exitCap
+  cases hk : b.cap.kind with
+  | token t => rfl
+  | bytes x => simp [Typed.Cap.exclusive, hk]
+
+theorem exitCaps_eq {f : Fn} (hs : f.sigOk = true) :
+    f.sig.exitCaps = f.sig.borrow.map Typed.Borrow.exitCap := by
+  obtain ⟨-, -, hg, -⟩ := sigOk_spec hs
   simp only [Typed.Sig.exitCaps, hg, List.append_nil]
-  apply List.map_congr_left
-  intro b hb'
-  exact exitCap_eq (hb b hb')
+
+/-- (unit U18a) The borrowed capabilities as they come back are separated when they were on entry:
+    each has the footprint and the mode it had. -/
+theorem separated_exit {ι : Val} {F : TokFp} {bs : List Typed.Borrow}
+    (h : Separated ι F (bs.map (·.cap))) : Separated ι F (bs.map Typed.Borrow.exitCap) := by
+  intro i j hi hj hne hex x hx hy
+  simp only [List.length_map] at hi hj
+  simp only [List.getElem_map, exitCap_exclusive, exitCap_fp] at hex hx hy
+  exact h i j (by simpa using hi) (by simpa using hj) hne (by simpa using hex) x
+    (by simpa using hx) (by simpa using hy)
 
 theorem fresh_nil {f : Fn} (hs : f.sigOk = true) : f.sig.fresh = [] := by
   obtain ⟨hb, -, hg, -⟩ := sigOk_spec hs
   simp only [Typed.Sig.fresh, hg, List.append_nil, List.filter_eq_nil_iff, List.mem_map,
     forall_exists_index, and_imp]
   rintro c b hbm rfl
-  obtain ⟨-, -, x, hk, -⟩ := borrowOk_spec (hb b hbm)
+  obtain ⟨-, x, hk, -⟩ := borrowOk_spec (hb b hbm)
   simp [hk]
 
 /-- A capability of the profile is valid when its range is in the address space, whatever the
@@ -154,14 +178,25 @@ theorem cap_valid_iff {T : TokEnv} {ι : Val} {F : TokFp} {m : Word → Byte} {c
   unfold Cap.valid
   simp [hg, hk, hf, hh, Constr.holds, Constr.eval]
 
+/-- (unit U18a) A byte capability that is not on the heap is valid when its range is in the address
+    space and its fields hold. -/
+theorem cap_valid_bytes {T : TokEnv} {ι : Val} {F : TokFp} {m : Word → Byte} {c : Typed.Cap}
+    {x : Typed.BytesCap} (hg : c.guard = .tt) (hk : c.kind = .bytes x) (hh : x.heap = false) :
+    Cap.valid T ι F m c ↔
+      ((0 ≤ x.base.eval ι ∧ 0 ≤ x.len.eval ι ∧ x.base.eval ι + x.len.eval ι ≤ 2 ^ 32) ∧
+        ∀ fl ∈ x.fields, Cap.Field.holds ι m x fl) := by
+  unfold Cap.valid
+  simp [hg, hk, hh, Constr.holds, Constr.eval, and_assoc]
+
 /-- A capability of the profile is a byte range: its footprint is its range, and it is exclusive
-    exactly when it is read-write. -/
+    exactly when it is read-write; (unit U18a) its fields are word fields over parameters. -/
 theorem cap_shape {f : Fn} (hs : f.sigOk = true) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow) :
-    b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] ∧
+    b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false ∧
+      (∀ fl ∈ x.fields, fl.byte = false ∧ ∀ y ∈ fl.ty.vars, y ∈ f.sig.params) ∧
       b.cap.exclusive = (x.mode == .rw) ∧ (∀ y ∈ x.base.vars, y ∈ f.sig.params) ∧
       (∀ y ∈ x.len.vars, y ∈ f.sig.params) := by
   obtain ⟨hbo, -⟩ := sigOk_spec hs
-  obtain ⟨hg, -, x, hk, hh, hf, hbv, hlv⟩ := borrowOk_spec (hbo b hb)
+  obtain ⟨hg, x, hk, hh, -, hf, hbv, hlv⟩ := borrowOk_spec (hbo b hb)
   exact ⟨hg, x, hk, hh, hf, by simp [Typed.Cap.exclusive, hk], hbv, hlv⟩
 
 /-- The permission of the signature covers each borrowed capability's range: readable, and
@@ -247,7 +282,7 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
   have hpar : ∀ y ∈ f.sig.params, ιp y = f.entryVal ιp s0 y := fun y hy =>
     (entryVal_param hn ιp s0 hy).symm
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl, fun p hp => ?_,
-    fun x hx => ?_, fun p hp => ?_⟩
+    fun x hx => ?_, fun p hp => ?_, fun b hb x hk fl hfl => ?_⟩
   · rcases List.mem_append.1 hp with hp | hp
     · have hp := (List.mem_filter.1 hp).1
       exact (hregs p hp).of_eq (eval_params (hi p hp) hpar)
@@ -270,21 +305,44 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
           IExpr.eval_add, IExpr.eval_sub, IExpr.eval_var, hv] <;>
         omega
     · obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hbm
-      have hv := (cap_valid_iff (T := T) (ι := ιp) (F := F) (m := s0.mem) hg hk hf hh).1
+      obtain ⟨⟨v1, v2, v3⟩, hfl⟩ := (cap_valid_bytes (T := T) (ι := ιp) (F := F) (m := s0.mem) hg hk hh).1
         (hcaps b.cap (by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hbm, rfl⟩))
       have e1 := eval_params hbv hpar
       have e2 := eval_params hlv hpar
-      obtain ⟨v1, v2, v3⟩ := hv
       unfold Fn.capFactsOf at hp
       rw [hk] at hp
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-      rcases hp with rfl | rfl | rfl <;>
-        simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] <;>
+      simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false, List.mem_flatMap] at hp
+      rcases hp with (rfl | rfl | rfl) | ⟨fl, hfm, hp⟩
+      rotate_right
+      · -- (unit U18a) where a field lies, from its validity
+        have h1 := hfl fl hfm
+        unfold Cap.Field.holds at h1
+        simp only [(hf fl hfm).1, Bool.false_eq_true, ↓reduceIte] at h1
+        obtain ⟨w1, w2, -⟩ := h1
+        simp only [Fn.fieldPosFacts, Fn.fieldAt, List.mem_cons, List.not_mem_nil, or_false] at hp
+        rcases hp with rfl | rfl <;>
+          simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] <;>
+          omega
+      all_goals
+        simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add]
         omega
   · simp [Fn.initTy] at hp
   · have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
     simp only at this
     omega
   · simp [Fn.initTy] at hp
+  · -- (unit U18a) the fields hold on entry: the capabilities are valid
+    obtain ⟨hg, x', hk', hh, hf, -, hbv, -⟩ := cap_shape hs hb
+    rw [hk] at hk'
+    cases hk'
+    obtain ⟨-, hfl'⟩ := (cap_valid_bytes (T := T) (ι := ιp) (F := F) (m := s0.mem) hg hk hh).1
+      (hcaps b.cap (by rw [entryCaps_eq hs]; exact List.mem_map.2 ⟨b, hb, rfl⟩))
+    have h1 := hfl' fl hfl
+    unfold Cap.Field.holds at h1
+    simp only [(hf fl hfl).1, Bool.false_eq_true, ↓reduceIte] at h1
+    obtain ⟨-, -, h3⟩ := h1
+    unfold fieldAddr
+    rw [← eval_params hbv hpar]
+    exact h3.of_eq (eval_params (hf fl hfl).2 hpar)
 
 end NoCompiler.RV32

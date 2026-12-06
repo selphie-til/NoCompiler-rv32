@@ -376,6 +376,17 @@ theorem Fn.freshAt_gt (f : Fn) (S : Ty) : S.maxVar < f.freshAt S := by unfold Fn
 
 theorem Fn.freshAt_ge (f : Fn) (S : Ty) : f.fresh ≤ f.freshAt S := by unfold Fn.freshAt; omega
 
+/-- (unit U18a) A function without fields has nothing for `Holds.fields` to say. -/
+theorem fieldsHold_of_fieldless {f : Fn} (h : f.fieldless = true) {ι : Val} {m : Word → Byte} :
+    f.FieldsHold ι m := by
+  intro b hb x hk fl hfl
+  unfold Fn.fieldless at h
+  have := List.all_eq_true.1 h b hb
+  rw [hk] at this
+  simp only [List.isEmpty_iff] at this
+  rw [this] at hfl
+  cases hfl
+
 /-- **After a call.** The callee returned in `s2`: the registers it keeps are as they were, its
     `out` registers and exit constraint are as its signature says (under a valuation `ιg'` that
     agrees with the instantiation off the `out` variables), and the words of the slots are
@@ -390,7 +401,8 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     (hregs : Sig.RegsHave ιg' s2 g.outRegs) (hpost : g.post.holds ιg')
     (hkept : ∀ r ∈ preservedRegs, s2.reg r = s.reg r)
     (hslots : ∀ p ∈ S.slots, ∀ x, f.spVar = some x →
-      read32 s2.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι x + p.1))) :
+      read32 s2.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι x + p.1)))
+    (hfl : f.FieldsHold ι0 s2.mem) :
     Holds f ι0 (f.afterCall S g θ) s2 (setFrom ι (f.freshAt S) (g.outVars.map ιg')) := by
   obtain ⟨hθ1, hθ2⟩ := callInst_spec hθ
   have hx : S.maxVar < (f.freshAt S : Nat) := f.freshAt_gt S
@@ -399,7 +411,7 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     fun y hy => setFrom_below hy
   have hsp : s2.reg Reg.sp = s.reg Reg.sp := hkept _ (by decide)
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun y hy => ?_, fun p hp y hy => ?_,
-    fun y hy => ?_, fun p hp y hy => ?_⟩
+    fun y hy => ?_, fun p hp y hy => ?_, hfl⟩
   · simp only [Fn.afterCall, List.mem_append, List.mem_map, List.mem_filter] at hp
     rcases hp with ⟨q, hq, rfl⟩ | ⟨hp, hpr⟩
     · exact (hregs q hq).of_eq (eval_rename hok hθ1 hθ2 hx hag (hok.outScoped q hq)).symm
@@ -667,7 +679,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   simp only [Option.some.injEq] at hs
   subst hs
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcond
-  obtain ⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
+  obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩, hfless⟩ := hcond
   have hok := calleeSigOk_spec hsig
   obtain ⟨hθ1, hθ2⟩ := callInst_spec hI
   obtain ⟨hmeets, hsub⟩ := hcalls t g Dg hL
@@ -755,7 +767,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [← hagu.pc, hpc2, hra1]
   · refine afterCall_holds hpf hgv h hok hI hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
-      (fun r hr => ?_) (fun p hp x hx => ?_)
+      (fun r hr => ?_) (fun p hp x hx => ?_) (fieldsHold_of_fieldless hfless)
     · have hne : r ≠ Reg.ra := by
         have : ∀ r ∈ preservedRegs, r ≠ Reg.ra := by decide
         exact this r hr

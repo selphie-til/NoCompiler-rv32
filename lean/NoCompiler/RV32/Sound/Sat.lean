@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Sound.Entry
+import NoCompiler.RV32.Sound.Field
 import NoCompiler.RV32.Adequacy
 
 /-
@@ -13,9 +13,9 @@ on the image: nothing the function may write is a byte of the code. `Protected` 
 `VerifiedImg.hw`, and with read-write borrows it is a real condition (a capability whose range
 covers the code satisfies the precondition and not `Protected`); the witness has to show it.
 
-The witness is a `Wit`: a valuation of the parameters (a list of pairs, 0 for the rest), an sp
-and an ra. The entry state it builds has `pc = entry`, ra and sp as given, each `in` register
-holding its expression's value, and every byte 0. `Fn.satOk w` is a `Bool` made of finite and
+The witness is a `Wit`: a valuation of the parameters (a list of pairs, 0 for the rest), an sp,
+an ra and (unit U18a) some words of memory. The entry state it builds has `pc = entry`, ra and sp as
+given, each `in` register holding its expression's value, the words written, and every other byte 0. `Fn.satOk w` is a `Bool` made of finite and
 integer tests, so `decide +kernel` settles it on a concrete witness; `Fn.pre_sat` turns it into the
 precondition. What it avoids deciding is the quantifier over addresses: two regions of the address
 space meet only if their integer intervals meet (`mem_int`, `mem_nat`; the ranges lie in the
@@ -24,7 +24,11 @@ stack region, a read-write range is clear of every other range (`Separated`), ev
 range, every constant range (unit U15a: a shared region, whose bytes may change) and the stack region
 are clear of the image (`Protected`), and (unit U14a) every range and the
 stack region are clear of the peripheral window (`Sig.Pre`), and so is every segment of the image
-(`Protected`: the window's bytes may change, `Perm.writable`).
+(`Protected`: the window's bytes may change, `Perm.writable`). (Unit U18a) Each field holds in the
+witness's memory (`Cap.valid`, decided on the memory itself), and the range of a capability with
+fields is clear of the image too: the precondition then reads memory, and a field whose value
+differed from the code bytes it lay on would hold in no state that also holds the image
+(docs/rv32/u18-loaded-ptr-design.md, question 3 (a)).
 
 `T` does not occur in the witness: the profile (`sigOk`) has no tokens and no heap capabilities,
 so `Cap.valid` never reads it.
@@ -35,20 +39,24 @@ generated module) is, and it is the one in the docs (docs/isa/trust.md, RV32).
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val)
 
-/-- A candidate entry state: the valuation of the parameters, the stack pointer and the return
-    address. -/
+/-- A candidate entry state: the valuation of the parameters, the stack pointer, the return
+    address and (unit U18a) words of memory, each 4 bytes at an address, little-endian. -/
 structure Wit where
   vals : List (Nat × Int)
   sp : Word
   ra : Word
+  words : List (Word × Word) := []
 
 namespace Wit
 
 /-- The valuation: the listed value (the first pair for the variable), else 0. -/
 def val (w : Wit) : Val := fun x => ((w.vals.find? (·.1 == x)).map (·.2)).getD 0
 
+/-- The memory of the witness: its words written, from the last to the first, over zeros. -/
+def mem (w : Wit) : Word → Byte := w.words.foldr (fun p m => writeLE m p.1 p.2.toNat 4) fun _ => 0
+
 /-- The entry state: `pc = entry`, ra and sp as given, each `in` register at its expression's value
-    (the first for the register), every other register and every byte 0. -/
+    (the first for the register), every other register 0, and the memory `Wit.mem`. -/
 def state (w : Wit) (σ : Typed.Sig) (entry : Word) : State :=
   { regs := fun r =>
       if r = Reg.ra then w.ra else if r = Reg.sp then w.sp else
@@ -56,7 +64,7 @@ def state (w : Wit) (σ : Typed.Sig) (entry : Word) : State :=
         | some p => BitVec.ofInt 32 (p.2.eval w.val)
         | none => 0
     pc := entry
-    mem := fun _ => 0 }
+    mem := w.mem }
 
 theorem state_pc (w : Wit) (σ : Typed.Sig) (e : Word) : (w.state σ e).pc = e := rfl
 
@@ -68,17 +76,25 @@ theorem state_sp (w : Wit) (σ : Typed.Sig) (e : Word) : (w.state σ e).reg Reg.
 
 end Wit
 
-/-- No wrap-around: a word of the region `[y, y + n)` of the address space (`Region.mem`) lies in
-    it as a natural number, when the region does not run past 2^32. -/
-theorem mem_nat {x y : Word} {n : Nat} (hy : y.toNat + n ≤ 2 ^ 32) (h : (x - y).toNat < n) :
-    y.toNat ≤ x.toNat ∧ x.toNat < y.toNat + n := by
-  have hx := x.isLt
-  have hy' := y.isLt
-  rw [BitVec.toNat_sub] at h
-  omega
+/-- (unit U18a) `Cap.Field.holds` is decidable: `satOk` decides it on the witness's memory. -/
+instance (ι : Val) (m : Word → Byte) (b : Typed.BytesCap) (fl : Typed.Field) :
+    Decidable (Cap.Field.holds ι m b fl) :=
+  inferInstanceAs (Decidable (if fl.byte then
+      (fl.off : Int) + 1 ≤ b.len.eval ι ∧
+        ((m (BitVec.ofInt 32 (b.base.eval ι + fl.off))).toNat : Int) = fl.ty.eval ι
+    else
+      (fl.off : Int) + 4 ≤ b.len.eval ι ∧ (b.base.eval ι + fl.off) % 4 = 0 ∧
+        ((read32 m (BitVec.ofInt 32 (b.base.eval ι + fl.off))).toNat : Int) % 2 ^ 32 =
+          fl.ty.eval ι % 2 ^ 32))
 
 namespace Fn
 variable (f : Fn)
+
+/-- (unit U18a) The capability is a byte range with fields. -/
+def hasFields (c : Typed.Cap) : Bool :=
+  match c.kind with
+  | .bytes x => !x.fields.isEmpty
+  | .token _ => false
 
 /-- Two capabilities that are byte ranges with disjoint integer intervals (an empty one is disjoint
     from anything) under `ι`. -/
@@ -97,9 +113,11 @@ def dummyCap : Typed.Cap := { kind := .token "" }
     stack below sp, sp 16-aligned, ra 2-aligned and outside the code; every read-write range
     disjoint from every other capability's; every segment of the image `img` not wrapping around
     the address space, and every read-write or constant range (unit U15a: its bytes may change,
-    `Perm.writable`) and the stack region clear of each segment;
+    `Perm.writable`), every range with fields (unit U18a: the precondition reads its memory) and the
+    stack region clear of each segment;
     every capability's range, the stack region and every segment clear of the peripheral window
-    (`ioWindow`, `0x60000000` to `0x600CFFFF`). -/
+    (`ioWindow`, `0x60000000` to `0x600CFFFF`); and (unit U18a) every field holding in the
+    witness's memory. -/
 def satOkIn (img : Code) (D : Dom) (w : Wit) : Bool :=
   let σ := f.sig
   let ι := w.val
@@ -122,7 +140,7 @@ def satOkIn (img : Code) (D : Dom) (w : Wit) : Bool :=
     i == j || !(σ.entryCaps.getD i dummyCap).exclusive ||
       capsDisj ι (σ.entryCaps.getD i dummyCap) (σ.entryCaps.getD j dummyCap))) &&
   img.segs.all (fun g => decide (g.base.toNat + 2 * g.halves.size ≤ 2 ^ 32)) &&
-  σ.entryCaps.all (fun c => !(c.exclusive || Cap.constRange c) || match c.kind with
+  σ.entryCaps.all (fun c => !(c.exclusive || Cap.constRange c || hasFields c) || match c.kind with
     | .bytes x => img.segs.all fun g =>
       decide (x.len.eval ι = 0 ∨ x.base.eval ι + x.len.eval ι ≤ (g.base.toNat : Int) ∨
         (g.base.toNat : Int) + 2 * g.halves.size ≤ x.base.eval ι)
@@ -135,30 +153,23 @@ def satOkIn (img : Code) (D : Dom) (w : Wit) : Bool :=
     | .token _ => false) &&
   decide (σ.stack = 0 ∨ w.sp.toNat ≤ 0x60000000 ∨ 0x600D0000 + σ.stack ≤ w.sp.toNat) &&
   img.segs.all (fun g => decide (g.base.toNat + 2 * g.halves.size ≤ 0x60000000 ∨
-    0x600D0000 ≤ g.base.toNat))
+    0x600D0000 ≤ g.base.toNat)) &&
+  σ.entryCaps.all (fun c => match c.kind with
+    | .bytes x => x.fields.all fun fl => decide (Cap.Field.holds ι s.mem x fl)
+    | .token _ => false)
 
 /-- The witness's tests for the function's own region. -/
 def satOk (img : Code) (w : Wit) : Bool := f.satOkIn img f.dom w
 
 end Fn
 
-/-- A word of the region `[B, B + N)` of a range inside the address space lies in it as an
-    integer: no wrap-around. -/
-theorem mem_int {B N : Int} (h0 : 0 ≤ B) (h1 : 0 ≤ N) (h2 : B + N ≤ 2 ^ 32) {x : Word}
-    (h : (x - BitVec.ofInt 32 B).toNat < N.toNat) : B ≤ x.toNat ∧ (x.toNat : Int) < B + N := by
-  have hy2 : (BitVec.ofInt 32 B).toNat = (B % 2 ^ 32).toNat := by simp [BitVec.toNat_ofInt]
-  have a2 := mem_nat (x := x) (y := BitVec.ofInt 32 B) (n := N.toNat) (by rw [hy2]; omega) h
-  rw [hy2] at a2
-  have := x.isLt
-  omega
-
 /-- A borrowed capability of the profile, as `satOk` reads it. -/
 theorem entryCap_shape {f : Fn} (hs : f.sigOk = true) {c : Typed.Cap} (hc : c ∈ f.sig.entryCaps) :
-    c.guard = .tt ∧ ∃ x, c.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] := by
+    c.guard = .tt ∧ ∃ x, c.kind = .bytes x ∧ x.heap = false := by
   rw [entryCaps_eq hs] at hc
   obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
-  obtain ⟨hg, x, hk, hh, hf, -, -⟩ := cap_shape hs hb
-  exact ⟨hg, x, hk, hh, hf⟩
+  obtain ⟨hg, x, hk, hh, -⟩ := cap_shape hs hb
+  exact ⟨hg, x, hk, hh⟩
 
 /-- The footprint of a byte capability of the profile is its range. -/
 theorem fp_bytes {ι : Val} {F : TokFp} {c : Typed.Cap} {x : Typed.BytesCap} (hg : c.guard = .tt)
@@ -182,12 +193,12 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
         Protected c ((Sig.spec f.sig T).perm a s) := by
   unfold Fn.check at hchk
   simp only [Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨hst, -⟩, -⟩, -⟩ := hchk
+  obtain ⟨⟨⟨⟨hst, -⟩, -⟩, -⟩, -⟩ := hchk
   have hs := (structOk_spec hst).1
   unfold Fn.satOkIn at hw
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hw
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hpre⟩, hrng⟩, hstk⟩, hdis⟩, hsp⟩, hra⟩, hD⟩, hsep⟩, hwrap⟩, hprot⟩,
-    hprotk⟩, hcio⟩, hsio⟩, hgio⟩ := hw
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hpre⟩, hrng⟩, hstk⟩, hdis⟩, hsp⟩, hra⟩, hD⟩, hsep⟩, hwrap⟩, hprot⟩,
+    hprotk⟩, hcio⟩, hsio⟩, hgio⟩, hfld⟩ := hw
   have hy1 : (w.sp - BitVec.ofNat 32 f.sig.stack).toNat = w.sp.toNat - f.sig.stack := by
     have := w.sp.isLt
     rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
@@ -211,10 +222,12 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
   · show Sig.Pre f.sig T w.val (fun _ => []) _
     refine ⟨fun p hp => hregs p hp, hpre, fun c hc => ?_, fun i j hi hj hne hex x hx hy => ?_,
       fun c hc x hx => ?_, ?_⟩
-    · obtain ⟨hg, x, hk, hh, hf⟩ := entryCap_shape hs hc
-      have := hrng c hc
-      rw [(cap_valid_iff hg hk hf hh)]
-      simpa [hk] using this
+    · obtain ⟨hg, x, hk, hh⟩ := entryCap_shape hs hc
+      have h1 := hrng c hc
+      have h2 := hfld c hc
+      rw [cap_valid_bytes hg hk hh]
+      simp only [hk, decide_eq_true_eq, List.all_eq_true] at h1 h2
+      exact ⟨h1, h2⟩
     · -- separated: the range of a read-write capability meets no other
       have hm := hsep i hi j hj
       simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hj,
@@ -234,7 +247,7 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
       have aj := mem_int rj0 rj1 rj2 hy
       omega
     · intro hmem
-      obtain ⟨hg, b, hk, hh, hf⟩ := entryCap_shape hs hc
+      obtain ⟨hg, b, hk, hh⟩ := entryCap_shape hs hc
       have hr := hrng c hc
       have hd := hdis c hc
       simp only [hk, decide_eq_true_eq] at hr hd
@@ -261,7 +274,7 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
       have := x.isLt
       omega
     · refine ⟨by rw [Wit.state_sp]; exact hstk, fun c hc x hx hio => ?_, fun x hx hio => ?_⟩
-      · obtain ⟨hg, b, hk, -, -⟩ := entryCap_shape hs hc
+      · obtain ⟨hg, b, hk, -⟩ := entryCap_shape hs hc
         rw [fp_bytes hg hk] at hx
         obtain ⟨h0, h1, h2⟩ := hrange c hc b hk
         have a2 := mem_int h0 h1 h2 hx
@@ -280,10 +293,10 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
     have hcm' : (x - g.base).toNat < 2 * g.halves.size := hcm'
     have ac := mem_nat (x := x) (y := g.base) (n := 2 * g.halves.size) (hwrap g hgs) hcm'
     -- a read-write or constant range: clear of every segment
-    have hcap : ∀ c' ∈ f.sig.entryCaps, (c'.exclusive || Cap.constRange c') = true →
+    have hcap : ∀ c' ∈ f.sig.entryCaps, (c'.exclusive || Cap.constRange c' || Fn.hasFields c') = true →
         ∀ r ∈ Cap.regions w.val (fun _ => []) c', ¬ r.mem x := by
       intro c' hcent hexc r hrc hrm
-      obtain ⟨hg, b, hk, hh, hf⟩ := entryCap_shape hs hcent
+      obtain ⟨hg, b, hk, hh⟩ := entryCap_shape hs hcent
       have hreg : Cap.regions w.val (fun _ => []) c' = [BytesCap.region w.val b] := by
         simp [Cap.regions, hg, hk, Typed.Constr.eval]
       rw [hreg] at hrc

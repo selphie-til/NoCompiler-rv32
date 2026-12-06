@@ -143,6 +143,7 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     (hDf : f.dom.sub D)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
     {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+    (hfc : f.FieldsClear (f.entryVal ιp s0) s0 ((Sig.spec f.sig T).perm (ιp, F) s0))
     (a : Nat × Val) (s : State) (hat : At f (f.entryVal ιp s0) a s) :
     Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
       (fun s' => (¬ InD D s' ∧ (Sig.spec f.sig T).Done (ιp, F) s0 s') ∨
@@ -207,7 +208,7 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         simpa using this
       let u : State := { s with mem := s'.mem }
       have hu : Holds f (f.entryVal ιp s0) S u ι :=
-        (h.setPc (s.reg Reg.ra)).havoc_io hh rfl hsp0 hpre.2.2.2.2.2.1 (stk_clear hpre) |>.of_regs
+        (h.setPc (s.reg Reg.ra)).havoc_io hh rfl hsp0 hpre.2.2.2.2.2.1 (stk_clear hpre) hfc |>.of_regs
           (fun r => by simp only [State.reg, hh.regs, State.setPc, u]) rfl
       have e : s' = u.setPc (u.reg Reg.ra) := by
         obtain ⟨regs', pc', mem'⟩ := s'
@@ -239,7 +240,7 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
           succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp
             hpre.2.2.2.2.2.1
-            hspv hpf hgv hev h hpc hlen hcl hsu
+            hspv hpf hgv hev hfc hpre.2.2.2.1 h hpc hlen hcl hsu
         refine Core.Reach.one hd ⟨s1, .exec hf' hok hex hspok (Perm.Havoc.refl _ _ _)⟩ ?_
         intro s' hst'
         obtain ⟨s2, hx2, -, hh⟩ := Step.inv hf' hst'
@@ -254,16 +255,20 @@ theorem Fn.check_sound_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf : f.do
     (h : f.check c = true) : Meets c D f.entry T f.sig := by
   unfold Fn.check at h
   simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
-  obtain ⟨⟨⟨hst, -⟩, hentry⟩, hinstr⟩ := h
+  obtain ⟨⟨⟨⟨hst, hfo⟩, -⟩, hentry⟩, hinstr⟩ := h
   intro ⟨ιp, F⟩ s0 he hpre
   have h0 := init_holds hst hpre
+  -- (unit U18a) the bytes of the fields are clear of what may change by itself
+  obtain ⟨hs, -, hn, -⟩ := structOk_spec hst
+  have hfc := fields_clear hs hfo hpre (h0.glob0 (globFacts_vars hs))
+    (fun y hy => entryVal_param hn ιp s0 hy)
   obtain ⟨S0, θ, hS0, hok⟩ := edge_sound hentry
   obtain ⟨hk0, h1, -⟩ := edgeOk_sound (globFacts_vars (structOk_spec hst).1) h0 hok
   have hat : At f (f.entryVal ιp s0) (0, IExpr.upd (f.entryVal ιp s0) θ) s0 :=
     ⟨hk0, by simp [Fn.pcOf, he.pc], S0, hS0, h1⟩
   have hwf : WellFounded (InvImage Core.RankLt f.rk) := InvImage.wf f.rk Core.rankLt_wf
   exact Core.Reach.wf hwf (fun a s => At f (f.entryVal ιp s0) a s)
-    (fun a s hat => point_sound hst hinstr hDf hcalls he hpre a s hat) _ s0 hat
+    (fun a s hat => point_sound hst hinstr hDf hcalls he hpre hfc a s hat) _ s0 hat
 
 /-- A function that calls nothing meets its signature on its own region. -/
 theorem Fn.check_sound (f : Fn) (c : Code) (T : TokEnv) (h : f.check c = true)

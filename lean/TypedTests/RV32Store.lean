@@ -25,7 +25,7 @@ is read off the offsets; FreeRTOS's configuration is not checked). A store keeps
 point: the stored value is not recorded, since a borrowed range has no fields to say anything of it.
 
 The tests that matter: a store through a read-only borrow, outside the range, misaligned, or through
-a register nothing is known of, and a borrow with a field, are refused; the witness of `pre_sat`
+a register nothing is known of, and (unit U18a) a store into the 4 bytes of a field, are refused; the witness of `pre_sat`
 (`Fn.satOk`) is refused when a read-write range covers the code or another capability.
 
 The parcels are the output of `nocompiler safe disasm FILE --function NAME --lean`.
@@ -215,13 +215,17 @@ example : pastCode.fetch 0x4200b27c = some ⟨.store .sw a5 a5 12, 2⟩ := by de
 theorem list_past : list.check pastCode = false := by decide +kernel
 example : list.instr pastCode 2 = false := by decide +kernel
 
-/-- A borrow with a field is outside the profile: its validity would read the memory. -/
-def fieldCap : BytesCap :=
-  { base := p, len := .lit 20, mode := .rw, fields := [{ off := 0, ty := .lit 0 }] }
-def fieldBorrow : Borrow := { cap := { kind := .bytes fieldCap }, outFields := [] }
-def fieldFn : Fn := { item with sig := { listSig with borrow := [fieldBorrow] } }
-theorem item_field : fieldFn.check itemCode = false := by decide +kernel
-example : fieldFn.structOk = false := by decide +kernel
+/-- (unit U18a) A borrow with a word field `{off: int(0)}`: a field holds at every point, so a store
+    may not touch its 4 bytes. The store at `p + 16` misses a field at offset 0 and is accepted; it
+    meets a field at offset 16 and is refused, at the store. -/
+def fieldCap (off : Nat) : BytesCap :=
+  { base := p, len := .lit 20, mode := .rw, fields := [{ off := off, ty := .lit 0 }] }
+def fieldBorrow (off : Nat) : Borrow := { cap := { kind := .bytes (fieldCap off) }, outFields := [] }
+def fieldFn (off : Nat) : Fn := { item with sig := { listSig with borrow := [fieldBorrow off] } }
+theorem item_field0 : (fieldFn 0).check itemCode = true := by decide +kernel
+theorem item_field16 : (fieldFn 16).check itemCode = false := by decide +kernel
+example : (fieldFn 16).structOk = true := by decide +kernel
+example : (fieldFn 16).instr itemCode 0 = false := by decide +kernel
 
 /-- A read-write borrow on the heap is outside the profile too. -/
 def heapCap : BytesCap := { base := p, len := .lit 20, mode := .rw, heap := true }

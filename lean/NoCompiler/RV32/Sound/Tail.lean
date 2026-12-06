@@ -102,7 +102,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   rw [hI] at htl
   dsimp only at htl
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at htl
-  obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩ := htl
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩, hfless⟩ := htl
   have hok := calleeSigOk_spec hsig
   obtain ⟨hmeets, hsub⟩ := hcalls t g Dg hL
   have hk0 := kept_eq hst h hkept
@@ -173,7 +173,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     h.slots_sub rfl rfl (fun p hp => absurd hp List.not_mem_nil)
   have hH := afterCall_holds hpf hgv h0 hok ((instOf_slots g.params).trans hI) hag hregs hpost
     (fun r hr => by rw [hpres r hr, hr'])
-    (fun p hp => absurd hp List.not_mem_nil)
+    (fun p hp => absurd hp List.not_mem_nil) (fieldsHold_of_fieldless hfless)
   refine ⟨by unfold InD; rw [hpc2']; exact he.ret, hpc2', fun r hr => ?_,
     exit_sound hst hpre hH hexit⟩
   rw [hpres r hr, hr']

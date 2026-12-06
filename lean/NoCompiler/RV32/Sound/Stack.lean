@@ -210,20 +210,41 @@ theorem slot_mem {f : Fn} {s0 : State} {ι : Val} {x : Var} {c : Int}
   rw [toNat_add_ofNat _ _ (by rw [e0]; omega), e0]
   omega
 
-/-- The bytes a step may havoc (`Perm.Havoc`) are not those of a slot: the memory of `s'` is the
-    memory of `s₁` where the slots are, so the invariant carries over. The registers are `s₁`'s. -/
+/-- (unit U18a) The fields hold in a memory that agrees, on their bytes, with one where they hold. -/
+theorem Fn.FieldsHold.frame {f : Fn} {ι : Val} {m m' : Word → Byte} (h : f.FieldsHold ι m)
+    (hm : ∀ y, f.FieldByte ι y → m' y = m y) : f.FieldsHold ι m' := by
+  intro b hb x hk fl hfl
+  have e : read32 m' (fieldAddr ι x fl) = read32 m (fieldAddr ι x fl) := by
+    unfold read32
+    congr 1
+    exact readLE_congr _ _ 4 _ (fun i hi => hm _ ⟨b, hb, x, hk, fl, hfl, i, hi, rfl⟩)
+  rw [e]
+  exact h b hb x hk fl hfl
+
+/-- (unit U18a) A store that misses every byte of the fields keeps them. -/
+theorem Fn.FieldsHold.write {f : Fn} {ι : Val} {m : Word → Byte} (h : f.FieldsHold ι m)
+    {a : Word} {v w : Nat} (hw : ∀ j, j < w → ¬ f.FieldByte ι (a + BitVec.ofNat 32 j)) :
+    f.FieldsHold ι (writeLE m a v w) :=
+  h.frame fun y hy => writeLE_frame m v w a y (fun j hj e => hw j hj (e ▸ hy))
+
+/-- The bytes a step may havoc (`Perm.Havoc`) are not those of a slot or (unit U18a) of a field: the
+    memory of `s'` is the memory of `s₁` where the slots and the fields are, so the invariant carries
+    over. The registers are `s₁`'s. -/
 theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val} {P : Perm}
     (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s')
     (hs : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ∀ i, i < 4 →
       ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
       ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
       ¬ ioMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i) ∧
-      ¬ P.shMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i)) :
+      ¬ P.shMem (BitVec.ofInt 32 (ι x + p.1) + BitVec.ofNat 32 i))
+    (hf : ∀ y, f.FieldByte ι0 y → ¬ P.lost (s.reg Reg.sp) (s₁.reg Reg.sp) y ∧
+      ¬ P.gained (s.reg Reg.sp) (s₁.reg Reg.sp) y ∧ ¬ ioMem y ∧ ¬ P.shMem y) :
     Holds f ι0 S s' ι := by
   have hr : ∀ r, s'.reg r = s₁.reg r := fun r => by simp only [State.reg, hh.regs]
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
     fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx,
-    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx⟩
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx,
+    h.fields.frame fun y hy => hh.mem y (hf y hy).1 (hf y hy).2.1 (hf y hy).2.2.1 (hf y hy).2.2.2⟩
   obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
   refine ⟨r1, r2, ?_⟩
   have : read32 s'.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s₁.mem (BitVec.ofInt 32 (ι x + p.1)) := by
@@ -243,23 +264,27 @@ theorem Holds.havoc_io {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' s0 : State} {ι 
     (h : Holds f ι0 S s₁ ι) (hh : P.Havoc s s₁ s') (hsp1 : s₁.reg Reg.sp = s.reg Reg.sp)
     (hsp : ∀ x, f.spVar = some x → ι0 x = (s0.reg Reg.sp).toNat)
     (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
-    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x ∧ ¬ P.shMem x) :
+    (hio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x ∧ ¬ P.shMem x)
+    (hfc : f.FieldsClear ι0 s0 P) :
     Holds f ι0 S s' ι :=
-  h.havoc hh fun p hp x hx i hi =>
+  h.havoc hh (fun p hp x hx i hi =>
     have ⟨r1, r2, _⟩ := h.slots p hp x hx
     have hm := hio _ (slot_mem ((h.prot x (spVar_protected hx)).trans (hsp x hx)) hstk r1 r2 hi).1
-    ⟨fun hl => hl.2 (by rw [hsp1]; exact hl.1), fun hg => hg.1 (by rw [← hsp1]; exact hg.2), hm.1, hm.2⟩
+    ⟨fun hl => hl.2 (by rw [hsp1]; exact hl.1), fun hg => hg.1 (by rw [← hsp1]; exact hg.2), hm.1, hm.2⟩)
+    (fun y hy => ⟨fun hl => hl.2 (by rw [hsp1]; exact hl.1), fun hg => hg.1 (by rw [← hsp1]; exact hg.2),
+      (hfc y hy).2.1, (hfc y hy).2.2⟩)
 
 /-- A store outside the stack region keeps the invariant (the slots are in the stack region). -/
 theorem Holds.store_out {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Val}
     (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
     (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat) (hr : ∀ r, s'.reg r = s.reg r)
     {a : Word} {v w : Nat} (hm : s'.mem = writeLE s.mem a v w)
-    (hw : ∀ j, j < w → ¬ (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 j)) :
+    (hw : ∀ j, j < w → ¬ (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 j))
+    (hwf : ∀ j, j < w → ¬ f.FieldByte ι0 (a + BitVec.ofNat 32 j)) :
     Holds f ι0 S s' ι := by
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
     fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx,
-    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx⟩
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx, by rw [hm]; exact h.fields.write hwf⟩
   obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
   refine ⟨r1, r2, ?_⟩
   rw [hm, read32_writeLE_of_apart]
@@ -274,7 +299,8 @@ theorem Holds.store_stack {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
     {a : Word} {e : IExpr} {w : Nat} {rs2 : Reg} (hm : s'.mem = writeLE s.mem a (s.reg rs2).toNat w)
     (hw0 : 0 < w) (x0 : Var) (hx0 : f.spVar = some x0) (hae : a.toNat = e.eval ι)
     (hlo : ι x0 - f.sig.stack ≤ e.eval ι) (hhi : e.eval ι + w ≤ ι x0)
-    (hge : (s.reg Reg.sp).toNat ≤ a.toNat) :
+    (hge : (s.reg Reg.sp).toNat ≤ a.toNat)
+    (hwf : ∀ j, j < w → ¬ f.FieldByte ι0 (a + BitVec.ofNat 32 j)) :
     Holds f ι0 { S with slots := f.slotsAfter S e w (S.reg rs2) } s' ι := by
   have habove : ∀ p ∈ f.slotsAfter S e w (S.reg rs2), ∀ x, f.spVar = some x →
       ((s'.reg Reg.sp).toNat : Int) ≤ ι x + p.1 := by
@@ -311,7 +337,8 @@ theorem Holds.store_stack {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
         · simp only [hw4, ↓reduceIte] at hp
           exact hkeep p (List.mem_filter.1 hp).1
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
-    fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx, habove⟩
+    fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx, habove,
+    by rw [hm]; exact h.fields.write hwf⟩
   have hxx : x = x0 := by rw [hx0] at hx; exact (Option.some.inj hx).symm
   subst hxx
   have hsp0 := hsp x hx
@@ -416,7 +443,8 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
     {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr} (ha : S.reg rs1 = some a)
     (hc : f.stackOk S (a.add (.lit off.toInt)) op.width = true)
     (hr : ∀ r, s'.reg r = s.reg r)
-    (hm : s'.mem = writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width) :
+    (hm : s'.mem = writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)
+    (hfs : ∀ y, f.FieldByte ι0 y → ¬ (Spec.stackRegion s0 f.sig.stack).mem y) :
     InstrOk P (.store op rs1 rs2 off) s ∧ aligned (ea s rs1 off) op.width ∧
       Holds f ι0 { S with slots := f.slotsAfter S (a.add (.lit off.toInt)) op.width (S.reg rs2) }
         s' ι := by
@@ -432,7 +460,7 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
     · exact h1
   · exact h.store_stack hsp hstk hr hm hw0 x hx hae hlo hhi (by
       have := (hbytes 0 hw0).2
-      simpa using this)
+      simpa using this) (fun j hj hy => hfs _ hy (hbytes j hj).1)
 
 /-! ### The top of the stack region -/
 

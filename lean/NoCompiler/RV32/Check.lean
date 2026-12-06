@@ -18,9 +18,12 @@ The data shape:
 * `Ty`: the type of a point, the registers' value types (a register not listed is any word; x0 is
   always `0`), facts, and the stack slots (the 4-byte word at `sp₀ + c`, where `sp₀` is the entry
   sp, has a type; U8). No flags (RISC-V compares inside the branch) and no capabilities: the
-  borrowed ranges are the signature's and never change (they have no fields, so a store cannot
-  change what a capability says), so what they say of the address space is a global fact
-  (`Fn.globFacts`, with the entry constraint) that every entailment reads.
+  borrowed ranges are the signature's and never change, so what they say of the address space is a
+  global fact (`Fn.globFacts`, with the entry constraint) that every entailment reads. (Unit U18a,
+  docs/rv32/u18-loaded-ptr-design.md, (a1)) A borrowed range may have word fields, the same at every
+  point: `globFacts` says where each lies, a 4-byte load at one gets the field's type (`fieldTy`), no
+  store touches one (`storeOk`), its bytes miss every constant range (`fieldsOk`), and a function with
+  fields makes no call or tail call (`fieldless`).
 * `Fn`: the record. The points are parcel indices, `pcOf k = entry + 2k` (so a function may start at
   an address that is 2 mod 4, as nc_qmul does), `size` is the number of 16-bit parcels, and `types`
   has an entry for the first parcel of each instruction and for no other. `loops` are intervals of
@@ -35,8 +38,8 @@ the low bits, `u - u mod 2^k` for `-2^k`, at most the constant otherwise), `srli
 constant (below `2^(32 - n)`), `remu` by a constant, and the comparisons (0 or 1); and an unknown
 word for the rest (`or`, `xor`, `ori`, `srai`, `sra`, `div*`, `rem`, `mulh*`, and the operations whose
 operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
-is an unknown word and whose address must lie inside a borrowed byte range and be aligned
-(`loadOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window (`ioLoadOk`, U14b:
+is an unknown word (for `lw` at a field, the field's type, U18a) and whose address must lie inside a
+borrowed byte range and be aligned (`loadOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window (`ioLoadOk`, U14b:
 `lw` only, a fresh unknown word every time); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
 be aligned (`storeOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window
 outside every block of `ioDeny` (`ioStoreOk`, U14c: `sw` only, nothing recorded), and which change
@@ -45,7 +48,7 @@ no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equa
 and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
 its source and lowers the loop's measure, or (unit U16, docs/rv32/u16-back-tail.md) backward into a
 tail (`Fn.tails`, a set of points no edge leaves) that does not hold its source. A signature that borrows byte ranges
-(read-only or read-write, without fields) and takes and gives nothing.
+(read-only or read-write, with word fields over parameters, U18a) and takes and gives nothing.
 
 The frame (U8): sp is only ever written with a value `sp₀ + d`, `-stack ≤ d ≤ 0` (`succs`). A load or
 store whose address is in `[sp, sp₀)` (`stackOk`: sp is the register's type, not below `sp₀ - stack`)
@@ -412,11 +415,24 @@ def dom : Dom := [(f.entry, 2 * f.size)]
 /-- Parameters and entry values: never rebound. -/
 def protectedVars : List Var := f.sig.params ++ f.regVar.map (·.2)
 
+/-- (unit U18a) The address of a word field of a byte range: `base + off`. -/
+def fieldAt (x : BytesCap) (fl : Field) : IExpr := x.base.add (.lit fl.off)
+
+/-- (unit U18a) What a word field says of its position (the first half of `Cap.Field.holds`): its 4
+    bytes lie inside the range, and they are 4-aligned. -/
+def fieldPosFacts (x : BytesCap) (fl : Field) : List Constr :=
+  [.le (.lit ((fl.off : Int) + 4)) x.len, .dvd 4 (fieldAt x fl)]
+
+/-- (unit U18a) The `la` bytes from `a` and the `lb` bytes from `b` do not meet, as integers. -/
+def apart (a la b lb : IExpr) : Constr := .or (.le (a.add la) b) (.le (b.add lb) a)
+
 /-- What a borrowed byte capability says of its range (the validity of the capability): it
-    starts at or above 0, has a length of at least 0, and ends inside the address space. -/
+    starts at or above 0, has a length of at least 0, and ends inside the address space; and (unit
+    U18a) where each of its word fields lies (`fieldPosFacts`). -/
 def capFactsOf (b : Borrow) : List Constr :=
   match b.cap.kind with
-  | .bytes x => [.le (.lit 0) x.base, .le (.lit 0) x.len, .le (x.base.add x.len) (.lit (2 ^ 32))]
+  | .bytes x => [.le (.lit 0) x.base, .le (.lit 0) x.len, .le (x.base.add x.len) (.lit (2 ^ 32))] ++
+      x.fields.flatMap (fieldPosFacts x)
   | .token _ => []
 
 /-- (unit U15c) What the `in` clause of a kept register says (`in gp: int(c)`), as facts about the
@@ -558,14 +574,17 @@ def loadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
-/-- A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is aligned
-    to its width (the machine gets stuck on a misaligned one). The capability's range lies in the
-    address space by `globFacts`. Nothing is recorded of the stored value: a borrowed range has no
-    fields, so what a capability says does not depend on the bytes in it. -/
+/-- A store of `w` bytes at `e` stays inside a borrowed read-write byte capability, misses the 4
+    bytes of each of that capability's word fields (unit U18a: a field holds at every point, so no
+    store may change it), and is aligned to its width (the machine gets stuck on a misaligned one).
+    The capability's range lies in the address space by `globFacts`; the fields of the other
+    capabilities lie in their own ranges, which a read-write range does not meet (`Separated`).
+    Nothing is recorded of the stored value. -/
 def storeOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
   (f.sig.borrow.any fun b => match b.cap.kind with
     | .bytes x => x.mode == .rw && f.ent S (.le x.base e) &&
-        f.ent S (.le (e.add (.lit w)) (x.base.add x.len))
+        f.ent S (.le (e.add (.lit w)) (x.base.add x.len)) &&
+        x.fields.all fun fl => f.ent S (apart e (.lit w) (fieldAt x fl) (.lit 4))
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
@@ -637,12 +656,25 @@ def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
   let r := form.tyx S (f.freshAt S)
   (S.setReg rd r.1).addFacts r.2
 
-/-- The type after a load from the stack into `rd`: the slot's type for a 4-byte load of a slot,
-    otherwise an unknown word. -/
-def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty :=
-  match op, f.slotTy S e with
+/-- (unit U18a) The type of the word a 4-byte load at `e` reads from a borrowed range, if `e` is,
+    modulo 2^32, the address of a word field of a borrowed capability: the field's expression. The
+    fields hold at every point (no store touches their bytes, and nothing else writes a borrowed
+    range), so the word there is the field. -/
+def fieldTy (S : Ty) (e : IExpr) : Option IExpr :=
+  f.sig.borrow.findSome? fun b => match b.cap.kind with
+    | .bytes x => x.fields.findSome? fun fl => if f.entEq S e (fieldAt x fl) then some fl.ty else none
+    | .token _ => none
+
+/-- The type after a load into `rd` whose word, for a 4-byte load, is known to be `int(v)` when `v`
+    is given: `v`, otherwise an unknown word. -/
+def loadTyOf (S : Ty) (op : LdOp) (rd : Reg) (v : Option IExpr) : Ty :=
+  match op, v with
   | .lw, some v => S.setReg rd v
   | _, _ => f.writeTy S rd .any
+
+/-- The type after a load from the stack into `rd`: the slot's type for a 4-byte load of a slot,
+    otherwise an unknown word. -/
+def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty := f.loadTyOf S op rd (f.slotTy S e)
 
 end Fn
 
@@ -725,6 +757,13 @@ def callInst (S : Ty) (g : Sig) : Option Subst := instOf S g g.params
 namespace Fn
 variable (f : Fn)
 
+/-- (unit U18a) No borrowed range of the signature has a field. A function with fields makes no call
+    and no tail call: a callee may write memory the caller borrows (docs/rv32/u18-loaded-ptr-design.md,
+    question 4). -/
+def fieldless : Bool := f.sig.borrow.all fun b => match b.cap.kind with
+  | .bytes x => x.fields.isEmpty
+  | .token _ => true
+
 /-- (unit U15b) Each global variable the callee `g` borrows is covered by one this function borrows
     (`coversCap`): a call lends the callee only bytes the caller already treats as shared. -/
 def coverOk (g : Sig) : Bool := g.borrow.all fun b => f.sig.borrow.any fun b' => coversCap b' b
@@ -779,7 +818,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
-            f.ent S (g.pre.subst θ) && f.callStackOk S g then
+            f.ent S (g.pre.subst θ) && f.callStackOk S g && f.fieldless then
           some (f.afterCall S g θ)
         else none
 
@@ -819,7 +858,7 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
       let e := a.add (.lit off.toInt)
       if rd = Reg.sp then none
       else if f.loadOk S e op.width then
-        some [(k + d.len / 2, f.writeTy S rd .any)]
+        some [(k + d.len / 2, f.loadTyOf S op rd (f.fieldTy S e))]
       else if f.stackOk S e op.width then some [(k + d.len / 2, f.loadTy S op rd e)]
       else if f.ioLoadOk S e op.width then some [(k + d.len / 2, f.writeTy S rd .any)]
       else none
@@ -888,7 +927,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
             | some e => f.entEq S e (p.2.subst θ)
             | none => false) &&
           f.ent S (g.pre.subst θ) && f.keptOk S &&
-          f.exitOk (f.afterCall { S with slots := [] } g θ)
+          f.exitOk (f.afterCall { S with slots := [] } g θ) && f.fieldless
 
 /-- Check instruction `d` at point `k`, of type `S`. -/
 def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
@@ -914,14 +953,29 @@ def instr (c : Code) (k : Nat) : Bool :=
 
 /-! ### Structure -/
 
-/-- A borrow of the profile: an unguarded byte range, read-only or read-write, without fields (so
-    its validity does not depend on the memory), not on the heap, over parameters. -/
+/-- A borrow of the profile: an unguarded byte range, read-only or read-write, not on the heap, over
+    parameters, and (unit U18a) with word fields over parameters that hold at every point: the exit
+    fields are none or the entry ones, and a constant range (a global variable, whose bytes may change
+    at any moment) has none. -/
 def borrowOk (σ : Sig) (b : Borrow) : Bool :=
-  b.cap.guard == .tt && b.outFields.isEmpty &&
+  b.cap.guard == .tt &&
   match b.cap.kind with
-  | .bytes x => !x.heap && x.fields.isEmpty &&
+  | .bytes x => !x.heap && (b.outFields.isEmpty || b.outFields == x.fields) &&
+      (x.fields.isEmpty || !Cap.constRange b.cap) &&
+      (x.fields.all fun fl => !fl.byte && fl.ty.vars.all σ.params.contains) &&
       x.base.vars.all σ.params.contains && x.len.vars.all σ.params.contains
   | .token _ => false
+
+/-- (unit U18a) The 4 bytes of every word field miss the range of every constant-range capability of
+    the signature (a global variable, whose bytes may change after every step), by the facts of every
+    point (`globFacts`). -/
+def fieldsOk : Bool :=
+  f.sig.borrow.all fun b => match b.cap.kind with
+    | .bytes x => x.fields.all fun fl => f.sig.borrow.all fun g =>
+        !Cap.constRange g.cap || match g.cap.kind with
+          | .bytes y => f.ent { regs := [], facts := [] } (apart (fieldAt x fl) (.lit 4) y.base y.len)
+          | .token _ => false
+    | .token _ => true
 
 /-- The signature stays inside this profile: only byte ranges borrowed, nothing taken or given,
     not `partial`, and every variable in scope. -/
@@ -966,7 +1020,8 @@ def pointsOk (c : Code) : Bool := f.starts c f.size 0 == some (f.types.map (·.1
 
 /-- The whole function. -/
 def check (c : Code) : Bool :=
-  f.structOk && f.pointsOk c && f.edge none f.initTy 0 && (List.range f.size).all (f.instr c)
+  f.structOk && f.fieldsOk && f.pointsOk c && f.edge none f.initTy 0 &&
+    (List.range f.size).all (f.instr c)
 
 /-- The code region of the function and of every callee it calls (each callee's entry in the table
     holds its own full region). -/
