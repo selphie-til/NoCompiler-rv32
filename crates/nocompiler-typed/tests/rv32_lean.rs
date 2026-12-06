@@ -191,10 +191,15 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             mutate(&sum, "bytes[4n] ro", "bytes[4n] rw heap"),
             false,
         ),
+        // see "borrow with other exit fields" below (unit U18a)
         (
             "nc_sum",
-            "borrow with a field",
-            mutate(&sum, "bytes[4n] ro", "bytes[4n] ro {0: int(0)}"),
+            "borrow with other exit fields",
+            mutate(
+                &sum,
+                "bytes[4n] ro",
+                "bytes[4n] ro {0: int(0)} -> {0: int(1)}",
+            ),
             false,
         ),
         ("vListInitialiseItem", "accepted", item.clone(), true),
@@ -241,10 +246,16 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             mutate(&item, "4 ∣ p", "2 ∣ p"),
             false,
         ),
+        // a word field the store misses is accepted by Lean since unit U18a and still refused by
+        // Rust (U18b); exit fields other than the entry ones are refused by both, structurally
         (
             "vListInitialiseItem",
-            "borrow with a field",
-            mutate(&item, "bytes[20] rw", "bytes[20] rw {0: int(0)}"),
+            "borrow with other exit fields",
+            mutate(
+                &item,
+                "bytes[20] rw",
+                "bytes[20] rw {0: int(0)} -> {0: int(1)}",
+            ),
             false,
         ),
         // nc_qmul, nc_pixel_index
