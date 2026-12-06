@@ -513,7 +513,71 @@ Lean の検査器と定理は、セグメントがどのファイルから来た
 
 - `crates/nocompiler-typed/tests/rv32_check.rs` の `the_roms_division_is_assumed_for_its_caller`（Lean なし）：2 つを仮定した `rtc_time_us_to_slowclk` が受理され、表の項 `__call___udivdi3` と `__call___umoddi3` が集合に入り、仮定の基底が `0x40031036` と `0x40031394` であること。呼び出し元から `global __clz_tab ro` を除くと、`borrows bytes [0x4003b140, 0x4003b240) ro` の文面で拒否されること。
 - `crates/nocompiler-cli/tests/rv32.rs` の `safe_prove_proves_callers_of_rom_functions`：U17a の `Cache_Get_Line_Size` を仮定する実行に `rtc_time_us_to_slowclk` と 2 つの除算の仮定を足した。5 行が `proved_assuming` で、仮定の並び（番地と署名）、`rom` の文面、台帳の `callees_assumed` の名前と `evidence.rom` の sha256 を確かめる。Lean の実行の回数は変わらない（このテストは手元で 45 s）。
-- 手元の結果は U17d の完了に書く。
+- 手元の結果は「U17d の完了」にまとめた。
+
+## U17d の完了
+
+2026-12-06。`coverage.py` に `--rom ROM.elf` と `LOOP:poll` を足し、[`coverage.md`](coverage.md) に「U17 の後」を書いた。設計案の終わりの確認（「`coverage.py` の自己検査が通り、42 の内訳の表が再現される」）を満たす。検査器、Lean、`trust.md`、`cli.md` は変えていない。CI は走らせていない（push していない）。
+
+### 入れたもの
+
+- `crates/nocompiler-rv/examples/rv32_dump.rs`：ROM の ELF の表の項を `S name addr target` の行で出す。判定は `rv32_elf::stub`（`safe check --rom` が表の項を集合に足すときと同じ関数）。表の項の記号は `NOTYPE` で大きさ 0 なので、関数の `F` 行には出ない。`O` 行に区画が実行可能かどうか（`x`）を足した。ファームウェアの ELF の出力は、`O` 行の最後の列が増えたほかは変わらない。
+- `scripts/rv32/coverage.py --rom ROM.elf`：設計案は `CALL:rom` を `CALL:rom-csr`、`CALL:rom-deny`、`CALL:rom-cap` などに分けるとした。そうせず、ROM の関数と表の項を世界に入れ、ファームウェアの関数と同じ規則で分類した。ROM の callee の阻害要因は `CALLEE:blocked` として、能力は `CALLEE:cap` として呼び出し元に伝わる。表の項は実装への末尾呼び出し（U12）、リセットする関数は名前で終わらない関数（U17a の `NORETURN_NAMES`）、ROM の大域は番地で決める（U17b、`rom::Rom::global` と同じ。区画の属性は見ない）。名前を付け直した阻害要因では、ROM の callee のさらに先（`ets_delay_us` の Zicsr、ROM の CACHE の関数の待ちのループ）を表せないためである。報告には ROM の節を足した。ファームウェアが呼ぶ ROM の実装ごとの呼び出し箇所、呼び出し元、模型の判定、能力の表と、「ROM の関数をすべて受理されるものとみなすと増える関数」を ROM の callee の最初の阻害要因で分けた表である。`--rom` がなければ出力は変わらない（U17d の前の出力と比べた）。
+- `LOOP:poll`（質問の外。U17b の残り）：呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語だけを、定数とのマスクとシフトを通して比べるもの。U17b で `rtc_clk_cpu_freq_to_xtal` が `[rank]` で拒否されたが、模型はループの測度を見ないので、`--rom` を付けると候補と数えた。足したことで `--rom` の候補は 205 から 203 になった。`--rom` なしの候補の集合（195）は変わらない。
+- 自己検査：`--rom` を付けたときは、U17a と U17b で `proved` にした 16 関数（ファームウェア 7、ROM の実装 8、表の項 1）が候補であることと、`delay_us`（`CALLEE:blocked`）、`ets_delay_us`（`PROFILE:Zicsr`）、`__udivdi3`（`MEM:unknown-base`）、`rtc_time_us_to_slowclk`（`CALLEE:blocked`）、`rtc_clk_cpu_freq_to_xtal`（`LOOP:poll`）などが阻害要因を持つことを確かめる。`--rom` なしの `delay_us` の `CALL:rom` は `--rom` では `CALLEE:blocked` に置き換える。
+
+### 計測（模型）
+
+| 項目 | U17 の前（`--rom` なし） | U17 の後（`--rom`） |
+| --- | --- | --- |
+| 受理されうる関数 | 195 | 203 |
+| ROM の行き先の呼び出し・末尾呼び出し（`CALL:rom`、`TAIL:rom`） | 310、21 | 0、0 |
+| ROM の関数をすべて受理されるとみなしたとき | 235 | 235 |
+
+増えた 8 は、U17a と U17b で `proved` にした 7 関数と、`.ann` を書いていない `__dtox_engine` である。設計の「42 の内訳」は、42 のうち 40 が ROM の callee の種類ごとに同じ数で再現された（キャッシュ 15、`ets_delay_us` 6、ウォッチドッグ 5、libgcc の除算 2、呼び出し元のバッファ 2、ヒープ 1、UART 1、受理 8）。残る 2（`rtc_clk_cpu_freq_to_xtal`、`rtc_clk_cpu_freq_to_rc_fast`）は `LOOP:poll` である。次に 1 つ足すと増える数は [`coverage.md`](coverage.md) の「U17 の後」にある（読み出したポインタ +38、Zicsr など +20、生きた経路の終わらない callee +15、レジスタ越しの呼び出し +15）。
+
+### 模型の限界（分かったこと）
+
+- `__udivdi3` の `__clz_tab` の添字付きの読み出しは、模型では出所不明のポインタ（`MEM:unknown-base`）になる。そのため模型は、この callee を仮定できるものとも数えず、`rtc_time_us_to_slowclk` は `--assume` を許した数にも入らない。実際の発見法は通し、`proved_assuming` になった（U17c）。
+- `ets_delay_us` は `PROFILE:Zicsr` と数える。Zicsr の規則を足しても、`mcycle` を待つループは `LOOP:poll` の形（定数の番地の読み出し）ではないので模型は止めない。Zicsr の増分 20 は上限である。
+- `LOOP:poll` はループの本体を番地の区間（後ろ向きの辺の行き先から辺まで）で取り、オペランドの出所を区間の中を後ろ向きにたどって決める。合流のある本体では別の経路の定義を拾いうる。拾った 8 関数は逆アセンブルで確かめたが（すべて状態の語か旗を待つループ）、取りこぼしは調べていない。
+
+### テスト（U17c と U17d、手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`（CI の環境変数つき）：165 件成功、失敗 0、ignored 1。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：34 件すべて成功（テストの実行 129 s）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。禁止語の数は 4 のまま。
+- `python3 -I scripts/rv32/coverage.py --no-build` と `--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf`：どちらも自己検査が通った。
+- フィクスチャの一括証明：`tests/rv32/fixtures/` の 119 個の `.ann` を、`--rom` を付けた `safe prove` で 1 つずつ証明した（集合の外と言われた callee と表の項の実装を足し、`__udivdi3` と `__umoddi3` は `--assume` で渡す）。116 個が `proved` か `proved_assuming`（`rtc_time_us_to_slowclk` だけが `proved_assuming`）。残る 3 つは予期したもので、`--function` で渡した `__udivdi3` と `__umoddi3`（本体に `join` がなく `[annotation] 2 edges arrive here`）と、U17a からの `nc_sum_contradiction`（その名前の関数がない負例）である。
+
+## U17 のまとめ
+
+人間の決定（推奨の答えをすべて採用）のうち、(b)「ROM の ELF のバイトをセグメントにする」を U17a〜d で入れた。Lean は 1 行も変えていない。`proved` の意味も変わらない。新しい仮定は ROM-1（チップの mask ROM が `esp32c61_rev100_rom.elf` と同じバイトを持つ）だけで、ROM のバイトを含む結果は出力と台帳に ROM の ELF の名前と sha256 を書く。
+
+### 証明した関数（測定）
+
+| 単位 | `proved` | `proved_assuming` |
+| --- | --- | --- |
+| U17a | `cache_hal_get_cache_line_size`、`__shiftright128`、`esp_reset_reason_init`（と、ROM の `Cache_Get_Line_Size`、`__lshrdi3`、`__ashldi3`、`rtc_get_reset_reason`、表の項 4 つ） | `cache_hal_get_cache_line_size`（`Cache_Get_Line_Size` を仮定） |
+| U17b | `esp_clk_cpu_freq`、`esp_rom_get_bootloader_offset`、`multi_heap_in_rom_init`、`__esp_sys_init_fn_init_bootloader_offset`（と、ROM の `ets_get_cpu_frequency`、`ets_update_cpu_frequency`、`multi_heap_os_funcs_init`、`ets_get_bootloader_offset`、表の項 3 つ） | |
+| U17c | | `rtc_time_us_to_slowclk`（`__udivdi3`、`__umoddi3` を仮定） |
+
+ファームウェアの関数は `proved` が 7、`proved_assuming` だけが 1。模型の候補は 195 から 203 になった（`__dtox_engine` は試していない）。
+
+### 証明できなかったもの
+
+- `rtc_clk_cpu_freq_to_xtal`（U17b）と `rtc_clk_cpu_freq_to_rc_fast`：PCR のビットを待つループで、測度がない（`[rank]`）。
+- `__udivdi3`、`__umoddi3`（U17c）：添字が変数のシフト量の `srl` で、検査器が上限を知らない。規則を変えれば証明できる見込み（推定）。
+- `__ultoa_invert`（U17c）：保存レジスタ `s3` にループの型を書けず、ループの測度も線形に書けない。
+
+### 残ること
+
+- `ets_delay_us`（6 関数）と UART（`esp_system_console_put_char`）：バイトの上の契約は空虚になるか証明できない。抽象的な契約（選択肢 (a)）の設計案を出すかを決める（質問 9 の (a)、U17 の後に決める）。
+- キャッシュ（15 関数、`ioDeny` の CACHE への書き込み）、ウォッチドッグ（5 関数、構造体から読んだポインタと `ioDeny` の LP_WDT）、呼び出し元のバッファを渡すもの（2）、ROM のヒープ（1）、`ets_printf` は、質問 10 の (a) のとおり拒否のままで、`coverage.py --rom` が別の阻害要因として数える。
+- ROM-1 と v1.1 のチップ：v1.1 の mask ROM が `esp32c61_rev100_rom.elf` と同じかは分からない（「分からないこと」の 1 番目）。実機の ROM との突き合わせ（質問 2 の (b)）はしていない。
+- 除算の証明には検査器の規則の変更（変数のシフト量の `srl` の型）が要る。U17 の範囲の外で、提案もしていない。
+- CI：U17b〜d は push しておらず、`core` で新しいテストが走るかは確かめていない。
 
 ## 出典
 
