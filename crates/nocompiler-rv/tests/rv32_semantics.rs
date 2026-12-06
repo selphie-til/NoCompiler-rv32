@@ -9,6 +9,11 @@
 //! ECALL (not in the profile) and its memory is read at the same place. The two must be
 //! identical.
 //!
+//! The CSR instructions (unit U19a) decode but are not compared: qemu-riscv32's user mode
+//! runs no M-mode CSR, so the generator emits none, and the corpus check below fails if a
+//! program has one. Their semantics are checked by reading only (docs/isa/trust.md, and the
+//! examples in lean/TypedTests/RV32.lean).
+//!
 //! What runs where:
 //!   * `generated_programs_*`, `lean_*`: need clang (and lake); no linker or emulator. These
 //!     check the generator (every program assembles without relocations, decodes with the Rust
@@ -389,6 +394,9 @@ fn generated_programs_decode_and_reach_the_whole_profile() {
         cforms.extend(d.cforms);
     }
     eprintln!("{total} instructions, {compressed} compressed");
+    // qemu's user mode cannot run them: CSR instructions are outside the comparison
+    let csr: Vec<&String> = mnemonics.iter().filter(|m| m.starts_with("csr")).collect();
+    assert!(csr.is_empty(), "CSR instructions generated: {csr:?}");
     let missing: Vec<&&str> = BASE_MNEMONICS
         .iter()
         .filter(|m| !mnemonics.contains(**m))

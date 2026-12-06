@@ -175,6 +175,10 @@ pub fn call_targets(code: &Code) -> BTreeSet<u32> {
             (Effect::Write(rd, _) | Effect::Load(_, rd, _, _), _) => {
                 consts.remove(&rd);
             }
+            // a CSR instruction (unit U19a: the checker rejects it) writes rd
+            (_, Instr::Csr(_, rd, _, _)) => {
+                consts.remove(&rd.0);
+            }
             _ => {}
         }
         k += usize::from(d.len) / 2;

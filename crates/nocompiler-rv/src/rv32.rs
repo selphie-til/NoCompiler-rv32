@@ -13,9 +13,12 @@
 //! immediates differ (no `*w` operations, no `ld`/`sd`/`lwu`, 5-bit shift amounts,
 //! 13- and 21-bit branch and jump offsets).
 //!
-//! Not in the profile, so decoding gives `None`: ECALL, EBREAK, CSR instructions,
-//! FENCE, the A, F, D, V and Zb extensions, Zcb, Zcmp, Zcmt, and every reserved
-//! encoding.
+//! The six Zicsr instructions decode for every CSR number (unit U19a); which CSRs a
+//! run may access is the Lean model's `InstrOk` tables, not the decoder's business.
+//!
+//! Not in the profile, so decoding gives `None`: ECALL, EBREAK, MRET, WFI and the rest
+//! of the SYSTEM opcode with funct3 0 or 4, FENCE, the A, F, D, V and Zb extensions,
+//! Zcb, Zcmp, Zcmt, and every reserved encoding.
 
 use std::fmt;
 
@@ -52,6 +55,7 @@ ops!(LdOp { Lb = "lb", Lh = "lh", Lw = "lw", Lbu = "lbu", Lhu = "lhu" });
 ops!(StOp { Sb = "sb", Sh = "sh", Sw = "sw" });
 ops!(IOp { Addi = "addi", Slti = "slti", Sltiu = "sltiu", Xori = "xori", Ori = "ori", Andi = "andi" });
 ops!(ShOp { Slli = "slli", Srli = "srli", Srai = "srai" });
+ops!(CsrOp { Rw = "rw", Rs = "rs", Rc = "rc" });
 ops!(ROp {
     Add = "add", Sub = "sub", Sll = "sll", Slt = "slt", Sltu = "sltu", Xor = "xor", Srl = "srl",
     Sra = "sra", Or = "or", And = "and", Mul = "mul", Mulh = "mulh", Mulhsu = "mulhsu",
@@ -78,6 +82,15 @@ impl StOp {
             StOp::Sw => 4,
         }
     }
+}
+
+/// The source of a CSR instruction: `CsrSrc` in `Isa.lean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsrSrc {
+    /// `csrrw`, `csrrs`, `csrrc`: register `rs1`.
+    Reg(Reg),
+    /// `csrrwi`, `csrrsi`, `csrrci`: the 5-bit unsigned immediate in the `rs1` field.
+    Imm(Imm),
 }
 
 /// An immediate as the Lean model has it: a `BitVec bits`, kept as the raw
@@ -151,6 +164,9 @@ pub enum Instr {
     IOp(IOp, Reg, Reg, Imm),
     Shift(ShOp, Reg, Reg, Imm),
     ROp(ROp, Reg, Reg, Reg),
+    /// `Csr(op, rd, src, csr)`: `csrr{w,s,c}[i] rd, csr, src` (unit U19a); `csr` is the 12-bit
+    /// CSR number.
+    Csr(CsrOp, Reg, CsrSrc, Imm),
 }
 
 /// A compressed instruction: `CInstr` in `Compressed.lean`. Registers are full
@@ -318,6 +334,21 @@ pub fn decode(w: u32) -> Option<Instr> {
             _ => return None,
         },
         0x33 => Instr::ROp(decode_r(f7, f3)?, rd, rs1, rs2),
+        0x73 => {
+            // the CSR number is bits 31..20, the field `imm_i` reads; the immediate forms read
+            // the `rs1` field as a 5-bit unsigned value
+            let uimm = CsrSrc::Imm(Imm::new(bits(w, 15, 5), 5));
+            let (op, src) = match f3 {
+                1 => (CsrOp::Rw, CsrSrc::Reg(rs1)),
+                2 => (CsrOp::Rs, CsrSrc::Reg(rs1)),
+                3 => (CsrOp::Rc, CsrSrc::Reg(rs1)),
+                5 => (CsrOp::Rw, uimm),
+                6 => (CsrOp::Rs, uimm),
+                7 => (CsrOp::Rc, uimm),
+                _ => return None,
+            };
+            Instr::Csr(op, rd, src, imm_i(w))
+        }
         _ => return None,
     })
 }
@@ -596,6 +627,13 @@ impl Instr {
                 format!(".shift .{} {} {} {}", op.mnemonic(), rd.0, rs1.0, i.lean())
             }
             Instr::ROp(op, rd, a, b) => format!(".rop .{} {} {} {}", op.mnemonic(), rd.0, a.0, b.0),
+            Instr::Csr(op, rd, src, c) => {
+                let src = match src {
+                    CsrSrc::Reg(r) => format!("(.reg {})", r.0),
+                    CsrSrc::Imm(i) => format!("(.imm {})", i.lean()),
+                };
+                format!(".csr .{} {} {src} {}", op.mnemonic(), rd.0, c.lean())
+            }
         }
     }
 
@@ -623,6 +661,18 @@ impl Instr {
             Instr::IOp(op, rd, rs1, i) => format!("{} {rd}, {rs1}, {}", op.mnemonic(), i.signed()),
             Instr::Shift(op, rd, rs1, i) => format!("{} {rd}, {rs1}, {}", op.mnemonic(), i.value),
             Instr::ROp(op, rd, a, b) => format!("{} {rd}, {a}, {b}", op.mnemonic()),
+            // the CSR as a hexadecimal number: the names differ between assemblers
+            Instr::Csr(op, rd, src, c) => {
+                let m = match op {
+                    CsrOp::Rw => "csrrw",
+                    CsrOp::Rs => "csrrs",
+                    CsrOp::Rc => "csrrc",
+                };
+                match src {
+                    CsrSrc::Reg(r) => format!("{m} {rd}, {:#x}, {r}", c.value),
+                    CsrSrc::Imm(i) => format!("{m}i {rd}, {:#x}, {}", c.value, i.value),
+                }
+            }
         }
     }
 }

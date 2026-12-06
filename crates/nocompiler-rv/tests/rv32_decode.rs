@@ -287,13 +287,15 @@ fn outside_the_profile() {
     // the all-zero parcel is the defined illegal instruction
     assert_eq!(decode_c(0x0000), None);
     assert_eq!(decode_at(0x0000, None), None);
-    // ecall, ebreak, c.ebreak, fence, csrrw, lr.w, a 48-bit prefix
+    // ecall, ebreak, mret, wfi, funct3 4 of SYSTEM, c.ebreak, fence, lr.w, a 48-bit prefix
     assert_eq!(decode(0x0000_0073), None);
     assert_eq!(decode_at(0x0073, Some(0x0000)), None);
     assert_eq!(decode(0x0010_0073), None);
+    assert_eq!(decode(0x3020_0073), None);
+    assert_eq!(decode(0x1050_0073), None);
+    assert_eq!(decode(0x0000_4073), None);
     assert_eq!(decode_c(0x9002), None);
     assert_eq!(decode(0x0ff0_000f), None);
-    assert_eq!(decode(0x3050_1073), None);
     assert_eq!(decode(0x1005_252f), None);
     assert_eq!(decode_at(0x001f, Some(0x1234)), None);
     // a 32-bit word with no second parcel
@@ -301,6 +303,41 @@ fn outside_the_profile() {
     // shifts by 32 or more
     assert_eq!(decode(0x0200_1013), None);
     assert_eq!(decode_c(0x9001 | 0x1000), None);
+}
+
+#[test]
+fn csr_forms() {
+    // unit U19a: the Zicsr instructions decode, whatever the CSR number
+    let d = |w| decode(w).map(|i| (i.lean(), i.asm_rel()));
+    assert_eq!(
+        d(0x3050_1073),
+        Some((
+            ".csr .rw 0 (.reg 0) 0x305#12".into(),
+            "csrrw zero, 0x305, zero".into()
+        ))
+    );
+    assert_eq!(
+        d(0x3477_97f3),
+        Some((
+            ".csr .rw 15 (.reg 15) 0x347#12".into(),
+            "csrrw a5, 0x347, a5".into()
+        ))
+    );
+    assert_eq!(
+        d(0x3004_65f3),
+        Some((
+            ".csr .rs 11 (.imm 0x08#5) 0x300#12".into(),
+            "csrrsi a1, 0x300, 8".into()
+        ))
+    );
+    assert_eq!(
+        d(0xfb16_b673),
+        Some((
+            ".csr .rc 12 (.reg 13) 0xfb1#12".into(),
+            "csrrc a2, 0xfb1, a3".into()
+        ))
+    );
+    assert_eq!(at(0x2573, Some(0xc000)).map(|x| x.0), Some(4));
 }
 
 #[test]

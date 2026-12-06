@@ -11,8 +11,9 @@
 //!
 //! What it checks, on the instructions of the symbol's range (`size` bytes from the entry):
 //!
-//! 1. every parcel decodes to an RV32IMC instruction the model has (a literal pool, data, an
-//!    unsupported instruction or a CSR access ends the screen);
+//! 1. every parcel decodes to an RV32IMC instruction the model has (a literal pool, data or an
+//!    unsupported instruction ends the screen), and none is a CSR instruction (the model decodes
+//!    them since unit U19a; the checker has no rule for them yet);
 //! 2. no call (`jal ra`, `jalr ra`), no other `jal`/`jalr` with a link register and no jump
 //!    through a register except `ret` (`jalr x0, 0(ra)`): the contract is stated on the callee's
 //!    own region, and a call or a tail call leaves it;
@@ -61,7 +62,7 @@ use nocompiler_rv::rv32::Instr;
 use nocompiler_rv::rv32_elf::Code;
 
 /// What the screen checks, for the message of a refusal and the documentation.
-pub const WHAT: &str = "every parcel decodes; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
+pub const WHAT: &str = "every parcel decodes, and none is a CSR instruction; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
 
 /// The region the assumed contract is about: the symbol's own bytes.
 pub fn dom(code: &Code) -> Dom {
@@ -119,6 +120,13 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
                 })
         };
         let s = match d.instr {
+            Instr::Csr(..) => {
+                return Err(format!(
+                    "the CSR instruction `{}` at {}: the checker has no rule for CSR instructions",
+                    d.instr.asm(entry.wrapping_add(2 * *k as u32)),
+                    at(*k)
+                ));
+            }
             Instr::Jal(rd, off) if rd.0 == 0 => vec![jump_to(off.signed(), "jump")?],
             Instr::Jal(rd, _) => {
                 return Err(format!(

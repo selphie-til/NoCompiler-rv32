@@ -19,7 +19,9 @@
 //!   sh rop`. Registers are numbers; unused fields are `-`. `imm` is signed, except for `lui`,
 //!   `auipc` (the 20-bit field) and `sh` (the shift amount). For `st`, `rs1` is the base and
 //!   `rs2` the stored value.
-//! - `X pc len lo hi`: parcels that do not decode. `len` is the length the encoding would have
+//! - `X pc len lo hi`: parcels that do not decode, and the CSR instructions, which decode since
+//!   unit U19a but which `coverage.py` reads as the undecodable parcels they were until it
+//!   follows their results (unit U19d). `len` is the length the encoding would have
 //!   (2, 4, or 2 for a longer encoding, which the decoder cannot size); `lo` and `hi` are the
 //!   first and second parcel in hex (`hi` is `-` for a 2-byte guess). The walk goes on after it.
 //! - `R name addr size`: an absolute symbol in the ROM range `0x40000000..0x407fffff`.
@@ -115,6 +117,7 @@ fn row(d: &Decoded, pc: u32) -> String {
             i64::from(i.value),
         ),
         Instr::ROp(op, rd, a, b) => ("rop", op.mnemonic().into(), n(rd), n(a), n(b), 0),
+        Instr::Csr(..) => unreachable!("a CSR instruction is an X line"),
     };
     format!(
         "I\t{pc:#x}\t{}\t{kind}\t{op}\t{rd}\t{rs1}\t{rs2}\t{imm}",
@@ -168,11 +171,11 @@ fn main() {
         while i < h.len() {
             let pc = (s.value as u32).wrapping_add(2 * i as u32);
             match decode_at(h[i], h.get(i + 1).copied()) {
-                Some(d) => {
+                Some(d) if !matches!(d.instr, Instr::Csr(..)) => {
                     println!("{}", row(&d, pc));
                     i += usize::from(d.len) / 2;
                 }
-                None => {
+                _ => {
                     let lo = u32::from(h[i]);
                     if lo & 3 != 3 {
                         println!("X\t{pc:#x}\t2\t{:04x}\t-", h[i]);
