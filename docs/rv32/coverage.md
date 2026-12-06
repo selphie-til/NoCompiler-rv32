@@ -28,15 +28,15 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `PROFILE` | RV32IMC にデコードできない parcel。Zicsr、`ecall`/`mret` など、`unimp`（`0x0000`）、A、Zcb/Zcmp、Zb、浮動小数点を分けて数える |
 | `SELECT` | `--function` で選べない（大きさ 0、同名のシンボルが複数） |
 | `RULE` | デコードできるが規則表 `Instr.effect` に規則がない命令（`lui`、`andi`、`or`、`sub` など。チェッカーの文面は `[profile]`） |
-| `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。`ioDeny` のブロックに書く `sw`（`PERIPH:store-deny`。CPU_APM のブロックのうち MODEM_SYSCON と MODEM_LPCON の部分は `PERIPH:store-deny-modem`、名前のない部分は `PERIPH:store-deny-gap`）、4 バイト境界の窓の中の語でないか添字のあるストア（`PERIPH:store`）とロード（`PERIPH:load`）。U14c より前は窓へのストアをすべて `PERIPH:store` とした（「U14c の後」）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
+| `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。`ioDeny` のブロックに書く `sw`（`PERIPH:store-deny`。MODEM_SYSCON、MODEM_LPCON、I2C_ANA_MST（`0x600a9c00..0x600affff`）の禁止の語へのストアは `PERIPH:store-deny-modem`、CPU_APM の 4 KB と MODEM_SYSCON の間の予約の番地（`0x6009b000..0x600a9bff`）は `PERIPH:store-deny-gap`。U18c の前は、`PERIPH:store-deny-modem` は CPU_APM の禁止範囲のうち MODEM_SYSCON と MODEM_LPCON の部分すべてへのストアだった。U18c でクロックのレジスタの 24 バイトが書けるようになり、8 関数から 3 関数に減った）、4 バイト境界の窓の中の語でないか添字のあるストア（`PERIPH:store`）とロード（`PERIPH:load`）。U14c より前は窓へのストアをすべて `PERIPH:store` とした（「U14c の後」）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
 | `GLOBAL` | 基底が定数番地か `gp` のロード・ストア（チェッカーに大域の能力がない）。フラッシュ、SRAM、ROM、`gp` に分ける |
-| `MEM` | 基底がメモリから読んだポインタ（`loaded-ptr`、フィールドが要る）、呼び出しが返したポインタ（`returned-ptr`）、出所不明（`unknown-base`） |
+| `MEM` | 基底が呼び出しの返したポインタ（`returned-ptr`）、出所不明（`unknown-base`）、語のフィールドが型を与えられない読み出したポインタ。最後のものは U18d から 4 つに分ける：定数の番地から読んだもの（`loaded-ptr-global`、大域のフィールドで、設計の (d)）、根が引数でないもの（`loaded-ptr-other`）、フィールドの語にストアが届くもの（`loaded-ptr-store`、変わるフィールドで、(a2)）、フィールドを持つ関数の呼び出し、末尾呼び出し、レジスタ越しのジャンプ（`loaded-ptr-call`、`fieldless`）。U18d より前は、読み出したポインタを基底にしたアクセスをすべて `loaded-ptr` とした（「U18 の後」） |
 | `CALL` | ROM（`0x40000000..0x407fffff`）、レジスタ越し、行き先不明、自分自身、終わらない関数への呼び出し |
 | `TAIL` | リンクせずに自分のシンボルの外へ飛ぶ（`jal x0`、定数に解けた `jalr x0`）。ELF の関数へ（`direct`）と ROM へ（`rom`） |
 | `JUMP` | `ret` でないレジスタ越しの `jalr x0`（ジャンプ表か、レジスタの末尾呼び出し） |
 | `CTRL` | シンボルの外への分岐、末尾から外へ落ちる制御 |
 | `FRAME` | スタックの番地が呼び出しに渡る・ストアされる（`addr-escape`）、sp を `addi sp, sp, imm` 以外で書く（`variable`）、sp が入口からの既知のオフセットでない、呼び出し元のフレームや現在の sp より下へのアクセス（`inconsistent`） |
-| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`） |
+| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない |
 | `CALLEE`（導出） | 直接の callee が受理されない（`blocked`）、callee が引数のポインタを通して読み書きする（`cap`。`calleeSigOk` は能力のある署名を拒否する） |
 
 「候補」は、阻害要因が空で、直接の callee がすべて（再帰的に）候補で、callee に能力が要らない関数である。末尾呼び出し先と呼び出し先は同じ扱いで、閉じた集合に入れる。`--assume` で仮定する callee を許した場合の数も別に出す（下記）。
@@ -457,6 +457,122 @@ ROM の関数をすべて受理されるものとみなす（ROM の callee の�
 | ROM の callee の契約（`CALL:rom`、`TAIL:rom`） | 0 | 0 | 0 |
 
 U16 の後（`LOOP:poll` を入れた模型では、ROM の callee の契約が 40、読み出したポインタが 37、Zicsr が 12）と比べると、Zicsr が 12 から 20 に増えた（`ets_delay_us` の 6 とその呼び出し元）。読み出したポインタの 38 にウォッチドッグの 5 は入らない。ROM の `wdt_hal_*` は引数の構造体も読むので、呼び出し元は `CALLEE:cap` も持つ（書く先が `ioDeny` の LP_WDT でありうることは別の問題として残る。設計の「42 の内訳」）。`ioDeny` へのストアの 10 にも、ROM の CACHE の関数を呼ぶ 15 は入らない。ROM の CACHE の関数は CACHE の状態の語を待つループ（`LOOP:poll`、例：`Cache_Freeze_Enable`）や `RULE:jal-link`、`CALL:reg` も持つためである。貪欲な順序は、読み出したポインタ（+38、累計 241）、レジスタ越しの呼び出し（+29、270）、callee に能力を渡す（+21、291）、Zicsr など（+23、314）、生きた経路の終わらない callee（+44、358）と続く。
+
+## U18 の後
+
+2026-12-06。U18a〜c（語のフィールド、[`u18-loaded-ptr-design.md`](u18-loaded-ptr-design.md)）に合わせて、`coverage.py` の模型を変えた（U18d の `scripts(rv32/U18d)` のコミット）。
+
+- メモリから読んだ語に、その語を読んだ番地の根を持たせた。根は、引数から定数のオフセットの語をたどる道（引数 `i` の `+off1` の語、その語の `+off2` の語、…。深さ 3 まで）、定数の番地（大域、ROM、`gp`）、その他（模型が見失ったスタックのスロット、呼び出しの戻り値、添字のある番地）、合流で根が違うもの（`mixed`）のどれかである。根を持たせただけの段階で、`--rom` の有無とも標準出力と `--json` が前と同じであることを確かめた。
+- 引数を根とする道を基底にしたアクセスは、阻害要因にしない（凍ったフィールドが型を与える、U18a、U18b）。ただし次の 2 つは残す。
+  - `MEM:loaded-ptr-store`：その関数がたどった語（フィールド）にストアが届く。容器は道からオフセットを 1 つ除いたもの（引数そのものも容器）で、フィールドは容器の中の 4 バイトである。フィールドを書くには変わるフィールド（(a2)、保留）が要る。
+  - `MEM:loaded-ptr-call`：フィールドを持つ関数が、生きた経路で呼び出し、末尾呼び出し、レジスタ越しのジャンプをする（`fieldless`）。模型はレジスタ越しのジャンプをジャンプ表と見分けられないので、すべて末尾呼び出しとして数える。レジスタ越しの呼び出しの規則を足すと候補になる、フィールドを持つ 6 関数（`spi_flash_hal_resume` など）は、どれも `lw a5, 0(a0); lw a5, k(a5); jr a5` で文脈の関数ポインタへ飛ぶ末尾呼び出しだった。
+- 定数の番地から読んだ語を基底にしたアクセスは `MEM:loaded-ptr-global`（大域のフィールド、(d)、保留）、ほかの根は `MEM:loaded-ptr-other` とした。U18 の前の `MEM:loaded-ptr` は、この 2 つと上の 2 つに分かれた。
+- `LOOP:poll-loaded` と `LOOP:list` を足した（上の「阻害要因」の表）。`LOOP:list` のループは、後ろ向きの辺の行き先から行けて、その辺へ戻れる命令の集合とした。ループの途中に入る `vListInsert` で、入口の命令をループに含めないためである。運ばれるポインタは、ループの中で自分を通したロードのほかに書かれないものに限る（`lw a5, 4(a0); lw a5, 0(a5)` を毎周行う関数はリストをたどらない）。
+- 報告に「フィールドなしの候補」（U18 の前の数）を出す。フィールドが受理するアクセスを持つ関数に阻害要因を 1 つ足した閉包で、同じ実行で前後を比べられる。
+- 自己検査に、U18b と U18c で `proved` にした 24 関数が候補であること、設計の「38 の分類」の 6 関数が新しい阻害要因を持つこと、`FIXTURE_MODEL_ONLY`（模型は候補と数えるが検査器が拒否する 4 関数）が候補であることを足した。
+
+| 項目 | U18 の前（同じ模型でフィールドなし） | U18 の後 |
+| --- | --- | --- |
+| 受理されうる関数（`--rom` なし） | 195 | 223 |
+| 受理されうる関数（`--rom`） | 203 | 231 |
+| `--assume` の callee も許したとき（`--rom` なし、`--rom`） | 195、203 | 223、231 |
+| 自己検査 | 通る | 通る（`--rom` の有無とも） |
+
+U18 の前の数と候補の集合は、U17 の後の模型と同じである（`--json` で比べた）。増えた関数は `--rom` の有無とも同じ 28 で、減った関数はない。読み出したポインタを基底にしたアクセスを持つ関数は 146 で（U17 の後と同じ）、そのうちフィールドが受理するアクセスを持つのが 98、すべてのアクセスをフィールドが受理するのが 30（増えた 28 と、`LOOP:poll-loaded` で止まる 2）である。
+
+`--rules lenient` と `--n1-branches eq` の自己検査は、U18d の前から通らない（6 件と 11 件）。U18d の後は 6 件と 12 件である。どちらも既定の模型ではないので、調べていない。
+
+### 増えた 28 関数と、設計の 38 の内訳の再現
+
+- 24 は `proved`（測定、U18b と U18c）：U18b の 8（`pmu_hal_hp_set_*` の 6、`spi_flash_hal_check_status`、`spi_flash_hal_gpspi_check_status`）と U18c の 16（`modem_clock_*` の 1 段 5 と 2 段 11）。
+- 4 は模型だけの候補（`FIXTURE_MODEL_ONLY`）。模型はフィールドの値（ポインタの先の番地）も添字の上限も見ない。
+  - `pau_hal_set_regdma_entry_link_addr`、`pau_hal_set_regdma_wait_timeout`：PAU（`ioDeny`）へのストアで `[store]`（測定、U18c）。
+  - `spi_flash_hal_gpspi_device_config`：SPI2（`ioDeny`）へのストアで `[store]`（測定、U18d）。作業用の `.ann`（`borrow p ↦ bytes[64] ro {4: int(0x60081000)}`、`where 4 ∣ p`、`+0x96` と `+0xc0` の `join`）で `safe check` を走らせた。`+0xbe` と `+0xca` のストアが SPI2 から離れると示せなかった。フィールドの値を MSPI1（`0x60003000`）にしても、同じストアが MSPI1 から離れると示せずに拒否される。使ったバイナリは、U18c の `modem_clock_coex_configure` を `checked` にすることで、U18c の検査器であることを確かめた。
+  - `uart_hal_write_txfifo`：長さを `slli 16` と `srli 16` で 16 ビットにする経路で、`srli` の結果が上限しか持たず、`lbu` の添字の上限が出ない（設計の推定。走らせていない）。
+
+`MEM:loaded-ptr-*` と新しい 2 つの `LOOP` を取り除くと、フィールドなしの 203 から 241 になる（`--rom`）。設計の 38 と同じ数で、内訳も設計の表と一致した。24 と 4 のほかの 10 は次のとおりである。
+
+| 阻害要因 | 関数 | 設計の表の行 |
+| --- | --- | --- |
+| `MEM:loaded-ptr-global` | 6：`pvTaskIncrementMutexHeldCount`、`prvResetNextTaskUnblockTime`、`spi_flash_needs_reset_check`、`find_desc_for_int.constprop.0`、`find_entry_and_check_all_reset`、`find_entry_from_task_handle_and_check_all_reset`（後の 3 つは `LOOP:list` も持つ） | G |
+| `MEM:loaded-ptr-store` | 2：`uxListRemove`（項の `pvContainer`、`+0x10` に書く）、`vListInsertEnd`（読んだ `pxIndex` の `pxPrevious` に書く） | L |
+| `LOOP:poll-loaded` | 2：`spi_flash_hal_poll_cmd_done`、`spi_flash_hal_gpspi_poll_cmd_done` | H1 の待ちのループ |
+
+### 新しい阻害要因
+
+ファームウェアの関数の数（`--rom` の有無とも同じ）：
+
+| 阻害要因 | 関数 |
+| --- | --- |
+| `MEM:loaded-ptr-*`（どれか） | 116 |
+| `MEM:loaded-ptr-call` | 65 |
+| `MEM:loaded-ptr-global` | 48 |
+| `MEM:loaded-ptr-other` | 18 |
+| `MEM:loaded-ptr-store` | 6 |
+| `LOOP:list` | 17 |
+| `LOOP:poll-loaded` | 4 |
+| `LOOP:poll` | 8（関数の集合は U17 の後と同じ） |
+
+逆アセンブル（`llvm-objdump`）で確かめたものは次のとおりである。
+
+- `LOOP:list`：設計の 3 つ（`find_desc_for_int.constprop.0` は `lw a4, 0x10(a4)` と `bnez a4`、`find_entry_and_check_all_reset` は `lw a4, 0(a4)` と `bnez a4`）に加え、設計の 38 の外の `task_wdt_timer_feed`（`lw a5, 0(a5)` と `bnez a5`）、`vListInsert`（`lw a5, 4(a5)` で進み、`pxNext->xItemValue` で分岐する）、`heap_caps_enable_nonos_stack_heaps`（`lw s0, 0x20(s0)` と `bnez s0`）。どれもリストをたどるループだった。最初の版（ループを番地の範囲とし、運ばれる条件なし）はファームウェアの 30 関数に付けた。外れた 13 のうち 2 つを読むと、`SysTickIsrHandler` は毎周 `lw a5, 0(s1); lw a5, 0x70(a5)` で文脈から読み直す待ちで、`heap_bubble_down` は配列の要素を読む `lw a3, 4(a3)` で、どちらもリストではなかった。
+- `LOOP:poll-loaded`：設計の 2 つに加え、`spi_flash_hal_gpspi_read`（`s0` が `host->spi` で、`lw a5, 0(s0)`、`slli a4, a5, 8`、`bltz`）。SPI2 の状態のビットを待つループだった。4 つ目の `spi_flash_hal_gpspi_common_command` は読んでいない。
+- `MEM:loaded-ptr-store`：`uxListRemove` の `sw zero, 0x10(a0)`（設計の「L のリスト」と同じ）。
+
+模型が拾わない形もある。待ちのループの中でポインタを文脈から読み直すもの（`SysTickIsrHandler`、ROM の `spi_flash_hal_poll_cmd_done`）は、`LOOP:poll-loaded` にも `LOOP:list` にもならない。どちらも呼び出しなどの別の阻害要因を持つ。引数の `addi` の定数を模型は捨てる（`ARG` の種類はオフセットを持たない）ので、`addi s0, a0, 8` の後の `s0` を通したストアがフィールドに届くかは、`addi` を除いたオフセットで判定する。届くストアを見落とせば、模型は上限のまま多く数える。
+
+### 次に 1 つ足すと増える数（U18 の後、`--rom`、231 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| Zicsr、`fence`、`ecall` | 20 | 14 | 28 |
+| 生きた経路の終わらない callee（n2 か n3） | 15 | 28 | 119 |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 14 | 86 |
+| callee に能力を渡す（スタックの番地を渡すことも含めると） | 10（15） | 67（115） | 205（262） |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 10、10 | 23、16 | 36、28 |
+| 出所不明のポインタの推論 | 6 | 9 | 40 |
+| 読み出したポインタの残り（`MEM:loaded-ptr-*` 全部） | 5 | 8 | 116 |
+| 大域のフィールド（(d)、`MEM:loaded-ptr-global`） | 3 | 5 | 48 |
+| 呼び出しが返したポインタ | 3 | 11 | 47 |
+| 大域の残り（全部） | 2 | 2 | 12 |
+| 定数の番地の語を待つループ（`LOOP:poll`） | 2 | 3 | 8 |
+| 変わるフィールド（(a2)、`MEM:loaded-ptr-store`） | 2 | 2 | 6 |
+| 読み出したポインタを通して語を待つループ（`LOOP:poll-loaded`） | 2 | 2 | 4 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 0 | 1 | 65 |
+| 根が引数でない読み出したポインタ（`MEM:loaded-ptr-other`） | 0 | 0 | 18 |
+| リストをたどるループ（`LOOP:list`） | 0 | 0 | 17 |
+
+`--rom` なし（223 から）では、ROM の callee の契約が 40 で最も大きく、生きた経路の終わらない callee 15、レジスタ越しの呼び出し 15、Zicsr など 12、周辺レジスタ 10 と続く。読み出したポインタの残りは 4、大域のフィールドは 2 である。
+
+U17 の後（203 から）と比べる。
+
+- 読み出したポインタ（38）は、残り 5（大域のフィールド 3 と変わるフィールド 2）になった。リストをたどる 3 つと、読み出したポインタを通した待ちの 2 つは、どれを足しても増えない。
+- Zicsr の 20 は同じで、`ets_delay_us` の 6 とその呼び出し元を含む上限である。`mcycle` の差を待つループは測度を持たない（「U17 の後」）。
+- callee に能力を渡す規則は 3 から 10 になった。増えた 7 のうち 2 つ（`modem_clock_modem_adc_common_fe_configure`、`modem_clock_modem_private_fe_configure`）は U18c の関数を呼ぶ。実際には大域の HAL のコンテキスト（`modem_clock_hal.1`）を渡すので、大域のフィールド（(d)）も要る（設計の要点 4）。模型はこれを見ない。残る 5 は ROM の `wdt_hal_*` を呼ぶ関数（`esp_task_wdt_impl_*` の 3 つ、`reconfigure_ticks`）と、その呼び出し元の `tick_hook` である。`wdt_hal_*` は、フィールドで候補になった ROM の 28 関数（ほかに `systimer_hal_*` など）に入る。`wdt_hal_*` の書く先はフィールドの値で決まり、LP_WDT（`ioDeny`）でありうる（「U17 の後」の「別の問題」）。
+- 周辺レジスタの「いずれか」は 41 と 33 から 36 と 28 になった。U18c でモデムのクロックのレジスタが書けるようになり、`PERIPH:store-deny-modem` が 8 関数から 3 関数に減ったためである。
+
+### 貪欲な順序（U18 の後、`--rom`）
+
+`MEM:loaded-ptr-*` は 4 つに分けて候補にした。`LOOP` は U17 の後と同じく入れない。
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| Zicsr、`fence`、`ecall` | 20 | 251 |
+| 生きた経路の終わらない callee（n2 か n3） | 32 | 283 |
+| レジスタ越しの呼び出し、ジャンプ表 | 17 | 300 |
+| callee に能力を渡す | 27 | 327 |
+| 周辺レジスタ（全部） | 17 | 344 |
+| 出所不明のポインタの推論 | 22 | 366 |
+| スタックの番地を渡す | 18 | 384 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 50 | 434 |
+| 大域のフィールド（(d)） | 25 | 459 |
+| 呼び出しが返したポインタ | 18 | 477 |
+| 大域の残り | 9 | 486 |
+| 根が引数でない読み出したポインタ | 7 | 493 |
+| 変わるフィールド（(a2)） | 11 | 504 |
+| sp の可変な更新 | 2 | 506 |
+
+フィールドを持つ関数の呼び出しは、単独では 0 で、8 段目で 50 を動かす。callee に能力を渡す規則とスタックの番地を渡す規則が先に要る。フィールドを持つ関数の多くは、callee にバッファか文脈を渡して呼ぶ HAL とドライバの関数である。
 
 ## 規則を 1 つ足すと何が増えるか
 
