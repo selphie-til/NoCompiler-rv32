@@ -423,17 +423,24 @@ Lean の検査器と定理は、セグメントがどのファイルから来た
 - `--assume` の発見法は署名の定数の範囲を読むので、ROM の大域を名指した `.ann` の範囲もそのまま使う。コードの変更は要らなかった（テストで確かめた）。
 - `docs/isa/trust.md`：「The ROM」の U17a の行を直し、「Global variables」に ROM の大域の節（2 つの範囲と表、番地で決めること、名前の解決、ヒープ側のオブジェクトと `Sig.Pre`）を足した。`docs/typed/cli.md` の `--rom` の節の行を直した。
 
+### 設計案と指示からの違い
+
+- mask ROM の側は、設計案の「`.rodata`」より広く、mask ROM の範囲の実行可能でない区画すべて（`.rodata.interface` を含む）を `ro` だけで受け付けた。どれも書き換えられず、(h1) により読み出しは任意の語なので、区画の名前で分ける理由がないためである。
+- ROM の ELF のオブジェクトのうち、2 つの範囲の外にあるもの（`.bss_shared_bufs`、`.stack_pro`、`.eh_frame`）は拒否した。設計案はこの場合を書いていなかった。
+- 対象の `rtc_clk_cpu_freq_to_xtal` は証明できなかった（下の「対象のうち証明できなかったもの」）。
+- 名前の解決は、両方の ELF にある名前を拒否せず、ファームウェアを先に引いた（次の節）。
+
 ### 名前の解決についての判断（指示からの違い）
 
 指示は「両方で引けたら曖昧として拒否する」だった。調べると、ファームウェアと ROM の ELF の両方に大きさのあるオブジェクトがある名前が 11 個あった（`s_intr_handlers`、`esp_flash_default_chip`、`__lock___*` の 9 個）。そのうち `s_intr_handlers` は既存のフィクスチャ `intr_handler_get.ann` と `intr_handler_set.ann` が名指している（ファームウェアの `0x40808d28`、ROM の `0x4084f4c8`）。両方で引けたら拒否すると、この 2 つは `--rom` を付けた一括証明で通らなくなり、ROM の関数と同じ集合にも入れられない。そこで上のとおり、関数の名前と同じ「ファームウェアに定義があればそれ」の規則にした。ファームウェアのコードからその名前が指すのはファームウェアのオブジェクトであり、定理は範囲を数で述べるので、どちらを選んでも誤った定理にはならない（意図と違えばアクセスが範囲の外に出て拒否されるか、U15b の覆いが通らない）。ROM の側を数で書くこともできる（`borrow 1082455240 ↦ bytes[256] ro`）。ファームウェアの絶対記号が ROM のオブジェクトと違う番地を指すものは、両方の ELF を比べて 0 個だった（同じ名前の絶対記号 152 個はすべて同じ番地）。この場合の拒否は単体テストで、ROM の ELF と作った記号の一覧で確かめた。
 
 ### 証明した関数（測定）
 
-2026-12-06、手元（macOS arm64）、`--mem 4G --timeout 600`。公理はどれも `propext`、`Classical.choice`、`Quot.sound`。
+2026-12-06、手元（macOS arm64）、`--mem 4G --timeout 600`。公理はどれも `propext`、`Classical.choice`、`Quot.sound`。最初の行のほかは、Lean のキャッシュが温まった後の時間で、U17a の表（冷えた実行を含む）とそのまま比べられない。
 
 | 集合（与えた関数と、足された表の項） | 結果 | 時間 |
 | --- | --- | --- |
-| `esp_clk_cpu_freq`、`ets_get_cpu_frequency`、`__call_ets_get_cpu_frequency` | 3 つとも `proved` | 12.8 s（この日の最初の Lean の実行） |
+| `esp_clk_cpu_freq`、`ets_get_cpu_frequency`、`__call_ets_get_cpu_frequency` | 3 つとも `proved` | 12.8 s（Lean のキャッシュが冷えた最初の実行） |
 | `multi_heap_in_rom_init`、`multi_heap_os_funcs_init`、`__call_multi_heap_os_funcs_init` | 3 つとも `proved` | 1.7 s |
 | `esp_rom_get_bootloader_offset`、`ets_get_bootloader_offset`、`__call_ets_get_bootloader_offset` | 3 つとも `proved` | 2.9 s |
 | `ets_update_cpu_frequency`（単独） | `proved` | 1.5 s |
@@ -447,7 +454,7 @@ Lean の検査器と定理は、セグメントがどのファイルから来た
 - `esp_clk_cpu_freq.ann`：`global s_ticks_per_us ro`、`stack 16`。ファームウェアに `s_ticks_per_us` の記号はないので ROM の ELF で引く。
 - `multi_heap_in_rom_init.ann`：`in gp: int(__global_pointer$)`、`global s_multi_heap_os_funcs rw`（`0x4084FB44`、予約側）。`a0 = gp - 2008` はファームウェアの `multi_heap_os_funcs` の番地だが、callee はそれを語として書くだけなので能力は要らない。
 - `esp_rom_get_bootloader_offset.ann`：`in gp`、`global offset_of_active_bootloader.0 rw`（`gp - 2028`、ファームウェアのキャッシュ）、`global g_offset_of_active_bootloader ro`（ヒープ側）、`+0x1c` に `join a0: int`。
-- `__esp_sys_init_fn_init_bootloader_offset.ann`：同じ 2 つの `global` と `stack 48`（自分の 32 と callee の 16）。設計の対象ではないが、ヒープ側の ROM の大域を孫の callee が読む例として足した。
+- `__esp_sys_init_fn_init_bootloader_offset.ann`：同じ 2 つの `global` と `stack 48`（自分の 32 と callee の 16）。「42 の内訳」の ROM の大域の 6 関数の 1 つだが、U17b の 4 つの対象には入っていなかった。ヒープ側の ROM の大域を孫の callee が読む例として足した。
 - ROM の関数 4 つ（`ets_get_cpu_frequency`、`ets_update_cpu_frequency`、`multi_heap_os_funcs_init`、`ets_get_bootloader_offset`）は、どれも `lui a5` と `lw`/`sw` と `ret` の 3 命令で、`global` の行 1 つ。
 
 ### 対象のうち証明できなかったもの
