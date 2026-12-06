@@ -1,0 +1,11 @@
+# ets_update_cpu_frequency from esp32c61_rev100_rom.elf (0x4001bf8c, 10 bytes, mask ROM): set the CPU
+# ticks per microsecond. Firmware calls it through `__call_ets_update_cpu_frequency` (0x40000044).
+#
+#   ets_update_cpu_frequency(t):  s_ticks_per_us := t; ret
+#
+# Safety only. `global s_ticks_per_us rw` names the ROM image's object (unit U17b); `rw` is allowed
+# since its bytes are at or above dram0_rtos_reserved_start (0x4084f5c8).
+#: fn ets_update_cpu_frequency [t]
+#:   in     a0: int(t)
+#:   global s_ticks_per_us rw
+#:   stack  0

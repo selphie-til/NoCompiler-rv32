@@ -1,0 +1,13 @@
+# ets_get_cpu_frequency from esp32c61_rev100_rom.elf (0x4001bf96, 10 bytes, mask ROM): the CPU
+# ticks per microsecond. Firmware calls it through the ROM's jump-table entry
+# `__call_ets_get_cpu_frequency` (0x40000040, the firmware's `esp_rom_get_cpu_ticks_per_us`).
+#
+#   ets_get_cpu_frequency():  a0 := s_ticks_per_us; ret
+#
+# `s_ticks_per_us` (0x4084fb8c, 4 bytes) is an object of the ROM image, in `.data_ets_delay`, a
+# section with SHF_WRITE but not SHF_ALLOC, at or above dram0_rtos_reserved_start (0x4084f5c8), the
+# ROM's data that stays the ROM's after start-up (unit U17b).
+#: fn ets_get_cpu_frequency []
+#:   global s_ticks_per_us ro
+#:   out    a0: int
+#:   stack  0

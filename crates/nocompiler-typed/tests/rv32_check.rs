@@ -1940,3 +1940,215 @@ fn rom_calls_that_cannot_join_the_set_are_refused() {
         assert!(matches!(&e, (_, Failure::Set(_))), "{e:?}");
     }
 }
+
+// ---- unit U17b: the ROM's objects in `global` lines ----
+
+/// The `.ann` texts of `names`, from the fixtures.
+fn anns(names: &[&str]) -> Vec<(String, String)> {
+    names.iter().map(|n| (n.to_string(), ann(n))).collect()
+}
+
+fn pairs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+    v.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect()
+}
+
+/// The `[annotation]` message a set is refused with.
+fn ann_error(r: Result<SetChecked, SetError>) -> String {
+    match r {
+        Err((_, Failure::Ann(e))) => e.msg,
+        Err((n, e)) => panic!("{n}: not an annotation error: {e:?}"),
+        Ok(_) => panic!("accepted"),
+    }
+}
+
+#[test]
+fn firmware_and_rom_functions_name_the_roms_objects() {
+    let v = anns(&[
+        "esp_clk_cpu_freq",
+        "esp_rom_get_bootloader_offset",
+        "multi_heap_in_rom_init",
+        "__esp_sys_init_fn_init_bootloader_offset",
+        "ets_get_cpu_frequency",
+        "ets_update_cpu_frequency",
+        "ets_get_bootloader_offset",
+        "multi_heap_os_funcs_init",
+    ]);
+    let s = with_rom(&elf(), &pairs(&v), &[]).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    for m in &s.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+    let globals = |name: &str| {
+        s.members
+            .iter()
+            .find(|m| m.record.name == name)
+            .unwrap()
+            .global_names
+            .clone()
+    };
+    let g = |n: &str, a: u32| (n.to_string(), a, 4);
+    // a `.data_*` section (SHF_WRITE, not SHF_ALLOC), at or above dram0_rtos_reserved_start
+    assert_eq!(
+        globals("esp_clk_cpu_freq"),
+        [g("s_ticks_per_us", 0x4084_fb8c)]
+    );
+    assert_eq!(
+        globals("ets_update_cpu_frequency"),
+        [g("s_ticks_per_us", 0x4084_fb8c)]
+    );
+    assert_eq!(
+        globals("multi_heap_in_rom_init"),
+        [g("s_multi_heap_os_funcs", 0x4084_fb44)]
+    );
+    // below it, `ro`, next to a firmware object
+    assert_eq!(
+        globals("esp_rom_get_bootloader_offset"),
+        [
+            g("offset_of_active_bootloader.0", 0x4080_7318),
+            g("g_offset_of_active_bootloader", 0x4084_e67c)
+        ]
+    );
+    assert_eq!(
+        s.stubs,
+        [
+            "__call_ets_get_cpu_frequency",
+            "__call_ets_get_bootloader_offset",
+            "__call_multi_heap_os_funcs_init"
+        ]
+    );
+}
+
+#[test]
+fn a_name_means_the_object_of_the_functions_image() {
+    // both images have an `s_intr_handlers`: a firmware function's is the firmware's
+    let get = ann("intr_handler_get");
+    let s = with_rom(&elf(), &[("intr_handler_get", get.as_str())], &[]).unwrap();
+    assert_eq!(s.members[0].global_names[0].1, 0x4080_8d28);
+    assert!(s.members[0].outcome.accepted());
+    // a ROM function's is the ROM image's, below dram0_rtos_reserved_start
+    let imp = ann("Cache_Get_Line_Size");
+    let ro = mutate(
+        &imp,
+        "#:   stack  0",
+        "#:   global s_intr_handlers ro\n#:   stack  0",
+    );
+    let s = with_rom(&elf(), &[("Cache_Get_Line_Size", ro.as_str())], &[]).unwrap();
+    assert_eq!(
+        s.members[0].global_names,
+        [("s_intr_handlers".to_string(), 0x4084_f4c8, 256)]
+    );
+    let rw = mutate(
+        &imp,
+        "#:   stack  0",
+        "#:   global s_intr_handlers rw\n#:   stack  0",
+    );
+    let e = ann_error(with_rom(
+        &elf(),
+        &[("Cache_Get_Line_Size", rw.as_str())],
+        &[],
+    ));
+    assert!(e.contains("gives to the heap after start-up"), "{e}");
+}
+
+#[test]
+fn rom_objects_a_global_line_may_not_name() {
+    let imp = ann("ets_get_cpu_frequency");
+    let with = |line: &str| {
+        let t = mutate(
+            &imp,
+            "#:   stack  0",
+            &format!("#:   {line}\n#:   stack  0"),
+        );
+        ann_error(with_rom(
+            &elf(),
+            &[("ets_get_cpu_frequency", t.as_str())],
+            &[],
+        ))
+    };
+    // `rw` on the heap side, on the mask ROM's `.rodata` and on its `.rodata.interface` (SHF_WRITE)
+    let e = with("global g_offset_of_active_bootloader rw");
+    assert!(
+        e.contains("[0x4084e67c, 0x4084e680) is ROM data below 0x4084f5c8"),
+        "{e}"
+    );
+    let e = with("global __clz_tab rw");
+    assert!(e.contains("__clz_tab is in the mask ROM (.rodata)"), "{e}");
+    let e = with("global crc16_le_table_ptr rw");
+    assert!(e.contains("in the mask ROM (.rodata.interface)"), "{e}");
+    // `ro` is allowed there
+    for line in [
+        "global __clz_tab ro",
+        "global g_offset_of_active_bootloader ro",
+    ] {
+        let t = mutate(
+            &imp,
+            "#:   stack  0",
+            &format!("#:   {line}\n#:   stack  0"),
+        );
+        with_rom(&elf(), &[("ets_get_cpu_frequency", t.as_str())], &[])
+            .unwrap_or_else(|(n, e)| panic!("{line}: {n}: {e:?}"));
+    }
+    // an object outside the two ranges, a symbol with no size, a missing one
+    let e = with("global g_shared_buffers ro");
+    assert!(
+        e.contains("(.bss_shared_bufs) is neither in the ROM's data"),
+        "{e}"
+    );
+    let e = with("global _bss_start_ets ro");
+    assert!(e.contains("not a data object"), "{e}");
+    let e = with("global no_such_object ro");
+    assert!(e.contains("no symbol named no_such_object"), "{e}");
+    // a firmware function: the firmware has no such object either
+    let caller = mutate(
+        &ann("esp_clk_cpu_freq"),
+        "global s_ticks_per_us ro",
+        "global no_such_object ro",
+    );
+    let e = ann_error(with_rom(
+        &elf(),
+        &[("esp_clk_cpu_freq", caller.as_str())],
+        &[],
+    ));
+    assert!(
+        e.contains("no symbol named no_such_object in the image; in the ROM image"),
+        "{e}"
+    );
+    // without the ROM image, the firmware has no `s_ticks_per_us`
+    let fw = ann("esp_clk_cpu_freq");
+    let e = ann_error(check_set(&elf(), &[("esp_clk_cpu_freq", fw.as_str())]));
+    assert!(e.contains("no symbol named s_ticks_per_us"), "{e}");
+}
+
+#[test]
+fn the_screen_holds_an_assumed_rom_function_to_its_rom_globals() {
+    let caller = ann("esp_clk_cpu_freq");
+    let imp = ann("ets_get_cpu_frequency");
+    let s = with_rom(
+        &elf(),
+        &[("esp_clk_cpu_freq", caller.as_str())],
+        &[("ets_get_cpu_frequency", imp.as_str())],
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    // without the `global` line its load of s_ticks_per_us is in no range of the contract
+    let bare = mutate(&imp, "#:   global s_ticks_per_us ro\n", "");
+    match with_rom(
+        &elf(),
+        &[("esp_clk_cpu_freq", caller.as_str())],
+        &[("ets_get_cpu_frequency", bare.as_str())],
+    ) {
+        Err((_, Failure::Assume { msg, .. })) => {
+            assert!(msg.contains("reads 0x4084fb8c"), "{msg}");
+            assert!(
+                msg.contains("in no global variable of the signature"),
+                "{msg}"
+            );
+        }
+        Err((n, e)) => panic!("{n}: {e:?}"),
+        Ok(_) => panic!("accepted"),
+    }
+}

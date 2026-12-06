@@ -1,0 +1,13 @@
+# multi_heap_os_funcs_init from esp32c61_rev100_rom.elf (0x4002be4c, 10 bytes, mask ROM): keep the
+# heap's OS functions for the ROM's heap. Firmware calls it through
+# `__call_multi_heap_os_funcs_init` (0x40000474).
+#
+#   multi_heap_os_funcs_init(f):  s_multi_heap_os_funcs := f; ret
+#
+# Safety only. `s_multi_heap_os_funcs` (0x4084fb44, 4 bytes, `.bss_heap`) is an object of the ROM
+# image at or above dram0_rtos_reserved_start (0x4084f5c8), so `rw` (unit U17b). The pointer is
+# stored as a word; nothing is read through it.
+#: fn multi_heap_os_funcs_init [f]
+#:   in     a0: int(f)
+#:   global s_multi_heap_os_funcs rw
+#:   stack  0

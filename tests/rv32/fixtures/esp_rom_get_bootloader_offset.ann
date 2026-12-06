@@ -1,0 +1,21 @@
+# esp_rom_get_bootloader_offset from esp32c61.elf (0x40804432, 36 bytes, IRAM): the flash offset of
+# the bootloader that ran, kept after the first call.
+#
+#   esp_rom_get_bootloader_offset():  sp -= 16; save s0, ra; a0 := *(gp - 2028)
+#       if a0 == -1 { a0 := ets_get_bootloader_offset();   -- `auipc ra` + `jalr ra`, the ROM's
+#                                                             jump-table entry (0x40001548)
+#                     *(gp - 2028) := a0 }
+#       restore; sp += 16; ret
+#
+# Safety only. `offset_of_active_bootloader.0` (0x40807318, 4 bytes, `.dram0.bss`) is the cache,
+# addressed from gp (unit U15c). The callee reads `g_offset_of_active_bootloader`, an object of the
+# ROM image below dram0_rtos_reserved_start, `ro` only (unit U17b), which this function names too.
+#: fn esp_rom_get_bootloader_offset []
+#:   in     gp: int(__global_pointer$)
+#:   global offset_of_active_bootloader.0 rw
+#:   global g_offset_of_active_bootloader ro
+#:   out    a0: int
+#:   stack  16
+
+[at .Lesp_rom_get_bootloader_offset_1c]
+#: join a0: int
