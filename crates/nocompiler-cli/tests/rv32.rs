@@ -1014,6 +1014,193 @@ fn safe_prove_proves_a_closed_set_of_firmware_functions() {
     assert_eq!(rows.lines().count(), 3);
 }
 
+/// U18b: word fields of borrowed ranges. Three HAL functions whose first `lw` reads the peripheral
+/// block's base from their context, given as one set (one Lean run): `proved`, status 0. The module
+/// has the field in the signature and the witness writes its word. Needs Lean (see the tests above).
+#[test]
+fn safe_prove_proves_functions_with_word_fields() {
+    const TEST: &str = "safe_prove_proves_functions_with_word_fields";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-fields");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let set = [
+        (
+            "pmu_hal_hp_set_sleep_active_backup_enable",
+            "peripheral reads PMU; peripheral writes PMU; ",
+        ),
+        ("spi_flash_hal_check_status", "peripheral reads MSPI1; "),
+        (
+            "spi_flash_hal_gpspi_check_status",
+            "peripheral reads SPI2; ",
+        ),
+    ];
+    let anns: Vec<String> = set.iter().map(|(n, _)| fixture_ann(n)).collect();
+    let logs = dir.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut args = vec!["safe", "prove", &elf as &str, "--log-dir", &logs];
+    for ((n, _), a) in set.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), set.len(), "{text}");
+    for ((n, note), line) in set.iter().zip(&lines) {
+        assert!(line.starts_with(&format!("{n}: proved (")), "{line}");
+        assert!(line.contains(&format!("{note}theorem ")), "{line}");
+        assert!(
+            line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    let module = std::fs::read_to_string(
+        Path::new(&logs).join("rv32_set_pmu_hal_hp_set_sleep_active_backup_enable.lean"),
+    )
+    .unwrap();
+    // the field of the PMU's context (0x600B0000) on entry and on exit, and the words the witnesses
+    // write
+    assert_eq!(
+        module
+            .matches("{ off := 0, ty := (e (1611333632) []), byte := false }")
+            .count(),
+        2,
+        "{module}"
+    );
+    assert!(
+        module.contains("{ off := 4, ty := (e (1610625024) []), byte := false }"),
+        "MSPI1"
+    );
+    assert_eq!(
+        module.matches("#32, 0x600b0000#32)]").count(),
+        1,
+        "{module}"
+    );
+    assert_eq!(
+        module.matches("#32, 0x60003000#32)]").count(),
+        1,
+        "{module}"
+    );
+    assert_eq!(
+        module.matches("#32, 0x60081000#32)]").count(),
+        1,
+        "{module}"
+    );
+}
+
+/// U18b: what the word fields do not allow, refused by the Rust checker or for want of a witness
+/// before Lean runs: a field that leads into a block no store may write (`[store]`), no field (the
+/// loaded word is unknown, `[load]`), a store into a field's bytes, a field that may be a global's
+/// bytes (`[sig]`), a function with fields that makes a call (`[call]`), and a field that is not
+/// 4-aligned (no witness, `[sig]`). Status 1 for each, and Lean is not needed.
+#[test]
+fn safe_prove_refuses_word_fields_it_cannot_prove() {
+    let elf = fixture_elf();
+    let dir = Scratch::new("refuse-fields");
+    let read = |n: &str| std::fs::read_to_string(fixture_ann(n)).unwrap();
+    let edit = |n: &str, from: &str, to: &str| {
+        let t = read(n);
+        assert!(t.contains(from), "{n}: {from}");
+        t.replacen(from, to, 1)
+    };
+    let pmu = "pmu_hal_hp_set_sleep_active_backup_enable";
+    let field = "ro {0: int(0x600B0000)}";
+    let cases: [(&str, String, Vec<&str>, &str); 6] = [
+        (
+            pmu,
+            edit(pmu, field, "ro {0: int(0x600B1C00)}"),
+            vec![],
+            "[store] there is no borrowed read-write byte range; and it is not a word of the peripheral window a store may write: the 4-byte store at 1611340932 is not known to be apart from LP_WDT",
+        ),
+        (
+            pmu,
+            edit(pmu, field, "ro"),
+            vec![],
+            "+0xa (0x40802dca): [load] ",
+        ),
+        (
+            "vListInitialiseItem",
+            edit(
+                "vListInitialiseItem",
+                "bytes[20] rw",
+                "bytes[20] rw {16: int(0)}",
+            ),
+            vec![],
+            "[store] the 4-byte store at p + 16 is not known to miss the word field at p + 16",
+        ),
+        (
+            pmu,
+            edit(
+                pmu,
+                "#:   stack  0",
+                "#:   global xTickCount ro\n#:   stack  0",
+            ),
+            vec![],
+            "REJECTED [sig] the word field at p + 0 is not known to miss the global variable",
+        ),
+        (
+            "realtime_getres",
+            edit(
+                "realtime_getres",
+                "bytes[12] rw",
+                "bytes[16] rw {12: int(0)}",
+            ),
+            vec!["esp_system_get_time_resolution"],
+            "+0x16 (0x420058b2): [call] this function's signature has word fields, and a function with fields makes no call or tail call",
+        ),
+        (
+            "spi_flash_hal_check_status",
+            edit(
+                "spi_flash_hal_check_status",
+                "ro {4: int(0x60003000)}",
+                "ro {2: int(0x60003000)}",
+            ),
+            vec![],
+            "REJECTED [sig] the precondition has no satisfying assignment found (the entry constraint and the borrowed ranges contradict each other)",
+        ),
+    ];
+    for (i, (name, text, callees, want)) in cases.iter().enumerate() {
+        let ann = dir.path(&format!("{i}.ann"));
+        std::fs::write(&ann, text).unwrap();
+        let callee_anns: Vec<String> = callees.iter().map(|c| fixture_ann(c)).collect();
+        let mut args = vec![
+            "safe",
+            "prove",
+            &elf as &str,
+            "--function",
+            name,
+            "--ann",
+            &ann,
+        ];
+        for (c, a) in callees.iter().zip(&callee_anns) {
+            args.extend(["--function", c, "--ann", a]);
+        }
+        let out = nc(&args);
+        let all = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{i}: {all}{}", stderr(&out));
+        assert!(all.contains(&format!("{name}: REJECTED")), "{i}: {all}");
+        assert!(all.contains(want), "{i}: {all}");
+        assert!(!all.contains(": proved ("), "{i}: {all}");
+    }
+}
+
 /// The functions `scripts/rv32/coverage.py` found provable, proved by hand and run here: four
 /// leaves given as one closed set (a set need not be connected, and one Lean run costs far less than
 /// four), `__esp_sys_init_fn_init_libc_stdio` with its callee, and three leaves that need the U10
