@@ -295,6 +295,92 @@ pub fn symbol_addr(elf_bytes: &[u8], name: &str) -> Result<u32, String> {
     }
 }
 
+/// The section of a ROM image that holds its jump table (unit U17a): 4-byte entries, each
+/// `jal zero, IMPL` to a function of the ROM's `.text`. Firmware calls a ROM function through its
+/// entry, whose symbol is `__call_IMPL` (`NOTYPE`, size 0).
+pub const JUMP_TABLE: &str = ".fixed.text";
+
+/// One entry of a ROM image's jump table: the 4 bytes at its address, as a function of one
+/// instruction, `jal zero, target`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stub {
+    /// The symbol at the entry's address (`__call_IMPL`).
+    pub name: String,
+    pub code: Code,
+    /// Where its `jal zero` goes.
+    pub target: u32,
+}
+
+/// The jump-table entry at `addr` of the `ET_EXEC` RV32 image `elf_bytes` (unit U17a): `addr` is in
+/// the section [`JUMP_TABLE`], exactly one symbol of that section is at `addr`, and the 4 bytes
+/// there decode to one 32-bit `jal zero, target` (a `c.j` or anything else is refused).
+pub fn stub(elf_bytes: &[u8], addr: u32) -> Result<Stub, String> {
+    let elf = Elf::parse(elf_bytes).map_err(|e| e.to_string())?;
+    if elf.class != Class::Elf32 || elf.machine != EM_RISCV || elf.e_type != ET_EXEC {
+        return Err("not an ELFCLASS32 RISC-V executable".into());
+    }
+    let (idx, sec) = elf
+        .sections
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.name == JUMP_TABLE)
+        .ok_or_else(|| format!("the image has no {JUMP_TABLE} section"))?;
+    let a = u64::from(addr);
+    if !(sec.kind == SHT_PROGBITS
+        && sec.flags & (SHF_ALLOC | SHF_EXECINSTR) == (SHF_ALLOC | SHF_EXECINSTR)
+        && sec.flags & SHF_COMPRESSED == 0
+        && sec.addr <= a
+        && a + 4 <= sec.addr + sec.size)
+    {
+        return Err(format!(
+            "{addr:#010x} is not in the jump table ({JUMP_TABLE})"
+        ));
+    }
+    let off = usize::try_from(a - sec.addr).map_err(|e| e.to_string())?;
+    let b = &elf.bytes(sec)[off..off + 4];
+    let halves = vec![
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+    ];
+    let target = match decode_at(halves[0], Some(halves[1])) {
+        Some(Decoded {
+            instr: crate::rv32::Instr::Jal(rd, off),
+            len: 4,
+        }) if rd.0 == 0 => addr.wrapping_add(off.signed() as u32),
+        _ => {
+            return Err(format!(
+                "the jump-table entry at {addr:#010x} is not one 32-bit `jal zero, IMPL`"
+            ));
+        }
+    };
+    let names: Vec<&str> = elf
+        .symbols
+        .iter()
+        .filter(|s| s.value == a && usize::from(s.shndx) == idx)
+        .map(|s| s.name.as_str())
+        .collect();
+    let name = match names.as_slice() {
+        [n] => n.to_string(),
+        [] => {
+            return Err(format!(
+                "no symbol names the jump-table entry at {addr:#010x}"
+            ));
+        }
+        many => {
+            return Err(format!(
+                "{} symbols name the jump-table entry at {addr:#010x}: {}",
+                many.len(),
+                many.join(", ")
+            ));
+        }
+    };
+    Ok(Stub {
+        name,
+        code: Code { base: addr, halves },
+        target,
+    })
+}
+
 /// The `e_flags` rules of the module documentation.
 fn check_flags(flags: u32) -> Result<(), String> {
     match flags & EF_RISCV_FLOAT_ABI {

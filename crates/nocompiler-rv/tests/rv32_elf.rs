@@ -849,3 +849,29 @@ fn relocatable_symbols_must_lie_inside_their_section() {
     let o = elfbuild::build(false, ET_REL, EM_RISCV, 0, &data, &syms);
     assert!(err(&o, "f").contains("not an allocated, executable"));
 }
+
+/// The ESP32-C61 mask ROM (unit U17a): `esp32c61_rev100_rom.elf` of esp-rom-elfs 20260528.
+fn rom_elf() -> Vec<u8> {
+    let p = common::root().join("tests/rv32/fixtures/esp32c61_rev100_rom.elf");
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+#[test]
+fn a_jump_table_entry_is_one_jal_zero() {
+    use nocompiler_rv::rv32_elf::stub;
+    let rom = rom_elf();
+    // `__call_Cache_Get_Line_Size`: `jal zero, Cache_Get_Line_Size`
+    let s = stub(&rom, 0x4000_0614).unwrap();
+    assert_eq!(s.name, "__call_Cache_Get_Line_Size");
+    assert_eq!(s.code.base, 0x4000_0614);
+    assert_eq!(s.code.halves.len(), 2);
+    assert_eq!(s.target, 0x4002_ae14);
+    // the two `c.unimp` parcels in the table are not an entry
+    let e = stub(&rom, 0x4000_080c).unwrap_err();
+    assert!(e.contains("not one 32-bit `jal zero"), "{e}");
+    // an address of `.text` is not in the table
+    let e = stub(&rom, 0x4002_ae14).unwrap_err();
+    assert!(e.contains("not in the jump table"), "{e}");
+    // the firmware has no jump table
+    assert!(stub(&fixture_elf(), 0x4000_0614).is_err());
+}
