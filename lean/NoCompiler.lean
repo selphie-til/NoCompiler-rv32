@@ -94,6 +94,7 @@ import NoCompiler.RV32.Sem
 import NoCompiler.RV32.Adequacy
 import NoCompiler.RV32.Image
 import NoCompiler.RV32.Frame
+import NoCompiler.RV32.Stop
 import NoCompiler.RV32.Call
 import NoCompiler.RV32.Check
 import NoCompiler.RV32.Sound.Word

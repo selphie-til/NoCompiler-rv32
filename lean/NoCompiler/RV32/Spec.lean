@@ -35,6 +35,13 @@ Unlike RV64's, an RV32 state has no exit status (there is no ECALL), so a run ei
 or never leaves `D`; the latter is excluded by `Reach` (termination), and `Spec` has no
 `onExit`.
 
+(Unit U20a) `VerifiedImgStop c D entry spec stops` is `VerifiedImg` with a second way out: every
+execution returns as above, or reaches the entry of one of `stops` (`Spec.DoneOrStop`), functions
+that never return to their caller (`abort`, `__assert_func`; ABORT-1 in docs/isa/trust.md). Nothing
+is said of the state at a stop, nor of what runs from there. `VerifiedImg`, `Spec.Done` and every
+result stated with them are unchanged; with no stops the two say the same (`VerifiedImgStop.nil_iff`,
+RV32/Stop.lean).
+
 Not stated here: the frame of the memory (the bytes the permission does not let the run write
 are unchanged), and the machine-level theorems (`HwStep`, `Code.Loaded`, `Protected`); those
 come with the adequacy file.
@@ -130,6 +137,12 @@ theorem spOk_of_bounds {P : Perm} {s : State} {n : Nat} (hP : P.stk = stackRegio
 def Done (sp : Spec α) (a : α) (s s' : State) : Prop :=
   s'.pc = s.reg Reg.ra ∧ Preserved s s' ∧ sp.post a s s'
 
+/-- (unit U20a) How a run of the function ends when it may also stop: as `Done`, or at the entry
+    of one of `stops`, functions that never return to their caller (ABORT-1 in docs/isa/trust.md).
+    Nothing is said of the state at a stop. -/
+def DoneOrStop (sp : Spec α) (stops : List Word) (a : α) (s s' : State) : Prop :=
+  sp.Done a s s' ∨ s'.pc ∈ stops
+
 end Spec
 
 /-- The conditions under which a function may be entered. -/
@@ -145,5 +158,12 @@ structure Entry (D : Dom) (entry : Word) (s : State) : Prop where
     `Done` says. -/
 def VerifiedImg {α : Type} (c : Code) (D : Dom) (entry : Word) (sp : Spec α) : Prop :=
   ∀ a s, Entry D entry s → sp.pre a s → Exec c (sp.perm a s) D (sp.Done a s) s
+
+/-- (unit U20a) The function at `entry`, with code region `D` in image `c`, meets `sp` or stops:
+    from every entry state satisfying the precondition, every run stays safe, terminates, and
+    ends as `Done` says or at the entry of one of `stops`. -/
+def VerifiedImgStop {α : Type} (c : Code) (D : Dom) (entry : Word) (sp : Spec α)
+    (stops : List Word) : Prop :=
+  ∀ a s, Entry D entry s → sp.pre a s → Exec c (sp.perm a s) D (sp.DoneOrStop stops a s) s
 
 end NoCompiler.RV32

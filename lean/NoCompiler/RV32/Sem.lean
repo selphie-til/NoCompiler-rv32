@@ -186,4 +186,11 @@ end Sig
 def Meets (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig) : Prop :=
   VerifiedImg c D entry (Sig.spec σ T)
 
+/-- (unit U20a) ⟦σ⟧ with stops: as `Meets`, but a run may also end at the entry of one of
+    `stops`, functions that never return to their caller (ABORT-1 in docs/isa/trust.md). With no
+    stops it is `Meets` (`MeetsStop.nil_iff`, RV32/Stop.lean). -/
+def MeetsStop (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig)
+    (stops : List Word) : Prop :=
+  VerifiedImgStop c D entry (Sig.spec σ T) stops
+
 end NoCompiler.RV32
