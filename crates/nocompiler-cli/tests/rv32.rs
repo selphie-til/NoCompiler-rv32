@@ -3511,3 +3511,79 @@ fn safe_prove_proves_callers_of_rom_functions() {
         );
     }
 }
+
+/// Firmware functions with CSR instructions (docs/rv32/u19-zicsr-design.md), proved in one Lean
+/// run. Unit U19b: `panic_prepare_frame_from_ctx` reads `mstatus`, `mtvec` and `mhartid`;
+/// `esp_log_early_timestamp` reads `cycle` and calls the ROM's `ets_get_cpu_frequency`;
+/// `esp_log_timestamp` calls it (and tail-calls it) with four firmware callees.
+#[test]
+fn safe_prove_proves_functions_with_csr_instructions() {
+    const TEST: &str = "safe_prove_proves_functions_with_csr_instructions";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-csr");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let given = [
+        "panic_prepare_frame_from_ctx",
+        "esp_log_timestamp",
+        "esp_log_early_timestamp",
+        "ets_get_cpu_frequency",
+        "xTaskGetSchedulerState",
+        "xPortInIsrContext",
+        "xTaskGetTickCountFromISR",
+        "xTaskGetTickCount",
+    ];
+    let anns: Vec<String> = given.iter().map(|n| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str, "--rom", &rom];
+    for (n, a) in given.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let ledger = dir.path("csr.ledger.json");
+    args.extend(["--ledger", &ledger]);
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let all: Vec<&str> = given
+        .iter()
+        .copied()
+        .chain(["__call_ets_get_cpu_frequency"])
+        .collect();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), all.len(), "{text}");
+    for (name, line) in all.iter().zip(&lines) {
+        assert!(
+            line.starts_with(&format!(
+                "{name}: proved (closed set of {}: {}",
+                all.len(),
+                all.join(", ")
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    for f in led["files"][0]["functions"].as_array().unwrap() {
+        assert_eq!(f["status"], "proved", "{f}");
+    }
+}

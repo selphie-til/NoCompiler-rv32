@@ -1,0 +1,15 @@
+# panic_prepare_frame_from_ctx from esp32c61.elf (0x42001716, 42 bytes, flash): fills the CSR words
+# of a panic frame.
+#
+#   panic_prepare_frame_from_ctx(RvExcFrame *frame):  frame->mstatus := mstatus; frame->mtvec := mtvec;
+#       frame->mcause := frame->mtval := 0xdeadc0de; frame->mhartid := mhartid; ret
+#
+# Safety only. Three CSR reads (`csrr a5, mstatus`, `csrr a5, mtvec`, `csrr a5, mhartid`), each a CSR
+# of `csrRead` (unit U19b): the value read is an unknown word. The stores are at bytes 0x80 to 0x93
+# of the frame, 4 bytes wide; `bytes[148]` is the smallest range that covers them (the size of
+# `RvExcFrame` is read off the offsets). The range is read-write and the pointer 4-aligned.
+#: fn panic_prepare_frame_from_ctx [f]
+#:   in     a0: int(f)
+#:   borrow f ↦ bytes[148] rw
+#:   where  4 ∣ f
+#:   stack  0

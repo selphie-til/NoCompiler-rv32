@@ -93,6 +93,25 @@ pub enum CsrSrc {
     Imm(Imm),
 }
 
+impl CsrOp {
+    /// The instruction writes the CSR (`CsrOp.writes`): the encoding decides, not the value.
+    /// `csrrw` and `csrrwi` always; `csrrs` and `csrrc` unless `rs1` is x0; `csrrsi` and `csrrci`
+    /// unless the immediate is 0.
+    pub fn writes(self, src: CsrSrc) -> bool {
+        match (self, src) {
+            (CsrOp::Rw, _) => true,
+            (_, CsrSrc::Reg(rs1)) => rs1.0 != 0,
+            (_, CsrSrc::Imm(u)) => u.value != 0,
+        }
+    }
+
+    /// The instruction reads the CSR (`CsrOp.reads`): `csrrs`, `csrrc` and their immediate forms
+    /// always; `csrrw` and `csrrwi` unless `rd` is x0.
+    pub fn reads(self, rd: Reg) -> bool {
+        self != CsrOp::Rw || rd.0 != 0
+    }
+}
+
 /// An immediate as the Lean model has it: a `BitVec bits`, kept as the raw
 /// unsigned field value. `signed()` is the sign-extended value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -11,9 +11,10 @@
 //!
 //! What it checks, on the instructions of the symbol's range (`size` bytes from the entry):
 //!
-//! 1. every parcel decodes to an RV32IMC instruction the model has (a literal pool, data or an
-//!    unsupported instruction ends the screen), and none is a CSR instruction (the model decodes
-//!    them since unit U19a; the checker has no rule for them yet);
+//! 1. every parcel decodes to an instruction the model has (a literal pool, data or an
+//!    unsupported instruction ends the screen), and every CSR instruction (decoded since unit U19a)
+//!    is one the checker has a rule for ([`check::csr_refusal`]; unit U19b: a read of a CSR of
+//!    `csrRead` that writes none). Any other gets the run stuck in the model or is beyond the rules;
 //! 2. no call (`jal ra`, `jalr ra`), no other `jal`/`jalr` with a link register and no jump
 //!    through a register except `ret` (`jalr x0, 0(ra)`): the contract is stated on the callee's
 //!    own region, and a call or a tail call leaves it;
@@ -32,7 +33,8 @@
 //!    inside a loop (between a backward branch or jump and its target): every read of the window,
 //!    and since unit U15a of a global variable, is an arbitrary word in the model, so a loop that
 //!    waits for a status bit or a flag may never end, and the contract, which says the callee
-//!    returns, could not hold. A value read once before a loop is not looked at;
+//!    returns, could not hold. A value read once before a loop is not looked at. (unit U19b) The
+//!    same holds of a CSR read: no CSR instruction that reads its CSR is inside a loop;
 //! 7. (unit U15d) no instruction reachable from the entry writes gp (`Effect::writes_gp`). This is
 //!    the checker's rule `[gp]` applied to the callee's bytes: ESP-IDF's interrupt entry does not
 //!    set gp and its handlers address global variables from it. A callee that writes gp and puts it
@@ -62,7 +64,7 @@ use nocompiler_rv::rv32::Instr;
 use nocompiler_rv::rv32_elf::Code;
 
 /// What the screen checks, for the message of a refusal and the documentation.
-pub const WHAT: &str = "every parcel decodes, and none is a CSR instruction; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
+pub const WHAT: &str = "every parcel decodes, and every CSR instruction is a read of csrRead that writes no CSR; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) and no CSR read is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
 
 /// The region the assumed contract is about: the symbol's own bytes.
 pub fn dom(code: &Code) -> Dom {
@@ -120,11 +122,12 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
                 })
         };
         let s = match d.instr {
-            Instr::Csr(..) => {
+            Instr::Csr(..) if check::csr_refusal(&d.instr).is_some() => {
                 return Err(format!(
-                    "the CSR instruction `{}` at {}: the checker has no rule for CSR instructions",
+                    "the CSR instruction `{}` at {}: {}; the model has no step for it, so the contract could not hold",
                     d.instr.asm(entry.wrapping_add(2 * *k as u32)),
-                    at(*k)
+                    at(*k),
+                    check::csr_refusal(&d.instr).unwrap_or_default()
                 ));
             }
             Instr::Jal(rd, off) if rd.0 == 0 => vec![jump_to(off.signed(), "jump")?],
@@ -257,6 +260,13 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
     // between the two is taken to be in the loop
     for (n, ss) in succs.iter().enumerate().filter(|(n, _)| reach[*n]) {
         for &t in ss.iter().filter(|t| **t <= n) {
+            if let Some(m) = (t..=n).find(|m| matches!(insns[*m].1.instr, Instr::Csr(op, rd, _, _) if op.reads(rd))) {
+                return Err(format!(
+                    "the CSR instruction at {} reads a CSR inside the loop that the branch or jump at {} closes: every CSR read is an arbitrary word in the model, so a loop that waits on one may never end and the contract (which says the callee returns) could not hold",
+                    at(insns[m].0),
+                    at(insns[n].0)
+                ));
+            }
             if let Some((m, a)) = reads.iter().find(|(m, _)| t <= *m && *m <= n) {
                 let place = if (IO_LO..IO_HI).contains(a) {
                     "the peripheral window"
@@ -620,6 +630,42 @@ mod tests {
         // jalr x0, 0(a5): a jump through a register
         let e = screen_bare(&code(&[0x8782, RET])).unwrap_err();
         assert!(e.contains("through a register"), "{e}");
+    }
+
+    // csrr a0, mstatus; csrr a0, 0x345 (mnxti); csrrw a5, 0x347, a5 (mintthresh); csrw mtvec, a0
+    const CSRR_MSTATUS: [u16; 2] = [0x2573, 0x3000];
+    const CSRR_MNXTI: [u16; 2] = [0x2573, 0x3450];
+    const CSRRW_MINTTHRESH: [u16; 2] = [0x97f3, 0x3477];
+    const CSRW_MTVEC: [u16; 2] = [0x1073, 0x3055];
+
+    #[test]
+    fn a_csr_instruction_passes_only_within_the_tables() {
+        // (unit U19b) a read of a CSR of csrRead that writes none
+        assert_eq!(
+            screen_bare(&code(&[&CSRR_MSTATUS[..], &[RET]].concat())),
+            Ok(())
+        );
+        let e = screen_bare(&code(&[&CSRR_MNXTI[..], &[RET]].concat())).unwrap_err();
+        assert!(
+            e.contains("reads CSR 0x345, which is not in csrRead"),
+            "{e}"
+        );
+        let e = screen_bare(&code(&[&CSRW_MTVEC[..], &[RET]].concat())).unwrap_err();
+        assert!(e.contains("writes CSR 0x305"), "{e}");
+        let e = screen_bare(&code(&[&CSRRW_MINTTHRESH[..], &[RET]].concat())).unwrap_err();
+        assert!(e.contains("writes CSR 0x347"), "{e}");
+    }
+
+    #[test]
+    fn a_loop_that_reads_a_csr_is_refused() {
+        // L: rdcycle a4; c.beqz a4, L; ret: waits on the counter
+        let e = screen_bare(&code(&[0x2773, 0xc000, 0xdf75, RET])).unwrap_err();
+        assert!(
+            e.contains("CSR instruction at 0x40800000 (+0x0)") && e.contains("may never end"),
+            "{e}"
+        );
+        // read once before the loop: rdcycle a4; L: c.beqz a4, L; ret
+        assert_eq!(screen_bare(&code(&[0x2773, 0xc000, 0xc301, RET])), Ok(()));
     }
 
     #[test]

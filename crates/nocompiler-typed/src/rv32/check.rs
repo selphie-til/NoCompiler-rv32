@@ -29,7 +29,9 @@ use crate::lin::{Lin, Names, Var};
 use crate::presburger::{self, Verdict};
 use crate::sig::{CapKind, Sig};
 use crate::syntax::{FnKind, Mode};
-use nocompiler_rv::rv32::{BrOp, Decoded, IOp, Instr, LdOp, ROp, ShOp, StOp, decode_at};
+use nocompiler_rv::rv32::{
+    BrOp, CsrOp, CsrSrc, Decoded, IOp, Instr, LdOp, ROp, ShOp, StOp, decode_at,
+};
 use nocompiler_rv::rv32_elf::Code;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -509,6 +511,38 @@ impl Effect {
     }
 }
 
+/// The CSRs an instruction may read (`csrRead` of `RV32/Step.lean`, unit U19a): `cycle`,
+/// `mhartid`, `mstatus`, `mtvec`, `mintthresh`, `mintstatus`.
+pub const CSR_READ: [u32; 6] = [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1];
+
+/// The CSRs an instruction may write (`csrWrite`, unit U19a): `mintthresh`.
+pub const CSR_WRITE: [u32; 1] = [0x347];
+
+/// (unit U19b) A CSR instruction the checker accepts (`csrReadOnly`): it reads a CSR of
+/// [`CSR_READ`] and writes none.
+pub fn csr_read_only(op: CsrOp, src: CsrSrc, c: u32) -> bool {
+    !op.writes(src) && CSR_READ.contains(&c)
+}
+
+/// Why the checker has no rule for a CSR instruction, or `None` if it has one.
+pub fn csr_refusal(i: &Instr) -> Option<String> {
+    let Instr::Csr(op, rd, src, c) = *i else {
+        return None;
+    };
+    let c = c.value;
+    if op.reads(rd) && !CSR_READ.contains(&c) {
+        return Some(format!(
+            "it reads CSR {c:#x}, which is not in csrRead (cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus)"
+        ));
+    }
+    if op.writes(src) {
+        return Some(format!(
+            "it writes CSR {c:#x}; the checker's CSR instructions write no CSR (an `rs1` other than x0 or a nonzero immediate writes, whatever the value)"
+        ));
+    }
+    None
+}
+
 /// The rule table (`Instr.effect`).
 pub fn effect(i: &Instr) -> Effect {
     use Form as F;
@@ -542,6 +576,7 @@ pub fn effect(i: &Instr) -> Effect {
         Instr::Auipc(rd, imm) => Effect::Auipc(rd.0, imm.value),
         Instr::Load(op, rd, rs1, off) => Effect::Load(op, rd.0, rs1.0, off.signed()),
         Instr::Store(op, rs1, rs2, off) => Effect::Store(op, rs1.0, rs2.0, off.signed()),
+        Instr::Csr(op, rd, src, c) if csr_read_only(op, src, c.value) => w(rd, F::Any),
         _ => Effect::Reject,
     }
 }
@@ -2341,14 +2376,19 @@ impl Fn {
                 Ok(vec![(next, s.set_reg(rd, Lin::konst(i128::from(v))))])
             }
             Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
-            Effect::Reject => Err(Reject::at(
-                Rule::Profile,
-                k,
-                format!(
-                    "`{}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, auipc, loads, stores, branches, jal x0, ret, and calls: jal ra, jalr ra)",
-                    d.instr.asm(self.pc_of(k))
-                ),
-            )),
+            Effect::Reject => {
+                let asm = d.instr.asm(self.pc_of(k));
+                Err(Reject::at(
+                    Rule::Profile,
+                    k,
+                    match csr_refusal(&d.instr) {
+                        Some(why) => format!("`{asm}` is outside the profile: {why}"),
+                        None => format!(
+                            "`{asm}` is outside the profile (addi, add, slli, srli, sltiu, mul, mulh, auipc, loads, stores, branches, jal x0, ret, calls: jal ra, jalr ra, and CSR reads of csrRead)"
+                        ),
+                    },
+                ))
+            }
         }
     }
 

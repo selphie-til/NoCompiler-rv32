@@ -17,6 +17,8 @@ mod arith;
 mod backtail;
 #[path = "cmp/mod.rs"]
 mod cmp;
+#[path = "csr/mod.rs"]
+mod csr;
 #[path = "frames/mod.rs"]
 mod frames;
 #[path = "io/mod.rs"]
@@ -1434,6 +1436,51 @@ fn a_comparison_that_does_not_rule_the_path_out_is_refused() {
             r.msg
         );
         assert!(dead_points(&c).is_empty(), "{name}: {to}");
+    }
+}
+
+// ---- CSR instructions (unit U19b) ----
+
+fn csr_check(name: &str, ann_text: &str) -> Checked {
+    check_code(csr::code(name).unwrap(), name, ann_text).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+#[test]
+fn a_csr_of_the_read_table_may_be_read() {
+    for name in csr::NAMES {
+        let c = csr_check(name, &csr::ann(name));
+        assert!(c.outcome.accepted(), "{name}: {:?}", c.outcome.rejects);
+    }
+}
+
+#[test]
+fn a_csr_read_gives_nothing_more_than_a_fresh_word() {
+    for (name, from, to, rule, at) in csr::REFUSED {
+        let c = csr_check(name, &mutate(&csr::ann(name), from, to));
+        assert!(!c.outcome.accepted(), "{name}: {to} was accepted");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule.as_str(), r.offset),
+            (*rule, Some(*at)),
+            "{name}: {to}: {}",
+            r.msg
+        );
+    }
+}
+
+#[test]
+fn a_csr_instruction_outside_the_tables_is_refused() {
+    for (name, rule, part) in csr::REFUSED_CODE {
+        let c = csr_check(name, &csr::ann(name));
+        assert_eq!(c.outcome.first, Some(First::Instr(0)), "{name}");
+        let r = &c.outcome.rejects[0];
+        assert_eq!(
+            (r.rule.as_str(), r.offset),
+            (*rule, Some(0)),
+            "{name}: {}",
+            r.msg
+        );
+        assert!(r.msg.contains(part), "{name}: {}", r.msg);
     }
 }
 

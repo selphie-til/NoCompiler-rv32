@@ -31,6 +31,8 @@ mod backtail;
 mod cmp;
 #[path = "../../nocompiler-rv/tests/common/mod.rs"]
 mod common;
+#[path = "csr/mod.rs"]
+mod csr;
 #[path = "frames/mod.rs"]
 mod frames;
 #[path = "io/mod.rs"]
@@ -425,6 +427,26 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     for (name, _) in io::REFUSED_CODE {
         v.push((name, "not a word of the window", io::ann(name), false));
     }
+    // U19b: CSR reads
+    for name in csr::NAMES {
+        v.push((name, "CSR read", csr::ann(name), true));
+    }
+    for (name, from, to, _, _) in csr::REFUSED {
+        v.push((
+            name,
+            "the read gives no such fact",
+            mutate(&csr::ann(name), from, to),
+            false,
+        ));
+    }
+    for (name, _, _) in csr::REFUSED_CODE {
+        v.push((
+            name,
+            "a CSR instruction the rules lack",
+            csr::ann(name),
+            false,
+        ));
+    }
     // U16: backward edges into a tail, and a cycle without a loop
     for name in backtail::NAMES {
         v.push((name, "backward edge into a tail", backtail::ann(name), true));
@@ -568,6 +590,7 @@ fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::C
         .or_else(|| cmp::code(name))
         .or_else(|| io::code(name))
         .or_else(|| backtail::code(name))
+        .or_else(|| csr::code(name))
     {
         Some(code) => check_code(code, name, ann),
         None => check_function(elf, name, ann),
@@ -875,6 +898,7 @@ fn lean_decides_what_rust_decides() {
             + backtail::NAMES.len()
             + 1
             + 6 // unit U18b: word fields
+            + csr::NAMES.len()
     );
     assert!(
         rejected
@@ -889,7 +913,9 @@ fn lean_decides_what_rust_decides() {
                 + io::STORE_REFUSED_CODE.len()
                 + backtail::REFUSED.len()
                 + 3 // gp_restore, gp_load, gp_auipc (unit U15c; gp_write is in the 28)
-                + 4, // unit U18b: a store into a field, no field, a denied block, a global
+                + 4 // unit U18b: a store into a field, no field, a denied block, a global
+                + csr::REFUSED.len()
+                + csr::REFUSED_CODE.len(),
         "{rejected}"
     );
 }
@@ -929,6 +955,48 @@ fn lean_io_deny_is_the_rust_table() {
     .unwrap();
     let run = lean_check(&lake, &file);
     assert!(run.ok, "Lean's ioDeny is not io_deny():\n{}", run.output);
+}
+
+/// The CSR tables of the Rust checker (`check::CSR_READ`, `check::CSR_WRITE`) are the ones the
+/// theorem states (`csrRead`, `csrWrite` of `lean/NoCompiler/RV32/Step.lean`, unit U19a): Lean
+/// decides the equality, by `rfl`.
+#[test]
+fn lean_csr_tables_are_the_rust_tables() {
+    let Some(lake) = common::lake_or_skip("lean_csr_tables_are_the_rust_tables") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Step\n").unwrap();
+    let p = lean_check(&lake, &probe);
+    if !p.ok {
+        common::rv32_missing(
+            "lean_csr_tables_are_the_rust_tables",
+            &format!(
+                "the built Lean project (cd lean && lake build NoCompiler): {}",
+                p.output.trim()
+            ),
+        );
+        return;
+    }
+    let list = |t: &[u32]| {
+        t.iter()
+            .map(|c| format!("{c:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let file = dir.path().join("csr.lean");
+    std::fs::write(
+        &file,
+        format!(
+            "import NoCompiler.RV32.Step\n\nexample : NoCompiler.RV32.csrRead = [{}] := rfl\nexample : NoCompiler.RV32.csrWrite = [{}] := rfl\n",
+            list(&nocompiler_typed::rv32::check::CSR_READ),
+            list(&nocompiler_typed::rv32::check::CSR_WRITE)
+        ),
+    )
+    .unwrap();
+    let run = lean_check(&lake, &file);
+    assert!(run.ok, "Lean's CSR tables are not Rust's:\n{}", run.output);
 }
 
 /// A closed set of functions (U9b): `realtime_getres` and the IRAM function it calls. Lean decides

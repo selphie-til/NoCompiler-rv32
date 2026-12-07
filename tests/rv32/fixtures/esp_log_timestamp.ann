@@ -1,0 +1,30 @@
+# esp_log_timestamp from esp32c61.elf (0x4080594e, 80 bytes, IRAM): the log's time stamp in
+# milliseconds.
+#
+#   esp_log_timestamp():  sp -= 16; save ra, s0;
+#       if xTaskGetSchedulerState() == 1: restore ra, s0; sp += 16; tail esp_log_early_timestamp()
+#       if base.0 == 0: base.0 := esp_log_early_timestamp()
+#       t := xPortInIsrContext() ? xTaskGetTickCountFromISR() : xTaskGetTickCount()
+#       a0 := t * 10 + base.0; restore ra, s0; sp += 16; ret
+#
+# Safety only. `base.0` (0x40808fa8, 4 bytes, `.dram0.bss`, the function's static) is read and
+# written; the callees' globals are named too (a caller covers its callees' globals, unit U15b):
+# `xSchedulerRunning`, `uxSchedulerSuspended`, `port_uxInterruptNesting`, `xTickCount` and, through
+# esp_log_early_timestamp, the ROM's `s_ticks_per_us` (`--rom`). esp_log_early_timestamp reads the
+# CSR `cycle` (unit U19b). `stack 32`: the function's 16 bytes and, below them, esp_log_early_timestamp's
+# 16 at the call.
+#: fn esp_log_timestamp []
+#:   global base.0 rw
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   global port_uxInterruptNesting ro
+#:   global xTickCount ro
+#:   global s_ticks_per_us ro
+#:   out    a0: int
+#:   stack  32
+
+[at .Lesp_log_timestamp_2c]
+#: join
+
+[at .Lesp_log_timestamp_36]
+#: join a0: int
