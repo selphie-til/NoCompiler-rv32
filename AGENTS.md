@@ -22,7 +22,7 @@ NoCompiler はコンパイル後の機械語を対象にする検証ツールで
 M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シングルコア）向けに、ESP-IDF の `riscv32-esp-elf` でコンパイルした関数を検査・証明できるようにする。
 
 - 対象：`--target riscv32` での ELF32 読み込み、型検査器によるメモリ安全性検査と Lean の健全性証明、Phase 6 の実証手順の文書化。
-- 命令：RV32IMC。C は可変長フェッチとしてモデル化する。A、Zicsr、Zifencei、`fence`、`ecall` は未対応として拒否する。Zb、Zcb、Zcmp、Zcmt は第一期の対象外で、ビルド側は `CONFIG_COMPILER_ENABLE_RISCV_ZCMP=n` を前提にする。
+- 命令：RV32IMC と Zicsr。C は可変長フェッチとしてモデル化する。Zicsr は U19 から、読み出しは `csrRead` の 6 個、書き込みは `mintthresh` だけを許す（それ以外の CSR は拒否）。A、Zifencei、`fence`、`ecall`、`ebreak`、`mret`、`wfi` は未対応として拒否する。Zb、Zcb、Zcmp、Zcmt は第一期の対象外で、ビルド側は `CONFIG_COMPILER_ENABLE_RISCV_ZCMP=n` を前提にする。
 - ABI：ILP32 の整数とポインタ。レジスタ対で渡る 64 ビット値の専用対応、浮動小数点、可変長引数は対象外。
 - 構成：RV64 に触れない RV32 サブツリー。
 - 証明の対象：ESP-IDF のファームウェア ELF から切り出した関数のバイト列。
@@ -255,3 +255,4 @@ Rust 1.96.1、Lean 4.35.0。
 | 2026-12-06 | U18 の完了 | 完了（U18a〜U18d。CI run `47628321481`、`47632319466`、`47640508304`、`47654826292`）。凍った語のフィールド（Lean の規則と健全性、Rust、仮定 FIELD-1）で HAL の 24 関数を `proved`（PMU 6、SPI 2、modem_clock 16）。`ioDeny` は MODEM を語単位にし、PAU と PSARM_MEM_MONITOR を足した。候補は 203 から 231（`--rom`）。残る課題：フィールドを持つ文脈を callee に渡す規則、大域のフィールド (d)、リスト (a2)、SPI のフィールドの値は推定 | [`docs/rv32/u18-loaded-ptr-design.md`](docs/rv32/u18-loaded-ptr-design.md) の「U18 のまとめ」、[`docs/rv32/coverage.md`](docs/rv32/coverage.md) の「U18 の後」 |
 | 2026-12-07 | U18 の後に広げる規則 | Zicsr（U19）。まず設計案と選択肢を出す | 推定の増分が最大（上限 +20） |
 | 2026-12-07 | U19 の方式 | 推奨案一式（[`docs/rv32/u19-zicsr-design.md`](docs/rv32/u19-zicsr-design.md)）：(s1) `State` に CSR の表を足し各ステップの後に任意（`HwStep` は決定的なまま）。(b) 読み出しの表 `cycle`、`mhartid`、`mstatus`、`mtvec`、`mintthresh`、`mintstatus`、書き込みの表は `mintthresh`（0x347）だけ。上げる書き込みも下げる書き込みも認め、仮定 CSR-3（閾値を下げて割り込めるのはハンドラを登録して許可した線だけ）を書く。仮定 CSR-1（M モード、ESP-TEE なし）、CSR-2（表の CSR の読み出しに副作用なし）。CSR の番号は 4096 個すべて復号し、許すものは `Step.lean` の表に置く（`llvm-mc` と全数照合）。`ets_delay_us` は U19 で扱わない。`wfi`、`fence`、`ebreak`、`mret`、`ecall` は拒否のまま | 推定 +20 のうち +12。C61 の割り込みの抑止は CLIC の `mintthresh`。`mintthresh` は割り込みとハンドラの結び付けを変えず、今の割り込みの仮定が安全側で覆う |
+| 2026-12-07 | U19 の完了 | 完了（U19a〜U19d。CI run `47718902240`、`47731136289`、`47742645355`）。`Instr.csr` と `State.csr`（各ステップの後に任意）、`InstrOk` の CSR の表、仮定 CSR-1〜3。CSR の読み出しと `mintthresh` への書き込みで 13 関数を `proved`（`vPortEnterCritical`、`periph_rcc_*`、`esp_log_timestamp`、ROM の `esprv_intc_int_set_threshold` など）。SYSTEM 命令は LLVM 23 と CI の LLVM 18 で全数照合。候補は 231 から 243（`--rom`）。`ets_delay_us`（`mcycle` の待ち）は扱わない | [`docs/rv32/u19-zicsr-design.md`](docs/rv32/u19-zicsr-design.md) の「U19 のまとめ」、[`docs/rv32/coverage.md`](docs/rv32/coverage.md) の「U19 の後」 |
