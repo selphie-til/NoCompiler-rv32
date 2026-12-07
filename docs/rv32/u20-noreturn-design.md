@@ -591,3 +591,81 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 - 呼び出し元の列は、生きた点で呼ぶ callee の列ではなく、表のすべての callee の列を含む。死んだ点の呼び出しの callee の停止も入るので列が大きくなりうるが、`MeetsStop.mono` のとおり主張は弱くなるだけで正しい。生きた呼び出しだけを数えるには推論の各回で callee の列を追う必要があり、今の対象では差が出ない。
 - 列を持つ仮定があるモジュールでは、列のない仮定の項も `hA` の中で `MeetsStop ... []` として述べる（`Meets` ではなく）。`MeetsStop.nil_iff` で同じ意味である。
 - `Prog.ok` と `Prog.okA` は名前と値を残し、`Prog.okAS` の特別な場合として定義し直した（新しい定理を別に立てる代わり）。前のモジュールが同じ文面で通るため。
+
+## U20d の完了
+
+2026-12-08。U20a と同じ人間の決定（質問 10 は (a)）に従い、U20d（模型と文書）を行った。コミットは `scripts(rv32/U20d)`（`coverage.py`）と `docs(rv32/U20d)`（[`coverage.md`](coverage.md) の「U20 の後」とこの記録）。Lean、検査器、CLI は変えていない。[`docs/typed/cli.md`](../typed/cli.md) は、停止の呼び出しの規則、拒否の文面、`proved_may_stop` を U20b と U20c の `docs` のコミットで書いてあったので、変えていない。CI は走らせていない（push していない）。
+
+### 模型
+
+`scripts/rv32/coverage.py`（詳細は [`coverage.md`](coverage.md) の「U20 の後」）：
+
+- 停止の表を番地で持つ（`STOP_NAMES`）。ファームウェアの `abort`（`0x40803fc0`）と `__assert_func`（`0x40804036`）で、ROM の同じ名前の関数は入れない（質問 3、4）。
+- 生きた点で停止へ行く呼び出しと末尾の `jal x0` を `CALL:stop` とし、阻害要因とは別に持つ。停止は値の流れの上では終わらない関数のままなので、U11 の死んだ点と、構造から終わらないと判定する関数の集合は変わらない。
+- 関数の停止の列は、自分の `CALL:stop` とすべての直接の callee の列の和（質問 9）。
+- すべての経路が停止で終わる関数は候補として数え、`ensures false` が要るものとして別に数える。その呼び出し元は `CALL:noreturn` のまま（質問 7）。
+- 発見法の模型は `rv32::assume::screen` の U20c の規則に合わせた（質問 8）。
+- 自己検査に、停止の表、`proved_may_stop` の 23 関数とその停止の列、今の `proved` の関数の列が空であること、必ず停止する残りの 4 関数、`CALL:noreturn` のまま残る関数（`esp_system_abort`、`panic_restart`、`_vector_table`、`prvDeleteTCB`、`--rom` の `__addvsi3`）を足した。
+
+### 結果（模型）
+
+| 項目 | U20 の前 | U20 の後 |
+| --- | --- | --- |
+| 受理されうる関数（`--rom` なし、`--rom`） | 233、243 | 260、270 |
+| `--assume` の callee も許したとき | 233、243 | 260、270 |
+| `CALL:noreturn` を持つ関数（U20 の前は停止の呼び出しも含む） | 119 | 26 |
+
+設計の推定（243 から 270、233 から 260）と同じで、増えた 27 関数は「増える関数」の表と同じである（`--json` で比べた）。発見法を広げても `--assume` の閉包は閉じた集合と同じ数で、設計の「下限は 243 から 270」から増えなかった。発見法を通るようになった関数は 23 あり（`check_lock_nonzero` を含む。U20c の CLI のテストで測定した変化と同じ）、それらを callee に持つ関数は、ほかの阻害要因で止まるか、もう候補である。
+
+### 確かめたこと
+
+macOS arm64 で、1 つずつ順に走らせた。
+
+- `python3 -I scripts/rv32/coverage.py --no-build` と `--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf` を付けた実行：自己検査が通る（終了コード 0）。停止の表を `__assert_func` だけに書き換えた作業用の写しでは、233 から 258（設計の表の +25）になり、自己検査が 3 件食い違った（停止の表、`mmu_hal_pages_to_bytes`、`spi_timing_get_flash_timing_param`）。自己検査が停止の表の誤りを捉えることの確認である。
+- 逆アセンブル（`llvm-objdump`、LLVM 23.1.7）と `safe check`：必ず停止する `intr_get_item.part.0`、`memspi_host_erase_block.part.0`、`regdma_find_module_link_head.part.0`、`spi_timing_get_flash_timing_param` は入口から停止まで一本道で、`ensures false` と `stack 16` の `.ann` で `checked`（`ensures false` を外すと `[ret]`）。ROM の `__addvsi3` は ROM の `abort` を呼び、`safe check --rom` が `[call]` で拒否した。`esp_system_abort` と `panic_restart` は `[call]`（`panic_abort`、`esp_restart_noos`）。
+- `--rules lenient` は 227 から 251、自己検査の食い違いは 6 から 10（増えた 4 は新しく期待に入れた `esp_register_freertos_*` の 4 関数）。`--n1-branches eq` は 221 から 257、食い違いは 12 のまま同じ関数。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+
+### 設計案からの違い
+
+- 模型の停止の列は、生きた点の呼び出しの callee だけから受け継ぐ。検査器は表のすべての callee（死んだ点の呼び出しの callee も）から受け継ぐ（U20c の「設計案からの違い」）。今の候補では差が出ない。
+- 設計の「`panic_restart` と `__esp_sys_init_fn_init_efuse_check` は `esp_restart_noos` か `esp_restart` を停止に入れたときだけ増える」は、後者について当たらなかった。`__esp_sys_init_fn_init_efuse_check` は、callee の `esp_efuse_check_errors` と `esp_efuse_utility_check_errors`（`out a0: int(0)`）と閉じた集合にすると、`safe check` が `checked` にした（測定）。callee の事後条件で `esp_restart` の呼び出しが U11 の死んだ点になる。模型は callee の事後条件を知らないので数え落とす。U20 の前からの数え落としで、模型は直していない。
+- 必ず停止する 4 関数（`prvDeleteTCB.part.0` のほか）は `safe check` だけで、`.ann` はコミットしておらず、`safe prove` は走らせていない。
+
+## U20 のまとめ
+
+U20a〜d（2026-12-07〜08）。人間の決定は `AGENTS.md` の 2026-12-07「U20 の方式」の行（質問 1〜10 はすべて推奨の答え）。
+
+### 信頼の根拠に足したもの
+
+- `lean/NoCompiler/RV32/Spec.lean`：`Spec.DoneOrStop`（`sp.Done a s s' ∨ s'.pc ∈ stops`）、`VerifiedImgStop`。
+- `lean/NoCompiler/RV32/Sem.lean`：`MeetsStop c D entry T σ stops := VerifiedImgStop c D entry (Sig.spec σ T) stops`。
+- `docs/isa/trust.md` の「Stops (units U20a, U20b and U20c, decided 2026-12-07)」：仮定 ABORT-1（ハートが停止の番地から命令を取得した後、リセットか停止まで、検証した関数の領域の命令は実行されない。デバッガが pc を変える場合を除く）と、停止の経路が書くもの（現在の sp より下、`panic.c` の大域、周辺レジスタ、LP_AON のリセット理由）を覆わないこと。
+- `Spec.Done`、`VerifiedImg`、`Meets`、`Step`、`Machine`、共有の `Typed` は変えていない。停止の列が空の関数のモジュールは U20 の前と同じ文面である（U20a〜c で `cmp` した）。
+
+検査器と健全性の証明（信頼の根拠ではない）には、`Fn.stops`、`Fn.stopOk`、`Prog.okAS`（callee の列の包含）、`Fn.check_sound_stop`、`VerifiedImgStop.call_widen`、`Prog.soundASStop` を足した。Rust は停止の表 `rv32::STOPS`、記録の停止の列、発見法の停止、状態 `proved_may_stop`（終了コード 0、行と台帳に停止の名前と番地）を持つ。
+
+### `proved_may_stop` の関数（23）
+
+すべて停止の列は `__assert_func` で、`mmu_hal_pages_to_bytes` だけが `abort` である。公理は `propext`、`Classical.choice`、`Quot.sound` だけ。
+
+| 単位 | 関数 |
+| --- | --- |
+| U20b | `rtc_clk_xtal_freq_get`、`mmu_hal_pages_to_bytes`、`pcTaskGetName`、`xTaskGetIdleTaskHandleForCore`、`vPortExitCritical`、`prvDeleteTCB.part.0`（`ensures false`） |
+| U20c | `esp_clk_xtal_freq`、`rtc_clk_cpu_freq_mhz_to_config`、`periph_rcc_exit`、`periph_rcc_acquire_exit`、`periph_rcc_release_exit`、`esp_cache_sync_ops_exit_critical_section`、`_multi_heap_unlock`、`prvIsQueueEmpty`、`xQueueGetMutexHolder`、`esp_register_freertos_idle_hook_for_cpu` と `.part.0`、`esp_register_freertos_tick_hook_for_cpu` と `.part.0`、`esp_rtc_get_time_us`、`esp_clk_slowclk_cal_set`、`modem_clock_i2c_master_configure`、`enable_timer_group0_for_calibration` |
+
+同じ集合の中の停止しない callee（`vPortClearInterruptMaskFromISR`、`vPortEnterCritical`、`xPortInIsrContext`、`rtc_time_get`、`periph_rcc_*_enter`）は `proved` のままである。`--assume` の例は `esp_clk_xtal_freq --assume rtc_clk_xtal_freq_get`（`proved_assuming`、停止の列つき）。フィクスチャの全 `.ann`（181）の `safe prove --rom` で、178 が `proved`、`proved_assuming`、`proved_may_stop` のどれか（U20c の記録）。
+
+模型の候補は 243 から 270（`--rom` なしで 233 から 260）。増えた 27 のうち 23 が `proved_may_stop`、残りの 4 は必ず停止する関数で `safe check` が `checked` にした。
+
+### 残る問題
+
+- **停止の経路そのもの（(n4)）。** 定理は停止の入口で終わり、`abort`、`__assert_func`、`esp_system_abort`、`panic_abort` から先は検証していない。ABORT-1 はソースと逆アセンブルの読みに頼る（「分からないこと」）。`abort` と `__assert_func` はスタックの番地を `memset`、`itoa`、`strcat`、`memcpy` に渡すので、(n4) には `FRAME:addr-escape` と `CALLEE:cap` の規則が先に要る。
+- **assert を死なせる値の不変条件（(g)）。** `vPortExitCritical` の `port_uxCriticalNesting`、`pcTaskGetName` の `pxCurrentTCBs`、`xTaskGetIdleTaskHandleForCore` の `xIdleTaskHandle`、`rtc_clk_xtal_freq_get` と `mmu_hal_pages_to_bytes` の窓の値は、大域と周辺レジスタの値について仮定しなければ除けない。それまで、これらの関数とその呼び出し元は `proved` でなく `proved_may_stop` である。
+- **`_vector_table`。** `j _panic_handler` の 1 命令のトラップのベクタで、ABI の関数ではない。`CALL:noreturn` のまま。
+- **`esp_restart`。** 登録された終了ハンドラ（任意のコード）を呼んでからリセットするので、ABORT-1 の根拠が成り立たず、停止の表に入れていない。`esp_restart` を呼ぶ関数と `panic_restart` は拒否のまま。
+- **ROM の `abort` と `__assert_func`。** ESP-IDF がシステムコールの表に入れる関数についての仮定が要るので、停止に入れていない。それを呼ぶ ROM の関数（`__addvsi3` などの算術、`tlsf_*`）は拒否のまま。ファームウェアの関数でそれらを直接呼ぶものはない（模型）。
+- **`esp_clk_slowclk_cal_set` の時間のばらつき。** U20c の `safe prove --rom` で 1166.5 秒と 201.8 秒（同じ callee を持つ `esp_rtc_get_time_us` は 44.7 秒と 24.2 秒）。原因は調べていない。CLI のテストには入っていない。
+- **CI の `core` の時間。** U20c の最後のコミット（`74a987c7`）の CI（run `47875756383`）は、この記録を書いた時点で `core` と `determinism` が走っていて（ほかのジョブは成功）、`core` の時間はまだ分からない。手元の `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32` は U20b で 530 秒（40 件）、U20c で 727 秒（41 件）だった。`core` の上限は 40 分。
+- **模型の数え落とし。** `__esp_sys_init_fn_init_efuse_check` は、模型が callee の事後条件を知らないので `CALL:noreturn` と数えるが、`safe check` は `checked` にする（「U20d の完了」）。
+- **`--assume` の末尾呼び出し。** 末尾呼び出しをする callee（`vPortExitCritical`）は、停止を持っていても発見法が拒否する（U20c の「設計案からの違い」）。

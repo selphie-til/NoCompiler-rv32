@@ -683,6 +683,110 @@ U18 の後と同じく、`LOOP` は候補に入れない。CSR は「表の外�
 
 累計 483 は U18 の後の貪欲な順序の累計 506 より 23 少ない。18 は `mcycle` の待ちを `LOOP:counter` として `LOOP` に数え、貪欲な順序の候補から外したためで、`LOOP:counter` を候補に加えると、表の外の CSR の後に +18 で累計 499、sp の可変な更新で 501 になる（測定）。残る 5 は `lock_release_generic` とその呼び出し元 4 つ（`_lock_release`、`_lock_release_recursive`、`__retarget_lock_release`、`__retarget_lock_release_recursive`）である。前の模型は `lock_release_generic` の CSR 命令より後を見ていなかった（上の「CSR 命令と阻害要因」）。今の模型が見つけた callee（`xQueueGiveFromISR`、`xQueueGiveMutexRecursive`、`xQueueGenericSend` など）は、貪欲な順序のすべての規則を足しても止まる（測定）。
 
+## U20 の後
+
+2026-12-08。U20a〜c（生きた経路にある終わらない callee、[`u20-noreturn-design.md`](u20-noreturn-design.md)）に合わせて、模型を変えた（`scripts(rv32/U20d)` のコミット。設計の質問 10 の (a)）。
+
+- 停止の表を番地で持つ（`STOP_NAMES`）。ファームウェアの関数のうち、名前が `abort` か `__assert_func` のものがそれぞれ 1 つだけあれば、その番地が停止になる（`abort@0x40803fc0`、`__assert_func@0x40804036`）。ROM の同じ名前の関数（`abort@0x40025e38`、`__assert_func@0x40026004`）は停止に入れない。検査器の `rv32::STOPS` と同じ決め方である。
+- 生きた点で停止の番地へ行く呼び出しと末尾の `jal x0`（定数に解けた `jalr` も含む）を `CALL:stop` とし、阻害要因（`own`）とは別に持つ（`Unit.own_stops`）。ほかの終わらない callee への呼び出しは今までどおり `CALL:noreturn` である。U11 の死んだ点にある停止の呼び出しは数えない（検査器と同じく、停止の列に入らない）。
+- 停止は、値の流れの上では今までどおり終わらない関数である。停止を呼んだ点は後続を持たないので、U11 の死んだ点、構造から終わらないと判定する関数の集合、`may_return` は変わらない（26 関数、名前 11、構造 15。`--json` の `noreturn` が全関数で同じ）。
+- 関数の停止の列は、自分の `CALL:stop` と、すべての直接の callee の列の和である（U20c の `with_callee_stops`。模型の callee は生きた点のものだけで、死んだ点の呼び出しの callee を数えない点が検査器と違う）。
+- すべての経路が停止で終わる関数（構造から終わらない関数のうち、阻害要因のないもの）は候補として数え、`.ann` に `ensures false` が要る（設計の質問 7 の (a)）。その関数を呼ぶ関数は `CALL:noreturn` のままである（検査器は `ensures false` の callee の呼び出しを拒否する）。
+- 発見法の模型は `rv32::assume::screen` に合わせた。停止への `jal`（`rd` が `x0` か `ra`）と、直前の `auipc` が設定したレジスタを通る `jalr`（`rd` が `x0` か `ra`、その `jalr` に来る辺が `auipc` からの 1 本だけ）を経路の終わりとし、各命令から `ret` に行けるかの判定では停止も出口に数える。入口から `ret` に行けることは今までどおり求める。
+- 出力に、停止の表、`CALL:stop` の関数と箇所の数、停止しうる候補とそのうち戻らないもの（`ensures false` が要る）の一覧を足した。`--show` は停止の列、`--json` は `stops` と `may_return` を出す。ランキングの「生きた経路の終わらない callee（n2 か n3）」は「停止でない終わらない callee（ROM、`esp_restart`、パニックの経路、必ず停止する callee）」に名前を変えた（阻害要因は同じ `CALL:noreturn`）。
+- 自己検査に次を足した。停止の表が上の 2 つの番地であること。`proved_may_stop` の 23 関数（U20b の 6、U20c の 17）が候補で、停止の列（`mmu_hal_pages_to_bytes` は `abort`、ほかは `__assert_func`）と戻りうるか（`prvDeleteTCB.part.0` だけ戻らない）が合うこと。今の `proved` の関数（`FIXTURE_PROVED` と `--rom` の `FIXTURE_PROVED_ROM`）の停止の列が空であること。必ず停止する残りの 4 関数が候補で戻らないこと。`esp_system_abort`、`panic_restart`、`_vector_table`、`prvDeleteTCB`、`--rom` の `__addvsi3` が `CALL:noreturn` を持つこと。U20 の前に `CALL:noreturn` と `CALLEE:blocked` を期待していた `rtc_clk_xtal_freq_get` と `esp_clk_xtal_freq` は外した。
+
+| 項目 | U20 の前（U19d の模型） | U20 の後 |
+| --- | --- | --- |
+| 受理されうる関数（`--rom` なし） | 233 | 260 |
+| 受理されうる関数（`--rom`） | 243 | 270 |
+| `--assume` の callee も許したとき（`--rom` なし、`--rom`） | 233、243 | 260、270 |
+| ROM の関数のうち候補 | 312 | 312 |
+| `CALL:noreturn` を持つファームウェアの関数（U20 の前は停止の呼び出しも含み、U20 の後は停止を除く） | 119 | 26 |
+| 生きた経路で停止を呼ぶ関数（`CALL:stop`）、停止の列を持つ関数 | | 96（104 箇所）、355 |
+| 自己検査 | 通る | 通る（`--rom` の有無とも） |
+
+設計の推定（243 から 270、`--rom` なしで 233 から 260）と同じである。増えた 27 関数は設計の「増える関数」の表と同じで、減った関数はない（`--json` で比べた、測定）。増えた 27 関数の停止の列は空でなく、U20 の前から候補だった関数の列はすべて空である（前の候補は停止を呼べなかったので、そうなるはずである）。停止の表を `__assert_func` だけにすると 233 から 258（+25）で、設計の表と同じだった（作業用に表を書き換えて数えた、測定）。
+
+| 群 | 関数 | 結果 |
+| --- | --- | --- |
+| 戻りうる 22 | `vPortExitCritical` の 16、`rtc_clk_xtal_freq_get`、`esp_clk_xtal_freq`、`rtc_clk_cpu_freq_mhz_to_config`、`mmu_hal_pages_to_bytes`、`pcTaskGetName`、`xTaskGetIdleTaskHandleForCore` | すべて `proved_may_stop`（U20b、U20c。フィクスチャの `.ann`） |
+| 必ず停止する 5 | `prvDeleteTCB.part.0` | `proved_may_stop`（U20b、`ensures false`） |
+| | `intr_get_item.part.0`、`memspi_host_erase_block.part.0`、`regdma_find_module_link_head.part.0`（`__assert_func`）、`spi_timing_get_flash_timing_param`（`abort`） | `ensures false`、`stack 16` の `.ann` で `safe check` が `checked`（停止の列も模型と同じ）。`ensures false` を外すと `[ret]`（測定。`.ann` はコミットしていない。`safe prove` は走らせていない） |
+
+逆アセンブル（`llvm-objdump -d --mattr=+c,+m,+a,+zicsr`、LLVM 23.1.7）で次を確かめた。
+
+- `intr_get_item.part.0`（`0x408059b2`）：`addi sp, sp, -0x10`、`a0`〜`a3` に 0、`sw ra, 0xc(sp)`、`jal __assert_func`。`spi_timing_get_flash_timing_param`（`0x40803130`）は同じ形で `jal abort`、`regdma_find_module_link_head.part.0` は `auipc ra` と `jalr` で `__assert_func` を呼ぶ。入口から停止まで一本道で、模型が見落とした阻害要因はない。
+- ROM の `__addvsi3`（`0x4002f268`）：符号つきの加算が溢れると `jal 0x40025e38`（ROM の `abort`）を呼ぶ。ROM の `abort` は停止でないので `CALL:noreturn` のままで、`safe check --rom`（`+0x10` に `join` を書いた `.ann`）も `[call] the call goes to abort (0x40025e38), which is not in the closed set` で拒否した（測定）。設計の要点 4 の、名前で引くと候補になる ROM の 12 関数の 1 つである。
+- `esp_system_abort` と `panic_restart` は、`safe check` が `panic_abort` と `esp_restart_noos` への呼び出しを `[call]` で拒否した（測定）。
+
+### 残る `CALL:noreturn`（26 関数）
+
+| 行き先 | 関数 |
+| --- | --- |
+| ROM の表の項 `__call_software_reset`、`__call_software_reset_cpu` | `rtc_brownout_isr_handler`、`mmu_hal_map_region`、`esp_cpu_configure_region_protection`、`esp_restart_noos_inner` |
+| 必ず停止する関数（`ensures false` の callee） | `prvDeleteTCB`、`regdma_link_get_stats`、`esp_flash_init_default_chip` |
+| `esp_restart` | `__esp_sys_init_fn_init_efuse_check` |
+| パニックとリセットの経路（`esp_system_abort`、`panic_abort`、`esp_restart_noos`、`panic_handler`、`xt_unhandled_exception` など） | `abort`、`__assert_func`、`esp_system_abort`、`esp_restart`、`esp_restart_noos`、`panic_restart`、`panic_handler`、`panicHandler`、`_panic_handler`、`_vector_table`、`xt_unhandled_exception`、`esp_panic_handler`、`esp_panic_handler_increment_entry_count`、`task_wdt_timeout_abort`、`task_wdt_isr`、`esp_crosscore_isr`、`vTaskSwitchContext`、`vApplicationStackOverflowHook` |
+
+ファームウェアの関数で ROM の `abort` と `__assert_func` を呼ぶものはない。それを呼ぶのは ROM の関数（`__addvsi3` などの算術、`tlsf_*`、`check_condCOUNTER.*` など）で、ROM の候補は 312 のまま変わらない。
+
+この 26 の阻害要因を取り除いて増えるのは 4 関数（`_vector_table`、`esp_system_abort`、`panic_restart`、`__esp_sys_init_fn_init_efuse_check`）で、U19 の後の 31 から停止の 27 を引いた残りに合う。
+
+**模型の数え落とし（測定）。** `__esp_sys_init_fn_init_efuse_check` は、引数のない `.ann`（`stack 16`）で、callee の `esp_efuse_check_errors` と `esp_efuse_utility_check_errors`（フィクスチャの `.ann`、`out a0: int(0)`）と閉じた集合にすると、`safe check` が 3 関数とも `checked` にした。callee の事後条件で戻り値が 0 になり、`beqz a0` の後の `esp_restart` の呼び出しが U11 の死んだ点になるためである。模型は callee の事後条件を知らないので、この呼び出しを生きた経路の `CALL:noreturn` と数える。設計の「`esp_restart` を停止に入れたときだけ増える」は、この関数については当たらない（停止を足さなくても受理される）。U20 で変わったことではなく、前からの模型の数え落としである。`safe prove` は走らせていない。
+
+ほかの模型での自己検査は次のとおり。`--rules lenient` は 227 から 251 で、食い違いは 6 から 10 になった。増えた 4 は、新しく期待に入れた `esp_register_freertos_{idle,tick}_hook_for_cpu` と `.part.0`（緩い模型では `MEM:unknown-base` と `CALLEE:blocked`）である。`--n1-branches eq` は 221 から 257 で、食い違いは 12 のまま、食い違う関数も同じである。比較の分岐（U13）で死んだ点にしていた 9 関数（`esp_mspi_get_io`、`pmu_*_param_default` の 7 つ、`esp_reset_reason_set_hint`）は、前は「候補でない」、今は「停止の列を持つ候補」として食い違う（比較の分岐を事実としない模型では、`__assert_func` の呼び出しが生きた点になる）。
+
+### 次に 1 つ足すと増える数（U20 の後、`--rom`、270 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| callee に能力を渡す（スタックの番地を渡すことも含めると） | 13（20） | 76（133） | 206（263） |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 16、16 | 27、20 | 36、28 |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 16 | 86 |
+| 読み出したポインタの残り（`MEM:loaded-ptr-*` 全部） | 9 | 13 | 116 |
+| CSR、そのループ、`fence` と SYSTEM の残り（U18 の行） | 8 | 10 | 21 |
+| 出所不明のポインタの推論 | 7 | 10 | 40 |
+| `mcycle` の待ち（`mcycle` を読み出しの表に入れ、カウンタの測度を示す） | 6 | 0 | 1 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 4 | 6 | 65 |
+| 停止でない終わらない callee | 4 | 7 | 26 |
+| `LOOP:poll` | 4 | 5 | 8 |
+| 大域のフィールド（(d)）、呼び出しが返したポインタ | 3、3 | 5、12 | 48、47 |
+| 大域の残り、変わるフィールド（(a2)）、`fence`・`ecall`・`wfi`・`ebreak`・`mret`、`LOOP:poll-loaded` | 2 ずつ | 2 ずつ | 12、6、5、4 |
+| スタックの番地を渡す、表の外の CSR | 0、0 | 19、8 | 132、18 |
+
+U19 の後（243 から）と比べると、停止と一緒に止めていた阻害要因の増分が大きくなった（測定）。
+
+- 周辺レジスタは 10 から 16。増えたのは `esp_crosscore_int_send`、`esp_crosscore_int_send_yield`、`mmu_hal_paddr_to_vaddr`、`mmu_hal_unmap_region`、`mmu_hal_vaddr_to_paddr`、`regi2c_enable_block` である（`ioDeny` へのストアと停止の呼び出しを持っていた）。
+- フィールドを持つ関数の呼び出しは 0 から 4（`pmu_hp_system_init`、`pmu_lp_system_init`、`spi_flash_hal_configure_host_io_mode`、`spi_flash_hal_gpspi_configure_host_io_mode`）、読み出したポインタの残りは 5 から 9（同じ 4 つ）。
+- `LOOP:poll` は 2 から 4（`rtc_clk_cpu_freq_set_xtal`、`rtc_clk_cpu_set_to_default_config`）。
+- callee に能力を渡す規則は 12 から 13（`PAU_instance`）、スタックの番地も含めると 17 から 20（さらに `esp_mmu_map_init`、`esp_timer_impl_early_init`）。出所不明のポインタは 6 から 7（`regdma_link_get_instance`）。
+- ROM の callee だけが止める関数は 36 から 42 になった。加わった 6 は `esp_clk_apb_freq`、`rtc_clk_apb_freq_get`、`rtc_clk_cpu_freq_get_config`（ROM の `ets_printf`、`CALL:reg`）、`esp_int_wdt_init`、`register_heap`、`s_do_cache_invalidate` である。
+
+`--rom` なし（260 から）では、ROM の callee の契約が 52（U19 の後は 46）で最も大きく、周辺レジスタ 16、レジスタ越しの呼び出し 15、callee に能力を渡す 6（スタックの番地も含めて 8）、停止でない終わらない callee 4 と続く。
+
+### 貪欲な順序（U20 の後、`--rom`）
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| 周辺レジスタ（全部） | 16 | 286 |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 301 |
+| callee に能力を渡す | 26 | 327 |
+| 出所不明のポインタの推論 | 21 | 348 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 15 | 363 |
+| スタックの番地を渡す | 47 | 410 |
+| 大域のフィールド（(d)） | 13 | 423 |
+| 呼び出しが返したポインタ | 11 | 434 |
+| 停止でない終わらない callee | 15 | 449 |
+| 大域の残り | 8 | 457 |
+| 根が引数でない読み出したポインタ | 7 | 464 |
+| 変わるフィールド（(a2)） | 11 | 475 |
+| `fence`、`ecall`、`wfi`、`ebreak`、`mret` | 3 | 478 |
+| 表の外の CSR | 3 | 481 |
+| sp の可変な更新 | 2 | 483 |
+
+累計は U19 の後と同じ 483 である。U19 の後の先頭の「生きた経路の終わらない callee」+31 のうち 27 が受理済みになり、残りの `CALL:noreturn` は、ほかの規則を足した後の 9 番目に +15 で入る。`--rom` なしの貪欲な順序は、ROM の callee の契約 +52（312）、レジスタ越しの呼び出し +26、周辺レジスタ +19、callee に能力を渡す +15 と続き、累計 569 で止まる。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
