@@ -64,7 +64,13 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               fields either, `calleeSigOk`). Where the pointer points (`ioDeny`, U18c) the model does not
               see: `FIXTURE_MODEL_ONLY`
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
-              (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`)
+              (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`).
+              A live call or jump to a stop (unit U20b: the firmware's `abort` and `__assert_func`, by address,
+              `STOP_NAMES`) is no blocker either but `CALL:stop`: the path ends there and the function may
+              stop (`proved_may_stop`); a caller holds its callees' stops (U20c). `CALL:noreturn` is what is
+              left: the ROM's `abort` and `__assert_func`, `esp_restart`, `software_reset*`, the panic path,
+              and a function that never returns because every path ends at a stop (its callers; it needs
+              `ensures false` itself, and the checker refuses a call to such a callee, the design's question 7)
     TAIL      a jump out of the symbol without linking, to the ROM or to no function of the ELF (a tail
               call to a function of the ELF, U12, is not a blocker: its target joins the callees, and sp
               must be the entry sp at the jump, as at `ret`)
@@ -209,6 +215,12 @@ NORETURN_NAMES = {
     "software_reset", "software_reset_cpu", "esp_rom_software_reset_system",
     "esp_rom_software_reset_cpu",
 }
+# (unit U20b) The stops: a live call or jump to one ends its path, and the function's theorem is
+# `MeetsStop` (`proved_may_stop`). By address: the firmware's function of each name (`rv32::STOPS`, one
+# `STT_FUNC` symbol each; none or two is no stop), never the ROM's of the same name. A stop stays a
+# noreturn function for the dataflow (its call has no successor, as in the checker), so it is not a
+# blocker but `CALL:stop`, kept apart from the blockers (`Unit.own_stops`)
+STOP_NAMES = ("abort", "__assert_func")
 
 # The instructions `Instr.effect` (crates/nocompiler-typed/src/rv32/check.rs) has a rule for: since U10
 # every register-writing instruction of RV32IM (docs/rv32/u10-arith.md).
@@ -231,7 +243,7 @@ GROUPS = [
     ("loops that wait for a word read at a constant address (a measure on hardware or another task)", ["LOOP:poll"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
-    ("noreturn callees on a live path (n2 or n3)", ["CALL:noreturn"]),
+    ("noreturn callees that are no stop (ROM, esp_restart, panic path, callees that always stop)", ["CALL:noreturn"]),
     ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
     ("callees with capabilities (passing borrows)", ["CALLEE:cap"]),
     ("lending borrows to callees: the line above and stack addresses", ["CALLEE:cap", "FRAME:addr-escape"]),
@@ -259,7 +271,8 @@ GROUPS = [
 GREEDY = {
     "peripheral registers, all",
     "globals, all that remain", "ROM callee contracts",
-    "register calls and jump tables", "noreturn callees on a live path (n2 or n3)", "stack address escaping (Frame.addr)",
+    "register calls and jump tables", "noreturn callees that are no stop (ROM, esp_restart, panic path, callees that always stop)",
+    "stack address escaping (Frame.addr)",
     "callees with capabilities (passing borrows)",
     "loaded pointers read at a constant address (fields of globals, (d))",
     "loaded pointers through fields the function writes (fields that change, (a2))",
@@ -725,6 +738,8 @@ class Unit:
         self.noreturn = False
         self.noreturn_why = None
         self.dead_pcs = set()  # the points an entry constraint can rule out (n1, `dead_points`)
+        self.own_stops = {}  # (U20b) stop address -> the pcs of its live calls and jumps (`CALL:stop`)
+        self.stops = set()  # (U20c) the own stops and every callee's (`with_callee_stops`)
         self.loops = False
         self.back_tails = []  # backward edges into a shared tail (U16, no blocker): their pcs
         self.frame_shape = "none"
@@ -814,6 +829,11 @@ class World:
             if any(name_noreturn(n) for n in u.names):
                 self.noreturn_addrs.add(u.addr)
                 u.noreturn, u.noreturn_why = True, "name"
+        self.stop_addrs = {}
+        for name in STOP_NAMES:
+            at = [u for u in self.units if not u.rom for nm in u.names if nm == name]
+            if len(at) == 1:
+                self.stop_addrs[at[0].addr] = name
 
     def rom_name(self, t):
         return self.rom.get(t)
@@ -1197,6 +1217,7 @@ def classify(world, u, noreturn_addrs):
     u.reasons = defaultdict(list)
     u.calls, u.tails, u.mem = [], [], Counter()
     u.callee_units = []
+    u.own_stops = {}
     u.nonstack = False
     u.io_reads, u.io_bad = [], False
     u.fields, u.field_pcs, u.loaded_reads = set(), [], []
@@ -1287,7 +1308,9 @@ def classify(world, u, noreturn_addrs):
                 # a function of the ELF, or with `--rom` of the ROM image (an entry or a function)
                 entry["kind"] = "rom-fn" if cu.rom else "direct"
                 entry["name"] = cu.name
-                if cu.addr in noreturn_addrs or world.is_noreturn_target(t):
+                if t in world.stop_addrs:
+                    u.own_stops.setdefault(t, []).append(pc)  # U20b: the path ends at the stop
+                elif cu.addr in noreturn_addrs or world.is_noreturn_target(t):
                     u.block("CALL:noreturn", pc, cu.name)
                 else:
                     u.callee_units.append(cu)
@@ -1312,7 +1335,9 @@ def classify(world, u, noreturn_addrs):
             # ROM entry or function too)
             entry["kind"] = "rom-fn" if cu.rom else "direct"
             entry["name"] = cu.name
-            if cu.addr in noreturn_addrs or world.is_noreturn_target(t):
+            if t in world.stop_addrs:
+                u.own_stops.setdefault(t, []).append(pc)  # U20b: a jump to a stop (`stopOk`, rd = x0)
+            elif cu.addr in noreturn_addrs or world.is_noreturn_target(t):
                 u.block("CALL:noreturn", pc, cu.name)
             else:
                 u.callee_units.append(cu)
@@ -1643,10 +1668,26 @@ def classify(world, u, noreturn_addrs):
     # and from every reachable instruction, no window access the model gets stuck at, no load at a
     # constant address in a loop (U14d), no write to gp, no access at a constant address outside the
     # window that a global variable of the signature cannot hold (U15d)
-    u.screen = screen_ok(u, ev, in_state, reach)
+    u.screen = screen_ok(u, ev, world.stop_addrs)
 
 
-def screen_ok(u, ev, in_state, reach):
+def screen_stop_calls(insns, stop_addrs):
+    """(U20c) The instructions the screen ends a path at: a `jal` with rd x0 or ra to a stop, or a `jalr`
+    with rd x0 or ra through the register the `auipc` just before it set. Index -> whether through a
+    register."""
+    out = {}
+    for k, i in enumerate(insns):
+        if i.kind == "jal" and i.rd in (0, 1) and (i.pc + i.imm) & M32 in stop_addrs:
+            out[k] = False
+        elif i.kind == "jalr" and i.rd in (0, 1) and k > 0:
+            p = insns[k - 1]
+            if p.kind == "auipc" and p.rd == i.rs1 and p.rd != 0 and \
+                    (p.pc + (p.imm << 12) + i.imm) & ~1 & M32 in stop_addrs:
+                out[k] = True
+    return out
+
+
+def screen_ok(u, ev, stop_addrs):
     if u.xs or not u.insns:
         return False
     # U19b, U19c: every CSR instruction, reached or not, is one the checker has a rule for
@@ -1659,26 +1700,34 @@ def screen_ok(u, ev, in_state, reach):
     # a signature can hold (outside the data objects, a store to a read-only one, misaligned)
     if u.glob_bad or any(b.startswith("GP:") for b in u.own):
         return False
-    for i in u.insns:
+    insns = u.insns
+    # U20c: a call or jump to a stop ends its path
+    stops = screen_stop_calls(insns, stop_addrs)
+    stop_pcs = {insns[k].pc for k in stops}
+    for k, i in enumerate(insns):
+        if k in stops:
+            continue
         if i.kind == "jal" and i.rd != 0:
             return False
         if i.kind == "jalr" and not is_ret(i):
             return False
-    if ev["ctrl"] or ev["tails"] or ev["jumpreg"] or ev["calls"]:
+    if ev["ctrl"] or ev["jumpreg"] or any(e[0] not in stop_pcs for e in ev["tails"] + ev["calls"]):
         return False
-    insns = u.insns
     n = len(insns)
     idx = {i.pc: k for k, i in enumerate(insns)}
     succ = []
     rets = []
     for k, i in enumerate(insns):
-        if is_ret(i):
+        if k in stops:
+            succ.append([])
+        elif is_ret(i):
             rets.append(k)
             succ.append([])
-        elif i.kind == "jal":
-            succ.append([idx[(i.pc + i.imm) & M32]])
-        elif i.kind == "br":
-            succ.append([idx[(i.pc + i.imm) & M32], k + 1])
+        elif i.kind in ("jal", "br"):
+            t = idx.get((i.pc + i.imm) & M32)
+            if t is None:
+                return False  # a jump or branch out of the symbol
+            succ.append([t] if i.kind == "jal" else [t, k + 1])
         else:
             succ.append([k + 1])
     if not rets:
@@ -1695,8 +1744,11 @@ def screen_ok(u, ev, in_state, reach):
         for s in ss:
             if s < n:
                 pred[s].append(k)
+    # U20c: a `jalr` reaches a stop through its register only from the `auipc` just before it
+    if any(through and any(p != k - 1 for p in pred[k]) for k, through in stops.items()):
+        return False
     back = [False] * n
-    st = list(rets)
+    st = list(rets) + list(stops)
     while st:
         k = st.pop()
         if not back[k]:
@@ -1794,6 +1846,17 @@ def build(world):
         for v in u.cap_callees:
             u.block("CALLEE:cap", None)
             u.reasons["CALLEE:cap"].append((0, v.name))
+    # (U20c) a function's stops are its own and those of every callee (the record's `stops`)
+    for u in world.units:
+        u.stops = set(u.own_stops)
+    changed = True
+    while changed:
+        changed = False
+        for u in world.units:
+            more = set().union(*(v.stops for v in u.callee_units)) - u.stops
+            if more:
+                u.stops |= more
+                changed = True
     return world
 
 
@@ -1915,11 +1978,45 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   "vPortEnterCritical", "xPortSetInterruptMaskFromISR", "vPortClearInterruptMaskFromISR",
                   "__atomic_fetch_or_8", "_multi_heap_lock", "esp_cache_sync_ops_enter_critical_section",
                   "periph_rcc_enter", "periph_rcc_acquire_enter", "periph_rcc_release_enter"]
+# (U20b, U20c) The functions `safe prove` proves `proved_may_stop` (fixture `.ann`s), name -> (their stops, whether
+# they may return). The model must make them candidates with these stops; a function of FIXTURE_PROVED has none
+FIXTURE_PROVED_STOP = {
+    # U20b: stop calls in leaves, and the closed set of vPortExitCritical and vPortClearInterruptMaskFromISR
+    "rtc_clk_xtal_freq_get": (("__assert_func",), True), "mmu_hal_pages_to_bytes": (("abort",), True),
+    "pcTaskGetName": (("__assert_func",), True), "xTaskGetIdleTaskHandleForCore": (("__assert_func",), True),
+    "vPortExitCritical": (("__assert_func",), True),
+    "prvDeleteTCB.part.0": (("__assert_func",), False),  # `ensures false` (question 7 (a))
+    # U20c: callees that may stop; the callers hold their stops
+    "esp_clk_xtal_freq": (("__assert_func",), True), "rtc_clk_cpu_freq_mhz_to_config": (("__assert_func",), True),
+    "periph_rcc_exit": (("__assert_func",), True), "periph_rcc_acquire_exit": (("__assert_func",), True),
+    "periph_rcc_release_exit": (("__assert_func",), True),
+    "esp_cache_sync_ops_exit_critical_section": (("__assert_func",), True),
+    "_multi_heap_unlock": (("__assert_func",), True), "prvIsQueueEmpty": (("__assert_func",), True),
+    "xQueueGetMutexHolder": (("__assert_func",), True),
+    "esp_register_freertos_idle_hook_for_cpu": (("__assert_func",), True),
+    "esp_register_freertos_idle_hook_for_cpu.part.0": (("__assert_func",), True),
+    "esp_register_freertos_tick_hook_for_cpu": (("__assert_func",), True),
+    "esp_register_freertos_tick_hook_for_cpu.part.0": (("__assert_func",), True),
+    "esp_rtc_get_time_us": (("__assert_func",), True), "esp_clk_slowclk_cal_set": (("__assert_func",), True),
+    "modem_clock_i2c_master_configure": (("__assert_func",), True),
+    "enable_timer_group0_for_calibration": (("__assert_func",), True),
+}
+# (U20d) Never return, every path ending at a stop: `safe check` says `checked` with `ensures false` and `stack 16`
+# (measured, no fixture `.ann`), and `[ret]` without `ensures false`
+FIXTURE_CHECKED_STOP = {
+    "intr_get_item.part.0": (("__assert_func",), False),
+    "memspi_host_erase_block.part.0": (("__assert_func",), False),
+    "regdma_find_module_link_head.part.0": (("__assert_func",), False),
+    "spi_timing_get_flash_timing_param": (("abort",), False),
+}
+FIXTURE_STOPS = {0x40803FC0: "abort", 0x40804036: "__assert_func"}
 FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the doc's own notes on why the checker
     # refuses it)
-    # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
-    "rtc_clk_xtal_freq_get": "CALL:noreturn",
-    "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get may call `__assert_func`
+    # U20d: noreturn callees that are no stop. `panic_abort` and `esp_restart_noos` (measured `[call]`, not in the
+    # closed set); `_vector_table` is `j _panic_handler`, no function of the ABI; `prvDeleteTCB` calls
+    # `prvDeleteTCB.part.0`, which never returns (an `ensures false` callee, refused: the design's question 7 (a))
+    "esp_system_abort": "CALL:noreturn", "panic_restart": "CALL:noreturn", "_vector_table": "CALL:noreturn",
+    "prvDeleteTCB": "CALL:noreturn",
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
     "esp_cache_err_clear_active_err": "PERIPH:store-deny",  # writes CACHE, a block of `ioDeny` (U14c)
@@ -1965,7 +2062,8 @@ FIXTURE_BLOCKED_ROM = {
     "rtc_time_us_to_slowclk": "CALLEE:blocked",
     # U17b: waits for a PCR bit after it writes the clock source ( at +0x5e)
     "rtc_clk_cpu_freq_to_xtal": "LOOP:poll",
-    "rtc_clk_xtal_freq_get": "CALL:noreturn",
+    # U20d: the ROM's `abort` (0x40025e38) is no stop (measured `[call]`, `--rom`, with a `join` at +0x10)
+    "__addvsi3": "CALL:noreturn",
     "esp_cache_err_clear_active_err": "PERIPH:store-deny",
 }
 
@@ -2098,6 +2196,11 @@ def main():
                     print(f"{u.name} @ {u.addr:#x} size {u.size} insns {len(u.insns)} aliases {u.names[1:]}"
                           + (" (ROM image)" if u.rom else ""))
                     print(f"  status: {status[u]}; screen: {u.screen}; noreturn: {u.noreturn} ({u.noreturn_why})")
+                    if u.stops:
+                        print("  stops (U20): " + ", ".join(f"{world.stop_addrs[t]}@{t:#x}" for t in sorted(u.stops))
+                              + "; own (CALL:stop): " + ", ".join(f"{world.stop_addrs[t]} at "
+                                                                  + ",".join(f"{pc:#x}" for pc in pcs)
+                                                                  for t, pcs in sorted(u.own_stops.items())))
                     if u.dead_pcs:
                         print(f"  dead under an entry constraint (n1, U11): {len(u.dead_pcs)} instructions from {min(u.dead_pcs):#x}")
                     print(f"  frame: {u.frame_shape} {u.frame_size}; addr_taken {u.addr_taken}; escape {u.addr_escape}; loops {u.loops}")
@@ -2135,6 +2238,17 @@ def main():
       f"{', '.join(sorted(FACT_BRANCHES))}): {len(dead_us)} functions, {sum(len(u.dead_pcs) for u in dead_us)} "
       f"instructions; still calling a noreturn function on a live path: "
       f"{sum(1 for u in U if 'CALL:noreturn' in u.own)} functions")
+    P(f"stops (U20b, by address): " + ", ".join(f"{nm}@{t:#x}" for t, nm in sorted(world.stop_addrs.items()))
+      + f"; calling one on a live path (CALL:stop, no blocker): {sum(1 for u in U if u.own_stops)} functions, "
+      f"{sum(len(p) for u in U for p in u.own_stops.values())} sites; with stops, own or a callee's (U20c): "
+      f"{sum(1 for u in U if u.stops)}")
+    may_stop = sorted((u for u in ok0 if u.stops), key=lambda u: u.addr)
+    always = [u for u in may_stop if not u.may_return]
+    P(f"candidates that may stop (proved_may_stop): {len(may_stop)}; of them never return, every path ending at a "
+      f"stop (the `.ann` needs `ensures false`, the design's question 7): {len(always)}; by stop: "
+      + ", ".join(f"{nm} {sum(1 for u in may_stop if t in u.stops)}" for t, nm in sorted(world.stop_addrs.items())))
+    P("  that may return: " + ", ".join(u.name for u in may_stop if u.may_return))
+    P("  that never return: " + ", ".join(u.name for u in always))
     P("")
     # profile
     prof = Counter()
@@ -2322,11 +2436,23 @@ def main():
     if a.rom:
         proved, blocked = FIXTURE_PROVED + FIXTURE_PROVED_ROM, {**FIXTURE_BLOCKED, **FIXTURE_BLOCKED_ROM}
     if a.elf == DEFAULT_ELF:
+        good = world.stop_addrs == FIXTURE_STOPS
+        bad += not good
+        P(f"stops: {'abort and __assert_func of the firmware' if good else 'NOT the fixture stops: ' + str(world.stop_addrs)}")
         for nm in proved:
             u = byname.get(nm)
-            good = u in ok_all
+            good = u in ok_all and not u.stops
             bad += not good
-            P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u else 'missing'}")
+            P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u and u not in ok_all else 'may stop: ' + ', '.join(sorted(world.stop_addrs[t] for t in u.stops)) if u else 'missing'}")
+        for table, what in ((FIXTURE_PROVED_STOP, "proved_may_stop"), (FIXTURE_CHECKED_STOP, "checked, never returns")):
+            for nm, (names, ret) in table.items():
+                u = byname.get(nm)
+                got = (tuple(sorted(world.stop_addrs[t] for t in u.stops)), u.may_return) if u in ok_all else None
+                good = got == (tuple(sorted(names)), ret)
+                bad += not good
+                P(f"{nm}: " + (f"candidate with stops {', '.join(names)} ({what})" if good else
+                               f"NOT a candidate: {sorted(eff[u])}" if u and got is None else
+                               f"stops and return {got}, not {(names, ret)}" if u else "missing"))
         for nm, b in blocked.items():
             u = byname.get(nm)
             bs = (b,) if isinstance(b, str) else b
@@ -2372,6 +2498,7 @@ def main():
                 "frame": u.frame_shape, "frame_bytes": u.frame_size, "loops": u.loops, "back_tails": len(u.back_tails),
                 "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
                 "screen": u.screen, "candidate_assuming": u in ok_asm,
+                "stops": sorted(world.stop_addrs[t] for t in u.stops), "may_return": getattr(u, "may_return", None),
             })
         with open(a.json, "w") as fh:
             json.dump(recs, fh, indent=1)
