@@ -358,3 +358,65 @@ def MeetsStop (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig)
 - RV32：`lean/NoCompiler/RV32/{Spec,Sem,Call,Check,Step}.lean`、`lean/NoCompiler/Core/Reach.lean`、`lean/NoCompiler/Spec.lean`（RV64 の `Done`）、`crates/nocompiler-typed/src/rv32/{check,mod,assume,lean}.rs`、`crates/nocompiler-typed/src/sig.rs`（`no_return`）、`crates/nocompiler-rel/src/kernel/rv32.rs`、`scripts/rv32/coverage.py`、`docs/isa/trust.md`（RV32 の節、「A closed set of functions」、「Dead points」、「Tail calls」、「An assumed callee」、「The ROM」、「The peripheral window」）、[`phase5-widening-design.md`](phase5-widening-design.md)（P4、(n1)〜(n3)）、[`u11-noreturn.md`](u11-noreturn.md)、[`u12-tail.md`](u12-tail.md)、[`u15-globals-design.md`](u15-globals-design.md)、[`u17-rom-design.md`](u17-rom-design.md)、[`u19-zicsr-design.md`](u19-zicsr-design.md)、[`coverage.md`](coverage.md)（「U19 の後」）
 - ESP-IDF v6.1.1（2026-12-07 に `https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/` から取得）：`components/esp_libc/src/abort.c`、`components/esp_libc/src/assert.c`、`components/esp_system/panic.c`、`components/esp_system/esp_system.c`、`components/esp_system/port/esp_system_chip.c`、`components/esp_system/port/panic_handler.c`、`components/esp_system/port/soc/esp32c61/system_internal.c`、`components/esp_system/Kconfig`
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`、`tests/rv32/fixtures/esp32c61_rev100_rom.elf`、`examples/rv32/esp-idf/sdkconfig.defaults`、`llvm-objdump`、`llvm-nm`（`/opt/homebrew/opt/llvm/bin`、LLVM 23.1.7）
+
+## U20a の完了
+
+2026-12-07。人間の決定（`AGENTS.md` の 2026-12-07「U20 の方式」の行。質問 1〜10 はすべて推奨の答え）に従い、U20a（信頼の根拠に定義と補題を足す。検査器は変えない）を実装した。コミットは `lean(rv32/U20a)` が 2 つ（定義と補題、`TypedTests`）と `docs(rv32/U20a)`（`trust.md` とこの記録）。設計案は U20a で Rust に何も置かないので、`rust(rv32/U20a)` のコミットはない。RV64、AArch64、共有の `lean/NoCompiler/Typed/`、`Step`、`Machine` は変えていない。`Spec.Done`、`VerifiedImg`、`Meets` の定義と、生成するモジュールの文面、`lean::audit` が固定する文面も変えていない。CI は走らせていない（push していない）。
+
+### 信頼の根拠に足したもの
+
+`lean/NoCompiler/RV32/Spec.lean`：
+
+- `Spec.DoneOrStop (sp : Spec α) (stops : List Word) (a : α) (s s' : State) : Prop := sp.Done a s s' ∨ s'.pc ∈ stops`（143 行目、`namespace Spec` の中の `Done` の後）。
+- `VerifiedImgStop (c : Code) (D : Dom) (entry : Word) (sp : Spec α) (stops : List Word) : Prop := ∀ a s, Entry D entry s → sp.pre a s → Exec c (sp.perm a s) D (sp.DoneOrStop stops a s) s`（165 行目、`VerifiedImg` の後）。
+- 冒頭の注釈に、`VerifiedImgStop` の停止の出口を 1 段落足した。「a run either returns or never leaves `D`」は `VerifiedImg` について今も正しいので残した。
+
+`lean/NoCompiler/RV32/Sem.lean`：
+
+- `MeetsStop (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig) (stops : List Word) : Prop := VerifiedImgStop c D entry (Sig.spec σ T) stops`（192 行目、`Meets` の後）。
+
+形は設計案のとおりである。
+
+### 補題（信頼の根拠ではない）
+
+新しいファイル `lean/NoCompiler/RV32/Stop.lean`（`Frame` と `Sem` を import する。`Frame` と `Adequacy` は `Sem` を import しないので、`MeetsStop` の補題はそこに置けない）。`lean/NoCompiler.lean` に `import NoCompiler.RV32.Stop` を足した（`NoCompiler` のライブラリは glob を持たないので、import しないファイルは `lake build` で検査されない）。
+
+- `Spec.doneOrStop_nil : sp.DoneOrStop [] a s s' ↔ sp.Done a s s'`
+- `Spec.DoneOrStop.mono : S ⊆ S' → sp.DoneOrStop S a s s' → sp.DoneOrStop S' a s s'`
+- `VerifiedImgStop.mono : S ⊆ S' → VerifiedImgStop c D entry sp S → VerifiedImgStop c D entry sp S'`
+- `VerifiedImg.toStop : VerifiedImg c D entry sp → ∀ stops, VerifiedImgStop c D entry sp stops`
+- `VerifiedImgStop.nil_iff : VerifiedImgStop c D entry sp [] ↔ VerifiedImg c D entry sp`
+- `MeetsStop.mono`、`Meets.toStop`、`MeetsStop.nil_iff : MeetsStop c D entry T σ [] ↔ Meets c D entry T σ`（上の 3 つの `Sig.spec` の場合）
+- `VerifiedImgStop.frame`：`VerifiedImg.frame` の `Done` を `DoneOrStop stops` にしたもの。
+- `VerifiedImgStop.hw`、`hwio`、`hwenv`：`VerifiedImg.hw`、`hwio`、`hwenv` の 2 つ目の連言（`D` を出たときの状態）を `sp.DoneOrStop stops a s t` にしたもの。`Exec.hw*` は事後条件について一般なので、証明は同じ形である。
+
+設計案の `Meets → MeetsStop` は `Meets.toStop`（任意の列）として述べた。`S = []` の場合は `nil_iff` である。
+
+### TypedTests
+
+`lean/TypedTests/RV32Stop.lean`。手書きの 2 バイトの関数 `c.jal stop`（parcel `0x2201`、`jal ra, 0x100`。llvm-mc 23.1.7 の符号化を `fetch` の `example` で固定）で、入口の 1 歩目（生きた点）で停止 `stop = 0x42000100`（コードの外）を呼ぶ。
+
+- `meetsStop`：空の署名について `MeetsStop code D entry T sig [stop]`。
+- `not_meets`：`¬ Meets code D entry T sig`。`ra = 0x100`（`stop` ではない）の入口状態から、実行は `stop` でコードを出るので `Done` の `pc = ra` が成り立たない。
+- `meetsStop_more`：`[0x40803fc0, stop]` でも成り立つ（`MeetsStop.mono`）。
+- `not_meetsStop_nil`：`¬ MeetsStop code D entry T sig []`（`nil_iff` と `not_meets`）。`ret_meetsStop_nil`：`TypedTests/RV32Spec.lean` の `c.jr ra` は `MeetsStop … []` を満たす（`nil_iff` と `RV32Spec.meets`）。逆向き、`Meets.toStop`、`VerifiedImgStop.hw` を使う `example` も置いた。
+- 5 つの定理の公理は `#guard_msgs` で固定した。`meetsStop`、`not_meets`、`meetsStop_more`、`not_meetsStop_nil` は `[propext, Quot.sound]`（`Classical.choice` も使わない）、`ret_meetsStop_nil` は `RV32Spec.meets` から受け継ぐ `[propext, Classical.choice, Quot.sound]` である。
+
+### 確かめたこと
+
+macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた。
+
+- `(cd lean && lake build)`：682 jobs で成功。`lake env lean` で `RV32/Stop.lean` と `TypedTests/RV32Stop.lean` に警告がないことも見た。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功（Rust は変えていない。`git diff 42430d75 -- crates scripts` は空）。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`（CI と同じ 4 つの環境変数）：16 スイートで 177 件成功、1 件 ignored、失敗 0。成功のうち一部は、オラクル（`ld.lld`、`qemu-riscv64`、Sail）が手元にないため何も測らずに通った（未実行）。RV32 の照合は次の `NOCOMPILER_REQUIRE_RV32_ORACLES=1` の実行が測った。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：39 件成功（1078 秒）。今の `proved` と `proved_assuming` はすべてそのままである。
+- 生成するモジュールの文面：変更の前（`42430d75` のバイナリと Lean のビルド）と後で、`safe prove --log-dir` が書く `.lean` を `cmp` で比べ、同じだった。`nc_sum`（単独）、`realtime_getres` と `esp_system_get_time_resolution` の閉じた集合、`realtime_getres` の `--assume esp_system_get_time_resolution`（`proved_assuming`）の 3 つ。どれも `proved` か `proved_assuming` のまま。
+- フィクスチャの全 `.ann`（158）の `safe prove --rom`（U17c の作業用スクリプト）：155 が `proved` か `proved_assuming`。残りは U17c のときと同じ 3 つで、`__udivdi3` と `__umoddi3`（単独では拒否され、呼び出し元が仮定する。期待どおり）と、`nc_sum_contradiction`（ELF に同じ名前のシンボルがない `.ann` で、スクリプトの数え方の問題。`REJECTED [sig]` は CLI のテストが確かめる）。
+- `cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings`：成功。
+
+### 設計案からの違い
+
+- `Meets → MeetsStop` は、任意の列への `Meets.toStop`（と `VerifiedImg.toStop`）として述べた。設計案の「`S = []` の場合」より一般で、U20b の合成で停止しない callee を呼び出し元の列に合わせるのにそのまま使える。
+- 補題は新しいファイル `RV32/Stop.lean` に置いた（設計案が挙げた選択肢の 1 つ）。`Spec.doneOrStop_nil` と `Spec.DoneOrStop.mono` を足した。
+- `trust.md` の新しい節「Stops (unit U20a, decided 2026-12-07)」は CSR の節の後、環境の仮定の一覧の前に置き、一覧に ABORT-1 を指す 1 行を足した。節には、停止の選言が pc だけを見ること（入口の `ra` が停止の番地と同じなら、その戻りも停止として数えられる。ABORT-1 がこの読みを支える）を書いた。設計案には書いていなかった点である。U20b で決まること（停止の表、関数ごとの列、`Prog.ok` の検査、`def stops_i` の監査、`proved_may_stop`）は、「まだどの結果も `MeetsStop` を述べない」と並べて予定として書いた。
