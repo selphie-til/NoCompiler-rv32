@@ -45,7 +45,8 @@ be aligned (`storeOk`), or in the stack frame (`stackOk`), or be a word of the p
 outside every block of `ioDeny` (`ioStoreOk`, U14c: `sw` only, nothing recorded), and which change
 no register; `beq`, `bne`, `blt`, `bge`, `bltu` and `bgeu` (all give facts: equality modulo 2^32, and
 `a < b` of the words read unsigned or signed, U13); `jal x0`;
-and the return `jalr x0, 0(ra)`. An edge goes forward, or backward to the head of a loop that holds
+the return `jalr x0, 0(ra)`; and (unit U19b, docs/rv32/u19-zicsr-design.md) a CSR instruction that
+reads a CSR of `csrRead` and writes none (`csrReadOnly`), whose result is an unknown word, every time. An edge goes forward, or backward to the head of a loop that holds
 its source and lowers the loop's measure, or (unit U16, docs/rv32/u16-back-tail.md) backward into a
 tail (`Fn.tails`, a set of points no edge leaves) that does not hold its source. A signature that borrows byte ranges
 (read-only or read-write, with word fields over parameters, U18a) and takes and gives nothing.
@@ -190,6 +191,13 @@ inductive Effect
   | reject
   deriving DecidableEq, Repr
 
+/-- (unit U19b) A CSR instruction the checker accepts: it reads a CSR of `csrRead` and writes none
+    (`CsrOp.writes` is false, so it is `csrrs` or `csrrc`, which read). `InstrOk` asks nothing more of
+    it, and `rd` gets the value read: an unknown word, since every CSR may hold any value after every
+    step (`Perm.Havoc`). -/
+def csrReadOnly (op : CsrOp) (src : CsrSrc) (c : BitVec 12) : Bool :=
+  !op.writes src && decide (c ∈ csrRead)
+
 /-- The rule table. -/
 def Instr.effect : Instr → Effect
   | .lui rd imm => .write rd (.const (imm.setWidth 32 <<< 12))
@@ -227,8 +235,7 @@ def Instr.effect : Instr → Effect
   | .auipc rd imm => .auipc rd imm
   | .load op rd rs1 off => .load op rd rs1 off
   | .store op rs1 rs2 off => .store op rs1 rs2 off
-  -- (unit U19a) the model decodes CSR instructions; the checker has no rule for them yet
-  | .csr .. => .reject
+  | .csr op rd src c => if csrReadOnly op src c then .write rd .any else .reject
 
 /-- The instruction writes gp (2026-12-05): a register write, a load or an `auipc` into gp. `jal` and
     `jalr` into gp are `reject` already. -/

@@ -22,6 +22,9 @@ theorem effect_jalr (rd rs1 : Reg) (off : BitVec 12) :
     (Instr.jalr rd rs1 off).effect =
       if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else if rd = Reg.ra then .call else .reject := rfl
 
+theorem effect_csr (op : CsrOp) (rd : Reg) (src : CsrSrc) (c : BitVec 12) :
+    (Instr.csr op rd src c).effect = if csrReadOnly op src c then .write rd .any else .reject := rfl
+
 theorem effect_branch {i : Instr} {op : BrOp} {rs1 rs2 : Reg} {off : Word}
     (h : i.effect = .branch op rs1 rs2 off) : ∃ off', i = .branch op rs1 rs2 off' ∧ off = off'.signExtend 32 := by
   cases i with
@@ -38,7 +41,7 @@ theorem effect_branch {i : Instr} {op : BrOp} {rs1 rs2 : Reg} {off : Word}
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 theorem effect_jump {i : Instr} {off : Word}
     (h : i.effect = .jump off) : ∃ off', i = .jal 0 off' ∧ off = off'.signExtend 32 := by
@@ -57,7 +60,7 @@ theorem effect_jump {i : Instr} {off : Word}
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 theorem effect_load {i : Instr} {op : LdOp} {rd rs1 : Reg} {off : BitVec 12}
     (h : i.effect = .load op rd rs1 off) : i = .load op rd rs1 off := by
@@ -75,7 +78,7 @@ theorem effect_load {i : Instr} {op : LdOp} {rd rs1 : Reg} {off : BitVec 12}
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 theorem effect_store {i : Instr} {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12}
     (h : i.effect = .store op rs1 rs2 off) : i = .store op rs1 rs2 off := by
@@ -93,7 +96,7 @@ theorem effect_store {i : Instr} {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12}
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 theorem effect_ret {i : Instr} (h : i.effect = .ret) : i = .jalr 0 1 0 := by
   cases i with
@@ -111,7 +114,7 @@ theorem effect_ret {i : Instr} (h : i.effect = .ret) : i = .jalr 0 1 0 := by
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 theorem effect_call {i : Instr} (h : i.effect = .call) :
     (∃ off, i = .jal Reg.ra off) ∨ ∃ rs1 off, i = .jalr Reg.ra rs1 off := by
@@ -139,7 +142,7 @@ theorem effect_call {i : Instr} (h : i.effect = .call) :
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 theorem effect_auipc {i : Instr} {rd : Reg} {imm : BitVec 20} (h : i.effect = .auipc rd imm) :
     i = .auipc rd imm := by
@@ -157,7 +160,7 @@ theorem effect_auipc {i : Instr} {rd : Reg} {imm : BitVec 20} (h : i.effect = .a
   | iop op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | shift op' rd rs1' imm => cases op' <;> simp [Instr.effect] at h
   | rop op' rd rs1' rs2' => cases op' <;> simp [Instr.effect] at h
-  | csr op' rd src c => simp [Instr.effect] at h
+  | csr op' rd src c => rw [effect_csr] at h; split at h <;> cases h
 
 
 /-! ### Writes -/
@@ -195,7 +198,18 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
   | branch op rs1 rs2 off => simp [Instr.effect] at he
   | load op rd rs1 imm => simp [Instr.effect] at he
   | store op rs1 rs2 imm => simp [Instr.effect] at he
-  | csr op rd src c => simp [Instr.effect] at he
+  | csr op rd' src c =>
+    rw [effect_csr] at he
+    split at he
+    · rename_i hc
+      simp only [Effect.write.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      simp only [csrReadOnly, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hc
+      obtain ⟨hw, hc⟩ := hc
+      refine ⟨⟨fun _ => hc, fun h => by rw [hw] at h; cases h⟩, s.csr c, ?_, trivial⟩
+      simp only [exec, hw]
+      rfl
+    · cases he
 
 
 /-! ### Landing at a successor -/
