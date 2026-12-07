@@ -21,8 +21,8 @@ in the stops the function is accepted and meets its signature or reaches `__asse
 (`lock_meetsStop`). Without the stop, or with another one (`abort`), the call is refused; a stop
 inside the function's full region is refused too. With `where 0 < p ∧ p < 2^32` the path to the call
 is dead (unit U11), the record has no stops, and the function states `Meets` as before
-(`dead_meets`). A callee of a closed set may not have stops (`Prog.ok`; callees that may stop are unit
-U20c).
+(`dead_meets`). A callee's stops must be among its caller's (`Prog.ok`; callees that may stop are
+unit U20c, TypedTests/RV32StopCall.lean).
 
 Not part of the trusted base: nothing depends on this file.
 -/
@@ -116,11 +116,11 @@ theorem dead_meets (T : TokEnv) : Meets code [(deadFn.entry, 2 * deadFn.size)] d
 #guard_msgs in
 #print axioms dead_meets
 
-/-! ## A closed set: a callee has no stops -/
+/-! ## A closed set: a callee's stops are its caller's -/
 
 open TypedTests.RV32Tail in
 /-- `mspi_timing_flash_tuning`, the tail callee of `flash_init_state`, with a stop in its record: the
-    set is refused (its caller would need the callee's stops, unit U20c). -/
+    set is refused, since the caller's list does not hold the callee's stop (unit U20c). -/
 example : Prog.ok TypedTests.RV32Tail.code [fs, { tun with stops := [assertFunc] }, chip] = false := by
   decide +kernel
 
