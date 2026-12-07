@@ -14,14 +14,14 @@
 //!   it, and `err: MESSAGE` otherwise (size 0, a name used by several symbols, ...). The `I` and
 //!   `X` lines that follow belong to it, read from the function's address range whatever the
 //!   status.
-//! - `I pc len kind op rd rs1 rs2 imm`: one instruction that decodes in RV32IMC. A compressed
-//!   instruction is shown as its expansion (`len` 2). `kind` is `lui auipc jal jalr br ld st iop
-//!   sh rop`. Registers are numbers; unused fields are `-`. `imm` is signed, except for `lui`,
-//!   `auipc` (the 20-bit field) and `sh` (the shift amount). For `st`, `rs1` is the base and
-//!   `rs2` the stored value.
-//! - `X pc len lo hi`: parcels that do not decode, and the CSR instructions, which decode since
-//!   unit U19a but which `coverage.py` reads as the undecodable parcels they were until it
-//!   follows their results (unit U19d). `len` is the length the encoding would have
+//! - `I pc len kind op rd rs1 rs2 imm`: one instruction that decodes in RV32IMC or Zicsr. A
+//!   compressed instruction is shown as its expansion (`len` 2). `kind` is `lui auipc jal jalr br ld
+//!   st iop sh rop csr`. Registers are numbers; unused fields are `-`. `imm` is signed, except for
+//!   `lui`, `auipc` (the 20-bit field) and `sh` (the shift amount). For `st`, `rs1` is the base and
+//!   `rs2` the stored value. For `csr` (unit U19d), `op` is `csrrw csrrs csrrc csrrwi csrrsi
+//!   csrrci`, `rs1` is the source register, or the 5-bit `uimm` for the forms ending in `i`, and
+//!   `imm` is the CSR number (12 bits, unsigned).
+//! - `X pc len lo hi`: parcels that do not decode. `len` is the length the encoding would have
 //!   (2, 4, or 2 for a longer encoding, which the decoder cannot size); `lo` and `hi` are the
 //!   first and second parcel in hex (`hi` is `-` for a 2-byte guess). The walk goes on after it.
 //! - `R name addr size`: an absolute symbol in the ROM range `0x40000000..0x407fffff`.
@@ -35,7 +35,7 @@
 //!   (`__call_IMPL`, `NOTYPE` and size 0, so no `F` line) at `addr`, one `jal zero, target`.
 
 use nocompiler_rv::elf::{Elf, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_PROGBITS, STT_FUNC};
-use nocompiler_rv::rv32::{Decoded, Instr, decode_at};
+use nocompiler_rv::rv32::{CsrOp, CsrSrc, Decoded, Instr, decode_at};
 use nocompiler_rv::rv32_elf;
 
 const SHN_ABS: u16 = 0xfff1;
@@ -117,7 +117,18 @@ fn row(d: &Decoded, pc: u32) -> String {
             i64::from(i.value),
         ),
         Instr::ROp(op, rd, a, b) => ("rop", op.mnemonic().into(), n(rd), n(a), n(b), 0),
-        Instr::Csr(..) => unreachable!("a CSR instruction is an X line"),
+        Instr::Csr(op, rd, src, c) => {
+            let m = match op {
+                CsrOp::Rw => "csrrw",
+                CsrOp::Rs => "csrrs",
+                CsrOp::Rc => "csrrc",
+            };
+            let (op, rs1) = match src {
+                CsrSrc::Reg(r) => (m.to_string(), n(r)),
+                CsrSrc::Imm(u) => (format!("{m}i"), u.value.to_string()),
+            };
+            ("csr", op, n(rd), rs1, "-".into(), i64::from(c.value))
+        }
     };
     format!(
         "I\t{pc:#x}\t{}\t{kind}\t{op}\t{rd}\t{rs1}\t{rs2}\t{imm}",
@@ -171,7 +182,7 @@ fn main() {
         while i < h.len() {
             let pc = (s.value as u32).wrapping_add(2 * i as u32);
             match decode_at(h[i], h.get(i + 1).copied()) {
-                Some(d) if !matches!(d.instr, Instr::Csr(..)) => {
+                Some(d) => {
                     println!("{}", row(&d, pc));
                     i += usize::from(d.len) / 2;
                 }
