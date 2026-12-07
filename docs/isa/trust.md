@@ -793,10 +793,17 @@ set and clear bits; the tables refuse a write of `mtvec`, a read of `mnxti` and 
 with `rs1 ≠ x0`). They are not compared with qemu. The decoding is compared with llvm-mc
 (`check-decode.py`'s SYSTEM group, above) and the Rust mirror with Lean (`tests/rv32_decode.rs`).
 
-In unit U19a the checker (`RV32/Check.lean`, and the Rust checker) still has no rule for a CSR
-instruction (`Instr.effect` is `.reject`, `[profile]`), and the `--assume` screen refuses a callee
-that has one; the rules for the reads and for `mintthresh` come in units U19b and U19c. So no
-`proved` result yet runs a CSR instruction.
+The checker's rules are not trusted (the soundness theorem is). Since unit U19b the checker
+(`RV32/Check.lean`, and the Rust checker) accepts a CSR instruction that reads a CSR of `csrRead`
+and writes none (`csrReadOnly`; `csrrs` or `csrrc` with `rs1 = x0`, or their immediate forms with
+0): `rd` gets a fresh unknown word, every time, as a read of the peripheral window does. The rule is
+a register write (`Effect.write rd .any`), covered by the lemma of the other writes (`write_sound`,
+`RV32/Sound/Rules.lean`): the rule's condition gives `InstrOk`, and `exec` writes the old CSR value
+to `rd` and changes nothing else. `TypedTests/RV32Csr.lean` shows what the havoc of the CSRs is for:
+a function that reads `cycle` twice and loads from address 0 when the two values differ does not
+meet the empty signature (`Twice.twice_not_meets`). Every other CSR instruction is `[profile]`, and
+the `--assume` screen refuses a callee with one, or with a CSR read inside a loop (a loop that waits
+on a CSR may never end).
 
 Assumptions about the hardware and the build (question 5 (a)), none of them part of a theorem:
 

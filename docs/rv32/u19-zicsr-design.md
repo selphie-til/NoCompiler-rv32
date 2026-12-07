@@ -523,3 +523,54 @@ CSR の番号の取り出しをわざと 1 ずらした `Dump.lean` では、61,
 - 検査器の規則（U19b の読み出し、U19c の `mintthresh` の書き込み）。今は CSR 命令を `.reject` にする。`--assume` の発見法も U19b で表の読み出しを通す。
 - `check-decode.py` の SYSTEM の群を CI の LLVM 18 で走らせること（push の後）。
 - `coverage.py` が CSR 命令の結果を追うことと、`rv32_dump` の `I` 行（U19d）。
+
+## U19b の完了
+
+2026-12-07。読み出しの規則を検査器（Lean と Rust）に入れた。信頼の根拠（`Isa`、`Machine`、`Step`、`Spec`、`Sem`、`Adequacy`、共有の `Typed`）は変えていない。生成するモジュールの定理の文面と `lean::audit` が固定する文面も変えていない。コミットは `lean(rv32/U19b)`、`rust(rv32/U19b)`、`docs(rv32/U19b)`。
+
+### 規則と補題
+
+- `RV32/Check.lean`：`csrReadOnly op src c := !op.writes src && decide (c ∈ csrRead)`。`Instr.effect` の CSR の場合は `if csrReadOnly op src c then .write rd .any else .reject`。CSR に書かない命令は `csrrs`/`csrrc` なので必ず読み、`InstrOk` の 2 つの条件は `csrReadOnly` から出る。`rd` が `sp` か `gp` のものは、今の規則（`sp` は `addi` などの線形の形だけ、`Effect.writesGp`）で拒否される。
+- `RV32/Sound/Rules.lean`：`effect_csr`（`rfl`）。`write_sound` の CSR の場合は、`csrReadOnly` から `InstrOk` を出し、`op.writes src = false` なので `exec` が CSR を変えずに `rd` へ古い値を入れることを示す。主張は他の書き込みと同じ形なので、`succs_sound` は変えていない。効果を逆にたどる 7 つの補題（`effect_branch` など）の CSR の場合は `split` で 2 つに分けた。
+- `.write rd .any` は、`ioLoadOk` の窓の読み出しと同じく、毎回新しい変数を作る。同じ CSR を 2 回読んでも値は関係づかない。
+
+### Rust の写しと `--assume` の発見法
+
+- `crates/nocompiler-rv/src/rv32.rs`：`CsrOp::writes`、`CsrOp::reads`（Lean の `CsrOp.writes`、`CsrOp.reads` の写し）。
+- `crates/nocompiler-typed/src/rv32/check.rs`：`CSR_READ`、`CSR_WRITE`（`csrRead`、`csrWrite` の写し。`tests/rv32_lean.rs` の `lean_csr_tables_are_the_rust_tables` が Lean の `rfl` で同じことを確かめる）、`csr_read_only`、`csr_refusal`。規則のない CSR 命令は今までどおり `[profile]` で、文面がどちらの表に当たらないかを言う（`it reads CSR 0x345, which is not in csrRead (...)`、`it writes CSR 0x347; the checker's CSR instructions write no CSR (...)`）。ほかの命令の `[profile]` の文面の一覧に「CSR reads of csrRead」を足した。
+- `rv32::assume::screen`：項目 1 を「CSR 命令は規則のあるものだけ（`csr_refusal` が `None`）」にした。拒否の文面は `csr_refusal` の理由と「the model has no step for it, so the contract could not hold」。
+
+### 設計からの違い
+
+- 発見法に、ループの中で CSR を読む命令を拒否する条件を足した（項目 6 と同じ扱い）。設計案にない。CSR の読み出しは毎回任意の語なので、CSR を待つループ（`ets_delay_us` の形）は、モデルでは終わらないことがあり、契約（callee は戻る）が偽になる。書くだけの命令（`csrw`）は読まないので対象にしない。
+
+### テスト
+
+- `lean/TypedTests/RV32Csr.lean`（新規）：`Twice.twice_not_meets`（`cycle` を 2 回読み、値が違えば番地 0 を読む関数は空の署名を満たさない。最初の読み出しの後のハボックで CSR を 1 にした実行が番地 0 の読み出しで詰まる。公理は `propext`、`Quot.sound`）。`csrr a0, mstatus; ret` の記録が通り、`check_sound` で `Meets`。`cycle` を 2 回読んで差が 0 という主張は `ret` で拒否。`mnxti` の読み出し、`rs1 ≠ x0` の `csrrs`、0 でない即値の `csrrsi` は `.reject`。
+- `crates/nocompiler-typed/tests/csr/mod.rs`（新規、`rv32_check.rs` と `rv32_lean.rs` が共有）：受理 3（`csr_mstatus`、`csr_twice`、`csr_kinds`：`mhartid`、`mtvec`、`csrrc` の `mintstatus`、即値 0 の `csrrsi` の `mintthresh`）、`.ann` の変形の拒否 1（差が 0）、命令の拒否 8（`mnxti`、`csrrs cycle, a1`、`csrrsi mstatus, 8`、`csrw mtvec`、`csrw pmpcfg0`、`csrrw mintthresh`、`csrr sp`、`csrr gp`）。Rust と Lean が同じ判定をすることを `rv32_lean.rs` が確かめる。
+- `rv32::assume` の単体テスト：`csrr a0, mstatus` は通り、`mnxti`、`mtvec`、`mintthresh`（U19b の時点）は拒否、`rdcycle` を待つループは拒否、ループの前で 1 回読むものは通る。
+- CLI（`tests/rv32.rs` の `safe_prove_proves_functions_with_csr_instructions`）：下の 8 関数と表の項 1 つを、1 回の Lean の実行で `proved`。
+
+### 証明した関数
+
+`.ann` は `tests/rv32/fixtures/` に足した（`panic_prepare_frame_from_ctx`、`esp_log_early_timestamp`、`esp_log_timestamp`、`xPortInIsrContext`、`xTaskGetTickCountFromISR`）。時間は手元（macOS arm64）の `safe prove` の全体。
+
+| 関数 | 閉じた集合 | 結果と時間 |
+| --- | --- | --- |
+| `panic_prepare_frame_from_ctx` | 単独 | `proved`、8.3 秒 |
+| `esp_log_early_timestamp` | ROM の `ets_get_cpu_frequency` と表の項 `__call_ets_get_cpu_frequency`（`--rom`） | `proved`、2.4 秒 |
+| `esp_log_timestamp` | `esp_log_early_timestamp`、`ets_get_cpu_frequency`、`xTaskGetSchedulerState`、`xPortInIsrContext`、`xTaskGetTickCountFromISR`、`xTaskGetTickCount` と表の項（8 つ） | `proved`、6.8 秒 |
+
+- `panic_prepare_frame_from_ctx.ann`：`borrow f ↦ bytes[148] rw`、`where 4 ∣ f`（設計案の推定どおり）。
+- `esp_log_early_timestamp.ann`：`global s_ticks_per_us ro`（callee の大域を覆う）、`stack 16`。
+- `esp_log_timestamp.ann`：設計案の推定と違い `stack 32`（自分の 16 バイトと、呼び出しのときの `esp_log_early_timestamp` の 16 バイト）。大域は `base.0 rw`（関数の静的変数、`0x40808fa8`）と callee の 5 つ（`xSchedulerRunning`、`uxSchedulerSuspended`、`port_uxInterruptNesting`、`xTickCount`、`s_ticks_per_us`、すべて `ro`）。`join` が 2 つ（`+0x2c`、`+0x36`）。`esp_log_early_timestamp` への末尾呼び出し（U12）も通る。
+
+### 検査（手元、macOS arm64）
+
+- `(cd lean && lake build)`：678 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：すべて成功（`rv32_lean` は Lean を走らせた。`lean_csr_tables_are_the_rust_tables` は `NOCOMPILER_REQUIRE_RV32_ORACLES=1` でも成功）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：39 件成功（新しい 1 件を含む）。
+- 全 148 の `.ann`（新しい 5 つを含む）の `safe prove`（`--rom` つき、閉じた集合を広げる作業用のスクリプト）：145 が `proved`/`proved_assuming`、`__udivdi3` と `__umoddi3` は予定どおり拒否、`nc_sum_contradiction` は作業用のスクリプトの扱いで、U19a と同じ。時間の合計は 426 秒（U19a は 418 秒。差は新しい 5 つ）。
+- `scripts/rv32/coverage.py`（`--rom` の有無とも）：出力と `--json` が U19a と同じ。模型は CSR 命令を今も `PROFILE:Zicsr` として扱う（U19d で直す）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
