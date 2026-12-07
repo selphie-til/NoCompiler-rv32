@@ -816,8 +816,9 @@ pub struct Callee {
     pub entry: u32,
     pub sig: Sig,
     pub dom: Dom,
-    /// (Unit U20b) The callee's stops (its record's `stops`): a call to a callee that may stop is
-    /// refused (`Prog.ok` asks every callee to have none; callees that may stop are unit U20c).
+    /// (Units U20b, U20c) The callee's stops (its record's `stops`, or for an assumed callee the
+    /// ones its screen found): they are among the caller's (`Prog.okAS`), so a call or tail call to
+    /// it may end at one of them.
     pub stops: Vec<(u32, String)>,
 }
 
@@ -875,19 +876,6 @@ pub struct CallNames {
 }
 
 type R<T> = Result<T, Reject>;
-
-/// (Unit U20b) Why a call or tail call to a callee with stops is refused.
-fn callee_stops_msg(c: &Callee) -> String {
-    format!(
-        "the callee `{}` may stop (it calls {} on a live path, and its theorem is `MeetsStop`); a call to a callee that may stop is not supported yet (unit U20c): every callee of a set returns",
-        c.name,
-        c.stops
-            .iter()
-            .map(|(a, n)| format!("`{n}` ({a:#010x})"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
 
 /// (Unit U18b) Why a function with fields makes no call or tail call (`fieldless`).
 const FIELDS_CALL: &str = "this function's signature has word fields, and a function with fields makes no call or tail call: the callee may write memory the caller borrows, and a field holds at every point";
@@ -2167,9 +2155,7 @@ impl Fn {
                 c.name
             )));
         }
-        if !c.stops.is_empty() {
-            return Err(bad(callee_stops_msg(c)));
-        }
+        self.callee_stops_ok(c).map_err(bad)?;
         if t % 2 != 0 {
             return Err(bad(format!("the call target {t:#010x} is odd")));
         }
@@ -2558,9 +2544,7 @@ impl Fn {
                 c.name
             )));
         }
-        if !c.stops.is_empty() {
-            return Err(bad(callee_stops_msg(c)));
-        }
+        self.callee_stops_ok(c).map_err(bad)?;
         if t % 2 != 0 {
             return Err(bad(format!("the target {t:#010x} is odd")));
         }
@@ -2630,6 +2614,24 @@ impl Fn {
             return Err(bad(FIELDS_CALL.into()));
         }
         Ok(())
+    }
+
+    /// (Unit U20c, `Prog.okAS`) A callee's stops are among this function's, and none is in its full
+    /// region: a call or tail call to the callee then ends as before, or at one of this function's
+    /// stops, outside its region. The record builder puts every callee's stops in the record
+    /// (`infer::build_as`), so this fails only for a record made otherwise.
+    fn callee_stops_ok(&self, c: &Callee) -> Result<(), String> {
+        match c
+            .stops
+            .iter()
+            .find(|(a, _)| !self.stops.iter().any(|(b, _)| b == a) || dom_mem(&self.full_dom(), *a))
+        {
+            None => Ok(()),
+            Some((a, n)) => Err(format!(
+                "the callee `{}` may stop at `{n}` ({a:#010x}), which is not one of this function's stops outside its region; a caller's stops hold its callees'",
+                c.name
+            )),
+        }
     }
 
     /// (Unit U20b, `stopOk`) The stop that the instruction `i` at point `k` (type `s`) calls or

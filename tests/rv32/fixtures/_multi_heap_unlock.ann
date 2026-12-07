@@ -1,0 +1,13 @@
+# _multi_heap_unlock from esp32c61.elf (0x4080580e, 20 bytes, IRAM): unlocks a heap's lock.
+#
+#   _multi_heap_unlock(lock):  if lock == 0 return; sp -= 16; save ra; xPortInIsrContext()   --
+#       `jal ra`; restore ra; sp += 16; vPortExitCritical()   -- `j`, a tail call
+#
+# Safety only. The called callee has no stop; the tail callee is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function may too
+# (unit U20c). Proved with both callees (a closed set).
+#: fn _multi_heap_unlock [p]
+#:   in     a0: int(p)
+#:   global port_uxInterruptNesting ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState ro
+#:   stack  16

@@ -1,0 +1,13 @@
+# esp_rtc_get_time_us from esp32c61.elf (0x42002144, 122 bytes, flash): the RTC time in microseconds (64 bits).
+#
+#   esp_rtc_get_time_us():  vPortEnterCritical(); cal := LP_AON word 0x600b1004;
+#       (lo, hi) := rtc_time_get(); the 64-bit product with cal, shifted, plus the LP_AON words
+#       0x600b101c and 0x600b1000; vPortExitCritical(); return the 64 bits in a0, a1
+#
+# Safety only. The window reads are words (unit U14). The last callee is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function
+# may too (unit U20c).
+#: fn esp_rtc_get_time_us []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out    a0: int, a1: int
+#:   stack  48

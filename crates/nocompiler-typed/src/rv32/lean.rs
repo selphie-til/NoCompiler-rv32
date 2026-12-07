@@ -532,6 +532,62 @@ pub const SET_CHK_ASSUMING_THEOREM: &str =
 /// theorems `meets_i`, `proved_i` and `proved` hold if it does.
 pub const ASSUME_HYP: &str = "(hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets code p.2.2 p.1 T p.2.1)";
 
+/// (Unit U20c) The same when an assumed callee may stop: every assumed callee, run on its own bytes
+/// in `code`, meets its signature or reaches one of its stops (the ones its screen found, the last
+/// item of its entry in `assumed`), on its own region.
+pub const ASSUME_STOP_HYP: &str =
+    "(hA : ∀ p ∈ assumed, NoCompiler.RV32.MeetsStop code p.2.2.1 p.1 T p.2.1 p.2.2.2)";
+
+/// (Unit U20c) The `chk` of a set with an assumed callee that may stop (`Prog.okAS`): the caller's
+/// stops hold the assumed callee's.
+pub const SET_CHK_ASSUMING_STOP_THEOREM: &str =
+    "theorem chk : NoCompiler.RV32.Prog.okAS code assumed prog = true := by decide +kernel";
+
+/// How a set module assumes callees: none, each with `Meets` (unit U9c), or (unit U20c) each with
+/// `MeetsStop` and its stops, when one of them may stop. A set whose assumed callees have no stops
+/// gets the module it got before U20c.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assuming {
+    No,
+    Meets,
+    Stops,
+}
+
+impl Assuming {
+    pub fn of(assumed: &[Assumed]) -> Self {
+        if assumed.is_empty() {
+            Assuming::No
+        } else if assumed.iter().all(|a| a.stops.is_empty()) {
+            Assuming::Meets
+        } else {
+            Assuming::Stops
+        }
+    }
+
+    fn any(self) -> bool {
+        self != Assuming::No
+    }
+
+    /// The hypothesis on the assumed callees.
+    fn hyp(self) -> &'static str {
+        if self == Assuming::Stops {
+            ASSUME_STOP_HYP
+        } else {
+            ASSUME_HYP
+        }
+    }
+
+    /// The `Prog` theorems' infix: `A` (`Prog.okA`, `Prog.soundA`) or `AS` (`Prog.okAS`,
+    /// `Prog.soundAS`).
+    fn infix(self) -> &'static str {
+        match self {
+            Assuming::No => "",
+            Assuming::Meets => "A",
+            Assuming::Stops => "AS",
+        }
+    }
+}
+
 /// `def asig_k` of the assumed callee `k`: the signature of its `.ann`.
 pub fn asig_def(k: usize, a: &Assumed) -> String {
     format!(
@@ -540,16 +596,35 @@ pub fn asig_def(k: usize, a: &Assumed) -> String {
     )
 }
 
-/// `def assumed`: the assumed callees, each as (entry, signature, own region). The output lists
-/// the same ones, and the audit pins this text.
+/// `def assumed`: the assumed callees, each as (entry, signature, own region), and (unit U20c),
+/// when one of them may stop, its stops too. The output lists the same ones, and the audit pins
+/// this text.
 pub fn assumed_def(assumed: &[Assumed]) -> String {
+    let stops = Assuming::of(assumed) == Assuming::Stops;
     let items: Vec<String> = assumed
         .iter()
         .enumerate()
-        .map(|(k, a)| format!("(0x{:08x}#32, asig_{k}, {})", a.code.base, dom(&a.dom())))
+        .map(|(k, a)| {
+            let st = if stops {
+                let addrs: Vec<u32> = a.stops.iter().map(|(x, _)| *x).collect();
+                format!(", {}", stops_list(&addrs))
+            } else {
+                String::new()
+            };
+            format!(
+                "(0x{:08x}#32, asig_{k}, {}{st})",
+                a.code.base,
+                dom(&a.dom())
+            )
+        })
         .collect();
     format!(
-        "def assumed : List (NoCompiler.RV32.Word × NoCompiler.Typed.Sig × NoCompiler.RV32.Dom) :=\n  [{}]",
+        "def assumed : List (NoCompiler.RV32.Word × NoCompiler.Typed.Sig × NoCompiler.RV32.Dom{}) :=\n  [{}]",
+        if stops {
+            " × List NoCompiler.RV32.Word"
+        } else {
+            ""
+        },
         items.join(", ")
     )
 }
@@ -579,12 +654,14 @@ fn proved_stmt(i: usize, stops: bool) -> String {
 
 /// The function `i` meets its signature on its full region, from `chk` by `Prog.sound`; (unit
 /// U20b) with stops, it meets its signature or reaches one of `stops_i`, by `Prog.soundStop`.
-pub fn set_meets_theorem(i: usize, assuming: bool, stops: bool) -> String {
+pub fn set_meets_theorem(i: usize, assuming: Assuming, stops: bool) -> String {
     let suffix = if stops { "Stop" } else { "" };
-    if assuming {
+    if assuming.any() {
         return format!(
-            "theorem meets_{i} (T : NoCompiler.RV32.TokEnv)\n    {ASSUME_HYP} :\n    {} :=\n  NoCompiler.RV32.Prog.soundA{suffix} code T assumed hA prog chk fn_{i} (by simp [prog])",
-            meets_stmt(i, stops)
+            "theorem meets_{i} (T : NoCompiler.RV32.TokEnv)\n    {} :\n    {} :=\n  NoCompiler.RV32.Prog.sound{}{suffix} code T assumed hA prog chk fn_{i} (by simp [prog])",
+            assuming.hyp(),
+            meets_stmt(i, stops),
+            assuming.infix()
         );
     }
     format!(
@@ -595,11 +672,14 @@ pub fn set_meets_theorem(i: usize, assuming: bool, stops: bool) -> String {
 
 /// Some entry state of the function `i` satisfies its precondition, by `Fn.pre_sat_in` on the
 /// witness `wit_i`, which the kernel checks.
-pub fn set_pre_sat_theorem(i: usize, assuming: bool) -> String {
-    let of_mem = if assuming {
-        "NoCompiler.RV32.Prog.checkA_of_mem code assumed prog chk"
+pub fn set_pre_sat_theorem(i: usize, assuming: Assuming) -> String {
+    let of_mem = if assuming.any() {
+        format!(
+            "NoCompiler.RV32.Prog.check{}_of_mem code assumed prog chk",
+            assuming.infix()
+        )
     } else {
-        "NoCompiler.RV32.Prog.check_of_mem code prog chk"
+        "NoCompiler.RV32.Prog.check_of_mem code prog chk".to_string()
     };
     format!(
         "theorem pre_sat_{i} (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  fn_{i}.pre_sat_in code T ({of_mem} fn_{i} (by simp [prog]))\n    fn_{i}.fullDom wit_{i} (by decide +kernel)",
@@ -609,10 +689,11 @@ pub fn set_pre_sat_theorem(i: usize, assuming: bool) -> String {
 
 /// What `proved` is for the function `i`: the three together, so that the axioms Lean reports
 /// cover all.
-pub fn set_proved_theorem(i: usize, assuming: bool, stops: bool) -> String {
-    if assuming {
+pub fn set_proved_theorem(i: usize, assuming: Assuming, stops: bool) -> String {
+    if assuming.any() {
         return format!(
-            "theorem proved_{i} (T : NoCompiler.RV32.TokEnv)\n    {ASSUME_HYP} :\n    {} :=\n  ⟨meets_{i} T hA, pre_sat_{i} T, loaded⟩",
+            "theorem proved_{i} (T : NoCompiler.RV32.TokEnv)\n    {} :\n    {} :=\n  ⟨meets_{i} T hA, pre_sat_{i} T, loaded⟩",
+            assuming.hyp(),
             proved_stmt(i, stops)
         );
     }
@@ -624,18 +705,18 @@ pub fn set_proved_theorem(i: usize, assuming: bool, stops: bool) -> String {
 
 /// The one theorem `safe prove` audits for a set: every function's `proved_i` (`stops[i]`: the
 /// function `i` has stops).
-pub fn set_proved_all_theorem(stops: &[bool], assuming: bool) -> String {
+pub fn set_proved_all_theorem(stops: &[bool], assuming: Assuming) -> String {
     let n = stops.len();
     let stmts: Vec<String> = (0..n)
         .map(|i| format!("({})", proved_stmt(i, stops[i])))
         .collect();
-    let app = if assuming { " hA" } else { "" };
+    let app = if assuming.any() { " hA" } else { "" };
     let mut proof = format!("proved_{} T{app}", n - 1);
     for i in (0..n - 1).rev() {
         proof = format!("⟨proved_{i} T{app}, {proof}⟩");
     }
-    let hyp = if assuming {
-        format!("\n    {ASSUME_HYP} :")
+    let hyp = if assuming.any() {
+        format!("\n    {} :", assuming.hyp())
     } else {
         " :".to_string()
     };
@@ -647,12 +728,8 @@ pub fn set_proved_all_theorem(stops: &[bool], assuming: bool) -> String {
 
 /// The theorems of a set module, in the order the module states them (`stops[i]`: the function `i`
 /// has stops).
-fn set_theorems(stops: &[bool], assuming: bool) -> Vec<(String, String)> {
-    let chk = if assuming {
-        SET_CHK_ASSUMING_THEOREM
-    } else {
-        SET_CHK_THEOREM
-    };
+fn set_theorems(stops: &[bool], assuming: Assuming) -> Vec<(String, String)> {
+    let chk = set_chk(assuming);
     let mut v = vec![
         ("disjoint".to_string(), DISJOINT_THEOREM.to_string()),
         ("chk".to_string(), chk.to_string()),
@@ -668,6 +745,15 @@ fn set_theorems(stops: &[bool], assuming: bool) -> Vec<(String, String)> {
         set_proved_all_theorem(stops, assuming),
     ));
     v
+}
+
+/// The `chk` theorem of a set module.
+fn set_chk(assuming: Assuming) -> &'static str {
+    match assuming {
+        Assuming::No => SET_CHK_THEOREM,
+        Assuming::Meets => SET_CHK_ASSUMING_THEOREM,
+        Assuming::Stops => SET_CHK_ASSUMING_STOP_THEOREM,
+    }
 }
 
 /// [`audit`] for the module of a closed set: nothing banned, and exactly the theorems
@@ -689,7 +775,7 @@ pub fn audit_set(text: &str, stops: &[Vec<u32>], assumed: &[Assumed]) -> Result<
         .collect();
     audit_stops(text, &defs)?;
     let has: Vec<bool> = stops.iter().map(|st| !st.is_empty()).collect();
-    let theorems = set_theorems(&has, !assumed.is_empty());
+    let theorems = set_theorems(&has, Assuming::of(assumed));
     if !assumed.is_empty() {
         // the list of assumed callees and their signatures are what the hypothesis is about
         let defs = std::iter::once(("the `assumed` list".to_string(), assumed_def(assumed))).chain(
@@ -745,10 +831,13 @@ fn dom(d: &[(u32, u64)]) -> String {
 /// the function at index `i`.
 pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module: &str) -> String {
     let n = members.len();
-    let assuming = !assumed.is_empty();
+    let mode = Assuming::of(assumed);
+    let assuming = mode.any();
     let has: Vec<bool> = members.iter().map(|m| !m.f.stops.is_empty()).collect();
     let mut s = String::new();
     let names: Vec<String> = members.iter().map(|m| comment_safe(&m.f.name)).collect();
+    let ok = format!("Prog.ok{}", mode.infix());
+    let sound = format!("Prog.sound{}", mode.infix());
     let _ = writeln!(
         s,
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n\n/-\nGenerated by `nocompiler safe check|prove --target riscv32` (crates/nocompiler-typed/src/rv32/lean.rs).\n{}.\nThe records are decided again by the Lean checker (`{}`), the image's segments are disjoint,\nand `{}` turns the accepted set into `Meets` for each function{}.\nNothing here is trusted: the kernel checks every line.\n-/\nnamespace {module}\n",
@@ -765,13 +854,11 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
         } else {
             format!("A closed set of functions: {}", names.join(", "))
         },
-        if assuming { "Prog.okA" } else { "Prog.ok" },
-        if assuming {
-            "Prog.soundA"
-        } else {
-            "Prog.sound"
-        },
-        if assuming {
+        ok,
+        sound,
+        if mode == Assuming::Stops {
+            ", if every assumed callee meets its signature or reaches one of its stops on its own bytes (a hypothesis of the theorems, which nothing here proves)"
+        } else if assuming {
             ", if every assumed callee meets its signature on its own bytes (a hypothesis of the theorems, which nothing here proves)"
         } else {
             ", with no callee assumed"
@@ -796,7 +883,12 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
     if !assumed.is_empty() {
         let _ = writeln!(
             s,
-            "/-- The callees whose contract is assumed: the theorems below hold if each, run on its own bytes in `code`, meets its signature. Nothing here proves that. -/\n{}\n",
+            "/-- The callees whose contract is assumed: the theorems below hold if each, run on its own bytes in `code`, meets its signature{}. Nothing here proves that. -/\n{}\n",
+            if mode == Assuming::Stops {
+                " or reaches one of its stops (the last item: the stops its screen found)"
+            } else {
+                ""
+            },
             assumed_def(assumed)
         );
     }
@@ -881,11 +973,7 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
         } else {
             ""
         },
-        if assuming {
-            SET_CHK_ASSUMING_THEOREM
-        } else {
-            SET_CHK_THEOREM
-        }
+        set_chk(mode)
     );
     for (i, m) in members.iter().enumerate() {
         let _ = writeln!(
@@ -897,16 +985,16 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
             } else {
                 ""
             },
-            set_meets_theorem(i, assuming, has[i]),
+            set_meets_theorem(i, mode, has[i]),
             wit_n(m.witness, i),
-            set_pre_sat_theorem(i, assuming),
-            set_proved_theorem(i, assuming, has[i])
+            set_pre_sat_theorem(i, mode),
+            set_proved_theorem(i, mode, has[i])
         );
     }
     let _ = writeln!(
         s,
         "/-- Every function of the set. -/\n{}\n",
-        set_proved_all_theorem(&has, assuming)
+        set_proved_all_theorem(&has, mode)
     );
     let _ = writeln!(s, "#print axioms proved\nend {module}");
     s

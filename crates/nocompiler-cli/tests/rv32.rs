@@ -2656,7 +2656,27 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
             !all.contains("proved") && !all.contains(": checked"),
             "{cmd}: {all}"
         );
-        // calls another function
+        // calls another function (`xPortInIsrContext`)
+        let a = ann_for("_multi_heap_unlock");
+        let (code, all) = run(
+            cmd,
+            &[
+                "--function",
+                "realtime_getres",
+                "--ann",
+                &rt,
+                "--assume",
+                &a,
+            ],
+        );
+        assert_eq!(code, Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("_multi_heap_unlock: REJECTED [assume] the `jal` at 0x40805814 (+0x6)")
+                && all.contains("it is a call"),
+            "{cmd}: {all}"
+        );
+        // (unit U20c) a call to a stop ends the path: `check_lock_nonzero` passes the screen, and is
+        // refused only because nothing of the set calls it
         let a = ann_for("check_lock_nonzero");
         let (code, all) = run(
             cmd,
@@ -2671,8 +2691,7 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         );
         assert_eq!(code, Some(1), "{cmd}: {all}");
         assert!(
-            all.contains("check_lock_nonzero: REJECTED [assume] the `jal` at")
-                && all.contains("it is a call"),
+            all.contains("check_lock_nonzero: REJECTED [assume] no function of the set calls it"),
             "{cmd}: {all}"
         );
         // reads and writes `uxSchedulerSuspended` at a constant address, but its signature names no
@@ -3762,4 +3781,128 @@ fn safe_prove_proves_functions_that_may_stop() {
             "{cmd}: {all}"
         );
     }
+}
+
+/// U20c: callees that may stop (docs/rv32/u20-noreturn-design.md). A caller's stops hold its
+/// callees': `_multi_heap_unlock` calls `xPortInIsrContext` (no stop) and tail-calls
+/// `vPortExitCritical` (which may call `__assert_func`), and `periph_rcc_exit` tail-calls it too, so
+/// both are `proved_may_stop` with `__assert_func`; the callees without stops stay `proved`. One Lean
+/// run for the closed set. Then `esp_clk_xtal_freq` with `rtc_clk_xtal_freq_get` assumed: the
+/// screen ends the path at the call to `__assert_func`, the hypothesis is `MeetsStop` with it, and
+/// the result is `proved_assuming` with the stops (a second Lean run). Needs Lean.
+#[test]
+fn safe_prove_composes_callees_that_may_stop() {
+    const TEST: &str = "safe_prove_composes_callees_that_may_stop";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-stop-callees");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    const ASSERT: &str = "stops __assert_func@0x40804036; ";
+    let set: [(&str, bool); 5] = [
+        ("_multi_heap_unlock", true),
+        ("periph_rcc_exit", true),
+        ("xPortInIsrContext", false),
+        ("vPortExitCritical", true),
+        ("vPortClearInterruptMaskFromISR", false),
+    ];
+    let anns: Vec<String> = set.iter().map(|(n, _)| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str];
+    for ((n, _), a) in set.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let ledger = dir.path("callees.ledger.json");
+    args.extend(["--ledger", &ledger]);
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for (n, stops) in set {
+        let head = if stops {
+            format!("{n}: proved_may_stop ({ASSERT}closed set of 5: ")
+        } else {
+            format!("{n}: proved (closed set of 5: ")
+        };
+        assert!(
+            text.lines().any(|l| l.starts_with(&head)
+                && l.contains("theorem RV32Prove.set__multi_heap_unlock.proved; axioms propext, Classical.choice, Quot.sound; ")),
+            "{head}\n{text}"
+        );
+    }
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    for f in led["files"][0]["functions"].as_array().unwrap() {
+        let stops = set.iter().any(|(n, s)| f["name"] == *n && *s);
+        assert_eq!(
+            f["status"],
+            if stops { "proved_may_stop" } else { "proved" },
+            "{f}"
+        );
+    }
+    // an assumed callee that may stop
+    let rows = dir.path("assume.jsonl");
+    let ledger = dir.path("assume.ledger.json");
+    let assume = format!(
+        "rtc_clk_xtal_freq_get={}",
+        fixture_ann("rtc_clk_xtal_freq_get")
+    );
+    let xann = fixture_ann("esp_clk_xtal_freq");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "esp_clk_xtal_freq",
+        "--ann",
+        &xann,
+        "--assume",
+        &assume,
+        "--out",
+        &rows,
+        "--ledger",
+        &ledger,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.starts_with(&format!("esp_clk_xtal_freq: proved_assuming ({ASSERT}assumes rtc_clk_xtal_freq_get@0x40800d6a: fn rtc_clk_xtal_freq_get [] out a0: int(r) where r = 40 stack 16 (stops __assert_func@0x40804036)")),
+        "{text}"
+    );
+    let r: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let want = serde_json::json!([{ "name": "__assert_func", "address": "0x40804036" }]);
+    assert_eq!(r["result"], "proved_assuming", "{r}");
+    assert_eq!(r["stops"], want, "{r}");
+    assert_eq!(r["assumes"][0]["stops"], want, "{r}");
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let f = &led["files"][0]["functions"][0];
+    assert_eq!(f["status"], "proved_assuming", "{f}");
+    assert!(
+        f["evidence"]["theorem"]
+            .as_str()
+            .unwrap()
+            .contains("MeetsStop code p.2.2.1 p.1 T p.2.1 p.2.2.2"),
+        "{f}"
+    );
 }

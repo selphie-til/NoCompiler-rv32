@@ -18,11 +18,15 @@
 //!    stuck in the model;
 //! 2. no call (`jal ra`, `jalr ra`), no other `jal`/`jalr` with a link register and no jump
 //!    through a register except `ret` (`jalr x0, 0(ra)`): the contract is stated on the callee's
-//!    own region, and a call or a tail call leaves it;
+//!    own region, and a call or a tail call leaves it. (Unit U20c, design question 8 (a)) A call
+//!    or jump to a stop (`jal ra` or `jal x0` to its address, or `auipc r` then `jalr ra` or
+//!    `jalr x0` through `r`, which nothing else jumps to) ends its path: the screen returns the
+//!    stops reached from the entry, and the hypothesis states `MeetsStop` with them;
 //! 3. every branch and jump lands on an instruction inside the range, and control cannot fall
 //!    off the end;
 //! 4. a `ret` is reachable from the entry, and from every instruction reachable from the entry
-//!    some `ret` is reachable (so there is no path into a loop that cannot exit, a trap or `j .`);
+//!    some `ret` or call to a stop is reachable (so there is no path into a loop that cannot exit,
+//!    a trap or `j .`);
 //! 5. every load or store whose address is a known constant (`lui`, `auipc`, `addi` and `add` of
 //!    known constants, followed along the paths from the entry; [`consts`]) and touches the
 //!    peripheral window `[IO_LO, IO_HI)` is one the model has a step for (unit U14a): a 4-aligned
@@ -65,16 +69,21 @@ use nocompiler_rv::rv32::Instr;
 use nocompiler_rv::rv32_elf::Code;
 
 /// What the screen checks, for the message of a refusal and the documentation.
-pub const WHAT: &str = "every parcel decodes, and every CSR instruction reads only a CSR of csrRead and writes only mintthresh; no call, tail call or jump through a register (only `ret`); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) and no CSR read is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
+pub const WHAT: &str = "every parcel decodes, and every CSR instruction reads only a CSR of csrRead and writes only mintthresh; no call, tail call or jump through a register (only `ret`, and a call or jump to a stop, abort or __assert_func of the image, which ends the path); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` or a stop is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) and no CSR read is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
 
 /// The region the assumed contract is about: the symbol's own bytes.
 pub fn dom(code: &Code) -> Dom {
     vec![(code.base, 2 * code.halves.len() as u64)]
 }
 
-/// `Ok` when the callee, with the signature of its `.ann`, passes the screen; `Err` says which
-/// instruction fails which item.
-pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
+/// `Ok` when the callee, with the signature of its `.ann`, passes the screen, with the stops of
+/// `stop_table` (address, name) that it calls or jumps to on a path from the entry (unit U20c), in
+/// increasing order of the address; `Err` says which instruction fails which item.
+pub fn screen(
+    code: &Code,
+    sig: &Sig,
+    stop_table: &[(u32, String)],
+) -> Result<Vec<(u32, String)>, String> {
     let size = code.halves.len();
     let entry = code.base;
     let at = |k: usize| format!("{:#010x} (+{:#x})", entry.wrapping_add(2 * k as u32), 2 * k);
@@ -99,10 +108,40 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
         return Err("the symbol has no bytes".into());
     }
     let index_of = |k: usize| insns.iter().position(|(j, _)| *j == k);
-    // successors, as indices into `insns`; `None` is a `ret`
+    let pc = |k: usize| entry.wrapping_add(2 * k as u32);
+    let stop_named = |t: u32| stop_table.iter().find(|(a, _)| *a == t).cloned();
+    // successors, as indices into `insns`; a `ret` and a call or jump to a stop have none
     let mut succs: Vec<Vec<usize>> = Vec::new();
     let mut rets: Vec<usize> = Vec::new();
+    // (U20c) the calls and jumps to a stop: the index, the stop, and whether it goes through a
+    // register that the `auipc` just before it set
+    let mut stop_calls: Vec<(usize, (u32, String), bool)> = Vec::new();
     for (n, (k, d)) in insns.iter().enumerate() {
+        // (U20c) a call or jump to a stop ends its path
+        let to_stop = match d.instr {
+            Instr::Jal(rd, off) if rd.0 <= 1 => {
+                stop_named(pc(*k).wrapping_add(off.signed() as u32)).map(|st| (st, false))
+            }
+            Instr::Jalr(rd, rs1, off) if rd.0 <= 1 && n > 0 => {
+                let (j, ref p) = insns[n - 1];
+                match effect(&p.instr) {
+                    Effect::Auipc(r, imm) if r == rs1.0 && r != 0 => stop_named(
+                        pc(j)
+                            .wrapping_add(imm << 12)
+                            .wrapping_add(off.signed() as u32)
+                            & !1,
+                    )
+                    .map(|st| (st, true)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((st, through)) = to_stop {
+            stop_calls.push((n, st, through));
+            succs.push(vec![]);
+            continue;
+        }
         let next = (n + 1 < insns.len()).then_some(n + 1);
         let fall = |why: &str| {
             next.ok_or_else(|| {
@@ -177,8 +216,19 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
             preds[*s].push(n);
         }
     }
+    // (U20c) a jump through a register reaches a stop only from the `auipc` just before it
+    if let Some((n, _, _)) = stop_calls
+        .iter()
+        .find(|(n, _, through)| *through && preds[*n].iter().any(|p| *p + 1 != *n))
+    {
+        return Err(format!(
+            "the `jalr` at {} goes to a stop through the register its `auipc` sets, but a branch or jump also lands on it; the screen cannot tell where it goes",
+            at(insns[*n].0)
+        ));
+    }
     let mut back = vec![false; insns.len()];
     let mut stack: Vec<usize> = rets.clone();
+    stack.extend(stop_calls.iter().map(|(n, _, _)| *n));
     while let Some(n) = stack.pop() {
         if !std::mem::replace(&mut back[n], true) {
             stack.extend(&preds[n]);
@@ -186,7 +236,7 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
     }
     if let Some(n) = (0..insns.len()).find(|n| reach[*n] && !back[*n]) {
         return Err(format!(
-            "the instruction at {} can be reached from the entry, but no `ret` can be reached from it (an infinite loop or a dead end): the function may never return",
+            "the instruction at {} can be reached from the entry, but no `ret` (or call to a stop) can be reached from it (an infinite loop or a dead end): the function may never return",
             at(insns[n].0)
         ));
     }
@@ -284,7 +334,14 @@ pub fn screen(code: &Code, sig: &Sig) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    let mut stops: Vec<(u32, String)> = stop_calls
+        .into_iter()
+        .filter(|(n, _, _)| reach[*n])
+        .map(|(_, st, _)| st)
+        .collect();
+    stops.sort();
+    stops.dedup();
+    Ok(stops)
 }
 
 /// Why the model has no step for an access of `w` bytes at `a` that touches the window, or `None`
@@ -454,7 +511,12 @@ mod tests {
 
     /// The screen with a signature that names no global variable and says nothing of gp.
     fn screen_bare(c: &Code) -> Result<(), String> {
-        screen(c, &sig(""))
+        screen_sig(c, &sig(""))
+    }
+
+    /// The screen with no stop.
+    fn screen_sig(c: &Code, s: &Sig) -> Result<(), String> {
+        screen(c, s, &[]).map(|_| ())
     }
 
     const RET: u16 = 0x8082;
@@ -533,7 +595,7 @@ mod tests {
     #[test]
     fn an_access_at_a_constant_address_needs_a_global_of_the_signature() {
         let c = code(&SUSPEND);
-        assert_eq!(screen(&c, &sig(SUSPENDED_RW)), Ok(()));
+        assert_eq!(screen_sig(&c, &sig(SUSPENDED_RW)), Ok(()));
         // no global variable: the load at 0x40809000 is outside every range of the contract
         let e = screen_bare(&c).unwrap_err();
         assert!(
@@ -542,19 +604,19 @@ mod tests {
             "{e}"
         );
         // read-only: the store is refused
-        let e = screen(&c, &sig("#:   borrow 1082167296 ↦ bytes[4] ro\n")).unwrap_err();
+        let e = screen_sig(&c, &sig("#:   borrow 1082167296 ↦ bytes[4] ro\n")).unwrap_err();
         assert!(
             e.contains("store at 0x40800008 (+0x8)") && e.contains("read-only global variable"),
             "{e}"
         );
         // a global elsewhere (xTickCount) does not hold it
-        let e = screen(&c, &sig("#:   borrow 1082167332 ↦ bytes[4] rw\n")).unwrap_err();
+        let e = screen_sig(&c, &sig("#:   borrow 1082167332 ↦ bytes[4] rw\n")).unwrap_err();
         assert!(e.contains("in no global variable"), "{e}");
         // two bytes of the word in one global and two in the next: every byte is held
         let split = "#:   borrow 1082167296 ↦ bytes[2] rw\n#:   borrow 1082167298 ↦ bytes[2] rw\n";
-        assert_eq!(screen(&c, &sig(split)), Ok(()));
+        assert_eq!(screen_sig(&c, &sig(split)), Ok(()));
         // lui a4, 0x40809; lw a5, 2(a4); ret: inside an 8-byte global, but not 4-aligned
-        let e = screen(
+        let e = screen_sig(
             &code(&[0x9737, 0x4080, 0x2783, 0x0027, RET]),
             &sig("#:   borrow 1082167296 ↦ bytes[8] ro\n"),
         )
@@ -568,7 +630,7 @@ mod tests {
     #[test]
     fn a_loop_that_reads_a_global_is_refused() {
         let poll = [&LUI_A5_GLOBAL[..], &[C_LW_A4, BEQZ_A4_BACK, RET]].concat();
-        let e = screen(&code(&poll), &sig(SUSPENDED_RW)).unwrap_err();
+        let e = screen_sig(&code(&poll), &sig(SUSPENDED_RW)).unwrap_err();
         assert!(
             e.contains("reads a global variable (0x40809000)") && e.contains("may never end"),
             "{e}"
@@ -585,12 +647,13 @@ mod tests {
     #[test]
     fn gp_is_the_constant_of_the_in_clause() {
         let c = code(&DEV_FROM_GP);
-        assert_eq!(screen(&c, &sig(&format!("{IN_GP}{DEV_RW}"))), Ok(()));
+        assert_eq!(screen_sig(&c, &sig(&format!("{IN_GP}{DEV_RW}"))), Ok(()));
         // gp of another value: the half-word is outside dev.1
-        let e = screen(&c, &sig(&format!("#:   in gp: int(1082162924)\n{DEV_RW}"))).unwrap_err();
+        let e =
+            screen_sig(&c, &sig(&format!("#:   in gp: int(1082162924)\n{DEV_RW}"))).unwrap_err();
         assert!(e.contains("in no global variable"), "{e}");
         // no `in gp`: gp is any word
-        let e = screen(&c, &sig(DEV_RW)).unwrap_err();
+        let e = screen_sig(&c, &sig(DEV_RW)).unwrap_err();
         assert!(
             e.contains("addresses memory from gp") && e.contains("in gp"),
             "{e}"
@@ -618,6 +681,42 @@ mod tests {
         // a branch whose fall-through is a loop with no exit
         let e = screen_bare(&code(&[BEQZ_A0_4, J_SELF, RET])).unwrap_err();
         assert!(e.contains("may never return"), "{e}");
+    }
+
+    /// A stop at 0x40800100 (unit U20c).
+    fn stop() -> Vec<(u32, String)> {
+        vec![(0x4080_0100, "__assert_func".to_string())]
+    }
+
+    #[test]
+    fn a_call_or_a_jump_to_a_stop_ends_the_path() {
+        // c.beqz a0, +4; c.jal 0x40800100 (at +2); ret
+        let c = code(&[BEQZ_A0_4, 0x28fd, RET]);
+        assert_eq!(screen(&c, &sig(""), &stop()), Ok(stop()));
+        // without the stop it is a call
+        assert!(screen_bare(&c).unwrap_err().contains("it is a call"));
+        // c.beqz a0, +4; c.j 0x40800100 (at +2, jal x0); ret
+        let c = code(&[BEQZ_A0_4, 0xa8fd, RET]);
+        assert_eq!(screen(&c, &sig(""), &stop()), Ok(stop()));
+        // c.beqz a0, +10; auipc ra, 0; jalr ra, 254(ra) (from +2: 0x40800100); ret
+        let c = code(&[0xc509, 0x0097, 0x0000, 0x80e7, 0x0fe0, RET]);
+        assert_eq!(screen(&c, &sig(""), &stop()), Ok(stop()));
+        // auipc t1, 0; jr 254(t1): a jump to the stop
+        let c = code(&[0xc509, 0x0317, 0x0000, 0x0067, 0x0fe3, RET]);
+        assert_eq!(screen(&c, &sig(""), &stop()), Ok(stop()));
+        // auipc t1, 0; jr 240(t1) misses the stop (0x408000f2): a jump through a register
+        let c = code(&[0xc509, 0x0317, 0x0000, 0x0067, 0x0f03, RET]);
+        assert!(
+            screen(&c, &sig(""), &stop())
+                .unwrap_err()
+                .contains("through a register")
+        );
+        // a stop on no path from the entry is not listed: ret; c.jal 0x40800100 (at +2)
+        assert_eq!(screen(&code(&[RET, 0x28fd]), &sig(""), &stop()), Ok(vec![]));
+        // every path ends at a stop: no `ret` is reachable, refused as before
+        let abort = vec![(0x4080_00fc, "abort".to_string())];
+        let e = screen(&code(&[0x28f5, RET]), &sig(""), &abort).unwrap_err();
+        assert!(e.contains("no `ret` is reachable"), "{e}");
     }
 
     #[test]

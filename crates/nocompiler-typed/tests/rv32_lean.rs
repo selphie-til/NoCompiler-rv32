@@ -1175,6 +1175,78 @@ fn lean_decides_a_closed_set() {
         )
         .replace("SetStops", "SetWrongStop");
     assert_ne!(wrong_stop, stops);
+    // 9. (unit U20c) a closed set whose caller tail-calls a callee that may stop: both list it
+    let cnames = [
+        "periph_rcc_exit",
+        "vPortExitCritical",
+        "vPortClearInterruptMaskFromISR",
+    ];
+    let canns: Vec<String> = cnames.iter().map(|n| fixture(n)).collect();
+    let cpairs: Vec<(&str, &str)> = cnames
+        .iter()
+        .copied()
+        .zip(canns.iter().map(String::as_str))
+        .collect();
+    let cset = nocompiler_typed::rv32::check_set(&elf, &cpairs).unwrap();
+    assert!(cset.members.iter().all(|m| m.outcome.accepted()));
+    let cws: Vec<witness::Witness> = cset
+        .members
+        .iter()
+        .map(|m| witness::find_in(&m.record, &cset.image).unwrap())
+        .collect();
+    let cparts: Vec<lean::Member> = cset
+        .members
+        .iter()
+        .zip(&cws)
+        .map(|(m, w)| lean::Member {
+            f: &m.record,
+            witness: w,
+        })
+        .collect();
+    let inherit = lean::set_module(&cparts, &[], &cset.image, "SetInherit");
+    let cstops: Vec<Vec<u32>> = cset.members.iter().map(|m| m.record.stop_addrs()).collect();
+    assert_eq!(cstops, vec![vec![0x4080_4036], vec![0x4080_4036], vec![]]);
+    assert_eq!(lean::audit_set(&inherit, &cstops, &[]), Ok(()));
+    // 10. the caller's list without the callee's stop: `Prog.ok` refuses
+    let missing = inherit
+        .replacen(
+            "def stops_0 : List NoCompiler.RV32.Word := [0x40804036#32]",
+            "def stops_0 : List NoCompiler.RV32.Word := []",
+            1,
+        )
+        .replace("SetInherit", "SetMissing");
+    assert_ne!(missing, inherit);
+    // 11. (unit U20c) an assumed callee that may stop: the hypothesis is `MeetsStop` with its stops
+    let xset = nocompiler_typed::rv32::check_set_assuming(
+        &elf,
+        &[("esp_clk_xtal_freq", fixture("esp_clk_xtal_freq").as_str())],
+        &[(
+            "rtc_clk_xtal_freq_get",
+            fixture("rtc_clk_xtal_freq_get").as_str(),
+        )],
+    )
+    .unwrap();
+    assert!(xset.members[0].outcome.accepted());
+    let xw = witness::find_in(&xset.members[0].record, &xset.image).unwrap();
+    let xparts = [lean::Member {
+        f: &xset.members[0].record,
+        witness: &xw,
+    }];
+    let assume_stop = lean::set_module(&xparts, &xset.assumed, &xset.image, "SetAssumeStop");
+    assert_eq!(
+        lean::audit_set(&assume_stop, &[vec![0x4080_4036]], &xset.assumed),
+        Ok(())
+    );
+    assert!(assume_stop.contains(lean::ASSUME_STOP_HYP));
+    // 12. the caller's list names `abort`, not the assumed callee's `__assert_func`
+    let assume_miss = assume_stop
+        .replacen(
+            "def stops_0 : List NoCompiler.RV32.Word := [0x40804036#32]",
+            "def stops_0 : List NoCompiler.RV32.Word := [0x40803fc0#32]",
+            1,
+        )
+        .replace("SetAssumeStop", "SetAssumeMiss");
+    assert_ne!(assume_miss, assume_stop);
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );
@@ -1189,6 +1261,10 @@ fn lean_decides_a_closed_set() {
         &no_assumed,
         &stops,
         &wrong_stop,
+        &inherit,
+        &missing,
+        &assume_stop,
+        &assume_miss,
     ] {
         let body: String = m
             .lines()
@@ -1273,6 +1349,44 @@ fn lean_decides_a_closed_set() {
             .any(|m| m.contains("Prog.ok code prog = true")),
         "a stop the caller does not call: {:?}",
         errors(8)
+    );
+    assert!(
+        errors(9).is_empty(),
+        "the set whose callee may stop: {:?}",
+        errors(9)
+    );
+    assert!(
+        run.output.contains(
+            "'SetInherit.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ),
+        "{}",
+        run.output
+    );
+    assert!(
+        errors(10)
+            .iter()
+            .any(|m| m.contains("Prog.ok code prog = true")),
+        "a caller's list without its callee's stop: {:?}",
+        errors(10)
+    );
+    assert!(
+        errors(11).is_empty(),
+        "the set whose assumed callee may stop: {:?}",
+        errors(11)
+    );
+    assert!(
+        run.output.contains(
+            "'SetAssumeStop.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ),
+        "{}",
+        run.output
+    );
+    assert!(
+        errors(12)
+            .iter()
+            .any(|m| m.contains("Prog.okAS code assumed prog = true")),
+        "a caller's list without its assumed callee's stop: {:?}",
+        errors(12)
     );
 }
 

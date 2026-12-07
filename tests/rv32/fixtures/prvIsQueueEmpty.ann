@@ -1,0 +1,15 @@
+# prvIsQueueEmpty from esp32c61.elf (0x4200b5b8, 38 bytes, flash): whether a FreeRTOS queue holds no message.
+#
+#   prvIsQueueEmpty(q):  sp -= 16; save s0, ra; vPortEnterCritical(); s0 := q->uxMessagesWaiting
+#       (`lw s0, 0x38(a0)`); vPortExitCritical(); a0 := (s0 == 0); restore; sp += 16; ret
+#
+# Safety only. The queue is borrowed read-only, 60 bytes, 4-aligned. Both callees are called with
+# `auipc ra` + `jalr ra`; the second is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function may too (unit U20c).
+#: fn prvIsQueueEmpty [q]
+#:   in     a0: int(q)
+#:   borrow q ↦ bytes[60] ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   where  4 ∣ q
+#:   out    a0: int
+#:   stack  32

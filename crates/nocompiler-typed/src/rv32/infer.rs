@@ -241,16 +241,33 @@ pub fn build_as(
         false,
     );
     if stop_table.is_empty() || plain.as_ref().is_ok_and(|f| f.stops.is_empty()) {
-        return plain;
+        return plain.map(with_callee_stops);
     }
     let ended = build_tails(
         code, name, sig_name, ann, callees, call_names, stop_table, true,
     );
-    if ended.is_ok() || plain.is_err() {
+    let f = if ended.is_ok() || plain.is_err() {
         ended
     } else {
         plain
+    };
+    f.map(with_callee_stops)
+}
+
+/// (Unit U20c) The record with its callees' stops added to its own (`Prog.okAS` asks a callee's
+/// stops to be among its caller's): a call or tail call to a callee that may stop may end at one of
+/// them. Every callee of the table counts, called on a live path or not. A record whose callees
+/// have no stops is unchanged.
+fn with_callee_stops(mut f: Fn) -> Fn {
+    if f.callees.iter().all(|c| c.stops.is_empty()) {
+        return f;
     }
+    let mut all: BTreeMap<u32, String> = f.stops.drain(..).collect();
+    for c in &f.callees {
+        all.extend(c.stops.iter().cloned());
+    }
+    f.stops = all.into_iter().collect();
+    f
 }
 
 /// [`build_as`] with the tails found with (`stop_tails`) or without an end at each call to a stop.

@@ -2527,9 +2527,10 @@ fn a_stop_is_not_a_member_of_a_set() {
     }
 }
 
-/// A callee that may stop is not supported yet (unit U20c): a call to it is refused.
+/// (Unit U20c) A callee that may stop: the caller's record holds the callee's stops with its own
+/// (`Prog.okAS`), and a record whose stops miss a callee's is refused at the call.
 #[test]
-fn a_callee_that_may_stop_is_refused() {
+fn a_caller_holds_the_stops_of_its_callees() {
     use nocompiler_typed::rv32::{ann as ann_, check::Callee, infer};
     let elf = elf();
     let code = nocompiler_rv::rv32_elf::function(&elf, "flash_init_state").unwrap();
@@ -2546,22 +2547,109 @@ fn a_callee_that_may_stop_is_refused() {
                 stops: if *n == "spi_flash_init_chip_state" {
                     vec![(ASSERT.0, ASSERT.1.to_string())]
                 } else {
-                    Vec::new()
+                    vec![(ABORT.0, ABORT.1.to_string())]
                 },
             }
         })
         .collect();
     let a = ann_::parse(&ann("flash_init_state"), "flash_init_state").unwrap();
-    let r = match infer::build_in(&code, "flash_init_state", &a, callees, Default::default()) {
-        Ok(f) => f.check(&code).rejects,
-        Err(rejects) => rejects,
+    let f = infer::build_in(&code, "flash_init_state", &a, callees, Default::default()).unwrap();
+    // the call's callee may reach `__assert_func`, the tail callee `abort`: the caller both
+    assert_eq!(
+        f.stops,
+        vec![
+            (ABORT.0, ABORT.1.to_string()),
+            (ASSERT.0, ASSERT.1.to_string())
+        ]
+    );
+    assert!(f.check(&code).accepted());
+    // without the callee's stop in the caller's list, the call is refused
+    let short = nocompiler_typed::rv32::check::Fn {
+        stops: vec![(ABORT.0, ABORT.1.to_string())],
+        ..f
     };
+    let r = short.check(&code).rejects;
     assert_eq!(r[0].rule, Rule::Call, "{r:?}");
     assert!(
-        r[0].msg
-            .contains("the callee `spi_flash_init_chip_state` may stop")
-            && r[0].msg.contains("unit U20c"),
+        r[0].msg.contains(
+            "the callee `spi_flash_init_chip_state` may stop at `__assert_func` (0x40804036)"
+        ),
         "{}",
         r[0].msg
     );
+}
+
+/// (Unit U20c) Closed sets whose callees may stop: each caller lists the stops of the callees it
+/// calls or tail-calls, through every level.
+#[test]
+fn callers_inherit_the_stops_of_a_closed_set() {
+    for (names, want) in [
+        (
+            &[
+                "periph_rcc_exit",
+                "vPortExitCritical",
+                "vPortClearInterruptMaskFromISR",
+            ][..],
+            vec![vec![ASSERT.0], vec![ASSERT.0], vec![]],
+        ),
+        (
+            &["esp_clk_xtal_freq", "rtc_clk_xtal_freq_get"][..],
+            vec![vec![ASSERT.0], vec![ASSERT.0]],
+        ),
+    ] {
+        let s = set_of(&named(names)).unwrap();
+        assert!(s.members.iter().all(|m| m.outcome.accepted()), "{names:?}");
+        let st: Vec<Vec<u32>> = s.members.iter().map(|m| m.record.stop_addrs()).collect();
+        assert_eq!(st, want, "{names:?}");
+    }
+}
+
+/// (Unit U20c, design question 8 (a)) An assumed callee may stop: its screen ends the path at the
+/// call to `__assert_func`, the assumption lists it, the caller holds it, and the module states
+/// `MeetsStop` of the assumed callee (`Prog.okAS`).
+#[test]
+fn an_assumed_callee_may_stop() {
+    let s = nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[("esp_clk_xtal_freq", ann("esp_clk_xtal_freq").as_str())],
+        &[(
+            "rtc_clk_xtal_freq_get",
+            ann("rtc_clk_xtal_freq_get").as_str(),
+        )],
+    )
+    .unwrap();
+    let want = vec![(ASSERT.0, ASSERT.1.to_string())];
+    assert_eq!(s.assumed[0].stops, want);
+    assert_eq!(s.members[0].record.stops, want);
+    assert!(s.members[0].outcome.accepted());
+    assert!(
+        s.assumed[0]
+            .show()
+            .ends_with("(stops __assert_func@0x40804036)")
+    );
+    let w =
+        nocompiler_typed::rv32::witness::find(&s.members[0].record, &s.members[0].code).unwrap();
+    let text = nocompiler_typed::rv32::lean::set_module(
+        &[nocompiler_typed::rv32::lean::Member {
+            f: &s.members[0].record,
+            witness: &w,
+        }],
+        &s.assumed,
+        &s.image,
+        "RV32Prove.t",
+    );
+    assert!(
+        text.contains(nocompiler_typed::rv32::lean::ASSUME_STOP_HYP),
+        "{text}"
+    );
+    assert!(text.contains("Prog.okAS code assumed prog"), "{text}");
+    assert!(text.contains("× List NoCompiler.RV32.Word) :=\n  [(0x40800d6a#32, asig_0, [(0x40800d6a#32, 44)], [0x40804036#32])]"), "{text}");
+    let stops = vec![vec![ASSERT.0]];
+    assert_eq!(
+        nocompiler_typed::rv32::lean::audit_set(&text, &stops, &s.assumed),
+        Ok(())
+    );
+    // the audit pins the assumed callee's stops
+    let bad = text.replace("[0x40804036#32])]", "[0x40803fc0#32])]");
+    assert!(nocompiler_typed::rv32::lean::audit_set(&bad, &stops, &s.assumed).is_err());
 }

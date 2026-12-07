@@ -277,12 +277,17 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     set.assumed
                         .iter()
                         .map(|c| {
-                            json!({
+                            let mut a = json!({
                                 "name": c.name,
                                 "address": format!("{:#010x}", c.code.base),
                                 "signature": c.sig_text,
                                 "bytes": 2 * c.code.halves.len(),
-                            })
+                            });
+                            // (U20c) an assumed callee that may stop: the stops its screen found
+                            if !c.stops.is_empty() {
+                                a["stops"] = stops_json(&c.stops);
+                            }
+                            a
                         })
                         .collect(),
                 ),
@@ -490,6 +495,11 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
         let result = row.get("result").and_then(Value::as_str);
         let assuming = result == Some("proved_assuming");
         let may_stop = row.get("stops").is_some();
+        // (U20c) an assumed callee that may stop makes the hypothesis `MeetsStop`
+        let assumes_stop = row
+            .get("assumes")
+            .and_then(Value::as_array)
+            .is_some_and(|v| v.iter().any(|a| a.get("stops").is_some()));
         let proved = result == Some("proved") || result == Some("proved_may_stop") || assuming;
         let name = row.get("function").cloned().unwrap_or(Value::Null);
         let mut e = Map::new();
@@ -530,7 +540,9 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
                     "theorem": format!(
                         "{} : {}for every function of the set, {} ∧ (∃ a s, Entry fn.fullDom fn.entry s ∧ (Sig.spec fn.sig T).pre a s ∧ Protected code ..) ∧ (∃ m, code.Loaded m)",
                         row["theorem"].as_str().unwrap_or(""),
-                        if assuming {
+                        if assuming && assumes_stop {
+                            "for every T, if (hA : ∀ p ∈ assumed, MeetsStop code p.2.2.1 p.1 T p.2.1 p.2.2.2: each assumed callee meets its signature or reaches one of its `stops`), then "
+                        } else if assuming {
                             "for every T, if (hA : ∀ p ∈ assumed, Meets code p.2.2 p.1 T p.2.1), then "
                         } else {
                             ""
@@ -554,7 +566,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature); proved_may_stop: as proved, but the function's theorem is MeetsStop with its `stops` (name, address: the firmware's abort and __assert_func it calls or jumps to on a path the facts allow): every run returns as its signature says or reaches the entry of one of them, which never returns to the caller on the chip (docs/isa/trust.md, ABORT-1); proved still means that every run returns",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature); proved_may_stop: as proved, but the function's theorem is MeetsStop with its `stops` (name, address: the firmware's abort and __assert_func it calls or jumps to on a path the facts allow): every run returns as its signature says or reaches the entry of one of them, which never returns to the caller on the chip (docs/isa/trust.md, ABORT-1); proved still means that every run returns; a caller's stops include its callees' (unit U20c), and an assumed callee's `stops` (in `callees_assumed`, the ones the screen found) make the hypothesis MeetsStop with them",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;

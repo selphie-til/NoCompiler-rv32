@@ -115,12 +115,27 @@ pub struct Assumed {
     pub sig: crate::sig::Sig,
     /// The signature as the `.ann` header wrote it, on one line, for the output.
     pub sig_text: String,
+    /// (Unit U20c, design question 8 (a)) The stops its screen found on a path from the entry
+    /// (address, name): the hypothesis states `MeetsStop` with them, and every caller's stops hold
+    /// them.
+    pub stops: Vec<(u32, String)>,
 }
 
 impl Assumed {
-    /// `SYM@0xADDR: fn SYM [..] in .. out ..`, as the output lists an assumption.
+    /// `SYM@0xADDR: fn SYM [..] in .. out ..`, as the output lists an assumption; (unit U20c) with
+    /// ` (stops NAME@ADDR, ...)` when the callee may stop.
     pub fn show(&self) -> String {
-        format!("{}@{:#010x}: {}", self.name, self.code.base, self.sig_text)
+        format!(
+            "{}@{:#010x}: {}{}",
+            self.name,
+            self.code.base,
+            self.sig_text,
+            if self.stops.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cli::stops_text(&self.stops))
+            }
+        )
     }
 
     pub fn dom(&self) -> check::Dom {
@@ -367,6 +382,7 @@ pub fn check_set_rom(
     let mut a_in_rom: Vec<bool> = Vec::new();
     let mut aanns: Vec<ann::Ann> = Vec::new();
     let mut asigs: Vec<(crate::sig::Sig, String)> = Vec::new();
+    let mut astops: Vec<Vec<(u32, String)>> = Vec::new();
     for (n, text) in assumed {
         if !names.insert(n.to_string()) {
             return Err((
@@ -405,7 +421,7 @@ pub fn check_set_rom(
                 },
             )
         })?;
-        assume::screen(&c, &sig)
+        let found = assume::screen(&c, &sig, &stops)
             .map_err(|m| refuse(format!("{m}. What the screen checks: {}", assume::WHAT)))?;
         let sig_text = a
             .header
@@ -417,6 +433,7 @@ pub fn check_set_rom(
         a_in_rom.push(r);
         aanns.push(a);
         asigs.push((sig, sig_text));
+        astops.push(found);
     }
     // (unit U17a) the ROM addresses the members call: a jump-table entry to a function of the set
     // or an assumed one joins the set; any other gets the message of its refused call
@@ -608,7 +625,7 @@ pub fn check_set_rom(
             entry: acodes[*j].base,
             sig: asigs[*j].0.clone(),
             dom: assume::dom(&acodes[*j]),
-            stops: Vec::new(),
+            stops: astops[*j].clone(),
         }));
         let code = codes[i].clone();
         let record = infer::build_as(
@@ -629,6 +646,17 @@ pub fn check_set_rom(
                 },
             )
         })?;
+        // (U20c) a stop is apart from the function's full region (`Prog.okAS`); the stops it
+        // reaches are by `stopOk`, its callees' could be another member's entry only
+        if let Some((a, n)) = record
+            .stops
+            .iter()
+            .find(|(a, _)| check::dom_mem(&record.full_dom(), *a))
+        {
+            return Err(set(format!(
+                "the stop `{n}` ({a:#010x}) of `{name}` lies in its full region (its own code or a callee's); a stop is apart from the region of every function that may reach it"
+            )));
+        }
         let outcome = record.check(&code);
         done.insert(
             i,
@@ -650,11 +678,13 @@ pub fn check_set_rom(
         .iter()
         .zip(acodes)
         .zip(asigs)
-        .map(|(((n, _), code), (sig, sig_text))| Assumed {
+        .zip(astops)
+        .map(|((((n, _), code), (sig, sig_text)), stops)| Assumed {
             name: n.to_string(),
             code,
             sig,
             sig_text,
+            stops,
         })
         .collect();
     let image = Image {

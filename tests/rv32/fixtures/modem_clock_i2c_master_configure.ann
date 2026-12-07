@@ -1,0 +1,21 @@
+# modem_clock_i2c_master_configure from esp32c61.elf (0x408014c6, 74 bytes, IRAM): enables or disables the clock of the modem's I2C master.
+#
+#   modem_clock_i2c_master_configure(ctx, enable):  if enable { periph_rcc_acquire_enter(8);
+#       if the count was 0, set bit 2 of the word 0x600af018; periph_rcc_acquire_exit(8, count) }
+#       else { periph_rcc_release_enter(8); ...; periph_rcc_release_exit(8, count) }
+#
+# Safety only. The `*_exit` callees are tail calls that may stop at `__assert_func` (through
+# vPortExitCritical, unit U20c), so this function may too.
+#: fn modem_clock_i2c_master_configure [d, e]
+#:   in     a0: int(d), a1: int(e)
+#:   in     gp: int(__global_pointer$)
+#:   global ref_counts rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  48
+
+[at .Lmodem_clock_i2c_master_configure_1e]
+#: join
+
+[at .Lmodem_clock_i2c_master_configure_40]
+#: join
