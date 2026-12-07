@@ -93,6 +93,12 @@ target (`edgeOk`), and so is the instruction at a point with such a type (`instr
 call to `__assert_func` or `abort` is accepted: the branch that leads to it adds a fact that the
 entry constraint contradicts, so the call is never made and nothing is asked of its callee.
 
+Stops (unit U20b, docs/rv32/u20-noreturn-design.md): a call or jump to an address of `Fn.stops`
+(the firmware's `abort` and `__assert_func`, which never return to their caller, ABORT-1) at a live
+point is accepted as the end of that path (`stopOk`): the run leaves the function's region there, and
+the theorem is `MeetsStop` with the function's stops (`Fn.check_sound_stop`). A function without
+stops states `Meets` as before.
+
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
 namespace NoCompiler.RV32
@@ -405,6 +411,11 @@ structure Fn where
   /-- (unit U16, docs/rv32/u16-back-tail.md) The tails: sets of points that no edge leaves. A
       backward edge into a tail that does not hold its source needs no loop. -/
   tails : List (List Nat) := []
+  /-- (unit U20b, docs/rv32/u20-noreturn-design.md) The stops: entries of functions that never
+      return to their caller (ABORT-1 in docs/isa/trust.md). A call or jump to one of them at a live
+      point ends the path (`stopOk`), and the function meets its signature or reaches one of them
+      (`MeetsStop`). -/
+  stops : List Word := []
   deriving Repr
 
 /-- Point `k` lies in the loop's interval. -/
@@ -421,6 +432,10 @@ def tyAt (k : Nat) : Option Ty := f.types.lookup k
 
 /-- The code region: the function's own parcels. -/
 def dom : Dom := [(f.entry, 2 * f.size)]
+
+/-- The code region of the function and of every callee it calls (each callee's entry in the table
+    holds its own full region). -/
+def fullDom : Dom := f.dom ++ f.callees.flatMap (·.2.2)
 
 /-- Parameters and entry values: never rebound. -/
 def protectedVars : List Var := f.sig.params ++ f.regVar.map (·.2)
@@ -939,6 +954,19 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
           f.ent S (g.pre.subst θ) && f.keptOk S &&
           f.exitOk (f.afterCall { S with slots := [] } g θ) && f.fieldless
 
+/-- (unit U20b, docs/rv32/u20-noreturn-design.md) A call or jump to a stop: `jal` or `jalr` that
+    links ra or nothing, to a known address (`callTarget`) of `stops`, even, outside the function's
+    full region. The path ends there: the run leaves the region at the stop's entry, which
+    `Spec.DoneOrStop` allows. Nothing is asked of the registers, the stack or the arguments. -/
+def stopOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
+  (match i with
+   | .jal rd _ => decide (rd = 0 ∨ rd = Reg.ra)
+   | .jalr rd _ _ => decide (rd = 0 ∨ rd = Reg.ra)
+   | _ => false) &&
+  match f.callTarget k S i with
+  | none => false
+  | some t => f.stops.contains t && decide (t.toNat % 2 = 0) && !decide (f.fullDom.mem t)
+
 /-- Check instruction `d` at point `k`, of type `S`. -/
 def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
   match d.instr.effect with
@@ -950,15 +978,15 @@ def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
 
 /-- Check the instruction at point `k` of the image. A point is a parcel index from the entry; the
     image may be larger than the function. The instruction passes its rule, or is a tail call
-    (`tailOk`, U12). A point whose type is `dead` is never reached, and its instruction is accepted
-    whatever it is (U11: a call to a function that does not return, behind a branch that the facts
-    rule out). -/
+    (`tailOk`, U12), or a call or jump to a stop (`stopOk`, U20b). A point whose type is `dead` is
+    never reached, and its instruction is accepted whatever it is (U11: a call to a function that
+    does not return, behind a branch that the facts rule out). -/
 def instr (c : Code) (k : Nat) : Bool :=
   match f.tyAt k with
   | none => true
   | some S =>
     (match c.fetch (f.pcOf k) with
-     | some d => f.ruleAt k S d || f.tailOk k S d.instr
+     | some d => f.ruleAt k S d || f.tailOk k S d.instr || f.stopOk k S d.instr
      | none => false) || f.dead S
 
 /-! ### Structure -/
@@ -1033,10 +1061,6 @@ def check (c : Code) : Bool :=
   f.structOk && f.fieldsOk && f.pointsOk c && f.edge none f.initTy 0 &&
     (List.range f.size).all (f.instr c)
 
-/-- The code region of the function and of every callee it calls (each callee's entry in the table
-    holds its own full region). -/
-def fullDom : Dom := f.dom ++ f.callees.flatMap (·.2.2)
-
 end Fn
 
 /-! ### A closed set of functions -/
@@ -1045,12 +1069,15 @@ end Fn
     of the functions after it (same entry, same signature, and the callee's full region), so the
     callers come first and a call never goes back to a caller or to itself. Each function then
     meets its signature on its full region (`Prog.sound`, RV32/Sound/Prog.lean), and nothing is
-    assumed of any callee. -/
+    assumed of any callee. (Unit U20b) A function may have stops (`Fn.stops`) and meets its
+    signature or reaches one of them (`Prog.soundStop`); a callee has none, so every callee
+    returns (callees that may stop are unit U20c). -/
 def Prog.ok (c : Code) : List Fn → Bool
   | [] => true
   | f :: fs =>
     f.check c &&
-    (f.callees.all fun p => fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) &&
+    (f.callees.all fun p => fs.any fun f' =>
+      f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 && f'.stops.isEmpty) &&
     Prog.ok c fs
 
 /-- A set with assumed callees (unit U9c): as `Prog.ok`, but a callee in a table may also be one of
@@ -1062,7 +1089,7 @@ def Prog.okA (c : Code) (A : List (Word × Typed.Sig × Dom)) : List Fn → Bool
   | f :: fs =>
     f.check c &&
     (f.callees.all fun p =>
-      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2) ||
+      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 && f'.stops.isEmpty) ||
       (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2 == p.2.2)) &&
     Prog.okA c A fs
 
