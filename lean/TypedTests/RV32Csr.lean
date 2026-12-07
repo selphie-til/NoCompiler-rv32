@@ -15,7 +15,10 @@ may take any value after every step (`Perm.Havoc` says nothing of `State.csr`).
   (`csrReadOnly`); the destination is a fresh unknown word. Hand-written (llvm-mc 23,
   `-triple=riscv32 -mattr=+c,+zicsr`): `csrr a0, mstatus` (accepted, `Meets` from `check_sound`); two
   reads of `cycle` whose difference is claimed to be 0 (refused at `ret`); a read of `mnxti`
-  (`0x345`, not in `csrRead`: refused); a `csrrs` with `rs1 ≠ x0`, which writes (refused).
+  (`0x345`, not in `csrRead`: refused); a `csrrs` with `rs1 ≠ x0`, which writes `cycle` (refused).
+* (unit U19c) The checker also accepts a write of `mintthresh` (`csrOk`: the CSR clause of
+  `InstrOk`). `csrw mintthresh, a0` (the bytes of `vPortClearInterruptMaskFromISR` without its
+  `nop`s) is accepted, `Meets` from `check_sound`; a write of `mtvec` or `pmpcfg0` is refused.
 
 Not part of the trusted base: nothing depends on this file.
 -/
@@ -154,5 +157,54 @@ example : (Instr.csr .rc a0 (.reg 0) 0xFB1).effect = .write a0 .any := by decide
 example : (Instr.csr .rs a0 (.imm 0) 0xF14).effect = .write a0 .any := by decide
 example : (Instr.csr .rs a0 (.reg a1) 0xC00).effect = .reject := by decide
 example : (Instr.csr .rs a0 (.imm 8) 0x300).effect = .reject := by decide
+
+/-! ## Writes of `mintthresh` (unit U19c) -/
+
+/-- `csrw mintthresh, a0` (`csrrw x0, 0x347, a0`), `ret`. -/
+def clearCode : Code := Code.single 0x42000000 #[0x1073, 0x3475, 0x8082]
+
+example : clearCode.fetch 0x42000000 = some ⟨.csr .rw 0 (.reg a0) 0x347, 4⟩ := by decide
+
+/-- `in a0: int(v)`: any value may be written. -/
+def clearFn : Fn :=
+  let E : Ty := ⟨[(a0, .var 0)] ++ keptTy, [], .search, []⟩
+  { sig := { params := [0], inRegs := [(a0, .var 0)] }, entry := 0x42000000, size := 3,
+    regVar := keptVars, fresh := 30, types := [(0, E), (2, E)] }
+
+theorem clear_check : clearFn.check clearCode = true := by decide +kernel
+
+/-- A function that writes its argument to `mintthresh` meets its signature (safety only). -/
+theorem clear_meets (T : TokEnv) :
+    Meets clearCode [(0x42000000, 6)] 0x42000000 T { params := [0], inRegs := [(a0, .var 0)] } :=
+  clearFn.check_sound clearCode T clear_check rfl
+
+/-- info: 'TypedTests.RV32Csr.clear_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms clear_meets
+
+/-- `csrw mtvec, a0` (the trap vector), `ret`; `csrw pmpcfg0, a0` (memory protection), `ret`. -/
+def mtvecCode : Code := Code.single 0x42000000 #[0x1073, 0x3055, 0x8082]
+def pmpCode : Code := Code.single 0x42000000 #[0x1073, 0x3a05, 0x8082]
+
+example : mtvecCode.fetch 0x42000000 = some ⟨.csr .rw 0 (.reg a0) 0x305, 4⟩ := by decide
+example : pmpCode.fetch 0x42000000 = some ⟨.csr .rw 0 (.reg a0) 0x3A0, 4⟩ := by decide
+
+/-- Refused at the write: `csrWrite` holds `mintthresh` only. -/
+example : clearFn.check mtvecCode = false := by decide +kernel
+example : clearFn.instr mtvecCode 0 = false := by decide +kernel
+example : clearFn.check pmpCode = false := by decide +kernel
+example : clearFn.instr pmpCode 0 = false := by decide +kernel
+
+/-- The write rule on the encoding: `csrrw a5, mintthresh, a5` (`vPortEnterCritical`) reads and
+    writes `mintthresh`, and `a5` is an unknown word; `csrwi`, `csrrsi` and `csrrci` with a nonzero
+    immediate write it too. A write of any other CSR is refused, also of one in `csrRead`. -/
+example : (Instr.csr .rw a5 (.reg a5) 0x347).effect = .write a5 .any := by decide
+example : (Instr.csr .rw 0 (.imm 7) 0x347).effect = .write 0 .any := by decide
+example : (Instr.csr .rs a0 (.imm 8) 0x347).effect = .write a0 .any := by decide
+example : (Instr.csr .rc a0 (.reg a1) 0x347).effect = .write a0 .any := by decide
+example : (Instr.csr .rw 0 (.reg a0) 0x305).effect = .reject := by decide
+example : (Instr.csr .rw 0 (.reg a0) 0x3A0).effect = .reject := by decide
+example : (Instr.csr .rw 0 (.reg a0) 0xB00).effect = .reject := by decide
+example : (Instr.csr .rs a0 (.reg a1) 0x300).effect = .reject := by decide
 
 end TypedTests.RV32Csr

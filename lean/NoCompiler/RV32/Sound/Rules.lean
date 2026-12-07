@@ -23,7 +23,7 @@ theorem effect_jalr (rd rs1 : Reg) (off : BitVec 12) :
       if rd = 0 ∧ rs1 = Reg.ra ∧ off = 0 then .ret else if rd = Reg.ra then .call else .reject := rfl
 
 theorem effect_csr (op : CsrOp) (rd : Reg) (src : CsrSrc) (c : BitVec 12) :
-    (Instr.csr op rd src c).effect = if csrReadOnly op src c then .write rd .any else .reject := rfl
+    (Instr.csr op rd src c).effect = if csrOk op rd src c then .write rd .any else .reject := rfl
 
 theorem effect_branch {i : Instr} {op : BrOp} {rs1 rs2 : Reg} {off : Word}
     (h : i.effect = .branch op rs1 rs2 off) : ∃ off', i = .branch op rs1 rs2 off' ∧ off = off'.signExtend 32 := by
@@ -165,33 +165,42 @@ theorem effect_auipc {i : Instr} {rd : Reg} {imm : BitVec 20} (h : i.effect = .a
 
 /-! ### Writes -/
 
+/-- A register write after a change of the CSRs is the register write with those CSRs. -/
+theorem State.setReg_setPc_csr (s : State) (cs : BitVec 12 → Word) (rd : Reg) (v p : Word) :
+    (({ s with csr := cs } : State).setReg rd v).setPc p = { (s.setReg rd v).setPc p with csr := cs } := by
+  unfold State.setReg State.setPc
+  split <;> rfl
+
+/-- The instruction writes `rd` and goes to the next one; (unit U19c) a CSR instruction also writes
+    its CSR, so the state after it is the register write with other CSRs (`cs`). -/
 theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm}
     (h : Holds f ι0 S s ι) {i : Instr} {rd : Reg} {form : Form} (he : i.effect = .write rd form)
     (len : Nat) :
-    InstrOk P i s ∧ ∃ v, exec i len s = some ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 len)) ∧
+    InstrOk P i s ∧ ∃ v cs, exec i len s =
+      some { (s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 len) with csr := cs } ∧
       form.Writes s v := by
   cases i with
   | lui rd' imm =>
     simp only [Instr.effect, Effect.write.injEq] at he
     obtain ⟨rfl, rfl⟩ := he
-    exact ⟨trivial, _, rfl, rfl⟩
+    exact ⟨trivial, _, _, rfl, rfl⟩
   | iop op rd' rs1 imm =>
     cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
-      | exact ⟨trivial, _, rfl, rfl⟩
-      | exact ⟨trivial, _, rfl, trivial⟩
-      | exact ⟨trivial, _, rfl, bool32_le _⟩
+      | exact ⟨trivial, _, _, rfl, rfl⟩
+      | exact ⟨trivial, _, _, rfl, trivial⟩
+      | exact ⟨trivial, _, _, rfl, bool32_le _⟩
   | shift op rd' rs1 sh =>
     cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
-      | exact ⟨trivial, _, rfl, rfl⟩
-      | exact ⟨trivial, _, rfl, trivial⟩
+      | exact ⟨trivial, _, _, rfl, rfl⟩
+      | exact ⟨trivial, _, _, rfl, trivial⟩
   | rop op rd' rs1 rs2 =>
     cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
-      | exact ⟨trivial, _, rfl, rfl⟩
-      | exact ⟨trivial, _, rfl, trivial⟩
-      | exact ⟨trivial, _, rfl, bool32_le _⟩
+      | exact ⟨trivial, _, _, rfl, rfl⟩
+      | exact ⟨trivial, _, _, rfl, trivial⟩
+      | exact ⟨trivial, _, _, rfl, bool32_le _⟩
   | auipc rd imm => simp [Instr.effect] at he
   | jal rd off => rw [effect_jal] at he; split at he <;> (try split at he) <;> cases he
   | jalr rd rs1 off => rw [effect_jalr] at he; split at he <;> (try split at he) <;> cases he
@@ -204,11 +213,15 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
     · rename_i hc
       simp only [Effect.write.injEq] at he
       obtain ⟨rfl, rfl⟩ := he
-      simp only [csrReadOnly, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hc
-      obtain ⟨hw, hc⟩ := hc
-      refine ⟨⟨fun _ => hc, fun h => by rw [hw] at h; cases h⟩, s.csr c, ?_, trivial⟩
-      simp only [exec, hw]
-      rfl
+      simp only [csrOk, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hc
+      obtain ⟨hr, hw⟩ := hc
+      refine ⟨⟨fun h => hr.resolve_left (by simp [h]), fun h => hw.resolve_left (by simp [h])⟩,
+        s.csr c, ?_⟩
+      cases hwr : op.writes src
+      · simp only [exec, hwr]
+        exact ⟨_, rfl, trivial⟩
+      · simp only [exec, hwr, ↓reduceIte]
+        exact ⟨_, congrArg some (State.setReg_setPc_csr s _ rd' _ _), trivial⟩
     · cases he
 
 
@@ -440,6 +453,11 @@ theorem loadTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
       ∀ x < f.fresh, ι' x = ι x :=
   loadTyOf_holds hpf hgv h op rd hne hslot
 
+/-- The havoc does not look at the CSRs of the plain result (unit U19c): a CSR write is invisible
+    to it. -/
+theorem Perm.Havoc.withCsr {P : Perm} {s s₁ s' : State} {cs : BitVec 12 → Word}
+    (h : P.Havoc s { s₁ with csr := cs } s') : P.Havoc s s₁ s' := ⟨h.regs, h.pc, h.mem⟩
+
 /-- A step that leaves sp where it was loses no byte of the stack region (`Perm.Havoc.mem_of_sp`):
     whatever the havoc makes of the result, which differs from the plain result only in the
     peripheral window, it lands where the plain result does, since the stack region misses the
@@ -492,7 +510,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
   cases he : d.instr.effect with
   | write rd form =>
     rw [he] at hs
-    obtain ⟨hok, v, hex, hval⟩ := write_sound (P := P) h he d.len
+    obtain ⟨hok, v, cs, hex, hval⟩ := write_sound (P := P) h he d.len
     by_cases hrd : rd = Reg.sp
     · subst hrd
       simp only [↓reduceIte] at hs
@@ -539,7 +557,9 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               have h2 := hsp x hx
               rw [State.reg_setPc]
               exact Spec.spOk_of_bounds hstkP hstkle (by omega) (by omega)
-            refine ⟨hok, _, hex, hspok, fun s' hh => ⟨_, List.mem_singleton_self _, ?_, ι, ?_, fun _ _ => rfl⟩⟩
+            refine ⟨hok, _, hex, hspok, fun s' hh' => ?_⟩
+            have hh := hh'.withCsr
+            refine ⟨_, List.mem_singleton_self _, ?_, ι, ?_, fun _ _ => rfl⟩
             · rw [hh.pc]
               simp only [State.setPc, hpc]
               exact Fn.pcOf_len k hlen
@@ -576,8 +596,8 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
       obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd hval
       have hs1 : ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
         rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
-      refine ⟨hok, _, hex, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hsp0 hstkle hstkio hfc hs1
-        ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
+      refine ⟨hok, _, hex, spOk_same hstkP hstkle h hsp hspv hs1, fun s' hh => lands_havoc_of_sp hsp0 hstkle hstkio
+        hfc hs1 ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩ s' hh.withCsr⟩
       simp only [State.setPc, hpc]
       exact Fn.pcOf_len k hlen
   | branch op rs1 rs2 off =>
