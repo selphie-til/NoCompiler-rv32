@@ -574,3 +574,58 @@ CSR の番号の取り出しをわざと 1 ずらした `Dump.lean` では、61,
 - 全 148 の `.ann`（新しい 5 つを含む）の `safe prove`（`--rom` つき、閉じた集合を広げる作業用のスクリプト）：145 が `proved`/`proved_assuming`、`__udivdi3` と `__umoddi3` は予定どおり拒否、`nc_sum_contradiction` は作業用のスクリプトの扱いで、U19a と同じ。時間の合計は 426 秒（U19a は 418 秒。差は新しい 5 つ）。
 - `scripts/rv32/coverage.py`（`--rom` の有無とも）：出力と `--json` が U19a と同じ。模型は CSR 命令を今も `PROFILE:Zicsr` として扱う（U19d で直す）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+## U19c の完了
+
+2026-12-07。`mintthresh` の書き込みの規則を検査器（Lean と Rust）に入れた。U19a の表（`csrWrite = [0x347]`）がすでに許していたので、信頼の根拠は変えていない。生成するモジュールの定理の文面と `lean::audit` が固定する文面も変えていない。コミットは `lean(rv32/U19c)`、`rust(rv32/U19c)`、`docs(rv32/U19c)`。
+
+### 規則と補題
+
+- `RV32/Check.lean`：U19b の `csrReadOnly` を `csrOk op rd src c := (!op.reads rd || decide (c ∈ csrRead)) && (!op.writes src || decide (c ∈ csrWrite))` に置き換えた。`InstrOk` の CSR の条件をそのまま判定するもので、受理する CSR 命令は `InstrOk` が許すものと一致する。効果は U19b と同じ `.write rd .any`。書いた値は記録しない（次のハボックで消え、読み戻せない）。
+- `RV32/Sound/Rules.lean`：
+  - `write_sound` の主張を、命令の後の状態が「レジスタを書いた状態の CSR の表を `cs` にしたもの」（`∃ v cs, exec i len s = some { (s.setReg rd v).setPc .. with csr := cs }`）とする形に広げた。CSR 以外の命令は `cs` が元の表で、構造体の η で `rfl` のまま通る。CSR の場合は、`op.writes src` で分け、書くときは `State.setReg_setPc_csr`（CSR を書いた後のレジスタの書き込みは、レジスタを書いた状態の CSR を変えたもの）で示す。
+  - `Perm.Havoc.withCsr`：`P.Havoc s { s₁ with csr := cs } s'` から `P.Havoc s s₁ s'`。ハボックは `s₁` の `regs`、`pc`、`mem`、sp しか見ないので、3 つの欄をそのまま渡す。`succs_sound` の書き込みの場合（sp を書くものと書かないもの）は、これで今までの証明に戻す。ほかの場合は変えていない。
+
+### Rust の写しと `--assume` の発見法
+
+- `check.rs`：`csr_ok`（`csrOk` の写し）。`csr_refusal` は、表の外の読み出しと、`mintthresh` 以外への書き込みを拒否の理由として返す（`it writes CSR 0x305, which is not in csrWrite (mintthresh; ...)`）。
+- 発見法は `csr_refusal` を使うので、`mintthresh` を書く callee を通す。`_multi_heap_lock` を `--assume vPortEnterCritical=... --assume xPortInIsrContext=...` で `proved_assuming` にした（CLI のテスト）。
+
+### テスト
+
+- `lean/TypedTests/RV32Csr.lean`：`csrw mintthresh, a0; ret` が通り、`check_sound` で `Meets`（公理は標準の 3 つ）。`csrw mtvec, a0` と `csrw pmpcfg0, a0` は `check = false`、命令 0 で `instr = false`。効果の例：`csrrw a5, 0x347, a5`、`csrwi 0x347, 7`、`csrrsi a0, 0x347, 8`、`csrrc a0, 0x347, a1` は `.write`、`mtvec`、`pmpcfg0`、`mcycle`、`mstatus` への書き込みは `.reject`。
+- `tests/csr/mod.rs`：受理に `csr_mintthresh`（`csrrw a0, 0x347, a0`）、`csr_clear`（`csrw` の後に読み戻し）、`csr_threshi`（即値の形と、ビットを立てる、落とす）を足した（受理 6）。命令の拒否は 7（`csrrw mintthresh` を受理へ移した）。Rust と Lean が同じ判定をすることを `rv32_lean.rs` が確かめる。
+- 実際の関数の拒否（`rv32_check.rs` の `a_real_csr_write_outside_the_write_table_is_refused`）：`rv_core_critical_regs_save`（`csrw mscratch, t0` で始まる）に、拒否される命令の後ごとに `join` を置いた `.ann`（18 個）で、最初の拒否が命令 0 の `[profile]`（`writes CSR 0x340, which is not in csrWrite`）になり、`mcause`、`mtval`、`mie`、`mip`、`mepc` の読み出しも `not in csrRead` で拒否される。
+- `rv32::assume` の単体テスト：`csrrw a5, 0x347, a5` が通るようになった。
+- CLI（`safe_prove_proves_functions_with_csr_instructions`）：U19b の集合、U19c の集合（下の 11 関数、1 回の Lean の実行）、`_multi_heap_lock` の `--assume` の 3 回。
+
+### 証明した関数
+
+対象の 10 関数をすべて `proved` にした。手元（macOS arm64）で、`--rom` をつけた 1 回の `safe prove` の閉じた集合（11 関数、呼び出し先の `xPortInIsrContext` を含む）で、全体 19.1 秒。
+
+| 関数 | CSR 命令 | `.ann` の要点 |
+| --- | --- | --- |
+| `vPortEnterCritical` | `csrrw a5, 0x347, a5`（しきい値を上げ、古い値を退避） | 大域 `port_uxCriticalNesting`、`port_uxOldInterruptState`（`rw`）、`+0x28` の `join` |
+| `xPortSetInterruptMaskFromISR` | `csrrw a0, 0x347, a0` | `out a0: int` |
+| `vPortClearInterruptMaskFromISR` | `csrw 0x347, a0` | 引数なし |
+| `__atomic_fetch_or_8` | 上の 2 つを呼ぶ | 借用 `p ↦ bytes[8] rw`、`4 ∣ p`、`stack 32` |
+| `_multi_heap_lock` | `vPortEnterCritical` と `xPortInIsrContext` を呼ぶ | 大域 3 つ、`stack 16` |
+| `esp_cache_sync_ops_enter_critical_section`、`periph_rcc_enter` | `vPortEnterCritical` への末尾呼び出し | 大域 2 つ（`rw`） |
+| `periph_rcc_acquire_enter`、`periph_rcc_release_enter` | `vPortEnterCritical` を呼ぶ | `in gp: int(__global_pointer$)`、大域 `ref_counts`（`ro`）、`0 ≤ i ∧ i < 13`、`stack 32` |
+| `esprv_intc_int_set_threshold`（ROM、`0x4001bdfc`） | `csrw 0x347, a0` | `stack 0` |
+
+`--assume` で呼び出し先を仮定したもの：`_multi_heap_lock`（`vPortEnterCritical` と `xPortInIsrContext` を仮定、5.8 秒）、`__atomic_fetch_or_8`（`xPortSetInterruptMaskFromISR` と `vPortClearInterruptMaskFromISR` を仮定、4.0 秒）。どちらも `proved_assuming`。
+
+### 設計からの違い
+
+- 設計案は、表にない CSR に書く実際の関数として `call_start_cpu0`（`csrw mtvec`）と `esp_cpu_configure_region_protection`（PMP）が CSR の命令で拒否されることを確かめるとしていた。どちらも CSR の命令に届く前に別の理由で止まる。`call_start_cpu0` は、最初の `rv_utils_dbgr_is_attached` の呼び出しが閉じた集合の外で `[call]`（その後に ROM の `ets_delay_us` の呼び出しと `auipc gp` が `csrw mtvec` より前にある）。`esp_cpu_configure_region_protection` は、戻らない `software_reset` の呼び出しの後の詰め物（`+0x19c` の 0 の parcel）が復号できず `[points]` で、記録が作れない（最初の CSR 命令は PMP ではなく PMA の `csrwi 0xbc0, 0`）。代わりに `rv_core_critical_regs_save` で、実際のバイト列の CSR の書き込みが拒否されることを確かめた。
+
+### 検査（手元、macOS arm64）
+
+- `(cd lean && lake build)`：678 ジョブで成功。`grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l` は 4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：すべて成功（`rv32_check` 79 件、`rv32_lean` 6 件）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：39 件成功。全体で 333 秒（U19b の 136 秒より長いのは、手元のメモリが足りずスワップしていたため。CSR のテストだけを走らせると 37 秒）。
+- 全 158 の `.ann`（新しい 10 個を含む）の `safe prove`（`--rom` つき、閉じた集合を広げる作業用のスクリプト）：155 が `proved`、`__udivdi3` と `__umoddi3` は予定どおり拒否、`nc_sum_contradiction` は作業用のスクリプトの扱いで、U19b と同じ。
+- `scripts/rv32/coverage.py`（`--rom` の有無とも）：出力と `--json` が U19a と同じ（模型の CSR 命令の扱いは U19d で直す）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
