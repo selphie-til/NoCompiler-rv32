@@ -420,3 +420,85 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 - `Meets → MeetsStop` は、任意の列への `Meets.toStop`（と `VerifiedImg.toStop`）として述べた。設計案の「`S = []` の場合」より一般で、U20b の合成で停止しない callee を呼び出し元の列に合わせるのにそのまま使える。
 - 補題は新しいファイル `RV32/Stop.lean` に置いた（設計案が挙げた選択肢の 1 つ）。`Spec.doneOrStop_nil` と `Spec.DoneOrStop.mono` を足した。
 - `trust.md` の新しい節「Stops (unit U20a, decided 2026-12-07)」は CSR の節の後、環境の仮定の一覧の前に置き、一覧に ABORT-1 を指す 1 行を足した。節には、停止の選言が pc だけを見ること（入口の `ra` が停止の番地と同じなら、その戻りも停止として数えられる。ABORT-1 がこの読みを支える）を書いた。設計案には書いていなかった点である。U20b で決まること（停止の表、関数ごとの列、`Prog.ok` の検査、`def stops_i` の監査、`proved_may_stop`）は、「まだどの結果も `MeetsStop` を述べない」と並べて予定として書いた。
+
+## U20b の完了
+
+2026-12-07。U20a と同じ人間の決定（質問 1〜10 はすべて推奨の答え）に従い、U20b（停止の呼び出しの規則。葉と、停止しない callee の集合）を実装した。コミットは `lean(rv32/U20b)` が 2 つ（検査器と健全性、`TypedTests`）、`rust(rv32/U20b)`、`docs(rv32/U20b)`。信頼の根拠（`Spec`、`Step`、`Sem`、`Isa`、`Machine`、`Adequacy`、共有の `Typed`）は U20a から変えていない。U20c（停止しうる callee の合成と `--assume`）と U20d（模型）には手をつけていない。CI は走らせていない（push していない）。
+
+### Lean の検査器と健全性
+
+`lean/NoCompiler/RV32/Check.lean`：
+
+- `Fn` に欄 `stops : List Word := []` を足した（`tails` の後）。既定が空なので、停止のない関数の `def fn` は今と同じ文面になる。
+- `Fn.stopOk k S i`：`jal` か `jalr` で `rd` が `x0` か `ra`、呼び出しと同じ `callTarget` の行き先が `stops` にあり、偶数で、`fullDom` の外。`Fn.instr` は `ruleAt || tailOk || stopOk` になった。`stopOk` の点には後続も、sp も、レジスタも、引数も求めない（経路はそこで終わり、定理は停止の点の状態について何も言わない）。停止の点より前の命令は各規則で検査されるので、停止への経路が作るフレームは `[sp]` の規則で `stack` に収まる。
+- `Prog.ok` と `Prog.okA` は callee の `stops` が空であることを求める（`&& f'.stops.isEmpty`）。設計案の「callee の列が呼び出し元の列に含まれる」は、U20b では callee の列が空なので常に成り立つ。包含の検査は U20c で callee が停止しうるようになるときに足す。
+- `fullDom` の定義を `dom` の直後に移した（`stopOk` が使う）。
+
+`lean/NoCompiler/RV32/Sound/`：
+
+- 新しいファイル `Stop.lean`：`stop_shape`、`stop_spec`、`stop_sound`。`stop_sound` は、生きた点で `stopOk` が真なら、その点から 1 歩で停止の番地に着き（`call_exec` か `tail_exec`）、そこで `D` を出て `DoneOrStop f.stops` が成り立つことを示す。`Dom.mem_append` と `Fn.dom_sub_fullDom` を `Prog.lean` からここへ移した（`Main.lean` が使い、`Prog.lean` は `Main.lean` を import するため）。
+- `Main.lean`：`point_sound` の事後条件を `DoneOrStop f.stops` にし、`stopOk` の場合を足した。新しい定理 `Fn.check_sound_stop_in`、`Fn.check_sound_stop`（`MeetsStop ... f.stops`）。`Fn.check_sound_in` と `Fn.check_sound` は `Meets` を述べ、引数 `(hns : f.stops = [] := by rfl)` を最後に足した。自動の引数なので、生成するモジュールの `fn.check_sound code T chk rfl` はそのまま通る。
+- `Prog.lean`：`Prog.soundAStop` と `Prog.soundStop`（各関数の `MeetsStop ... f.stops`）。callee は `stops` が空なので `MeetsStop.nil_iff` で `Meets` に戻して呼び出しの補題に渡す。`Prog.soundA` と `Prog.sound` は同じく `hns` を自動の引数で足し、`Meets` を述べる。
+
+### TypedTests
+
+`lean/TypedTests/RV32StopCheck.lean`。フィクスチャの `check_lock_nonzero`（0x408015c0、18 バイト）の実際のバイト列で、入口の制約がない（a0 が 0 になりうる）ときに `jal ra, __assert_func` が生きた点になる記録を書いた。
+
+- `chk`、`lock_meetsStop`：`stops := [0x40804036]` で `check = true`、`Fn.check_sound_stop` で `MeetsStop`。
+- 負例：`stops := []` と `stops := [abort]` で `instr` と `check` が偽。停止の番地が callee の領域の中なら `stopOk` が偽。`rd = x5` の `jal` は偽、`jal x0` は真、`ra` を定数にした `jalr` は真で、型のない `ra` の `jalr` は偽。`stack 0` で `check` が偽。
+- `dead_meets`：`where 0 < p ∧ p < 2^32` で呼び出しが死んだ点にある記録（`stops` は空）は、今までどおり `Fn.check_sound ... rfl` で `Meets` を述べる。
+- `Prog.ok`：`TypedTests/RV32Tail.lean` の集合で callee に `stops` を持たせると偽。`prog_meetsStop`：1 関数の集合の `Prog.soundStop`。
+- 公理は `propext`、`Classical.choice`、`Quot.sound` だけ。
+
+### Rust
+
+- `rv32/mod.rs`：`STOPS = ["abort", "__assert_func"]` と `stop_table(elf)`。ELF の `STT_FUNC` のシンボル（`function_symbols`）から名前ごとに番地を引く。シンボルがない名前は停止にならず、2 つ以上ある名前は `[set]` で拒否する。`--function` か `--assume` で停止の番地を名指すと `[set]` で拒否する。集合の callee の表に `stops` を入れ、仮定した callee は空にする。`call_sites(code)` は `call_targets` の各呼び出しの parcel の番号を返す版。
+- `rv32/infer.rs`：`build_as` が停止の表を受け取る（`build_in` は空の表）。U16 の `tails` はまず今までどおり（呼び出しの次の命令を後続にして）求め、その記録に停止がなければそれを返す。停止があるか記録が作れないときだけ、停止の番地への呼び出しの次の命令を後続にしない `tails` で作り直す（`xTaskGetIdleTaskHandleForCore` の後ろ向きの `beqz` が停止の塊に入るのを末尾として扱うため）。最初は常に作り直す形にしたが、`s_update_cache_state`（`abort` の呼び出しが死んだ点にある）の `tails` が `[[3, 4, 5], [17, 19]]` に変わってモジュールの文面が変わり、CLI のテスト `safe_prove_proves_backward_edges_into_a_tail` が落ちたので、この 2 段にした。各回の推論で、生きた点（死んだ型でない）の命令が `stopOk` と同じ条件を満たせば、その停止を記録の `stops` に入れ、次の命令には死んだ辺と同じく `Ty::bottom` を送る。`stops` は番地の昇順。
+- `rv32/check.rs`：`Callee.stops`、`Fn.stops`、`Fn::stop_at`（`stopOk` の写し）、`dom_mem`。`rule_at` は最初に `stop_at` を見る。停止しうる callee への呼び出しと末尾呼び出しは `[call]` で拒否する（「the callee `NAME` may stop ... (unit U20c)」）。質問 7 (a)：停止があり、生きた `ret` も停止でない末尾呼び出しもない関数は、`ensures false` がなければ `[ret]` で拒否する（`First::NoReturn`）。Lean の検査器はこの記録を受理するので、拒否したモジュールは `theorem chk : fn.check code = true` だけを述べる（偽の主張を書かないため）。
+- `rv32/lean.rs`：列が空でない関数は `def stops`（集合では `def stops_i`）を定義し、`def fn` に `, stops := stops` を足し、`meets` と `proved` が `MeetsStop ... stops` を述べる（集合は `Prog.soundStop`、仮定ありは `Prog.soundAStop`）。`lean::audit(text, stops)` と `lean::audit_set(text, stops, assumed)` は、各 `def stops` が記録の列と文字どおり同じで、ほかに `def stops` がないことを確かめる。列が空の関数のモジュールは今と同じ文面である。
+- `crates/nocompiler-rel/src/kernel/rv32.rs`：列が空でない関数は `proved_may_stop (stops NAME@ADDR, ...; ...)`、終了コード 0。行の `result` と台帳の `status` が `proved_may_stop`、どちらも `stops`（`name`、`address`）を持つ。仮定があるときは `proved_assuming` のまま `stops` を並べる。台帳の `meaning` に `proved_may_stop` を足した。
+- `rv32/cli.rs`：`safe check` の `checked` の行に `; stops NAME@ADDR, ...`。
+
+### 対象の関数
+
+`tests/rv32/fixtures/` に 6 つの `.ann` を足した。7 関数を 1 つの閉じた集合として `safe prove` した（Lean 1 回、7.1 秒（最初の実行は 9.9 秒））：
+
+| 関数 | 結果 | 停止 |
+| --- | --- | --- |
+| `rtc_clk_xtal_freq_get` | `proved_may_stop`（`out a0: int(r) where r = 40`） | `__assert_func` |
+| `mmu_hal_pages_to_bytes` | `proved_may_stop`（`join a0: int` を 1 つ） | `abort` |
+| `pcTaskGetName` | `proved_may_stop`（`global pxCurrentTCBs ro`、`join a5: int`） | `__assert_func` |
+| `xTaskGetIdleTaskHandleForCore` | `proved_may_stop`（`global xIdleTaskHandle ro`、オフセット 2 の `join`） | `__assert_func` |
+| `vPortExitCritical` | `proved_may_stop`（大域 2 つ、`stack 16`、末尾呼び出し） | `__assert_func` |
+| `vPortClearInterruptMaskFromISR` | `proved` | なし |
+| `prvDeleteTCB.part.0` | `proved_may_stop`（`ensures false`） | `__assert_func` |
+
+`rtc_clk_xtal_freq_get` 単独では 2.5 秒（最初の実行はキャッシュがなく 41.2 秒）。`vPortExitCritical` を `--assume vPortClearInterruptMaskFromISR=...` で証明すると `proved_assuming`（`stops __assert_func@0x40804036` を並べる。モジュールは `Prog.soundAStop`、2.8 秒）。`prvDeleteTCB.part.0` は `ensures false` を外すと `[ret]` で拒否され、Lean は走らない。
+
+`check_lock_nonzero` は今の `.ann` で `proved` のまま（列は空）。`where p ≠ 0` にすると、停止の経路が生きるので `stack 0` では `[sp]`（オフセット 2）で拒否され、`stack 16` にすると停止つきで受理される。設計案の「`where p ≠ 0` で停止つきの結果になる」は `stack 16` を足したときの話である。`esp_mspi_get_io` と `esp_reset_reason_set_hint` の範囲を広げた変種も同じく `[sp]` になる。CLI と Rust のテストの期待（`[call] the call goes to __assert_func`）をこれに直した。
+
+### テスト
+
+- Rust（`crates/nocompiler-typed/tests/rv32_check.rs`）：停止の表、4 つの葉の `stops`、集合の各関数の列、`ensures false` のない常に停止する関数の拒否（`First::NoReturn`、モジュールに `meets` がない）、停止を `--function` と `--assume` で名指したときの拒否、停止しうる callee への呼び出しの拒否。既存の 2 つのテストの期待を直した。
+- Rust と Lean の一致（`rv32_lean.rs`）：`lean_decides_what_rust_decides` に、5 つの対象と `check_lock_nonzero` の `where p ≠ 0`、`stack 16` を受理の例として、`rtc_clk_xtal_freq_get` の `stack 0` と `prvDeleteTCB.part.0` の `ensures false` なしを拒否の例として足した（同じ Lean の実行の中）。`lean_decides_a_closed_set` に `vPortExitCritical` の集合（`MeetsStop` と `Meets`、公理が 3 つ）と、`stops_0` を `abort` に書き換えたモジュール（`Prog.ok` が偽）を足し、監査が記録と違う列を拒否することも見た。
+- CLI（`crates/nocompiler-cli/tests/rv32.rs`）：`safe_prove_proves_functions_that_may_stop`。7 関数の集合を 1 回の Lean で証明し、出力の行、`--out` の行、台帳の `status` と `stops` を確かめる。`ensures false` のない `prvDeleteTCB.part.0` は `check` と `prove` で Lean の前に拒否される。
+
+### 確かめたこと
+
+macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた。
+
+- `(cd lean && lake build)`：686 jobs で成功。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`（CI と同じ 4 つの環境変数）：16 スイートで 183 件成功、1 件 ignored、失敗 0。一部は手元にないオラクル（`ld.lld`、`qemu-riscv64`、Sail）のため何も測らずに通った（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32`：40 件成功（530 秒）。新しいテストは Lean を 1 回走らせる。
+- 生成するモジュールの文面：U20b の前の Rust（`71d64257` と同じ `crates/`）と後のバイナリで、フィクスチャの集合ごとに `safe check --rom --export-lean` の `.lean` と出力（時間を除く）を比べた。前のバイナリが受理していた 155 のモジュールは `cmp` で同じ、出力は 164 のうち 158 が同じで、違う 6 つは新しい対象（前は `[call]` で拒否）。`safe prove --log-dir` でも `nc_sum`、`realtime_getres` と `esp_system_get_time_resolution` の集合、`realtime_getres` の `--assume` の 3 つが U20a の記録と `cmp` で同じだった。
+- フィクスチャの全 `.ann`（164）の `safe prove --rom`（U17c の作業用スクリプトに `proved_may_stop` を足したもの）：161 が `proved`、`proved_assuming`、`proved_may_stop` のどれか（`proved_may_stop` は新しい 6 つだけ）。残りは U20a のときと同じ 3 つ（`__udivdi3`、`__umoddi3`、`nc_sum_contradiction`）。
+- `cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings`：成功。
+
+### 設計案からの違い
+
+- `Prog.ok` が確かめるのは「callee の列が空」で、設計案の「callee の列が呼び出し元の列に含まれる」ではない。U20b では停止しうる callee を受理しないので同じことで、包含は U20c で足す。
+- 常に停止する関数を `ensures false` なしで拒否する規則（質問 7 (a)）は Rust だけにある。Lean の `Fn.check` はその記録を受理し、そのとき定理は `MeetsStop`（戻るなら事後条件、または停止）で正しい。拒否したモジュールは `fn.check code = true` だけを述べる。
+- `check_lock_nonzero` の `where p ≠ 0` は `stack 16` を足して受理される（上記）。
+- 設計案の負例「停止の前に権限の外へ書く関数」は、停止に固有の規則ではない（停止の点より前の命令は今までどおり各規則で検査される）ので、専用の例は足していない。「停止の前に `stack` を超える関数」は `TypedTests` の `stack 0` と、Rust と Lean の一致の `rtc_clk_xtal_freq_get` の `stack 0` で確かめた。どちらも停止の命令ではなく、その前の `addi sp, sp, -16` で拒否される（`stopOk` は sp を見ない）。

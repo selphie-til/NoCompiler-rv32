@@ -828,7 +828,7 @@ Not known (docs/rv32/u19-zicsr-design.md, "分からないこと"): where the TR
 matter here since no value is used; and whether an unimplemented CSR number on the ESP32-C61 traps or
 reads 0, which the tables keep out of a proved run.
 
-### Stops (unit U20a, decided 2026-12-07)
+### Stops (units U20a and U20b, decided 2026-12-07)
 
 A C `assert` or `abort` on a path a run may take: the function returns as its signature says, or it
 stops in a function that never comes back (docs/rv32/u20-noreturn-design.md, option (n2) with question
@@ -864,14 +864,37 @@ its state, and so would a return to an entry `ra` that happens to equal a stop a
 says nothing more of that return). ABORT-1 below is what makes this reading right: from a stop, the
 function's code does not run again.
 
-No result states `MeetsStop` yet: the checker does not accept a call to a stop until unit U20b. As
-decided (questions 3, 6 and 9), the stop table will be the firmware's `abort` and `__assert_func`
-(`0x40803fc0` and `0x40804036` in `tests/rv32/fixtures/esp32c61.elf`), looked up by name among the ELF's
-`STT_FUNC` symbols, not the ROM functions of the same names; each function's list will be the stops it
-calls at a live point and its callees' lists; `Prog.ok` will check that no stop is in the function's
-`fullDom` and that a callee's list is in its caller's; the module will define each list as `def stops_i`,
-pinned by the audit; and a function with a non-empty list will be reported `proved_may_stop` (exit code
-0), with its stops by name and address, while `proved` keeps meaning that every run returns.
+Since unit U20b the checker accepts a call or a jump to a stop at a live point, and a function that
+makes one gets a `MeetsStop` result. As decided (questions 3, 6 and 9):
+
+- The stop table is the firmware's `abort` and `__assert_func` (`0x40803fc0` and `0x40804036` in
+  `tests/rv32/fixtures/esp32c61.elf`), looked up by name among the ELF's `STT_FUNC` symbols
+  (`rv32::STOPS`, `rv32::stop_table`), not the ROM functions of the same names. A name with no symbol
+  gives no stop; a name with two or more is refused. A stop cannot be a function of the set or an
+  assumed callee. The table is in the Rust front end, so it is not trusted: what the theorem states is
+  the list in the module, which the reader reads by address.
+- `Fn.stops` (`RV32/Check.lean`) is the record's list. `Fn.stopOk` accepts `jal`/`jalr` with `rd`
+  `x0` or `ra` whose target (the same `callTarget` as a call) is in `stops`, even, and outside
+  `fullDom` (`Fn.instr`). Nothing else is asked of the point: not its successors (the path ends
+  there), nor sp, the registers or the arguments, since the theorem says nothing of the state at a
+  stop. The instructions before it are checked by their own rules (the frame by `[sp]`). `Fn.check_sound_stop` and `Prog.soundStop` (`RV32/Sound/Main.lean`,
+  `Prog.lean`) give `MeetsStop ... f.stops`; `Fn.check_sound` and `Prog.sound` still give `Meets` and
+  ask for `f.stops = []` (by `rfl`), so a module without stops is the text it was before.
+- `Prog.ok` and `Prog.okA` refuse a callee with stops (a callee's list must be empty); a callee that
+  may stop is unit U20c. The Rust front end refuses it too, with a message naming the callee's stops.
+- The Rust record builder lists the stops called at live points (as the Lean checker accepts them) in
+  increasing order of address. A point reached only from the stop call (the instruction after it) is
+  dead, as after a dead edge (unit U11).
+- A function with stops and no live return (every path stops) is refused by Rust unless its signature
+  says `ensures false`; the theorem then says it never returns. The Lean checker accepts such a record
+  (the rule is in Rust only); the module of a refused one states only `fn.check code = true`.
+- The module defines the list as `def stops` (`def stops_i` in a set) when it is not empty; `meets`
+  and `proved` (`meets_i`, `proved_i`) state `MeetsStop ... stops`. The audit (`lean::audit`,
+  `lean::audit_set`) pins each `def stops` to the record's list, byte for byte, and refuses any other.
+- `safe prove` reports a function with stops as `proved_may_stop (stops NAME@ADDR, ...; ...)`, exit
+  code 0; its row's `result` and its ledger `status` are `proved_may_stop`, and both list `stops`
+  (name, address). `proved` keeps meaning that every run returns. With assumed callees the word stays
+  `proved_assuming` and the stops are listed in the same way.
 
 The assumption (question 5 (a)), not part of a theorem:
 
@@ -926,7 +949,8 @@ is part of a theorem:
   and is outside the theorem; a base narrowed to two addresses passes it.
 - Nothing writable holds the code, and the code is not changed while it runs.
 - What a peripheral access may do: IO-1 to IO-3 ("The peripheral window" above). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
-- A stop never comes back: ABORT-1 ("Stops" above, unit U20a); no result rests on it yet.
+- A stop never comes back: ABORT-1 ("Stops" above, unit U20a). The `proved_may_stop` results
+  (unit U20b) rest on it.
 - ECALL, EBREAK, MRET, WFI, atomics and fences are not in the model. The CSR instructions are
   (unit U19a), with CSR-1 to CSR-3 ("CSR instructions" above).
 

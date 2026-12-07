@@ -73,6 +73,21 @@ xPortCheckValidTCBMem: REJECTED xPortCheckValidTCBMem+0x0 (0x420057bc): [call] a
 
 The other `[call]` messages are a call into the ROM region (`0x40000000` to `0x407fffff`), a call to the function itself, a call through a register that is not a known constant, a callee whose signature a call cannot use (a capability other than a borrowed global variable, globals that overlap while one is `rw`, `partial`, a parameter no `in` register carries), a callee global this function does not cover (unit U15b), a callee that never returns (`ensures false`), and a call whose argument types, entry constraint or stack do not follow. Two functions that call each other, a function named twice, and functions whose bytes overlap (two names of one function) are `REJECTED [set] ...` with status 1. If any function of the set is rejected, `safe prove` sends none of them to Lean.
 
+#### Calls to a stop (unit U20b)
+
+A call or jump to a stop at a point the facts allow (unit U20b, [u20-noreturn-design.md](../rv32/u20-noreturn-design.md)) ends that path. The stops are the firmware's `abort` and `__assert_func`, found by name among the ELF's function symbols (`0x40803fc0` and `0x40804036` in `tests/rv32/fixtures/esp32c61.elf`); the ROM functions of the same names are not stops. The instruction is `jal` or `jalr` with `rd` `x0` or `ra` (a call, or a jump the compiler made) whose target is even and outside the function's region. Nothing else is asked of it (not sp, the registers or the arguments: the theorem says nothing of the state at a stop), and what comes after it is not checked, since nothing runs there from this path. The instructions before it are checked as usual, so the frame the path to the stop makes must be inside `stack` (`[sp]` otherwise). The function's theorem is then `MeetsStop ... stops`: every run returns as the signature says, or it reaches the entry of one of the stops it calls. `safe check` adds `; stops NAME@ADDR, ...` inside the parentheses, before the globals and peripheral blocks:
+
+```text
+rtc_clk_xtal_freq_get: checked (102 queries, 12765 µs; stops __assert_func@0x40804036; peripheral reads PCR)
+```
+
+The `.ann` files `rtc_clk_xtal_freq_get`, `mmu_hal_pages_to_bytes` (`abort`), `pcTaskGetName`, `xTaskGetIdleTaskHandleForCore`, `vPortExitCritical` (with its tail callee `vPortClearInterruptMaskFromISR`) and `prvDeleteTCB.part.0` in `tests/rv32/fixtures/` need this rule. A call that is never made is still accepted as in unit U11, and does not list the stop. Refused:
+
+- A function every path of which ends at a stop (no `ret` and no tail call at a point the facts allow), unless its signature says `ensures false`: `[ret] every path of this function that the facts allow ends at a stop (`__assert_func` (0x40804036)): it never returns, and its signature must say so with `ensures false` (the theorem then says that it never returns)`, status 1, and Lean is not run. `prvDeleteTCB.part.0.ann` has `ensures false`.
+- A call to a function of the set or an assumed callee that has stops: `[call] the callee `NAME` may stop (...); a call to a callee that may stop is not supported yet (unit U20c): every callee of a set returns`.
+- A stop named with `--function` or `--assume`: `REJECTED [set] `abort` (0x40803fc0) is a stop: it never returns to its caller ...`, status 1.
+- An image in which a stop's name names two function symbols, `[set]`.
+
 ### `safe prove ELF --function SYM --ann FILE.ann` (riscv32)
 
 ```sh
@@ -121,6 +136,12 @@ realtime_getres: proved_assuming (assumes esp_system_get_time_resolution@0x40800
 
 With two or more proved functions the `proved set of N: ...; calls ...` part of the closed-set line follows the assumption list.
 
+A function with stops (unit U20b, "Calls to a stop" above) is `proved_may_stop`, exit code 0, with its stops by name and address first in the parentheses; the module defines `def stops` (`def stops_i` in a set), its `meets` and `proved` state `MeetsStop ... stops`, and the audit pins the list to the record's. The other functions of the set keep `proved`, which still means that every run returns. `--out` rows have `result: proved_may_stop` and `stops` (`name`, `address`); the ledger entry has `status: proved_may_stop` and the same `stops`. With an assumed callee the word stays `proved_assuming`, and the stops are listed the same way. What it rests on (ABORT-1: a stop never comes back) is in [trust.md](../isa/trust.md#stops-units-u20a-and-u20b-decided-2026-12-07).
+
+```text
+rtc_clk_xtal_freq_get: proved_may_stop (stops __assert_func@0x40804036; peripheral reads PCR; theorem RV32Prove.fn_rtc_clk_xtal_freq_get.proved; axioms propext, Classical.choice, Quot.sound; 2.5 s)
+```
+
 
 `proved_assuming` is a different word from `proved`: it means "if each listed callee, run on its own bytes, meets its listed signature". Nothing checks that; the exit status is 0 as for `proved` (the caller named the assumption), so a script that must not rely on an assumption has to look for the word. Every function of the run gets the word and the whole list, because one theorem states them all under one hypothesis. `--out` rows have `result: proved_assuming` and `assumes` (`name`, `address`, `signature`, `bytes`). The ledger entry has `status: proved_assuming` and `evidence.callees_assumed` with the same objects (`callees_proved` lists only the callees proved in the run). The meaning, the theorem text and what the contract may get wrong are in [trust.md](../isa/trust.md#an-assumed-callee-proved_assuming-unit-u9c-2026-12-04).
 
@@ -156,7 +177,7 @@ __call_Cache_Get_Line_Size: proved (closed set of 3: ...; calls Cache_Get_Line_S
 | Command | 0 | 1 | 3 | Other |
 | --- | --- | --- | --- | --- |
 | `safe check` | accepted, or the requested proof succeeded | rejected, or the requested proof was not established | invalid input, artifact I/O error, riscv32 typed assembly text or flags that do not apply to riscv32, a riscv32 `.ann` that does not parse | **2** `--function`/`--ann` with another target |
-| `safe prove` | the selected proofs succeeded | a proof was not established, or (riscv32) the Rust checker rejects the function or no entry state satisfies the precondition | unreadable source, unknown function, result-file error, riscv32 typed assembly text, riscv32 without `--function` and `--ann`, a riscv32 `.ann` that does not parse, `--ledger-from` for riscv32 | **2** `--function`/`--ann`/`--target` with another target, or more than one riscv32 image |
+| `safe prove` | the selected proofs succeeded (riscv32: `proved`, `proved_assuming`, `proved_may_stop`) | a proof was not established, or (riscv32) the Rust checker rejects the function or no entry state satisfies the precondition | unreadable source, unknown function, result-file error, riscv32 typed assembly text, riscv32 without `--function` and `--ann`, a riscv32 `.ann` that does not parse, `--ledger-from` for riscv32 | **2** `--function`/`--ann`/`--target` with another target, or more than one riscv32 image |
 | `safe verify-text` | `matches` | `differs` | invalid input | |
 | `safe disasm` | the function is listed | an instruction outside RV32IMC (the lines before it are printed) | not an RV32 ELF32 file, no such function | |
 | `equiv check` | `checker-accepted` | `unknown` | linked-range load error | |
