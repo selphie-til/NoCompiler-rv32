@@ -3898,6 +3898,8 @@ fn safe_prove_composes_callees_that_may_stop() {
         serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
     let f = &led["files"][0]["functions"][0];
     assert_eq!(f["status"], "proved_assuming", "{f}");
+    assert_eq!(f["stops"], want, "{f}");
+    assert_eq!(f["evidence"]["callees_assumed"][0]["stops"], want, "{f}");
     assert!(
         f["evidence"]["theorem"]
             .as_str()
