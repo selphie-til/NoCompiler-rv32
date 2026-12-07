@@ -828,7 +828,7 @@ Not known (docs/rv32/u19-zicsr-design.md, "分からないこと"): where the TR
 matter here since no value is used; and whether an unimplemented CSR number on the ESP32-C61 traps or
 reads 0, which the tables keep out of a proved run.
 
-### Stops (units U20a and U20b, decided 2026-12-07)
+### Stops (units U20a, U20b and U20c, decided 2026-12-07)
 
 A C `assert` or `abort` on a path a run may take: the function returns as its signature says, or it
 stops in a function that never comes back (docs/rv32/u20-noreturn-design.md, option (n2) with question
@@ -880,8 +880,29 @@ makes one gets a `MeetsStop` result. As decided (questions 3, 6 and 9):
   stop. The instructions before it are checked by their own rules (the frame by `[sp]`). `Fn.check_sound_stop` and `Prog.soundStop` (`RV32/Sound/Main.lean`,
   `Prog.lean`) give `MeetsStop ... f.stops`; `Fn.check_sound` and `Prog.sound` still give `Meets` and
   ask for `f.stops = []` (by `rfl`), so a module without stops is the text it was before.
-- `Prog.ok` and `Prog.okA` refuse a callee with stops (a callee's list must be empty); a callee that
-  may stop is unit U20c. The Rust front end refuses it too, with a message naming the callee's stops.
+- (Unit U20c) A callee may have stops. `Prog.okAS` (`RV32/Check.lean`; `Prog.ok` is it with nothing
+  assumed, `Prog.okA` with assumed callees that have no stops) asks that every function's stops be
+  apart from its full region and that every callee's stops (a later function's `Fn.stops`, or an
+  assumed entry's list) be among its caller's. `call_sound` and `tail_sound` (`RV32/Sound/Call.lean`,
+  `Tail.lean`) compose a callee's `MeetsStop` by `VerifiedImgStop.call_widen` (`RV32/Stop.lean`, the
+  `VerifiedImg.call_widen` of a callee with stops): a callee that returns goes on as before, and one
+  that reaches a stop leaves the caller's region at one of the caller's stops. `Prog.soundASStop` and
+  `Prog.soundAS` (`RV32/Sound/Prog.lean`) take an assumed callee's contract as `MeetsStop` with its own
+  list. The Rust record builder adds the stops of every callee of the table to the record's (called
+  at a live point or not), so a caller's list is its own live stops and its callees', through every
+  level; Rust refuses a record whose list misses a callee's stop (`[call]`) or holds a stop inside its
+  full region (`[set]`).
+- (Unit U20c, question 8 (a)) An assumed callee may stop. The `--assume` screen ends a path at `jal ra`
+  or `jal x0` to a stop, and at `jalr ra` or `jalr x0` through the register the `auipc` just before it
+  sets (which nothing else jumps to); a `ret` must still be reachable from the entry, and from every
+  reachable instruction a `ret` or a stop. The stops it reaches from the entry are the assumed
+  callee's list. When some assumed callee has a list, the module defines `def assumed` with a fourth
+  item per entry (its stops, pinned by the audit), decides `Prog.okAS`, and the hypothesis is
+  `hA : ∀ p ∈ assumed, MeetsStop code p.2.2.1 p.1 T p.2.1 p.2.2.2`: an entry without stops states
+  `MeetsStop ... []`, which is `Meets` (`MeetsStop.nil_iff`). When no assumed callee has a list the
+  module is the text it was before. Like the rest of the screen this is a heuristic, not a proof: the
+  list is what the screen sees, and a callee that reaches a stop through a path it does not see makes
+  the hypothesis false and the result vacuous.
 - The Rust record builder lists the stops called at live points (as the Lean checker accepts them) in
   increasing order of address. A point reached only from the stop call (the instruction after it) is
   dead, as after a dead edge (unit U11).
@@ -894,7 +915,9 @@ makes one gets a `MeetsStop` result. As decided (questions 3, 6 and 9):
 - `safe prove` reports a function with stops as `proved_may_stop (stops NAME@ADDR, ...; ...)`, exit
   code 0; its row's `result` and its ledger `status` are `proved_may_stop`, and both list `stops`
   (name, address). `proved` keeps meaning that every run returns. With assumed callees the word stays
-  `proved_assuming` and the stops are listed in the same way.
+  `proved_assuming` and the stops are listed in the same way; an assumed callee with stops shows them
+  after its signature (`(stops NAME@ADDR, ...)`), and its entry of the row's `assumes` and the
+  ledger's `callees_assumed` has `stops`.
 
 The assumption (question 5 (a)), not part of a theorem:
 
