@@ -1484,6 +1484,38 @@ fn a_csr_instruction_outside_the_tables_is_refused() {
     }
 }
 
+#[test]
+fn a_real_csr_write_outside_the_write_table_is_refused() {
+    // rv_core_critical_regs_save (0x40801030) starts with `csrw mscratch, t0`; a `join` after each
+    // refused instruction makes the record, and the first refusal is the CSR write
+    let mut a = String::from("#: fn rv_core_critical_regs_save []\n#:   stack  0\n");
+    for off in [
+        "4", "9e", "a2", "a6", "aa", "ae", "b2", "b6", "ba", "be", "c2", "ca", "d0", "dc", "e2",
+        "e6", "ea", "ee",
+    ] {
+        a.push_str(&format!(
+            "\n[at .Lrv_core_critical_regs_save_{off}]\n#: join\n"
+        ));
+    }
+    let (first, rs, msg) = rejected("rv_core_critical_regs_save", &a);
+    assert_eq!(first, First::Instr(0));
+    assert_eq!(rs[0], (Rule::Profile, Some(0)));
+    assert!(
+        msg.contains("writes CSR 0x340, which is not in csrWrite"),
+        "{msg}"
+    );
+    // its reads of mcause, mtval, mie, mip and mepc are outside csrRead
+    let c = run("rv_core_critical_regs_save", &a).unwrap();
+    for csr in ["0x342", "0x343", "0x304", "0x344", "0x341"] {
+        assert!(
+            c.outcome.rejects.iter().any(|r| r
+                .msg
+                .contains(&format!("reads CSR {csr}, which is not in csrRead"))),
+            "{csr}"
+        );
+    }
+}
+
 // ---- loads from the peripheral window (unit U14b) ----
 
 fn io_check(name: &str, ann_text: &str) -> Checked {

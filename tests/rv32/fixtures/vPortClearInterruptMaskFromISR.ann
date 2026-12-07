@@ -1,0 +1,10 @@
+# vPortClearInterruptMaskFromISR from esp32c61.elf (0x40804796, 12 bytes, IRAM): writes the CLIC
+# interrupt threshold back.
+#
+#   vPortClearInterruptMaskFromISR(v):  mintthresh := a0 (`csrw 0x347, a0`); nop; nop; nop; ret
+#
+# Safety only. Any value may be written to `mintthresh` (unit U19c), so a0 has no `in` clause. A
+# lowered threshold lets in only the interrupts ESP-IDF enabled after installing their handlers
+# (CSR-3, docs/isa/trust.md).
+#: fn vPortClearInterruptMaskFromISR []
+#:   stack  0

@@ -3512,10 +3512,12 @@ fn safe_prove_proves_callers_of_rom_functions() {
     }
 }
 
-/// Firmware functions with CSR instructions (docs/rv32/u19-zicsr-design.md), proved in one Lean
-/// run. Unit U19b: `panic_prepare_frame_from_ctx` reads `mstatus`, `mtvec` and `mhartid`;
-/// `esp_log_early_timestamp` reads `cycle` and calls the ROM's `ets_get_cpu_frequency`;
-/// `esp_log_timestamp` calls it (and tail-calls it) with four firmware callees.
+/// Firmware functions with CSR instructions (docs/rv32/u19-zicsr-design.md), proved in two Lean
+/// runs, and one caller with its CSR-writing callees assumed. Unit U19b (reads):
+/// `panic_prepare_frame_from_ctx` reads `mstatus`, `mtvec` and `mhartid`; `esp_log_early_timestamp`
+/// reads `cycle` and calls the ROM's `ets_get_cpu_frequency`; `esp_log_timestamp` calls it (and
+/// tail-calls it) with four firmware callees. Unit U19c (writes of `mintthresh`): FreeRTOS's
+/// critical sections and their callers, and the ROM's `esprv_intc_int_set_threshold`.
 #[test]
 fn safe_prove_proves_functions_with_csr_instructions() {
     const TEST: &str = "safe_prove_proves_functions_with_csr_instructions";
@@ -3540,50 +3542,92 @@ fn safe_prove_proves_functions_with_csr_instructions() {
     }
     let elf = fixture_elf();
     let rom = rom_elf();
-    let given = [
-        "panic_prepare_frame_from_ctx",
-        "esp_log_timestamp",
-        "esp_log_early_timestamp",
-        "ets_get_cpu_frequency",
-        "xTaskGetSchedulerState",
-        "xPortInIsrContext",
-        "xTaskGetTickCountFromISR",
-        "xTaskGetTickCount",
+    let sets: [(&[&str], &[&str]); 2] = [
+        (
+            &[
+                "panic_prepare_frame_from_ctx",
+                "esp_log_timestamp",
+                "esp_log_early_timestamp",
+                "ets_get_cpu_frequency",
+                "xTaskGetSchedulerState",
+                "xPortInIsrContext",
+                "xTaskGetTickCountFromISR",
+                "xTaskGetTickCount",
+            ],
+            &["__call_ets_get_cpu_frequency"],
+        ),
+        (
+            &[
+                "vPortEnterCritical",
+                "xPortSetInterruptMaskFromISR",
+                "vPortClearInterruptMaskFromISR",
+                "__atomic_fetch_or_8",
+                "_multi_heap_lock",
+                "esp_cache_sync_ops_enter_critical_section",
+                "periph_rcc_enter",
+                "periph_rcc_acquire_enter",
+                "periph_rcc_release_enter",
+                "xPortInIsrContext",
+                "esprv_intc_int_set_threshold",
+            ],
+            &[],
+        ),
     ];
-    let anns: Vec<String> = given.iter().map(|n| fixture_ann(n)).collect();
-    let mut args = vec!["safe", "prove", &elf as &str, "--rom", &rom];
-    for (n, a) in given.iter().zip(&anns) {
-        args.extend(["--function", n, "--ann", a]);
+    for (k, (given, stubs)) in sets.iter().enumerate() {
+        let anns: Vec<String> = given.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str, "--rom", &rom];
+        for (n, a) in given.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let ledger = dir.path(&format!("csr{k}.ledger.json"));
+        args.extend(["--ledger", &ledger]);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let all: Vec<&str> = given.iter().chain(stubs.iter()).copied().collect();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), all.len(), "{text}");
+        for (name, line) in all.iter().zip(&lines) {
+            assert!(
+                line.starts_with(&format!(
+                    "{name}: proved (closed set of {}: {}",
+                    all.len(),
+                    all.join(", ")
+                )),
+                "{line}"
+            );
+            assert!(
+                line.contains("axioms propext, Classical.choice, Quot.sound; "),
+                "{line}"
+            );
+        }
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        for f in led["files"][0]["functions"].as_array().unwrap() {
+            assert_eq!(f["status"], "proved", "{f}");
+        }
     }
-    let ledger = dir.path("csr.ledger.json");
-    args.extend(["--ledger", &ledger]);
-    let out = nc(&args);
+    // (unit U19c) the --assume screen passes a callee that writes mintthresh
+    let lock = fixture_ann("_multi_heap_lock");
+    let enter = format!("vPortEnterCritical={}", fixture_ann("vPortEnterCritical"));
+    let isr = format!("xPortInIsrContext={}", fixture_ann("xPortInIsrContext"));
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "_multi_heap_lock",
+        "--ann",
+        &lock,
+        "--assume",
+        &enter,
+        "--assume",
+        &isr,
+    ]);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
-    let all: Vec<&str> = given
-        .iter()
-        .copied()
-        .chain(["__call_ets_get_cpu_frequency"])
-        .collect();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), all.len(), "{text}");
-    for (name, line) in all.iter().zip(&lines) {
-        assert!(
-            line.starts_with(&format!(
-                "{name}: proved (closed set of {}: {}",
-                all.len(),
-                all.join(", ")
-            )),
-            "{line}"
-        );
-        assert!(
-            line.contains("axioms propext, Classical.choice, Quot.sound; "),
-            "{line}"
-        );
-    }
-    let led: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
-    for f in led["files"][0]["functions"].as_array().unwrap() {
-        assert_eq!(f["status"], "proved", "{f}");
-    }
+    assert!(
+        text.starts_with("_multi_heap_lock: proved_assuming (assumes vPortEnterCritical@0x408047a2: fn vPortEnterCritical [] borrow 1082167376 ↦ bytes[4] rw borrow 1082167372 ↦ bytes[4] rw stack 0; xPortInIsrContext@0x40804858: "),
+        "{text}"
+    );
 }

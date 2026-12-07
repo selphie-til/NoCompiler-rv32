@@ -3,9 +3,9 @@
 //! `llvm-mc -triple=riscv32 -mattr=+c,+zicsr -show-encoding` for the assembler text in the comment
 //! of each.
 //!
-//! (unit U19b) A CSR instruction that reads a CSR of `csrRead` and writes none is accepted, and its
-//! destination is a fresh unknown word every time. The refused programs read a CSR outside
-//! `csrRead`, write a CSR, or write sp or gp.
+//! (unit U19b) A CSR instruction that reads a CSR of `csrRead` is accepted, and its destination is a
+//! fresh unknown word every time; (unit U19c) so is one that writes `mintthresh`. The refused
+//! programs read a CSR outside `csrRead`, write one outside `csrWrite`, or write sp or gp.
 
 #![allow(dead_code)]
 
@@ -14,7 +14,14 @@ use nocompiler_rv::rv32_elf::Code;
 const BASE: u32 = 0x4200_0000;
 
 /// The accepted programs.
-pub const NAMES: &[&str] = &["csr_mstatus", "csr_twice", "csr_kinds"];
+pub const NAMES: &[&str] = &[
+    "csr_mstatus",
+    "csr_twice",
+    "csr_kinds",
+    "csr_mintthresh",
+    "csr_clear",
+    "csr_threshi",
+];
 
 /// The parcels of a hand-written function, by name.
 pub fn code(name: &str) -> Option<Code> {
@@ -38,8 +45,14 @@ pub fn code(name: &str) -> Option<Code> {
         "csr_mtvec" => &[0x1073, 0x3055, 0x8082],
         // csrw pmpcfg0, a0: memory protection; ret
         "csr_pmp" => &[0x1073, 0x3a05, 0x8082],
-        // csrrw a5, mintthresh, a5: raises the threshold (vPortEnterCritical); ret
-        "csr_mintthresh" => &[0x97f3, 0x3477, 0x8082],
+        // csrrw a0, mintthresh, a0: raises the threshold, a0 gets the old one (the bytes of
+        // xPortSetInterruptMaskFromISR without its `li`); ret
+        "csr_mintthresh" => &[0x1573, 0x3475, 0x8082],
+        // csrw mintthresh, a0 (vPortClearInterruptMaskFromISR); csrr a0, mintthresh; ret
+        "csr_clear" => &[0x1073, 0x3475, 0x2573, 0x3470, 0x8082],
+        // csrwi mintthresh, 7; csrrsi a0, mintthresh, 8; csrrc a1, mintthresh, a0; ret: the
+        // immediate forms, and a set and a clear of bits
+        "csr_threshi" => &[0xd073, 0x3473, 0x6573, 0x3474, 0x35f3, 0x3475, 0x8082],
         // csrr sp, mstatus; ret
         "csr_sp" => &[0x2173, 0x3000, 0x8082],
         // csrr gp, mstatus; ret
@@ -83,11 +96,26 @@ pub const REFUSED_CODE: &[(&str, &str, &str)] = &[
         "profile",
         "reads CSR 0x345, which is not in csrRead",
     ),
-    ("csr_set_cycle", "profile", "writes CSR 0xc00"),
-    ("csr_set_mie", "profile", "writes CSR 0x300"),
-    ("csr_mtvec", "profile", "writes CSR 0x305"),
-    ("csr_pmp", "profile", "writes CSR 0x3a0"),
-    ("csr_mintthresh", "profile", "writes CSR 0x347"),
+    (
+        "csr_set_cycle",
+        "profile",
+        "writes CSR 0xc00, which is not in csrWrite",
+    ),
+    (
+        "csr_set_mie",
+        "profile",
+        "writes CSR 0x300, which is not in csrWrite",
+    ),
+    (
+        "csr_mtvec",
+        "profile",
+        "writes CSR 0x305, which is not in csrWrite",
+    ),
+    (
+        "csr_pmp",
+        "profile",
+        "writes CSR 0x3a0, which is not in csrWrite",
+    ),
     ("csr_sp", "sp", ""),
     ("csr_gp", "gp", ""),
 ];
