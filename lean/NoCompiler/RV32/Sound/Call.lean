@@ -1,5 +1,6 @@
 import NoCompiler.RV32.Sound.Rules
 import NoCompiler.RV32.Call
+import NoCompiler.RV32.Stop
 
 /-
 Calls (unit U9b): what the rule of `Fn.callAfter` gives the proof. The callee's signature has the
@@ -640,7 +641,8 @@ theorem nest_call {P : Perm} {s0 s1 : State} {sf gs : Nat} (hP : P.stk = Spec.st
 /-- **A call.** From a state the point's type describes, the call instruction the rule accepts
     enters a callee of the table, which is verified and whose region and stack the caller's hold
     (`Perm.Nest`), and when the callee returns the state is at the next instruction, described by
-    the type after the call. -/
+    the type after the call. (Unit U20c) The callee may also reach one of its stops, each of which
+    is one of this function's and outside `D`: the run then leaves `D` at a stop of this function. -/
 theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 : Val} {S S' : Ty}
     {s s0 : State} {ι : Val} {P : Perm} {k : Nat} {d : Decoded}
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
@@ -657,9 +659,11 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
     (hlen : d.len = 2 ∨ d.len = 4) (hk' : k + d.len / 2 < f.size) (hDf : f.dom.sub D)
-    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
+    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
+      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     (hc : d.instr.effect = Effect.call) (hs : f.callAfter k S d.instr = some S') :
-    Reach c P D (fun s2 => Lands f ι0 ι s2 [(k + d.len / 2, S')]) s := by
+    Reach c P D (fun s2 => Lands f ι0 ι s2 [(k + d.len / 2, S')] ∨
+      (¬ InD D s2 ∧ s2.pc ∈ f.stops)) s := by
   unfold Fn.callAfter at hs
   rcases hT : f.callTarget k S d.instr with _ | t
   · rw [hT] at hs; cases hs
@@ -682,7 +686,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩, hfless⟩ := hcond
   have hok := calleeSigOk_spec hsig
   obtain ⟨hθ1, hθ2⟩ := callInst_spec hI
-  obtain ⟨hmeets, hsub⟩ := hcalls t g Dg hL
+  obtain ⟨⟨Sg, hmeets, hSg⟩, hsub⟩ := hcalls t g Dg hL
   have hex := call_exec (len := d.len) h hpc hc hT ht
   obtain ⟨s1, hs1⟩ : ∃ s1, s1 = (s.setReg Reg.ra (s.pc + BitVec.ofNat 32 d.len)).setPc t := ⟨_, rfl⟩
   rw [← hs1] at hex
@@ -748,10 +752,16 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   -- the caller's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
   -- callee reads no byte of them it does not share, since its ranges are shared bytes (its global
   -- variables) and its stack region is in the caller's
-  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh) hn
-    hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
+  refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh)
+    hn hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
       fun hm => hstksh x (hstkP ▸ hN.stk_mem hm) hx.1, hshio x hx.1⟩)
-    (fun s2 ⟨u, hagu, hd, hm⟩ => .done ?_)
+    (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
+  -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
+  rcases hds with hd | hds
+  case inr =>
+    have hpc2 : s2.pc ∈ Sg := hagu.pc ▸ hds
+    exact .inr ⟨(hSg _ hpc2).2, (hSg _ hpc2).1⟩
+  refine .inl ?_
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hd
   have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
   have hm2 : ∀ x, ¬ (Spec.stackRegion s1' g.stack).mem x → ¬ ioMem x → ¬ P.shMem x →

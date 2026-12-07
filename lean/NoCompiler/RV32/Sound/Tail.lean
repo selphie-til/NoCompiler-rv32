@@ -71,7 +71,8 @@ theorem tail_exec {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {k : Nat}
 
 /-- **A tail call.** From a state the point's type describes, the jump `tailOk` accepts enters a
     callee of the table, which is verified and whose stack the caller's holds; every way the callee
-    returns is a way this function returns (`Spec.Done`), outside its region. -/
+    returns is a way this function returns (`Spec.Done`), outside its region. (Unit U20c) Every way
+    the callee reaches one of its stops is a way this function reaches one of its own, outside `D`. -/
 theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : TokFp} {S : Ty}
     {s s0 : State} {ι : Val} {k : Nat} {d : Decoded}
     (hst : f.structOk = true) (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
@@ -80,10 +81,11 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f (f.entryVal ιp s0) S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
     (hd : InD D s)
-    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
+    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
+      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     (htl : f.tailOk k S d.instr = true) :
     Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
-      (fun s2 => ¬ InD D s2 ∧ (Sig.spec f.sig T).Done (ιp, F) s0 s2) s := by
+      (fun s2 => ¬ InD D s2 ∧ (Sig.spec f.sig T).DoneOrStop f.stops (ιp, F) s0 s2) s := by
   have hshape := tail_shape htl
   have hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat := hpre.2.2.2.2.2.1
   unfold Fn.tailOk at htl
@@ -104,7 +106,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at htl
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩, hfless⟩ := htl
   have hok := calleeSigOk_spec hsig
-  obtain ⟨hmeets, hsub⟩ := hcalls t g Dg hL
+  obtain ⟨⟨Sg, hmeets, hSg⟩, hsub⟩ := hcalls t g Dg hL
   have hk0 := kept_eq hst h hkept
   have hra : s.reg Reg.ra = s0.reg Reg.ra := hk0 _ (List.mem_cons_self ..)
   have hsp0 : s.reg Reg.sp = s0.reg Reg.sp := hk0 _ (by decide)
@@ -158,10 +160,15 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   -- this function's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
   -- callee reads no byte of them it does not share, since its ranges are shared bytes (its global
   -- variables) and its stack region is in this function's
-  refine VerifiedImg.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh) hn
-    hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
+  refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh)
+    hn hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
       fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 hx.1, sh_clear_io hpre x hx.1⟩)
-    (fun s2 ⟨u, hagu, hdone, _⟩ => .done ?_)
+    (fun s2 ⟨u, hagu, hds, _⟩ => .done ?_)
+  -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
+  rcases hds with hdone | hds
+  case inr =>
+    have hpc2 : s2.pc ∈ Sg := hagu.pc ▸ hds
+    exact ⟨(hSg _ hpc2).2, .inr (hSg _ hpc2).1⟩
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hdone
   have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
   replace hpres : ∀ r ∈ preservedRegs, s2.reg r = s'.reg r := fun r hr => (hr2 r).trans (hpres r hr)
@@ -174,8 +181,8 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   have hH := afterCall_holds hpf hgv h0 hok ((instOf_slots g.params).trans hI) hag hregs hpost
     (fun r hr => by rw [hpres r hr, hr'])
     (fun p hp => absurd hp List.not_mem_nil) (fieldsHold_of_fieldless hfless)
-  refine ⟨by unfold InD; rw [hpc2']; exact he.ret, hpc2', fun r hr => ?_,
-    exit_sound hst hpre hH hexit⟩
+  refine ⟨by unfold InD; rw [hpc2']; exact he.ret, .inl ⟨hpc2', fun r hr => ?_,
+    exit_sound hst hpre hH hexit⟩⟩
   rw [hpres r hr, hr']
   exact hk0 r (List.mem_cons_of_mem _ hr)
 

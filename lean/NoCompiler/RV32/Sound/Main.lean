@@ -15,7 +15,8 @@ or apart, each with a measure), after where the point is with respect to each ta
 (Unit U20b) A function with stops (`Fn.stops`) meets its signature or reaches one of them
 (`MeetsStop`, `Fn.check_sound_stop`): a point may also step to a stop (`stopOk`, `stop_sound`). A
 function without stops meets its signature (`Fn.check_sound`, from the same proof by
-`MeetsStop.nil_iff`).
+`MeetsStop.nil_iff`). (Unit U20c) A callee may reach one of its stops, each of which is one of this
+function's and outside `D` (`hcalls`): a call or tail call then leaves `D` at a stop of this function.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -142,12 +143,13 @@ theorem succs_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat �
   | some S' => rw [hca] at h; cases h; exact ⟨S', rfl, rfl⟩
 
 /-- One point: its instruction steps to the return, to a stop (U20b), or to a point with fewer
-    parcels left. A call runs the callee (`hcalls`: verified, with its region inside `D`); a tail
-    call runs it and returns. -/
+    parcels left. A call runs the callee (`hcalls`: verified, with its region inside `D`, and each
+    of its stops one of this function's and outside `D`, U20c); a tail call runs it and returns. -/
 theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     (hck : ∀ k < f.size, f.instr c k = true) {T : TokEnv} {ιp : Val} {F : TokFp}
     (hDf : f.dom.sub D) (hstopD : ∀ t ∈ f.stops, ¬ f.fullDom.mem t → ¬ D.mem t)
-    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
+    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
+      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
     (hfc : f.FieldsClear (f.entryVal ιp s0) s0 ((Sig.spec f.sig T).perm (ιp, F) s0))
     (a : Nat × Val) (s : State) (hat : At f (f.entryVal ιp s0) a s) :
@@ -185,7 +187,7 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         rw [h.prot x (spVar_protected hx)]
         have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
         simpa using this
-      exact Core.Reach.mono (fun _ hq => .inl ⟨hq.1, .inl hq.2⟩)
+      exact Core.Reach.mono (fun _ hq => .inl hq)
         (tail_sound hst he hpre hsp hspv hpf hgv h hpc hf' hd hcalls htl)
     -- a stop (U20b): the run leaves the region at the stop's entry
     cases hso : f.stopOk k S d.instr
@@ -248,7 +250,8 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         by_cases hcl : d.instr.effect = Effect.call
         · obtain ⟨S', hca, rfl⟩ := succs_call hcl hsu
           have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
-          exact Core.Reach.mono (fun s2 hl => .inr (land_sound hst hk hgv hi0 hl))
+          exact Core.Reach.mono (fun s2 hl => hl.elim (fun hl => .inr (land_sound hst hk hgv hi0 hl))
+              (fun hs2 => .inl ⟨hs2.1, .inr hs2.2⟩))
             (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
               (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) (perm_globs hs T ιp F s0) hspv
               hpf hgv hev hsz hk h hpc hf' hlen hk'
@@ -266,12 +269,14 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
 /-- **Soundness of the RV32 checker, with stops** (unit U20b): an accepted function meets its
     signature or reaches one of its stops, for every meaning of tokens, on the code image it was
     checked against, inside any region `D` that holds its own parcels and those of the callees it
-    calls, each of which meets its signature there, and that holds no stop the function reaches
-    (`hstopD`: none outside its full region is in `D`; `stopOk` keeps every stop it reaches outside
-    the full region). -/
+    calls, each of which meets its signature or reaches one of its stops there (unit U20c: each of
+    those is one of this function's stops and outside `D`), and that holds no stop the function
+    reaches (`hstopD`: none outside its full region is in `D`; `stopOk` keeps every stop it reaches
+    outside the full region). -/
 theorem Fn.check_sound_stop_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf : f.dom.sub D)
     (hstopD : ∀ t ∈ f.stops, ¬ f.fullDom.mem t → ¬ D.mem t)
-    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
+    (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
+      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     (h : f.check c = true) : MeetsStop c D f.entry T f.sig f.stops := by
   unfold Fn.check at h
   simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
@@ -297,7 +302,9 @@ theorem Fn.check_sound_stop_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf :
 theorem Fn.check_sound_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf : f.dom.sub D)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) → Meets c Dg t T g ∧ Dg.sub D)
     (h : f.check c = true) (hns : f.stops = [] := by rfl) : Meets c D f.entry T f.sig := by
-  have hm := f.check_sound_stop_in c T hDf (fun t ht => by rw [hns] at ht; cases ht) hcalls h
+  have hm := f.check_sound_stop_in c T hDf (fun t ht => by rw [hns] at ht; cases ht)
+    (fun t g Dg hl => ⟨⟨[], MeetsStop.nil_iff.mpr (hcalls t g Dg hl).1,
+      fun _ hx => absurd hx List.not_mem_nil⟩, (hcalls t g Dg hl).2⟩) h
   rw [hns] at hm
   exact MeetsStop.nil_iff.mp hm
 

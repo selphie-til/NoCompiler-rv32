@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Frame
+import NoCompiler.RV32.Call
 import NoCompiler.RV32.Sem
 
 /-
@@ -15,6 +15,8 @@ Results with stops (unit U20a, docs/rv32/u20-noreturn-design.md): the lemmas on 
   `Reach.frame` and the `Exec.hw*` theorems are stated for any postcondition. Leaving `D`, a machine
   execution is at the entry `ra` with the kept registers and the postcondition, or at a stop; the
   memory frame holds there too.
+* (Unit U20c) The call rule of a callee with stops (`VerifiedImgStop.call_widen`): the caller goes on
+  from every way the callee returns, and from every way it reaches one of its stops.
 
 Not part of the trusted base: the definitions a reader checks are in RV32/Spec.lean and RV32/Sem.lean;
 everything here is proved from them.
@@ -118,5 +120,31 @@ theorem VerifiedImgStop.hwenv {α : Type} {c : Code} {D : Dom} {entry : Word} {s
   have h := hv a s he hpre
   ⟨fun _ hr hd => Exec.hwenv_safe h hl hp hb hr hd, fun _ hr hf => Exec.hwenv_final h hl hp hr hf,
     Exec.hwenv_terminates h hl hp⟩
+
+/-! ## Calls (unit U20c) -/
+
+/-- **The call rule of a callee with stops (unit U20c).** As `VerifiedImg.call_widen`, for a callee
+    that returns or reaches one of `stops`: the caller continues from every state the callee can end
+    in, which agrees, but for the bytes the caller's shared regions add, with a state `u` that
+    `DoneOrStop` describes and in which every byte the callee's permission does not let it write is
+    as it was. -/
+theorem VerifiedImgStop.call_widen {α : Type} {c : Code} {Dg D : Dom} {entry : Word} {sp : Spec α}
+    {stops : List Word} {P : Perm} {Q : State → Prop} {s : State}
+    (hg : VerifiedImgStop c Dg entry sp stops) (a : α)
+    (he : Entry Dg entry s) (hpre : sp.pre a s) (hn : sp.stack ≤ (s.reg Reg.sp).toNat)
+    (hD : Dg.sub D) (hN : (sp.perm a s).Nest P)
+    (hX : ∀ x, (sp.perm a s).New P.sh x → (¬ ∃ r ∈ (sp.perm a s).rd ++ (sp.perm a s).wr, r.mem x) ∧
+      ¬ (sp.perm a s).stk.mem x ∧ ¬ ioMem x)
+    (k : ∀ s', (∃ u, (sp.perm a s).Agree P.sh u s' ∧ sp.DoneOrStop stops a s u ∧
+      ∀ x, ¬ (sp.perm a s).writable x → u.mem x = s.mem x) → Reach c P D Q s') :
+    Reach c P D Q s := by
+  have hw := Reach.widen hX (hg.frame a s he hpre) s (Perm.Agree.refl s)
+  refine Reach.bind hw ⟨hN.rd, hN.wr, hN.gStk, hN.pStk, hN.lo, hN.hi, fun x hx => ?_⟩
+    (fun x hx => Perm.widen_shMem.2 (.inr hx)) hD
+    (Spec.spOk_of_bounds rfl hn (Nat.le_refl _) (Nat.sub_le _ _))
+    (fun s' ⟨u, hag, _, hd, hm⟩ => k s' ⟨u, hag, hd, hm⟩)
+  rcases Perm.widen_shMem.1 hx with h | h
+  · exact hN.sh x h
+  · exact h
 
 end NoCompiler.RV32

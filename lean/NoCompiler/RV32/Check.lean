@@ -97,7 +97,8 @@ Stops (unit U20b, docs/rv32/u20-noreturn-design.md): a call or jump to an addres
 (the firmware's `abort` and `__assert_func`, which never return to their caller, ABORT-1) at a live
 point is accepted as the end of that path (`stopOk`): the run leaves the function's region there, and
 the theorem is `MeetsStop` with the function's stops (`Fn.check_sound_stop`). A function without
-stops states `Meets` as before.
+stops states `Meets` as before. (Unit U20c) A callee may have stops too: they are among its caller's
+(`Prog.okAS`), and a call or tail call to it ends either as before or at one of the caller's stops.
 
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
@@ -1065,32 +1066,35 @@ end Fn
 
 /-! ### A closed set of functions -/
 
-/-- A closed set: every function is accepted on the image `c`, and every callee in its table is one
-    of the functions after it (same entry, same signature, and the callee's full region), so the
-    callers come first and a call never goes back to a caller or to itself. Each function then
-    meets its signature on its full region (`Prog.sound`, RV32/Sound/Prog.lean), and nothing is
-    assumed of any callee. (Unit U20b) A function may have stops (`Fn.stops`) and meets its
-    signature or reaches one of them (`Prog.soundStop`); a callee has none, so every callee
-    returns (callees that may stop are unit U20c). -/
-def Prog.ok (c : Code) : List Fn → Bool
+/-- A set with assumed callees that may stop (units U9c, U20b, U20c): every function is accepted on
+    the image `c`; its stops are apart from its full region; and every callee in its table is one of
+    the functions after it (same entry, same signature, and the callee's full region), so the
+    callers come first and a call never goes back to a caller or to itself, or one of the assumed
+    entries `A` (same entry, signature and region), whose contract is not decided here:
+    `Prog.soundASStop` states it as a hypothesis. A callee's stops (a function's `Fn.stops`, an
+    assumed entry's list) are among the caller's, so a caller of a callee that may stop may stop
+    too. Each function then meets its signature or reaches one of its stops, on its full region
+    (RV32/Sound/Prog.lean). The assumed callees' bytes are segments of `c`, and nothing is checked
+    of them. -/
+def Prog.okAS (c : Code) (A : List (Word × Typed.Sig × Dom × List Word)) : List Fn → Bool
   | [] => true
   | f :: fs =>
-    f.check c &&
-    (f.callees.all fun p => fs.any fun f' =>
-      f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 && f'.stops.isEmpty) &&
-    Prog.ok c fs
-
-/-- A set with assumed callees (unit U9c): as `Prog.ok`, but a callee in a table may also be one of
-    the assumed entries `A` (same entry, signature and region), whose contract is not decided here:
-    `Prog.soundA` states it as a hypothesis. The functions of the list are accepted on `c` as
-    before; the assumed callees' bytes are segments of `c`, and nothing is checked of them. -/
-def Prog.okA (c : Code) (A : List (Word × Typed.Sig × Dom)) : List Fn → Bool
-  | [] => true
-  | f :: fs =>
-    f.check c &&
+    f.check c && f.stops.all (fun t => !f.fullDom.mem t) &&
     (f.callees.all fun p =>
-      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 && f'.stops.isEmpty) ||
-      (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2 == p.2.2)) &&
-    Prog.okA c A fs
+      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 &&
+        f'.stops.all f.stops.contains) ||
+      (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2.1 == p.2.2 &&
+        a.2.2.2.all f.stops.contains)) &&
+    Prog.okAS c A fs
+
+/-- A closed set: `Prog.okAS` with nothing assumed. Each function meets its signature on its full
+    region (`Prog.sound`, RV32/Sound/Prog.lean), or, with stops (unit U20b), meets it or reaches one
+    of them (`Prog.soundStop`); a callee's stops are among its caller's (unit U20c). -/
+def Prog.ok (c : Code) (fs : List Fn) : Bool := Prog.okAS c [] fs
+
+/-- A set with assumed callees (unit U9c): `Prog.okAS` with assumed callees that have no stops.
+    `Prog.soundA` states their contract (`Meets`) as a hypothesis. -/
+def Prog.okA (c : Code) (A : List (Word × Typed.Sig × Dom)) (fs : List Fn) : Bool :=
+  Prog.okAS c (A.map fun a => (a.1, a.2.1, a.2.2, [])) fs
 
 end NoCompiler.RV32
