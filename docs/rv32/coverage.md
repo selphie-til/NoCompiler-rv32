@@ -16,7 +16,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 
 全体で約 3 秒（`--no-build` なら 1 秒）。出力は 2 つの模型で別に取れる（`--rules strict|lenient`）。標準出力が本書の表の元である。フィクスチャの ELF を渡したときは、末尾で自己検査（`proved` の 8 関数が候補になること、既知の拒否理由を持つ 6 関数が持つこと）を行い、食い違えば終了コード 1 を返す。`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf`（U17d）を付けると ROM の ELF も読み（約 4 秒）、自己検査に U17a と U17b で証明した集合と ROM に関わる拒否理由が加わる（「U17 の後」）。
 
-- `crates/nocompiler-rv/examples/rv32_dump.rs`：ELF の関数シンボルごとに、チェッカーと Lean モデルが使うデコーダ（`nocompiler_rv::rv32::decode_at`）で命令を読み、タブ区切りで出す。逆アセンブラの文字列は使わない。デコードできない parcel は `X` 行で出る。
+- `crates/nocompiler-rv/examples/rv32_dump.rs`：ELF の関数シンボルごとに、チェッカーと Lean モデルが使うデコーダ（`nocompiler_rv::rv32::decode_at`）で命令を読み、タブ区切りで出す。逆アセンブラの文字列は使わない。デコードできない parcel は `X` 行で出る。CSR 命令は U19a から復号でき、U19d から `I` 行（種類 `csr`）で出る。
 - `scripts/rv32/coverage.py`：その出力を読み、関数ごとに阻害要因の集合を作る。`Instr.effect`（`crates/nocompiler-typed/src/rv32/check.rs`）の規則表、`rv32::assume::screen`、U9b/U9c の呼び出しの規則を、Python に書き写した「チェッカーの模型」である。値の流れ（引数のポインタ、定数、sp からのオフセット、メモリから読んだ値）は命令の前向きのデータフロー解析で追う。
 - 数える単位は、関数シンボルの別名をまとめた**入口の番地**である。
 - 命令の結果の型は、チェッカーの `Form.tyx`（U10）に従う（`--rules strict`、既定）。線形式（`lui`、`sub`、`xori -1`、定数との `sll`/`mul`）、有界の語（下位マスク、比較、定数での `remu`）、ポインタの切り下げ（上位マスク）以外は、オペランドと無関係な新しい変数として扱う。U10 の前は規則表にない命令を `Form.any` として扱い、`lui` と `sub` だけを仮定で線形式にしていた。`--rules lenient` は、どの演算もオペランドの出所を保ち、定数がどの命令でも畳み込まれる上限である。
@@ -25,7 +25,8 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 
 | 族 | 内容 |
 | --- | --- |
-| `PROFILE` | RV32IMC にデコードできない parcel。Zicsr、`ecall`/`mret` など、`unimp`（`0x0000`）、A、Zcb/Zcmp、Zb、浮動小数点を分けて数える |
+| `PROFILE` | RV32IMC と Zicsr にデコードできない parcel。`ecall`/`mret`/`wfi`/`ebreak`、`fence`、`unimp`（`0x0000`）、A、Zcb/Zcmp、Zb、浮動小数点を分けて数える。U19d より前は CSR 命令も `PROFILE:Zicsr` として数えた |
+| `CSR` | 生きた経路の CSR 命令のうち、`csrRead` にない CSR を読むか `csrWrite` にない CSR に書くもの（U19d、`CSR:<名前>`。表は `RV32/Step.lean` から読む）。読むか書くかは符号化で決める（`CsrOp.reads`、`CsrOp.writes`）。PMP と PMA の CSR はそれぞれ 1 つの名前（`CSR:pmp`、`CSR:pma`）にまとめる |
 | `SELECT` | `--function` で選べない（大きさ 0、同名のシンボルが複数） |
 | `RULE` | デコードできるが規則表 `Instr.effect` に規則がない命令（`lui`、`andi`、`or`、`sub` など。チェッカーの文面は `[profile]`） |
 | `PERIPH` | 周辺レジスタの窓 `0x60000000..0x600cffff` へのアクセスのうち、検査器が拒否するもの。`ioDeny` のブロックに書く `sw`（`PERIPH:store-deny`。MODEM_SYSCON、MODEM_LPCON、I2C_ANA_MST（`0x600a9c00..0x600affff`）の禁止の語へのストアは `PERIPH:store-deny-modem`、CPU_APM の 4 KB と MODEM_SYSCON の間の予約の番地（`0x6009b000..0x600a9bff`）は `PERIPH:store-deny-gap`。U18c の前は、`PERIPH:store-deny-modem` は CPU_APM の禁止範囲のうち MODEM_SYSCON と MODEM_LPCON の部分すべてへのストアだった。U18c でクロックのレジスタの 24 バイトが書けるようになり、8 関数から 3 関数に減った）、4 バイト境界の窓の中の語でないか添字のあるストア（`PERIPH:store`）とロード（`PERIPH:load`）。U14c より前は窓へのストアをすべて `PERIPH:store` とした（「U14c の後」）。U14b より前は、`0x60000000..0x7fffffff` の番地を `lui`/`auipc` で作るか、その番地を基にロード・ストアすることだった（「U14b の後」） |
@@ -36,7 +37,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `JUMP` | `ret` でないレジスタ越しの `jalr x0`（ジャンプ表か、レジスタの末尾呼び出し） |
 | `CTRL` | シンボルの外への分岐、末尾から外へ落ちる制御 |
 | `FRAME` | スタックの番地が呼び出しに渡る・ストアされる（`addr-escape`）、sp を `addi sp, sp, imm` 以外で書く（`variable`）、sp が入口からの既知のオフセットでない、呼び出し元のフレームや現在の sp より下へのアクセス（`inconsistent`） |
-| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない |
+| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない。生きた後ろ向きの辺（U16 の戻り処理への辺を除く）とその行き先の間に、CSR を読む命令があるもの（`LOOP:counter`、U19d）。CSR は各ステップの後に任意なので、カウンタを待つループ（`ets_delay_us` の `mcycle`）は測度を持たない。`--assume` の発見法（U19b）と同じく、分岐がその値を見るかは問わない |
 | `CALLEE`（導出） | 直接の callee が受理されない（`blocked`）、callee が引数のポインタを通して読み書きする（`cap`。`calleeSigOk` は能力のある署名を拒否する） |
 
 「候補」は、阻害要因が空で、直接の callee がすべて（再帰的に）候補で、callee に能力が要らない関数である。末尾呼び出し先と呼び出し先は同じ扱いで、閉じた集合に入れる。`--assume` で仮定する callee を許した場合の数も別に出す（下記）。
@@ -573,6 +574,114 @@ U17 の後（203 から）と比べる。
 | sp の可変な更新 | 2 | 506 |
 
 フィールドを持つ関数の呼び出しは、単独では 0 で、8 段目で 50 を動かす。callee に能力を渡す規則とスタックの番地を渡す規則が先に要る。フィールドを持つ関数の多くは、callee にバッファか文脈を渡して呼ぶ HAL とドライバの関数である。
+
+## U19 の後
+
+2026-12-07。U19a〜c（Zicsr、[`u19-zicsr-design.md`](u19-zicsr-design.md)）に合わせて、模型を変えた（U19d の `rust(rv32/U19d)` と `scripts(rv32/U19d)` のコミット）。
+
+- `rv32_dump` は CSR 命令を `I` 行で出す。種類は `csr`、命令名は `csrrw`、`csrrs`、`csrrc` と即値の形（末尾に `i`）、`rs1` の欄は源のレジスタか `uimm`、`imm` の欄は CSR の番号である。U19a からこの単位までは、模型の数を変えないために `X` 行のままにしていた。ファームウェアに 168、ROM に 38 ある（別名を除く。設計の「実際の CSR アクセス」と同じ数）。
+- `coverage.py` は CSR 命令をデータフローの命令として扱う。読み出しは `rd` に新しい語を入れる（検査器の `.write rd .any`）。模型の種類は `TYF`（型はあるが、入口の変数と関係しない語）とした。`UNK`（出所不明）にしても、`--rom` の有無とも全関数の阻害要因、候補、発見法の判定が同じだった（測定）。
+- 生きた経路の CSR 命令のうち、`csrRead` にない CSR を読むものと `csrWrite` にない CSR に書くものを `CSR:<名前>` とした。表は `lean/NoCompiler/RV32/Step.lean` の定義を読む（`ioDeny` と同じ）。読むか書くかは符号化で決める。U19a から検査器は到達する命令だけを拒否するので、模型も生きた点だけを見る。
+- 生きた後ろ向きの辺（U16 の戻り処理への辺を除く）とその行き先の間に CSR を読む命令があれば `LOOP:counter` とした。`--assume` の発見法（U19b）と同じ規則で、分岐がその値を見るかは問わない。付くのは ROM の `ets_delay_us` だけで（`--rom`）、ファームウェアには 0 である。
+- 発見法の模型は `rv32::assume::screen` に合わせた。到達するかに依らずすべての CSR 命令が表に収まり、ループの中（後ろ向きの辺とその行き先の番地の間）に CSR の読み出しがないこと。
+- `ets_delay_us` は `CSR:mcycle` と `LOOP:counter` の 2 つを持つ。`mcycle` を後で読み出しの表に足しても、模型は候補と数えない。
+- 自己検査に、U19b と U19c で `proved` にした関数（`--rom` なしで 12、`--rom` で 4。U19b の閉じた集合の callee の `xPortInIsrContext`、`xTaskGetTickCountFromISR`、`__call_ets_get_cpu_frequency` を含む）、`ets_delay_us` が 2 つの阻害要因を持つこと、`rv_core_critical_regs_save` が `CSR:mscratch` を持つこと（U19c で測定した `[profile]`）を足した。
+
+| 項目 | U19 の前（U19c の模型） | U19 の後 |
+| --- | --- | --- |
+| 受理されうる関数（`--rom` なし） | 223 | 233 |
+| 受理されうる関数（`--rom`） | 231 | 243 |
+| `--assume` の callee も許したとき（`--rom` なし、`--rom`） | 223、231 | 233、243 |
+| ROM の関数のうち候補 | 311 | 312（`esprv_intc_int_set_threshold`） |
+| 自己検査 | 通る | 通る（`--rom` の有無とも） |
+
+設計の推定（231 から 243）と同じである。増えた関数は、`--rom` なしで 10（`panic_prepare_frame_from_ctx` と `mintthresh` を書く 9 関数）、`--rom` で 12（さらに `esp_log_early_timestamp`、`esp_log_timestamp`）で、すべて U19b か U19c で `proved` にした（測定）。減った関数はなく、構造から終わらないと判定する関数の集合も変わらない（`--json` で比べた）。`--rules lenient` と `--n1-branches eq` の自己検査は U18d と同じ 6 件と 12 件の食い違いで、食い違う関数も同じである。
+
+設計の表も再現した（`--rom`、243 から）。
+
+| 取り除く阻害要因 | 増分 | 設計の表 |
+| --- | --- | --- |
+| `CSR:*`、`LOOP:counter`、`PROFILE:fence`、`PROFILE:ecall-priv` | 8（累計 251） | U18 の後の Zicsr、`fence`、`ecall` の +20 から推奨案の 12 を引いた残り |
+| `CSR:mcycle`、`LOOP:counter` | 6 | 「`mcycle` の読み出しだけ」の 6（`pvt_auto_dbias_init`、`pvt_func_enable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set`、`rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`） |
+| `PROFILE:fence`、`PROFILE:ecall-priv` | 2 | `esp_cpu_wait_for_intr`（`wfi`）、`semihosting_call_noerrno`（`ebreak`） |
+| `CSR:*` だけ | 0 | `mstatus`、`mhcr` などの書き込みは単独で 0 |
+
+### CSR 命令と阻害要因
+
+ファームウェアの 25 関数が CSR 命令を持つ。そのうち候補は 5（`--rom` なしで 4）、`CSR:*` を持つのは 18 である。ROM では 13 関数が CSR 命令を持ち、候補は `esprv_intc_int_set_threshold` だけである。
+
+| 阻害要因 | 関数 |
+| --- | --- |
+| `CSR:mstatus` | 8 |
+| `CSR:mhcr` | 5 |
+| `CSR:mcause`、`CSR:mepc` | 4、4 |
+| `CSR:mtval` | 3 |
+| `CSR:mie`、`CSR:mip`、`CSR:mtvec` | 2 ずつ |
+| `CSR:mcycle`、`CSR:mexstatus`、`CSR:mscratch`、`CSR:mtvt`、`CSR:pma`、`CSR:pmp`、`CSR:tselect`、`CSR:tdata1`、`CSR:tdata2`、`CSR:tcontrol` | 1 ずつ |
+
+`CSR:*` だけを阻害要因に持つファームウェアの関数は 7 で（`start`、`end`、`spi_flash_{disable,enable}_interrupts_caches_and_other_cpu` の `mhcr`、`esp_intr_{enable,disable}_source`、`xPortStartScheduler` の `mstatus`）、どれも callee が止まる（`CALLEE:blocked`）。`CSR:mcycle` の 1 は `esp_clk_init` の `mcycle` への書き込みである（表はファームウェアの関数を数え、ROM の `ets_delay_us` を含まない）。
+
+逆アセンブル（`llvm-objdump -d --mattr=+c,+m,+a,+zicsr`、LLVM 23.1.7）で次を確かめた。
+
+- `ets_delay_us`（ROM、`0x4001bf70`）：`csrr a4, mcycle` の後、`+0x10` の `csrr a5, mcycle; sub a5, a5, a4; bltu a5, a0, +0x10` が戻るループである。`CSR:mcycle` と、`+0x16` の辺の `LOOP:counter` が付く。
+- `esp_intr_enable_source`（`0x40800aa8`）：`csrrci s0, mstatus, 8` と `csrrs s0, mstatus, s0` が `mstatus` に書く（`CSR:mstatus`）。
+- `start`（`0x40800380`）：`csrrc a5, 0x7c1, a5` が `mhcr` に書く（`CSR:mhcr`）。
+- `rv_core_critical_regs_save`：U19c の CLI のテストで、検査器が命令 0 の `csrw mscratch, t0` を `[profile]` で拒否することを測定済みで、模型も `CSR:mscratch` を付ける。
+
+CSR 命令を `X` 行として飛ばしていた模型は、その番地へ飛ぶ分岐の後続を見落としていた。`lock_release_generic` は `bnez a0, +0x24` の行き先が CSR 命令（`csrr a4, 0x347`）で、前の模型は後続のない分岐として扱い、`+0x24` 以降を到達しない点にしていた（`+0x20` の `__assert_func` の呼び出しは戻らない）。今の模型は残りを見て、`xQueueGiveFromISR` へスタックの番地を渡す呼び出し（`FRAME:addr-escape`、`CALLEE:cap`）を見つける。前から `CALL:noreturn` で止まる関数なので、数は変わらない。
+
+### 次に 1 つ足すと増える数（U19 の後、`--rom`、243 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| 生きた経路の終わらない callee（n2 か n3） | 31 | 28 | 119 |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 14 | 86 |
+| callee に能力を渡す（スタックの番地を渡すことも含めると） | 12（17） | 67（115） | 206（263） |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 10、10 | 23、16 | 36、28 |
+| CSR、そのループ、`fence` と SYSTEM の残り（U18 の行） | 8 | 9 | 21 |
+| 出所不明のポインタの推論 | 6 | 9 | 40 |
+| `mcycle` の待ち（`mcycle` を読み出しの表に入れ、カウンタの測度を示す） | 6 | 0 | 1 |
+| 読み出したポインタの残り（`MEM:loaded-ptr-*` 全部） | 5 | 8 | 116 |
+| 大域のフィールド（(d)）、呼び出しが返したポインタ | 3、3 | 5、11 | 48、47 |
+| 大域の残り、`LOOP:poll`、変わるフィールド（(a2)）、`LOOP:poll-loaded` | 2 ずつ | 2、3、2、2 | 12、8、6、4 |
+| `fence`、`ecall`、`wfi`、`ebreak`、`mret` | 2 | 2 | 5 |
+| 表の外の CSR（`CSR:*`） | 0 | 7 | 18 |
+| CSR を読むループ（`LOOP:counter`）だけ | 0 | 0 | 0（ファームウェアの関数に付かない） |
+
+「唯一の阻害要因」と「いずれか」はファームウェアの関数の数で、ROM の `ets_delay_us` を数えない。
+
+U18 の後（231 から）と比べる。
+
+- 生きた経路の終わらない callee は 15 から 31 になった。増えた 16 は `vPortExitCritical` と、それを直接か callee を通して呼ぶ 15 関数（`periph_rcc_{,acquire_,release_}exit`、`esp_cache_sync_ops_exit_critical_section`、`_multi_heap_unlock`、`prvIsQueueEmpty`、`xQueueGetMutexHolder`、`esp_register_freertos_{idle,tick}_hook_for_cpu` など）である（`vPortExitCritical` を止めたままにすると増分は 15 に戻る。測定）。`vPortExitCritical` は、大域 `port_uxCriticalNesting` が 0 なら `__assert_func` を呼び、残りの経路で `vPortClearInterruptMaskFromISR` へ末尾呼び出しする。U19c でその callee が候補になり、残る阻害要因が `__assert_func` の 1 つになった。この assert は大域の値で決まり、入口の事実では除けない（U15 の (h1) で大域は各ステップの後に任意）。n2 か n3、または大域の値の不変条件が要る。
+- callee に能力を渡す規則は 10 から 12 になった。増えたのは `esp_gpio_reserve` と `esp_mspi_pin_reserve` である。
+- Zicsr の行（U18 の後の +20）は、推奨案の 12 を受理した残りの 8 になった。そのうち 6 は `mcycle` の待ち、2 は `wfi` と `ebreak` である。
+- ROM の callee だけが止める関数（`CALL:rom` と `TAIL:rom` を取り除けば受理される関数のうち、今は受理されないもの）は 32 から 36 になった。加わったのは、`--rom` の候補になった `esp_log_timestamp` を呼び、ROM の `ets_printf`（`CALL:reg`）だけが止めるようになった 4 関数（`__esp_sys_init_fn_init_efuse_show_app_info`、`spi_flash_chip_list_check`、`__esp_sys_init_fn_init_show_cpu_freq`、`esp_perip_clk_init`）である。
+
+`--rom` なし（233 から）では、ROM の callee の契約が 46 で最も大きく、生きた経路の終わらない callee 31、レジスタ越しの呼び出し 15、周辺レジスタ 10、callee に能力を渡す 5 と続く。CSR などの U18 の行は 2（`wfi` と `ebreak`）である。
+
+### 貪欲な順序（U19 の後、`--rom`）
+
+U18 の後と同じく、`LOOP` は候補に入れない。CSR は「表の外の CSR」と「`fence`、`ecall`、`wfi`、`ebreak`、`mret`」に分けた。
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| 生きた経路の終わらない callee（n2 か n3） | 31 | 274 |
+| 周辺レジスタ（全部） | 16 | 290 |
+| レジスタ越しの呼び出し、ジャンプ表 | 16 | 306 |
+| callee に能力を渡す | 26 | 332 |
+| 出所不明のポインタの推論 | 22 | 354 |
+| 呼び出しが返したポインタ | 18 | 372 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 15 | 387 |
+| スタックの番地を渡す | 49 | 436 |
+| 大域のフィールド（(d)） | 13 | 449 |
+| 大域の残り | 8 | 457 |
+| 根が引数でない読み出したポインタ | 7 | 464 |
+| 変わるフィールド（(a2)） | 11 | 475 |
+| `fence`、`ecall`、`wfi`、`ebreak`、`mret` | 3 | 478 |
+| 表の外の CSR | 3 | 481 |
+| sp の可変な更新 | 2 | 483 |
+
+累計 483 は U18 の後の貪欲な順序の累計 506 より 23 少ない。18 は `mcycle` の待ちを `LOOP:counter` として `LOOP` に数え、貪欲な順序の候補から外したためで、`LOOP:counter` を候補に加えると、表の外の CSR の後に +18 で累計 499、sp の可変な更新で 501 になる（測定）。残る 5 は `lock_release_generic` とその呼び出し元 4 つ（`_lock_release`、`_lock_release_recursive`、`__retarget_lock_release`、`__retarget_lock_release_recursive`）である。前の模型は `lock_release_generic` の CSR 命令より後を見ていなかった（上の「CSR 命令と阻害要因」）。今の模型が見つけた callee（`xQueueGiveFromISR`、`xQueueGiveMutexRecursive`、`xQueueGenericSend` など）は、貪欲な順序のすべての規則を足しても止まる（測定）。
 
 ## 規則を 1 つ足すと何が増えるか
 

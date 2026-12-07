@@ -629,3 +629,77 @@ CSR の番号の取り出しをわざと 1 ずらした `Dump.lean` では、61,
 - 全 158 の `.ann`（新しい 10 個を含む）の `safe prove`（`--rom` つき、閉じた集合を広げる作業用のスクリプト）：155 が `proved`、`__udivdi3` と `__umoddi3` は予定どおり拒否、`nc_sum_contradiction` は作業用のスクリプトの扱いで、U19b と同じ。
 - `scripts/rv32/coverage.py`（`--rom` の有無とも）：出力と `--json` が U19a と同じ（模型の CSR 命令の扱いは U19d で直す）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：問題なし。
+
+## U19d の完了
+
+2026-12-07。模型（`scripts/rv32/coverage.py`）が CSR 命令の結果と CSR の表を追うようにした（質問 11 の (a)）。Lean、検査器、信頼の根拠は変えていない。コミットは `rust(rv32/U19d)`（`rv32_dump`）、`scripts(rv32/U19d)`、`docs(rv32/U19d)`（[`coverage.md`](coverage.md) の「U19 の後」とこの記録）。
+
+### 変えたこと
+
+- `crates/nocompiler-rv/examples/rv32_dump.rs`：CSR 命令を `I` 行（種類 `csr`）で出す。U19a の「設計案からの違い」で `X` 行に残したものを、ここで切り替えた。命令名は `csrrw`、`csrrs`、`csrrc` と即値の形、`rs1` の欄は源のレジスタか `uimm`、`imm` の欄は CSR の番号である。ファームウェアに 168、ROM に 38 ある（別名を除く）。`X` 行の差はちょうどこの 168 で、ほかの行は変わらない。
+- `coverage.py`：
+  - CSR 命令はデータフローの命令になった。読み出しは `rd` に新しい語を入れる。模型の種類は `TYF` で、`UNK` にしても全関数の判定が同じだった（測定、`--rom` の有無とも）。
+  - 生きた経路の CSR 命令のうち、`csrRead` にない CSR を読むか `csrWrite` にない CSR に書くものを `CSR:<名前>` にした。表は `RV32/Step.lean` から読む。PMP と PMA の CSR はそれぞれ `CSR:pmp`、`CSR:pma` にまとめた。
+  - 生きた後ろ向きの辺とその行き先の間に CSR を読む命令があれば `LOOP:counter`。`--assume` の発見法（U19b の「設計からの違い」）と同じ規則である。
+  - 発見法の模型に、すべての CSR 命令が表に収まることと、ループの中に CSR の読み出しがないことを足した。
+  - `CSR` を族の順序で `PROFILE` の次に置いた。`wfi`、`ebreak`、`mret`、`ecall`、`fence` は今までどおり `PROFILE:*` である。opcode `0x73` の `funct3 = 4` は命令でないので `PROFILE:other` にした（ファームウェアと ROM に 0）。
+  - 「次に 1 つ足す」の表の Zicsr の行を、表の外の CSR、CSR を読むループ、`mcycle` の待ち（2 つの組）、`fence` と SYSTEM の残り、U18 と比べる全部の組に分けた。
+  - 自己検査に、U19b と U19c で `proved` にした関数、`ets_delay_us` が `CSR:mcycle` と `LOOP:counter` を持つこと、`rv_core_critical_regs_save` が `CSR:mscratch` を持つことを足した。
+
+### 結果
+
+| 項目 | U19 の前（U19c の模型） | U19 の後 |
+| --- | --- | --- |
+| 受理されうる関数（`--rom` なし） | 223 | 233 |
+| 受理されうる関数（`--rom`） | 231 | 243 |
+| 自己検査 | 通る | 通る（`--rom` の有無とも） |
+
+設計の推定（231 から 243）と一致した。増えた 12 は推奨案の 12 関数そのもので（`--rom` なしでは `esp_log_early_timestamp` と `esp_log_timestamp` を除く 10）、すべて `proved` である。減った関数はない。CSR と SYSTEM をすべて許す組は +8 で累計 251 になり、U18 の後の +20 と合う。`mcycle` の待ちの組は +6 で、設計の表の「`mcycle` の読み出しだけ」と同じ 6 関数である。
+
+`ets_delay_us` 以外に `LOOP:counter` を持つ関数はない。ループの中で CSR を読む関数は、ファームウェアにも ROM にもほかにない（模型の数）。
+
+逆アセンブルで確かめたもの：`ets_delay_us`（`CSR:mcycle`、`+0x16` の辺の `LOOP:counter`）、`esp_intr_enable_source`（`csrrci`/`csrrs` の `mstatus`）、`start`（`csrrc` の `mhcr`）。`rv_core_critical_regs_save` の `CSR:mscratch` は、U19c で検査器の拒否を測定したものと同じである。
+
+模型が新しく見るようになった命令もある。`lock_release_generic` は分岐の行き先が CSR 命令で、前の模型はその後を到達しない点にしていた。今は `xQueueGiveFromISR` などの呼び出しが見え、阻害要因が増えた（前から `CALL:noreturn` で止まるので、数は変わらない）。貪欲な順序の累計が U18 の後の 506 から 501（`LOOP:counter` を加えたとき）に減ったのはこの 5 関数のためである（[`coverage.md`](coverage.md) の「U19 の後」）。
+
+### 設計からの違い
+
+- 設計案の U19d は `AGENTS.md` の対象の行（「命令：RV32IMC」）を人間の決定に合わせて直すとしていた。この単位では `AGENTS.md` を変えていない（作業の指示で変更が禁じられていたため）。直す内容は「命令：RV32IMC と Zicsr（読み出しは `csrRead` の 6 個、書き込みは `mintthresh` だけ）。A、Zifencei、`fence`、`ecall`、`ebreak`、`mret`、`wfi` は拒否する」である。
+- `LOOP:counter` は、分岐が CSR の値を見るかを問わない。検査器はカウンタ以外の測度があるループを受理しうるので、この規則は検査器より厳しい。今は該当するのが `ets_delay_us` だけなので、数に差はない。
+
+### 検査（手元、macOS arm64）
+
+- `cargo build --locked --release -p nocompiler-rv --example rv32_dump`：成功。`cargo fmt --all --check`、`cargo clippy --locked --release -p nocompiler-rv --all-targets -- -D warnings`：問題なし。
+- `python3 -I scripts/rv32/coverage.py --no-build`（`--rom` の有無とも）：自己検査が通る。`--rules lenient` と `--n1-branches eq` の食い違いは U18d と同じ 6 件と 12 件で、関数も同じ。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- U19a の残り「`check-decode.py` の SYSTEM の群を CI の LLVM 18 で走らせること」：CI run `47731136289`（`58a4f4ab`、全ジョブ成功）の `core` で、SYSTEM の群 163,840 語が違い 0、LLVM 18 が名前で出した CSR 405 個がすべて番号に戻った。
+
+## U19 のまとめ
+
+2026-12-07。U19a〜U19d で、CSR 命令（Zicsr）を RV32 のモデルに入れ、表の CSR の読み出しと `mintthresh` の書き込みを検査器が受理するようにした。
+
+### 証明した関数
+
+| 単位 | 関数 | 結果 |
+| --- | --- | --- |
+| U19b | `panic_prepare_frame_from_ctx`、`esp_log_early_timestamp`（`--rom`）、`esp_log_timestamp`（`--rom`。閉じた集合の callee `xPortInIsrContext`、`xTaskGetTickCountFromISR` も新しく証明） | `proved` |
+| U19c | `vPortEnterCritical`、`xPortSetInterruptMaskFromISR`、`vPortClearInterruptMaskFromISR`、`__atomic_fetch_or_8`、`_multi_heap_lock`、`esp_cache_sync_ops_enter_critical_section`、`periph_rcc_enter`、`periph_rcc_acquire_enter`、`periph_rcc_release_enter`、ROM の `esprv_intc_int_set_threshold` | `proved`。`_multi_heap_lock` と `__atomic_fetch_or_8` は `--assume` でも `proved_assuming` |
+
+推奨案の対象 13 関数（ファームウェアの 12 と ROM の 1）をすべて `proved` にした。模型の候補は 231 から 243（`--rom`）、223 から 233（`--rom` なし）になった。どれも定理はメモリ安全性で、臨界区間の原子性や、閾値が上がったまま戻ることは述べない。
+
+### 信頼の根拠の変更（U19a）
+
+- `RV32/Isa.lean`：`CsrOp`、`CsrSrc`、`Instr.csr`、`CsrOp.reads`、`CsrOp.writes`。`decode` は opcode `0x73` の `funct3 ∈ {1,2,3,5,6,7}` を、CSR の番号 4096 個すべてについて復号する。`ecall`、`ebreak`、`mret`、`wfi`、`funct3 = 4`、MISC-MEM（`fence`、`fence.i`）は `none` のまま。
+- `RV32/Machine.lean`：`State.csr`（既定値 `fun _ => 0`）、`State.setCsr`、`exec` の CSR の場合。
+- `RV32/Step.lean`：`csrRead = [cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus]`、`csrWrite = [mintthresh]`、`InstrOk` の CSR の場合（符号化で読むか書くかを決め、状態に依らない）。`Perm.Havoc`、`HwIoStep`、`HwEnvStep` は CSR を縛らないので、各ステップの後に CSR はすべて任意になる。`HwStep` は決定的なまま、適合性の定理の主張も変わらない。
+- `docs/isa/trust.md`：節「CSR instructions」と仮定 CSR-1（関数は M モードで動き、表が許すアクセスは例外を起こさない）、CSR-2（`csrRead` の CSR の読み出しは副作用を持たない）、CSR-3（`mintthresh` を下げて入る割り込みは、ESP-IDF がハンドラを登録してから許可した線のものだけ）。CSR の意味は qemu で照合できず、読んで確かめただけである。復号は `check-decode.py` の SYSTEM の群で `llvm-mc` と照合した（手元の LLVM 23 と CI の LLVM 18 で違い 0）。
+
+検査器の側（信頼の根拠の外）：`csrOk`、効果 `.write rd .any`、`write_sound` の CSR の場合、`Perm.Havoc.withCsr`（U19b、U19c）。`Perm.Agree` に `csr` の欄を足した（U19a）。`rv32::assume::screen` は表の CSR 命令を通し、ループの中の CSR の読み出しを拒否する。
+
+### 残ること
+
+- `ets_delay_us` と `mcycle`。ROM の `ets_delay_us` を呼ぶ 6 関数（`pvt_auto_dbias_init`、`pvt_func_enable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set`、`rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`）は、`mcycle` が読み出しの表になく（`CSR:mcycle`）、`mcycle` の差を待つループに測度がない（`LOOP:counter`）ので止まる。停止を示すには、U17 の質問 9（`ets_delay_us` を 1 回の遷移とする抽象的な契約）か選択肢 (c)（単調なカウンタ）が要り、どちらも大域の値の不変条件（`s_ticks_per_us` の上限。U15 の (h1) で大域は各ステップの後に任意）と、環境が進むという新しい種類の仮定（呼び出しの間に誰も `mcycle` を書かず、`mcountinhibit` もデバッグもカウンタを止めない）を先に決める必要がある（質問 6 の (a)）。
+- `wfi`、`fence`、`ebreak`、`mret`、`ecall` は拒否のまま（質問 7、8、10）。許すと増えるのは `esp_cpu_wait_for_intr`（`wfi`）と `semihosting_call_noerrno`（`ebreak`）の 2 だが、どちらも停止を示せない（設計の要点 5）。`fence` は増分 0、`ecall` はファームウェアにない。
+- 表の外の CSR（`CSR:*` を持つファームウェアの関数 18）。トラップ、起動、保護、デバッグの関数（`rv_core_critical_regs_save`、`rv_core_critical_regs_restore`、`_interrupt_handler`、`_panic_handler`、`call_start_cpu0`、`esp_cpu_configure_region_protection`、`esp_cpu_set_breakpoint`、`esp_clk_init`、`esp_restart_noos` など）は、`mepc`、`mtvec`、PMP、PMA、トリガ、`mcycle` に書き、別の阻害要因も持つ。表に足すと空虚さを招くもの（`mtvec`、PMP、MPRV）は対象外である。`mstatus` の MIE の書き込み（`esp_intr_{enable,disable}_source`、`xPortStartScheduler`）と `mhcr`（`start`、`end`、`spi_flash_{disable,enable}_interrupts_caches_and_other_cpu`）は、callee が止まるので今は増分 0 である。
+- `vPortExitCritical` と、それを（直接か callee を通して）呼ぶ 15 関数。`vPortExitCritical` は大域 `port_uxCriticalNesting` が 0 なら `__assert_func` を呼ぶ。U19c で末尾呼び出し先が候補になり、残る阻害要因はこの assert だけになった。そのため「生きた経路の終わらない callee」の規則の増分は 15 から 31 になった（[`coverage.md`](coverage.md) の「U19 の後」）。n2 か n3、または大域の値の不変条件が要る。
+- `AGENTS.md` の対象の行（U19d の「設計からの違い」）。
