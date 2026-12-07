@@ -131,6 +131,46 @@ impl Assumed {
 /// A failure of one function of a set (named), or of the set (the name is empty).
 pub type SetError = (String, Failure);
 
+/// (Unit U20b, docs/rv32/u20-noreturn-design.md) The stops, by name: the firmware's functions that
+/// never return to their caller (ABORT-1 in docs/isa/trust.md). A call or jump to one at a live point
+/// ends the caller's path, and the caller's theorem is `MeetsStop` with the stops it reaches. The
+/// ROM's functions of the same names are not stops (their bytes return through a table ESP-IDF
+/// fills, design point 4).
+pub const STOPS: [&str; 2] = ["abort", "__assert_func"];
+
+/// The stops of the firmware image `elf`: each name of [`STOPS`] that names one function symbol of
+/// the image (`STT_FUNC`, in a section), at its address, in increasing order of the address. A name
+/// that names none is no stop (no address is one by that name); a name that names several is
+/// refused ([`Failure::Set`]), since a call could not be told to go to the stop. An image that
+/// cannot be read is [`Failure::Elf`].
+pub fn stop_table(elf: &[u8]) -> Result<Vec<(u32, String)>, Failure> {
+    let fns = nocompiler_rv::rv32_elf::function_symbols(elf).map_err(Failure::Elf)?;
+    let mut out = Vec::new();
+    for name in STOPS {
+        let at: BTreeSet<u32> = fns
+            .iter()
+            .filter(|(_, _, n)| n == name)
+            .map(|(a, _, _)| *a)
+            .collect();
+        match at.len() {
+            0 => {}
+            1 => out.extend(at.into_iter().map(|a| (a, name.to_string()))),
+            _ => {
+                return Err(Failure::Set(format!(
+                    "the stop `{name}` names {} function symbols of the image ({}); a stop is one function",
+                    at.len(),
+                    at.iter()
+                        .map(|a| format!("{a:#010x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// The addresses a function's calls and tail calls go to, found by reading the instructions in
 /// order: `jal ra` and `c.jal` go to their own target, and so do `jal x0` and `c.j` when it is
 /// outside the function (a tail call, U12); `jalr ra, off(rs)` and `jalr x0, off(rs)` (other than
@@ -139,9 +179,15 @@ pub type SetError = (String, Failure);
 /// callees the function's table gets; the checker decides each call on the types, so a call
 /// this misses is refused there, and one it invents costs a table entry that nothing uses.
 pub fn call_targets(code: &Code) -> BTreeSet<u32> {
+    call_sites(code).into_iter().map(|(_, t)| t).collect()
+}
+
+/// [`call_targets`] with the parcel index of each call or tail call (unit U20b: the record builder
+/// finds the calls to a stop with it).
+pub fn call_sites(code: &Code) -> Vec<(usize, u32)> {
     use check::{Effect, effect, fetch};
     use nocompiler_rv::rv32::Instr;
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     let mut consts: BTreeMap<u8, u32> = BTreeMap::new();
     let mut k = 0;
     while k < code.halves.len() {
@@ -152,24 +198,24 @@ pub fn call_targets(code: &Code) -> BTreeSet<u32> {
                 consts.insert(rd, pc.wrapping_add(imm << 12));
             }
             (Effect::Call, Instr::Jal(_, off)) => {
-                out.insert(pc.wrapping_add(off.signed() as u32));
+                out.push((k, pc.wrapping_add(off.signed() as u32)));
                 consts.retain(|r, _| check::KEPT[1..].contains(r));
             }
             (Effect::Call, Instr::Jalr(_, rs1, off)) => {
                 if let Some(c) = consts.get(&rs1.0) {
-                    out.insert(c.wrapping_add(off.signed() as u32) & !1);
+                    out.push((k, c.wrapping_add(off.signed() as u32) & !1));
                 }
                 consts.retain(|r, _| check::KEPT[1..].contains(r));
             }
             (Effect::Jump(off), _) => {
                 let t = pc.wrapping_add(off as u32);
                 if t.wrapping_sub(code.base) >= 2 * code.halves.len() as u32 {
-                    out.insert(t);
+                    out.push((k, t));
                 }
             }
             (Effect::Reject, Instr::Jalr(rd, rs1, off)) if rd.0 == 0 => {
                 if let Some(c) = consts.get(&rs1.0) {
-                    out.insert(c.wrapping_add(off.signed() as u32) & !1);
+                    out.push((k, c.wrapping_add(off.signed() as u32) & !1));
                 }
             }
             (Effect::Write(rd, _) | Effect::Load(_, rd, _, _), _) => {
@@ -281,6 +327,18 @@ pub fn check_set_rom(
             "`{n}` resets the chip, so it never returns on the chip, though its bytes return; it is refused by name (docs/isa/trust.md, \"The ROM\")"
         ))
     };
+    // (U20b) the stops of the image; a stop is neither proved nor assumed
+    let stops = stop_table(elf).map_err(|e| (String::new(), e))?;
+    let is_stop = |n: &str, c: &Code, r: bool| {
+        if !r && stops.iter().any(|(a, _)| *a == c.base) {
+            Err(set(format!(
+                "`{n}` ({:#010x}) is a stop: it never returns to its caller (ABORT-1, docs/isa/trust.md), a call to it ends the caller's path, and it is neither proved nor assumed",
+                c.base
+            )))
+        } else {
+            Ok(())
+        }
+    };
     // the members: the functions given, then the jump-table entries they call
     let mut mnames: Vec<String> = Vec::new();
     let mut codes: Vec<Code> = Vec::new();
@@ -290,6 +348,7 @@ pub fn check_set_rom(
         if r && noreturn.contains(&c.base) {
             return Err(resets(n));
         }
+        is_stop(n, &c, r)?;
         mnames.push(n.to_string());
         codes.push(c);
         in_rom.push(r);
@@ -335,6 +394,7 @@ pub fn check_set_rom(
         if r && noreturn.contains(&c.base) {
             return Err(resets(n));
         }
+        is_stop(n, &c, r)?;
         let a = parse_ann(elf, rom, r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
         let sig = infer::signature(n, &a).map_err(|rejects| {
             (
@@ -539,6 +599,7 @@ pub fn check_set_rom(
                     entry: m.record.entry,
                     sig: m.record.sig.clone(),
                     dom: m.record.full_dom(),
+                    stops: m.record.stops.clone(),
                 }
             })
             .collect();
@@ -547,6 +608,7 @@ pub fn check_set_rom(
             entry: acodes[*j].base,
             sig: asigs[*j].0.clone(),
             dom: assume::dom(&acodes[*j]),
+            stops: Vec::new(),
         }));
         let code = codes[i].clone();
         let record = infer::build_as(
@@ -556,6 +618,7 @@ pub fn check_set_rom(
             &anns[i],
             callees,
             call_names.clone(),
+            &stops,
         )
         .map_err(|rejects| {
             (

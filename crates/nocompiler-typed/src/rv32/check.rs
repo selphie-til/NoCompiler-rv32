@@ -288,7 +288,7 @@ impl Reject {
 
 /// The first conjunct of `Fn.check` that is false: what the Lean agreement test says the Lean
 /// checker must refuse at (`structOk`, `fieldsOk`, `pointsOk`, the entry edge, or `instr` at a
-/// parcel).
+/// parcel). `NoReturn` is not a conjunct: the Lean checker accepts the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum First {
     StructOk,
@@ -297,6 +297,10 @@ pub enum First {
     PointsOk,
     EntryEdge,
     Instr(usize),
+    /// (Unit U20b, design question 7 (a)) Every live path ends at a stop, and the signature does not
+    /// say `ensures false`. Rust alone refuses this: `Fn.check` accepts it, and the theorem would
+    /// say nothing of a return.
+    NoReturn,
 }
 
 /// The result of [`Fn::check`].
@@ -812,6 +816,14 @@ pub struct Callee {
     pub entry: u32,
     pub sig: Sig,
     pub dom: Dom,
+    /// (Unit U20b) The callee's stops (its record's `stops`): a call to a callee that may stop is
+    /// refused (`Prog.ok` asks every callee to have none; callees that may stop are unit U20c).
+    pub stops: Vec<(u32, String)>,
+}
+
+/// (Unit U20b) `Dom.mem`: `x` lies in one of the ranges (`(x - base) mod 2^32 < bytes`).
+pub fn dom_mem(d: &Dom, x: u32) -> bool {
+    d.iter().any(|&(b, n)| u64::from(x.wrapping_sub(b)) < n)
 }
 
 /// The ROM is mapped below the IRAM (`0x40800000`) in the ESP32-C61 address space. A call into it
@@ -845,6 +857,10 @@ pub struct Fn {
     /// The tails (unit U16, `tails`): sets of points that no edge leaves. A backward edge into a
     /// tail that does not hold its source needs no loop.
     pub tails: Vec<Vec<usize>>,
+    /// (Unit U20b, `stops`) The stops this function calls or jumps to at a live point (entries of
+    /// functions that never return to their caller, ABORT-1), by address, with their names, in
+    /// increasing order of the address. The theorem is `MeetsStop` with these when there are any.
+    pub stops: Vec<(u32, String)>,
 }
 
 /// What a refused call's message may say of its target (nothing here changes a verdict).
@@ -859,6 +875,19 @@ pub struct CallNames {
 }
 
 type R<T> = Result<T, Reject>;
+
+/// (Unit U20b) Why a call or tail call to a callee with stops is refused.
+fn callee_stops_msg(c: &Callee) -> String {
+    format!(
+        "the callee `{}` may stop (it calls {} on a live path, and its theorem is `MeetsStop`); a call to a callee that may stop is not supported yet (unit U20c): every callee of a set returns",
+        c.name,
+        c.stops
+            .iter()
+            .map(|(a, n)| format!("`{n}` ({a:#010x})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
 
 /// (Unit U18b) Why a function with fields makes no call or tail call (`fieldless`).
 const FIELDS_CALL: &str = "this function's signature has word fields, and a function with fields makes no call or tail call: the callee may write memory the caller borrows, and a field holds at every point";
@@ -950,6 +979,11 @@ fn apart(a: &Lin, la: &Lin, b: &Lin, lb: &Lin) -> Option<Formula> {
 impl Fn {
     pub fn pc_of(&self, k: usize) -> u32 {
         self.entry.wrapping_add((2 * k) as u32)
+    }
+
+    /// (Unit U20b) The addresses of the stops, in the record's order.
+    pub fn stop_addrs(&self) -> Vec<u32> {
+        self.stops.iter().map(|(a, _)| *a).collect()
     }
 
     /// The code region: the function's own parcels (`Fn.dom`).
@@ -1854,7 +1888,7 @@ impl Fn {
 
     /// The address a call at point `k` goes to: `jal`'s, or `jalr`'s when the register is a known
     /// constant (`callTarget`). Err says why not.
-    fn call_target(&self, k: usize, s: &Ty, i: &Instr) -> Result<u32, String> {
+    pub(crate) fn call_target(&self, k: usize, s: &Ty, i: &Instr) -> Result<u32, String> {
         match *i {
             Instr::Jal(_, off) => Ok(self.pc_of(k).wrapping_add(off.signed() as u32)),
             Instr::Jalr(_, rs1, off) => match s.reg(rs1.0) {
@@ -2132,6 +2166,9 @@ impl Fn {
                 "the callee `{}` never returns (its exit constraint is false); a call to it is refused",
                 c.name
             )));
+        }
+        if !c.stops.is_empty() {
+            return Err(bad(callee_stops_msg(c)));
         }
         if t % 2 != 0 {
             return Err(bad(format!("the call target {t:#010x} is odd")));
@@ -2521,6 +2558,9 @@ impl Fn {
                 c.name
             )));
         }
+        if !c.stops.is_empty() {
+            return Err(bad(callee_stops_msg(c)));
+        }
         if t % 2 != 0 {
             return Err(bad(format!("the target {t:#010x} is odd")));
         }
@@ -2592,10 +2632,30 @@ impl Fn {
         Ok(())
     }
 
+    /// (Unit U20b, `stopOk`) The stop that the instruction `i` at point `k` (type `s`) calls or
+    /// jumps to, if it is one: `jal` or `jalr` that links ra or nothing, to a known address
+    /// (`callTarget`) of this function's `stops`, even, outside its full region. The path ends there.
+    pub fn stop_at(&self, k: usize, s: &Ty, i: &Instr) -> Option<u32> {
+        let linked = match *i {
+            Instr::Jal(rd, _) | Instr::Jalr(rd, _, _) => rd.0 == 0 || rd.0 == 1,
+            _ => false,
+        };
+        if !linked {
+            return None;
+        }
+        let t = self.call_target(k, s, i).ok()?;
+        (self.stops.iter().any(|(a, _)| *a == t) && t % 2 == 0 && !dom_mem(&self.full_dom(), t))
+            .then_some(t)
+    }
+
     /// Check instruction `d` at point `k`, of type `s` (`ruleAt`).
     /// A jump without link out of the function is checked as a tail call (`ruleAt k S d ||
-    /// tailOk k S d.instr`; the other rules refuse it).
+    /// tailOk k S d.instr`; the other rules refuse it). (Unit U20b) A call or jump to a stop ends
+    /// the path (`|| stopOk k S d.instr`).
     fn rule_at(&self, k: usize, s: &Ty, d: &Decoded) -> R<()> {
+        if self.stop_at(k, s, &d.instr).is_some() {
+            return Ok(());
+        }
         if self.tail_shaped(k, &d.instr) {
             return self.tail_ok(k, s, &d.instr);
         }
@@ -3081,7 +3141,45 @@ impl Fn {
                 out.rejects.push(r);
             }
         }
+        if out.first.is_none()
+            && let Err(r) = self.returns_ok(code)
+        {
+            out.first = Some(First::NoReturn);
+            out.rejects.push(r);
+        }
         out
+    }
+
+    /// (Unit U20b, design question 7 (a)) A function with stops whose record has no live return
+    /// (`ret`, or a tail call) is accepted only with `ensures false`: the theorem then says it never
+    /// returns. Rust alone checks this; `Fn.check` accepts such a record.
+    fn returns_ok(&self, code: &Code) -> Result<(), Reject> {
+        if self.stops.is_empty() || self.sig.no_return() {
+            return Ok(());
+        }
+        let returns = self.types.iter().any(|(k, s)| {
+            !s.is_bottom()
+                && fetch(code, *k).is_some_and(|d| {
+                    (matches!(effect(&d.instr), Effect::Ret)
+                        || (self.tail_shaped(*k, &d.instr)
+                            && self.stop_at(*k, s, &d.instr).is_none()))
+                        && !self.dead(s)
+                })
+        });
+        if returns {
+            return Ok(());
+        }
+        Err(Reject::plain(
+            Rule::Ret,
+            format!(
+                "every path of this function that the facts allow ends at a stop ({}): it never returns, and its signature must say so with `ensures false` (the theorem then says that it never returns)",
+                self.stops
+                    .iter()
+                    .map(|(a, n)| format!("`{n}` ({a:#010x})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ))
     }
 }
 

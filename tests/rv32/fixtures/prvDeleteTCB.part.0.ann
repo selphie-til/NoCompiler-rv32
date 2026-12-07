@@ -1,0 +1,12 @@
+# prvDeleteTCB.part.0 from esp32c61.elf (0x40804c60, 16 bytes, IRAM): the failed `assert` of
+# prvDeleteTCB, which GCC moved out of line.
+#
+#   prvDeleteTCB.part.0():  sp -= 16; a0 .. a3 := 0; save ra;
+#       __assert_func(...)   -- `jal ra`, a stop: it never returns
+#
+# Safety only. Every path ends at the stop `__assert_func` (unit U20b), so the function never
+# returns; its signature says so (`ensures false`, design question 7 (a)), and the theorem says it
+# runs inside its frame until it reaches `__assert_func`.
+#: fn prvDeleteTCB.part.0 []
+#:   ensures false
+#:   stack  16

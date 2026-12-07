@@ -479,7 +479,7 @@ fn the_text_audit_of_a_proof_module() {
         let module =
             |c: &Checked| lean::module(&c.record, &c.code, &c.outcome, Some(&w), "RV32Prove.fn");
         let text = module(&c);
-        assert_eq!(lean::audit(&text), Ok(()), "{name}");
+        assert_eq!(lean::audit(&text, &[]), Ok(()), "{name}");
         // the real statements are there
         for t in [
             lean::MEETS_THEOREM,
@@ -492,12 +492,14 @@ fn the_text_audit_of_a_proof_module() {
         // a module without a witness has no `pre_sat`, so it is not one `safe prove` accepts
         let no_witness = lean::module(&c.record, &c.code, &c.outcome, None, "RV32Prove.fn");
         assert!(
-            lean::audit(&no_witness).unwrap_err().contains("pre_sat"),
+            lean::audit(&no_witness, &[])
+                .unwrap_err()
+                .contains("pre_sat"),
             "{name}"
         );
         let bad = |from: &str, to: &str| {
             assert!(text.contains(from), "{from:?}");
-            lean::audit(&text.replacen(from, to, 1)).unwrap_err()
+            lean::audit(&text.replacen(from, to, 1), &[]).unwrap_err()
         };
         assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
         assert!(bad("fn.check_sound code T chk", "sorry").contains("sorry"));
@@ -552,7 +554,7 @@ fn the_text_audit_of_a_proof_module() {
         let mut c2 = accepted(name);
         c2.record.name = "x -/ axiom bad : False /- y".into();
         let t2 = module(&c2);
-        assert_eq!(lean::audit(&t2), Ok(()), "{name}: {t2}");
+        assert_eq!(lean::audit(&t2, &[]), Ok(()), "{name}: {t2}");
         assert!(!t2.contains("axiom bad"));
     }
 }
@@ -801,7 +803,7 @@ fn the_text_audit_of_a_set_module() {
         })
         .collect();
     let text = lean::set_module(&parts, &[], &s.image, "RV32Prove.set");
-    assert_eq!(lean::audit_set(&text, 2, &[]), Ok(()));
+    assert_eq!(lean::audit_set(&text, &[vec![], vec![]], &[]), Ok(()));
     // the module says which function calls which, through the table
     assert!(
         text.contains("callees := [(0x408002c4#32, sig_1, [(0x408002c4#32, 6)])]"),
@@ -809,7 +811,7 @@ fn the_text_audit_of_a_set_module() {
     );
     let bad = |from: &str, to: &str| {
         assert!(text.contains(from), "{from:?}");
-        lean::audit_set(&text.replacen(from, to, 1), 2, &[]).unwrap_err()
+        lean::audit_set(&text.replacen(from, to, 1), &[vec![], vec![]], &[]).unwrap_err()
     };
     assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
     // the segments' disjointness, the checker and the loaded image are each needed
@@ -841,7 +843,7 @@ fn the_text_audit_of_a_set_module() {
         .contains("other theorems")
     );
     // one function's theorems are not another's: a module of two audited as one of three
-    assert!(lean::audit_set(&text, 3, &[]).is_err());
+    assert!(lean::audit_set(&text, &[vec![], vec![], vec![]], &[]).is_err());
 }
 
 /// `realtime_getres` with the IRAM function it calls assumed (U9c), not in the set.
@@ -896,13 +898,13 @@ fn the_text_audit_pins_the_assumption() {
         witness: &w,
     }];
     let text = lean::set_module(&parts, &s.assumed, &s.image, "RV32Prove.set");
-    assert_eq!(lean::audit_set(&text, 1, &s.assumed), Ok(()));
+    assert_eq!(lean::audit_set(&text, &[vec![]], &s.assumed), Ok(()));
     assert_eq!(text.matches(lean::ASSUME_HYP).count(), 3, "{text}");
     // the same text is not a module of a closed set, and a closed set's is not this
-    assert!(lean::audit_set(&text, 1, &[]).is_err());
+    assert!(lean::audit_set(&text, &[vec![]], &[]).is_err());
     let bad = |from: &str, to: &str| {
         assert!(text.contains(from), "{from:?}");
-        lean::audit_set(&text.replacen(from, to, 1), 1, &s.assumed).unwrap_err()
+        lean::audit_set(&text.replacen(from, to, 1), &[vec![]], &s.assumed).unwrap_err()
     };
     // the hypothesis dropped from a theorem, or weakened
     assert!(bad(lean::ASSUME_HYP, "").contains("meets_0"));
@@ -1197,20 +1199,23 @@ fn check_lock_nonzero_calls_assert_func_only_on_a_dead_path() {
     // after the `bne` (point 0): the path to `jal __assert_func` (points 1 to 6); the `ret` (8) is live
     assert_eq!(dead_points(&c), vec![1, 2, 3, 4, 5, 6]);
     assert!(c.record.callees.is_empty());
-    // `p ≠ 0` allows p = 2^32: the call is made, and `__assert_func` is not in the set
+    assert!(c.record.stops.is_empty());
+    // `p ≠ 0` allows p = 2^32: the call is made; `__assert_func` is a stop (U20b), so the path is
+    // live, ends there, and its frame must be in `stack`
     let ne = mutate(
         &ann("check_lock_nonzero"),
         "where  0 < p ∧ p < 2^32",
         "where  p ≠ 0",
     );
-    match run("check_lock_nonzero", &ne) {
-        Err(Failure::Record { rejects, .. }) => {
-            assert_eq!(rejects[0].rule, Rule::Call, "{}", rejects[0].msg);
-            assert_eq!(rejects[0].offset, Some(0xc));
-        }
-        Err(e) => panic!("{e:?}"),
-        Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
-    }
+    let (_, rs, msg) = rejected("check_lock_nonzero", &ne);
+    assert_eq!(rs[0], (Rule::Sp, Some(0x2)), "{msg}");
+    let c = run("check_lock_nonzero", &mutate(&ne, "stack  0", "stack  16")).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    assert!(dead_points(&c).is_empty());
+    assert_eq!(
+        c.record.stops,
+        vec![(0x4080_4036, "__assert_func".to_string())]
+    );
 }
 
 // ---- tail calls (unit U12, docs/rv32/u12-tail.md) ----
@@ -1360,6 +1365,7 @@ fn flash_variant(at: usize, patch: &[u16]) -> Vec<nocompiler_typed::rv32::check:
                 entry: c.base,
                 sig: infer::signature(n, &a).unwrap(),
                 dom: vec![(c.base, 2 * c.halves.len() as u64)],
+                stops: Vec::new(),
             }
         })
         .collect();
@@ -1675,20 +1681,15 @@ fn the_firmware_functions_that_write_the_window_are_checked() {
     let c = accepted("esp_reset_reason_set_hint");
     // the path to `jal __assert_func` (parcels 3 to 9) is dead under `p < 32768`
     assert_eq!(dead_points(&c), vec![3, 4, 5, 6, 7, 8, 9]);
-    // p = 32768 is allowed: the call is made, and `__assert_func` is not in the set
+    // p = 32768 is allowed: the call is made; `__assert_func` is a stop (U20b), so the path is live
+    // and its frame is not in `stack 0`
     let wide = mutate(
         &ann("esp_reset_reason_set_hint"),
         "where  0 ≤ p ∧ p < 32768",
         "where  0 ≤ p ∧ p < 32769",
     );
-    match run("esp_reset_reason_set_hint", &wide) {
-        Err(Failure::Record { rejects, .. }) => {
-            assert_eq!(rejects[0].rule, Rule::Call, "{}", rejects[0].msg);
-            assert_eq!(rejects[0].offset, Some(0x12));
-        }
-        Err(e) => panic!("{e:?}"),
-        Ok(c) => panic!("a record was made: {:?}", c.outcome.rejects),
-    }
+    let (_, rs, msg) = rejected("esp_reset_reason_set_hint", &wide);
+    assert_eq!(rs[0], (Rule::Sp, Some(0x6)), "{msg}");
     // a store to CACHE, a block of the deny list
     let (_, rs, msg) = rejected(
         "esp_cache_err_clear_active_err",
@@ -2413,4 +2414,154 @@ fn word_fields_are_4_aligned_bytes() {
         let e = nocompiler_typed::rv32::witness::find(&c.record, &c.code).unwrap_err();
         assert!(e.contains("contradict each other"), "{to}: {e}");
     }
+}
+
+// ---- stops (unit U20b): calls to `abort` and `__assert_func` that may be made ----
+
+const ASSERT: (u32, &str) = (0x4080_4036, "__assert_func");
+const ABORT: (u32, &str) = (0x4080_3fc0, "abort");
+
+fn stops_of(c: &Checked) -> Vec<(u32, &str)> {
+    c.record
+        .stops
+        .iter()
+        .map(|(a, n)| (*a, n.as_str()))
+        .collect()
+}
+
+/// The image's stops, by address: one function symbol each.
+#[test]
+fn the_image_has_two_stops() {
+    let t = nocompiler_typed::rv32::stop_table(&elf()).unwrap();
+    assert_eq!(
+        t,
+        vec![
+            (ABORT.0, ABORT.1.to_string()),
+            (ASSERT.0, ASSERT.1.to_string())
+        ]
+    );
+}
+
+/// A call to a stop at a live point ends the path; the record lists the stop, and the instruction
+/// after it is reached by no edge (pcTaskGetName's `auipc ra` + `jalr ra`, mmu_hal_pages_to_bytes's
+/// `jal ra` to `abort`, xTaskGetIdleTaskHandleForCore's backward branch into the stop's block).
+#[test]
+fn live_calls_to_a_stop_end_their_paths() {
+    for (name, stop) in [
+        ("rtc_clk_xtal_freq_get", ASSERT),
+        ("mmu_hal_pages_to_bytes", ABORT),
+        ("pcTaskGetName", ASSERT),
+        ("xTaskGetIdleTaskHandleForCore", ASSERT),
+    ] {
+        let c = accepted(name);
+        assert_eq!(stops_of(&c), vec![stop], "{name}");
+    }
+    // the function's own `jal ra` goes to `__assert_func`; the `ret` after the `beq` is live
+    let c = accepted("rtc_clk_xtal_freq_get");
+    assert!(dead_points(&c).is_empty());
+    // a function without a live call to a stop has none
+    assert!(accepted("nc_sum").record.stops.is_empty());
+}
+
+/// A set: the caller with a stop, its tail callee without one.
+#[test]
+fn a_set_lists_the_stops_of_each_function() {
+    let s = set_of(&named(&[
+        "vPortExitCritical",
+        "vPortClearInterruptMaskFromISR",
+    ]))
+    .unwrap();
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    let st: Vec<Vec<u32>> = s.members.iter().map(|m| m.record.stop_addrs()).collect();
+    assert_eq!(st, vec![vec![ASSERT.0], vec![]]);
+}
+
+/// A function every path of which ends at a stop never returns: accepted with `ensures false`
+/// only (design question 7 (a)). Rust refuses it; the Lean checker accepts the record.
+#[test]
+fn an_always_stopping_function_needs_ensures_false() {
+    let c = accepted("prvDeleteTCB.part.0");
+    assert_eq!(stops_of(&c), vec![ASSERT]);
+    let bare = mutate(&ann("prvDeleteTCB.part.0"), "#:   ensures false\n", "");
+    let c = run("prvDeleteTCB.part.0", &bare).unwrap();
+    assert_eq!(
+        c.outcome.first,
+        Some(First::NoReturn),
+        "{:?}",
+        c.outcome.rejects
+    );
+    assert_eq!(c.outcome.rejects[0].rule, Rule::Ret);
+    assert!(
+        c.outcome.rejects[0]
+            .msg
+            .contains("ends at a stop (`__assert_func` (0x40804036))")
+            && c.outcome.rejects[0].msg.contains("`ensures false`"),
+        "{}",
+        c.outcome.rejects[0].msg
+    );
+    let text =
+        nocompiler_typed::rv32::lean::module(&c.record, &c.code, &c.outcome, None, "RV32Prove.fn");
+    assert!(text.contains("theorem chk : fn.check code = true := by decide +kernel"));
+    assert!(!text.contains("theorem meets"));
+}
+
+/// A stop is neither proved nor assumed.
+#[test]
+fn a_stop_is_not_a_member_of_a_set() {
+    let a = "#: fn abort []\n#:   ensures false\n#:   stack  0\n";
+    match run("abort", a) {
+        Err(Failure::Set(m)) => assert!(m.contains("`abort` (0x40803fc0) is a stop"), "{m}"),
+        r => panic!("{:?}", r.map(|c| c.outcome.rejects)),
+    }
+    let r = nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[("check_lock_nonzero", ann("check_lock_nonzero").as_str())],
+        &[("__assert_func", a)],
+    );
+    match r {
+        Err((_, Failure::Set(m))) => {
+            assert!(m.contains("`__assert_func` (0x40804036) is a stop"), "{m}")
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("a stop was assumed"),
+    }
+}
+
+/// A callee that may stop is not supported yet (unit U20c): a call to it is refused.
+#[test]
+fn a_callee_that_may_stop_is_refused() {
+    use nocompiler_typed::rv32::{ann as ann_, check::Callee, infer};
+    let elf = elf();
+    let code = nocompiler_rv::rv32_elf::function(&elf, "flash_init_state").unwrap();
+    let callees: Vec<Callee> = ["spi_flash_init_chip_state", "mspi_timing_flash_tuning"]
+        .iter()
+        .map(|n| {
+            let c = nocompiler_rv::rv32_elf::function(&elf, n).unwrap();
+            let a = ann_::parse(&ann(n), n).unwrap();
+            Callee {
+                name: n.to_string(),
+                entry: c.base,
+                sig: infer::signature(n, &a).unwrap(),
+                dom: vec![(c.base, 2 * c.halves.len() as u64)],
+                stops: if *n == "spi_flash_init_chip_state" {
+                    vec![(ASSERT.0, ASSERT.1.to_string())]
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect();
+    let a = ann_::parse(&ann("flash_init_state"), "flash_init_state").unwrap();
+    let r = match infer::build_in(&code, "flash_init_state", &a, callees, Default::default()) {
+        Ok(f) => f.check(&code).rejects,
+        Err(rejects) => rejects,
+    };
+    assert_eq!(r[0].rule, Rule::Call, "{r:?}");
+    assert!(
+        r[0].msg
+            .contains("the callee `spi_flash_init_chip_state` may stop")
+            && r[0].msg.contains("unit U20c"),
+        "{}",
+        r[0].msg
+    );
 }

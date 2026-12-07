@@ -1,0 +1,21 @@
+# vPortExitCritical from esp32c61.elf (0x408047cc, 60 bytes, IRAM): leaves a critical section of
+# FreeRTOS, restoring the interrupt threshold when the nesting count drops to 0.
+#
+#   vPortExitCritical():  if port_uxCriticalNesting != 0 goto A;
+#       sp -= 16; save ra; __assert_func(...)   -- `jal ra`, a stop: it never returns
+#   A: if port_uxCriticalNesting == 0 goto L; port_uxCriticalNesting -= 1;
+#       if port_uxCriticalNesting != 0 goto L;
+#       a0 := port_uxOldInterruptState; vPortClearInterruptMaskFromISR(a0)   -- `j`, a tail call
+#   L: ret
+#
+# Safety only. The nesting count is a global variable, which may hold anything after every step
+# (unit U15a), so the call to `__assert_func` may be made: it is a stop (unit U20b), and the
+# theorem is `MeetsStop` with `__assert_func`. Proved with its tail callee (a closed set);
+# vPortClearInterruptMaskFromISR has no stop and is `proved`.
+#: fn vPortExitCritical []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState ro
+#:   stack  16
+
+[at .LvPortExitCritical_3a]
+#: join

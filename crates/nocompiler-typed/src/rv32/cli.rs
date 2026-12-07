@@ -17,7 +17,9 @@
 //! A function that reads or writes the peripheral window gets `; peripheral reads EFUSE0` and
 //! `; peripheral writes ...` inside the parentheses ([`io_note`]), and one that reads or writes a
 //! global variable `; global reads xTickCount` and `; global writes ...` before them
-//! ([`globals_note`], unit U15d): reports, not verdicts.
+//! ([`globals_note`], unit U15d): reports, not verdicts. (Unit U20b) A function that calls or jumps
+//! to a stop (`abort`, `__assert_func`) on a live path gets `; stops NAME@ADDR, ...`
+//! ([`stops_note`]): its theorem is `MeetsStop` with them.
 //!
 //! Exit status 0 when accepted, 1 when rejected, 3 on invalid input (an unreadable file, no such
 //! function, a `.ann` that does not parse or cannot make a record), 2 on usage.
@@ -228,6 +230,28 @@ pub fn globals_note(g: &check::Globals) -> String {
     out
 }
 
+/// (Unit U20b) `stops NAME@ADDR, ...`: the stops a function calls or jumps to on a live path, as
+/// the output of `safe check` and `safe prove` lists them.
+pub fn stops_text(stops: &[(u32, String)]) -> String {
+    format!(
+        "stops {}",
+        stops
+            .iter()
+            .map(|(a, n)| format!("{n}@{a:#010x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `; stops NAME@ADDR, ...` for a function with stops (unit U20b), or nothing.
+pub fn stops_note(stops: &[(u32, String)]) -> String {
+    if stops.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", stops_text(stops))
+    }
+}
+
 /// Print the rejections of a checked function, one line each.
 pub fn print_rejects(function: &str, checked: &super::Checked) {
     for r in &checked.outcome.rejects {
@@ -255,8 +279,9 @@ pub fn run(req: &Request) -> ExitCode {
         };
         if m.outcome.accepted() {
             println!(
-                "{name}: checked ({} queries, {micros} µs{}{}{}{})",
+                "{name}: checked ({} queries, {micros} µs{}{}{}{}{})",
                 m.record.queries.get(),
+                stops_note(&m.record.stops),
                 assumes_note(&set.assumed),
                 rom_note(&set),
                 globals_note(&m.globals()),

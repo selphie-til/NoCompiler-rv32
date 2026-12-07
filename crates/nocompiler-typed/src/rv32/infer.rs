@@ -16,7 +16,10 @@
 //! * a branch edge whose type is dead (`Fn::dead`, unit U11: the facts contradict each other, as
 //!   the fall-through of `bnez a0` does under `where 0 < p`) carries the type [`Ty::bottom`]; an
 //!   edge with it does not count at a join, and a point that only such edges reach is dead too
-//!   and has `bottom`, whatever its instruction (a call to `__assert_func`) and its annotation.
+//!   and has `bottom`, whatever its instruction (a call to `__assert_func`) and its annotation;
+//! * (unit U20b) a call or jump to a stop of the table (`abort`, `__assert_func` of the image) at a
+//!   live point ends the path: it goes into the record's `stops`, and the instruction after a call
+//!   gets [`Ty::bottom`] from it, as from a dead edge.
 //!
 //! A loop is a head with an `inv` and a backward edge to it; its `last` is the source of its last
 //! backward edge, its `vars` the bracketed variables, its measure the `decreases` expression.
@@ -197,7 +200,7 @@ pub fn build(code: &Code, name: &str, ann: &Ann) -> Result<Fn, Rejects> {
 
 /// Build the record of the function `name` (code `code`) from its `.ann`, with the table of the
 /// functions it may call (`callees`) and what the image says of other addresses (`call_names`,
-/// for the message of a refused call).
+/// for the message of a refused call). No address is a stop.
 pub fn build_in(
     code: &Code,
     name: &str,
@@ -205,11 +208,19 @@ pub fn build_in(
     callees: Vec<Callee>,
     call_names: CallNames,
 ) -> Result<Fn, Rejects> {
-    build_as(code, name, name, ann, callees, call_names)
+    build_as(code, name, name, ann, callees, call_names, &[])
 }
 
 /// [`build_in`] for a function whose `.ann` is another function's (unit U17a): a ROM jump-table
 /// entry `name` has the signature of its implementation `sig_name`, the function the header names.
+/// (Unit U20b) `stop_table` holds the stops (address and name): a call or jump to one at a live
+/// point ends the path, and the record lists it in `stops`.
+///
+/// The tails (unit U16) are found first as before, with control going on after every call: a
+/// function whose record then has no stop gets the record it got before U20b, byte for byte (a call
+/// to a stop on a dead path changes nothing). Otherwise the tails are found again with no edge
+/// after a call to a stop, so that a backward jump into the block that ends at the stop is a tail
+/// (`xTaskGetIdleTaskHandleForCore`), and that record is the result if it is made.
 pub fn build_as(
     code: &Code,
     name: &str,
@@ -217,6 +228,42 @@ pub fn build_as(
     ann: &Ann,
     callees: Vec<Callee>,
     call_names: CallNames,
+    stop_table: &[(u32, String)],
+) -> Result<Fn, Rejects> {
+    let plain = build_tails(
+        code,
+        name,
+        sig_name,
+        ann,
+        callees.clone(),
+        call_names.clone(),
+        stop_table,
+        false,
+    );
+    if stop_table.is_empty() || plain.as_ref().is_ok_and(|f| f.stops.is_empty()) {
+        return plain;
+    }
+    let ended = build_tails(
+        code, name, sig_name, ann, callees, call_names, stop_table, true,
+    );
+    if ended.is_ok() || plain.is_err() {
+        ended
+    } else {
+        plain
+    }
+}
+
+/// [`build_as`] with the tails found with (`stop_tails`) or without an end at each call to a stop.
+#[allow(clippy::too_many_arguments)]
+fn build_tails(
+    code: &Code,
+    name: &str,
+    sig_name: &str,
+    ann: &Ann,
+    callees: Vec<Callee>,
+    call_names: CallNames,
+    stop_table: &[(u32, String)],
+    stop_tails: bool,
 ) -> Result<Fn, Rejects> {
     let size = code.halves.len();
     let entry = code.base;
@@ -267,6 +314,13 @@ pub fn build_as(
         return Err(errs);
     }
     let starts: BTreeSet<usize> = insns.iter().map(|(k, _)| *k).collect();
+    // (U20b) the calls that go to a stop, as the instructions read (the types decide each below):
+    // control does not go on after them
+    let stop_calls: BTreeSet<usize> = super::call_sites(code)
+        .into_iter()
+        .filter(|(_, t)| stop_tails && stop_table.iter().any(|(a, _)| a == t))
+        .map(|(k, _)| k)
+        .collect();
     // backward edges: head -> the last source
     let mut last_of: BTreeMap<usize, usize> = BTreeMap::new();
     let succ_targets = |k: usize, d: &Decoded| -> Vec<usize> {
@@ -280,15 +334,17 @@ pub fn build_as(
     let succ_all = |k: usize, d: &Decoded| -> Vec<usize> {
         let next = k + usize::from(d.len) / 2;
         let mut v = succ_targets(k, d);
-        if matches!(
-            effect(&d.instr),
-            Effect::Write(..)
-                | Effect::Load(..)
-                | Effect::Store(..)
-                | Effect::Branch(..)
-                | Effect::Call
-                | Effect::Auipc(..)
-        ) {
+        if !stop_calls.contains(&k)
+            && matches!(
+                effect(&d.instr),
+                Effect::Write(..)
+                    | Effect::Load(..)
+                    | Effect::Store(..)
+                    | Effect::Branch(..)
+                    | Effect::Call
+                    | Effect::Auipc(..)
+            )
+        {
             v.push(next);
         }
         v
@@ -493,6 +549,24 @@ pub fn build_as(
         callees,
         call_names,
         tails,
+        stops: Vec::new(),
+    };
+    // (U20b) the stop the instruction at a live point `k` of type `ty` goes to, if any: the shape
+    // and the conditions of `stopOk`, with the table for `stops`
+    let stop_of = |k: usize, ty: &Ty, d: &Decoded| -> Option<(u32, String)> {
+        let linked = match d.instr {
+            nocompiler_rv::rv32::Instr::Jal(rd, _) | nocompiler_rv::rv32::Instr::Jalr(rd, _, _) => {
+                rd.0 == 0 || rd.0 == 1
+            }
+            _ => false,
+        };
+        if !linked {
+            return None;
+        }
+        let t = f0.call_target(k, ty, &d.instr).ok()?;
+        let named = stop_table.iter().find(|(a, _)| *a == t)?;
+        (t % 2 == 0 && !super::check::dom_mem(&f0.full_dom(), t) && !f0.dead(ty))
+            .then(|| named.clone())
     };
 
     // ---- the types, forward ----
@@ -507,6 +581,7 @@ pub fn build_as(
         incoming.entry(0).or_default().push(f0.init_ty());
         let mut backs: Vec<(usize, Ty)> = Vec::new();
         let mut types: Vec<(usize, Ty)> = Vec::new();
+        let mut stops: BTreeMap<u32, String> = BTreeMap::new();
         for k in &order {
             let d = insn_at[k];
             let inc = incoming.remove(k).unwrap_or_default();
@@ -555,6 +630,16 @@ pub fn build_as(
                     }
                 },
             };
+            // (U20b) a stop ends the path: the instruction after a call is reached by no edge from it
+            if let Some((t, n)) = stop_of(*k, &ty, d) {
+                stops.insert(t, n);
+                let next = k + usize::from(d.len) / 2;
+                if matches!(effect(&d.instr), Effect::Call) && later(*k, next) {
+                    incoming.entry(next).or_default().push(Ty::bottom());
+                }
+                types.push((*k, ty));
+                continue;
+            }
             // the successors, for the points after this one (the side conditions are checked later)
             if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject) {
                 match f0.succs(*k, &ty, d, false) {
@@ -587,12 +672,12 @@ pub fn build_as(
             types.push((*k, ty));
         }
         types.sort_by_key(|(k, _)| *k);
-        (types, backs, errs)
+        (types, backs, errs, stops)
     };
     let mut dropped: BTreeMap<usize, BTreeSet<i128>> = BTreeMap::new();
     let mut round = 0;
-    let types = loop {
-        let (types, backs, errs) = pass(&dropped);
+    let (types, stops) = loop {
+        let (types, backs, errs, stops) = pass(&dropped);
         if !errs.is_empty() {
             return Err(errs);
         }
@@ -609,10 +694,14 @@ pub fn build_as(
         }
         round += 1;
         if !changed || round >= 8 {
-            break types;
+            break (types, stops);
         }
     };
-    Ok(Fn { types, ..f0 })
+    Ok(Fn {
+        types,
+        stops: stops.into_iter().collect(),
+        ..f0
+    })
 }
 
 /// The annotation's own variables and types, in the scope of the signature and of the loops

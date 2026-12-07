@@ -1,0 +1,18 @@
+# pcTaskGetName from esp32c61.elf (0x4200c0b6, 38 bytes, flash): the name of a task, the current
+# one for a null handle.
+#
+#   pcTaskGetName(t):  a5 := t; if t != 0 goto L; a5 := pxCurrentTCBs[0]; if a5 != 0 goto L;
+#       sp -= 16; save ra; __assert_func(...)   -- `auipc ra` + `jalr ra`, a stop
+#   L: a0 := a5 + 0x34; ret
+#
+# Safety only. The current task may be null (a global variable may hold anything, unit U15a), so
+# the call to `__assert_func` may be made: it is a stop (unit U20b), and the theorem is `MeetsStop`
+# with `__assert_func`. The address it returns is not dereferenced here.
+#: fn pcTaskGetName [t]
+#:   in     a0: int(t)
+#:   global pxCurrentTCBs ro
+#:   out    a0: int
+#:   stack  16
+
+[at .LpcTaskGetName_20]
+#: join a5: int

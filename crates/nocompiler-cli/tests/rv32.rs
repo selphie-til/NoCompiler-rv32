@@ -2145,12 +2145,14 @@ fn safe_check_refuses_a_tail_call_outside_the_set() {
 }
 
 /// A call that is never made (U11): `check_lock_nonzero` calls `__assert_func` only when a0 is 0.
-/// Without the bounds of the word in the entry constraint the path may be taken, and the call is
-/// refused without Lean; an entry constraint that contradicts itself (every path dead) is refused
-/// by the witness search (`pre_sat`), so a dead path does not make a vacuous `proved`.
+/// Without the bounds of the word in the entry constraint the path may be taken; an entry
+/// constraint that contradicts itself (every path dead) is refused by the witness search
+/// (`pre_sat`), so a dead path does not make a vacuous `proved`.
 /// U13: `esp_mspi_get_io`'s `assert(io <= 5)` is a `bgeu`, whose fact holds only of an operand in
 /// `[0, 2^32)`. Without `0 ≤ x` (x = -1 is the word 0xffffffff, which the `bgeu` does not take) or
-/// with a signed range, the call to `__assert_func` may be made: `[call]`, and Lean is not run.
+/// with a signed range, the call to `__assert_func` may be made.
+/// (U20b) A call to `__assert_func` that may be made ends its path (a stop), so the path is
+/// checked: its 16-byte frame is not in `stack 0` (`[sp]`), and Lean is not run.
 #[test]
 fn safe_prove_refuses_an_assert_whose_comparison_gives_no_fact() {
     let elf = fixture_elf();
@@ -2177,11 +2179,7 @@ fn safe_prove_refuses_an_assert_whose_comparison_gives_no_fact() {
             let all = format!("{}{}", stdout(&out), stderr(&out));
             assert_eq!(out.status.code(), Some(1), "{what}, {cmd}: {all}");
             assert!(
-                all.contains("esp_mspi_get_io: REJECTED esp_mspi_get_io+0x16 (0x42000c0c): [call] the call goes to `__assert_func`"),
-                "{what}, {cmd}: {all}"
-            );
-            assert!(
-                all.contains("tells only of operands inside its window"),
+                all.contains("esp_mspi_get_io: REJECTED esp_mspi_get_io+0x6 (0x42000bfc): [sp] sp would be 16 below the entry sp; the signature allows `stack 0`"),
                 "{what}, {cmd}: {all}"
             );
             assert!(
@@ -2216,11 +2214,7 @@ fn safe_prove_refuses_a_call_to_a_noreturn_function_that_may_be_made() {
             let all = format!("{}{}", stdout(&out), stderr(&out));
             assert_eq!(out.status.code(), Some(1), "{what}, {cmd}: {all}");
             assert!(
-                all.contains("check_lock_nonzero: REJECTED check_lock_nonzero+0xc (0x408015cc): [call] the call goes to `__assert_func` (0x40804036), which is not in the closed set"),
-                "{what}, {cmd}: {all}"
-            );
-            assert!(
-                all.contains("A call on a path that the facts rule out is accepted without it"),
+                all.contains("check_lock_nonzero: REJECTED check_lock_nonzero+0x2 (0x408015c2): [sp] sp would be 16 below the entry sp; the signature allows `stack 0`"),
                 "{what}, {cmd}: {all}"
             );
             assert!(
@@ -3630,4 +3624,142 @@ fn safe_prove_proves_functions_with_csr_instructions() {
         text.starts_with("_multi_heap_lock: proved_assuming (assumes vPortEnterCritical@0x408047a2: fn vPortEnterCritical [] borrow 1082167376 ↦ bytes[4] rw borrow 1082167372 ↦ bytes[4] rw stack 0; xPortInIsrContext@0x40804858: "),
         "{text}"
     );
+}
+
+/// U20b: functions that call `__assert_func` or `abort` on a path the facts allow
+/// (docs/rv32/u20-noreturn-design.md). The call ends the path: the theorem is `MeetsStop` with the
+/// stops, the line says `proved_may_stop` with their names and addresses, and the status is 0.
+/// `vPortClearInterruptMaskFromISR`, the tail callee of `vPortExitCritical`, has no stop and stays
+/// `proved`; `prvDeleteTCB.part.0` always stops and says so with `ensures false`. One Lean run for
+/// the seven; without `ensures false` the last is refused before Lean. Needs Lean.
+#[test]
+fn safe_prove_proves_functions_that_may_stop() {
+    const TEST: &str = "safe_prove_proves_functions_that_may_stop";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-stops");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    const ASSERT: &str = "stops __assert_func@0x40804036; ";
+    let set: [(&str, Option<&str>); 7] = [
+        ("rtc_clk_xtal_freq_get", Some(ASSERT)),
+        ("mmu_hal_pages_to_bytes", Some("stops abort@0x40803fc0; ")),
+        ("pcTaskGetName", Some(ASSERT)),
+        ("xTaskGetIdleTaskHandleForCore", Some(ASSERT)),
+        ("vPortExitCritical", Some(ASSERT)),
+        ("vPortClearInterruptMaskFromISR", None),
+        ("prvDeleteTCB.part.0", Some(ASSERT)),
+    ];
+    let anns: Vec<String> = set.iter().map(|(n, _)| fixture_ann(n)).collect();
+    // `safe check` reports the stops too
+    let mut args = vec!["safe", "check", &elf as &str];
+    for ((n, _), a) in set.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("rtc_clk_xtal_freq_get: checked (")
+            && text.contains("µs; stops __assert_func@0x40804036; peripheral reads PCR)"),
+        "{text}"
+    );
+    // `safe prove`, one Lean run
+    args[1] = "prove";
+    let ledger = dir.path("stops.ledger.json");
+    let rows = dir.path("stops.jsonl");
+    args.extend(["--ledger", &ledger, "--out", &rows]);
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), set.len(), "{text}");
+    for ((n, stops), line) in set.iter().zip(&lines) {
+        let head = match stops {
+            Some(s) => format!("{n}: proved_may_stop ({s}closed set of 7: "),
+            None => format!("{n}: proved (closed set of 7: "),
+        };
+        assert!(line.starts_with(&head), "{line}");
+        assert!(
+            line.contains("theorem RV32Prove.set_rtc_clk_xtal_freq_get.proved; axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    let rs: Vec<serde_json::Value> = std::fs::read_to_string(&rows)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let led: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+    let fs = led["files"][0]["functions"].as_array().unwrap();
+    assert_eq!((rs.len(), fs.len()), (set.len(), set.len()));
+    for (((n, stops), r), f) in set.iter().zip(&rs).zip(fs) {
+        assert_eq!(f["name"], *n);
+        match stops {
+            Some(s) => {
+                let (name, addr) = s
+                    .trim_start_matches("stops ")
+                    .trim_end_matches("; ")
+                    .split_once('@')
+                    .unwrap();
+                let want = serde_json::json!([{ "name": name, "address": addr }]);
+                assert_eq!(r["result"], "proved_may_stop", "{r}");
+                assert_eq!(r["stops"], want, "{r}");
+                assert_eq!(f["status"], "proved_may_stop", "{f}");
+                assert_eq!(f["stops"], want, "{f}");
+            }
+            None => {
+                assert_eq!(r["result"], "proved", "{r}");
+                assert!(r.get("stops").is_none(), "{r}");
+                assert_eq!(f["status"], "proved", "{f}");
+                assert!(f.get("stops").is_none(), "{f}");
+            }
+        }
+    }
+    // a function that always stops, without `ensures false`: refused before Lean
+    let bare = dir.path("bare.ann");
+    std::fs::write(
+        &bare,
+        std::fs::read_to_string(fixture_ann("prvDeleteTCB.part.0"))
+            .unwrap()
+            .replacen("#:   ensures false\n", "", 1),
+    )
+    .unwrap();
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "prvDeleteTCB.part.0",
+            "--ann",
+            &bare,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {all}");
+        assert!(
+            all.contains("prvDeleteTCB.part.0: REJECTED [ret] every path of this function that the facts allow ends at a stop (`__assert_func` (0x40804036))"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+    }
 }

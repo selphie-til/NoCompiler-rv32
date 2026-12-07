@@ -370,6 +370,42 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
     for name in noreturn::NAMES {
         v.push((name, "dead path", noreturn::ann(name), true));
     }
+    // stops (unit U20b): a live call to `__assert_func` or `abort` ends its path, and the module
+    // states `MeetsStop` with the record's stops
+    for name in [
+        "rtc_clk_xtal_freq_get",
+        "mmu_hal_pages_to_bytes",
+        "pcTaskGetName",
+        "xTaskGetIdleTaskHandleForCore",
+        "prvDeleteTCB.part.0",
+    ] {
+        v.push((name, "accepted", fixture(name), true));
+    }
+    let lock = fixture("check_lock_nonzero");
+    v.push((
+        "check_lock_nonzero",
+        "a stop on a live path",
+        mutate(
+            &mutate(&lock, "where  0 < p ∧ p < 2^32", "where  p ≠ 0"),
+            "stack  0",
+            "stack  16",
+        ),
+        true,
+    ));
+    v.push((
+        "rtc_clk_xtal_freq_get",
+        "the stop's frame not in `stack`",
+        mutate(&fixture("rtc_clk_xtal_freq_get"), "stack  16", "stack  0"),
+        false,
+    ));
+    // Rust refuses a function that never returns without `ensures false`; the module states only
+    // that the Lean checker accepts the record
+    v.push((
+        "prvDeleteTCB.part.0",
+        "no `ensures false`",
+        mutate(&fixture("prvDeleteTCB.part.0"), "#:   ensures false\n", ""),
+        false,
+    ));
     for (name, from, to) in noreturn::REFUSED {
         v.push((
             name,
@@ -899,6 +935,7 @@ fn lean_decides_what_rust_decides() {
             + 1
             + 6 // unit U18b: word fields
             + csr::NAMES.len()
+            + 6 // unit U20b: stops
     );
     assert!(
         rejected
@@ -915,7 +952,8 @@ fn lean_decides_what_rust_decides() {
                 + 3 // gp_restore, gp_load, gp_auipc (unit U15c; gp_write is in the 28)
                 + 4 // unit U18b: a store into a field, no field, a denied block, a global
                 + csr::REFUSED.len()
-                + csr::REFUSED_CODE.len(),
+                + csr::REFUSED_CODE.len()
+                + 2, // unit U20b: a stop's frame, no `ensures false`
         "{rejected}"
     );
 }
@@ -1052,7 +1090,7 @@ fn lean_decides_a_closed_set() {
             .collect()
     };
     let ok = lean::set_module(&parts(), &[], &set.image, "SetOk");
-    assert_eq!(lean::audit_set(&ok, 2, &[]), Ok(()));
+    assert_eq!(lean::audit_set(&ok, &[vec![], vec![]], &[]), Ok(()));
     // 1. a misaligned sp in the first function's witness
     let sp = format!("sp := 0x{:08x}#32", ws[0].sp);
     assert!(ok.contains(&sp));
@@ -1084,7 +1122,7 @@ fn lean_decides_a_closed_set() {
         witness: &aw,
     }];
     let assuming = lean::set_module(&aparts, &aset.assumed, &aset.image, "SetAssuming");
-    assert_eq!(lean::audit_set(&assuming, 1, &aset.assumed), Ok(()));
+    assert_eq!(lean::audit_set(&assuming, &[vec![]], &aset.assumed), Ok(()));
     // 5. the assumed region is not the callee's
     let wrong_assumed = assuming
         .replacen("[(0x408002c4#32, 6)]", "[(0x408002c4#32, 4)]", 1)
@@ -1094,6 +1132,49 @@ fn lean_decides_a_closed_set() {
     let no_assumed = assuming
         .replace("Prog.okA code assumed prog", "Prog.ok code prog")
         .replace("SetAssuming", "SetNoAssumed");
+    // 7. (unit U20b) a set whose caller may stop (`__assert_func`) and whose tail callee returns:
+    // `MeetsStop` with `stops_0`, `Meets` for the callee
+    let snames = ["vPortExitCritical", "vPortClearInterruptMaskFromISR"];
+    let sanns: Vec<String> = snames.iter().map(|n| fixture(n)).collect();
+    let spairs: Vec<(&str, &str)> = snames
+        .iter()
+        .copied()
+        .zip(sanns.iter().map(String::as_str))
+        .collect();
+    let sset = nocompiler_typed::rv32::check_set(&elf, &spairs).unwrap();
+    assert!(sset.members.iter().all(|m| m.outcome.accepted()));
+    let sws: Vec<witness::Witness> = sset
+        .members
+        .iter()
+        .map(|m| witness::find_in(&m.record, &sset.image).unwrap())
+        .collect();
+    let sparts: Vec<lean::Member> = sset
+        .members
+        .iter()
+        .zip(&sws)
+        .map(|(m, w)| lean::Member {
+            f: &m.record,
+            witness: w,
+        })
+        .collect();
+    let stops = lean::set_module(&sparts, &[], &sset.image, "SetStops");
+    let sstops: Vec<Vec<u32>> = sset.members.iter().map(|m| m.record.stop_addrs()).collect();
+    assert_eq!(sstops, vec![vec![0x4080_4036], vec![]]);
+    assert_eq!(lean::audit_set(&stops, &sstops, &[]), Ok(()));
+    assert!(stops.contains("Prog.soundStop code T prog chk fn_0"));
+    assert!(stops.contains("Prog.sound code T prog chk fn_1"));
+    // the audit wants exactly the record's stops
+    assert!(lean::audit_set(&stops, &[vec![0x4080_3fc0], vec![]], &[]).is_err());
+    assert!(lean::audit_set(&stops, &[vec![], vec![]], &[]).is_err());
+    // 8. the stop list names `abort`, which the caller does not call: `Fn.check` refuses
+    let wrong_stop = stops
+        .replacen(
+            "def stops_0 : List NoCompiler.RV32.Word := [0x40804036#32]",
+            "def stops_0 : List NoCompiler.RV32.Word := [0x40803fc0#32]",
+            1,
+        )
+        .replace("SetStops", "SetWrongStop");
+    assert_ne!(wrong_stop, stops);
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );
@@ -1106,6 +1187,8 @@ fn lean_decides_a_closed_set() {
         &assuming,
         &wrong_assumed,
         &no_assumed,
+        &stops,
+        &wrong_stop,
     ] {
         let body: String = m
             .lines()
@@ -1175,6 +1258,21 @@ fn lean_decides_a_closed_set() {
             .any(|m| m.contains("Prog.ok code prog = true")),
         "an assumed callee taken for a proved one: {:?}",
         errors(6)
+    );
+    assert!(errors(7).is_empty(), "the set with a stop: {:?}", errors(7));
+    assert!(
+        run.output.contains(
+            "'SetStops.proved' depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ),
+        "{}",
+        run.output
+    );
+    assert!(
+        errors(8)
+            .iter()
+            .any(|m| m.contains("Prog.ok code prog = true")),
+        "a stop the caller does not call: {:?}",
+        errors(8)
     );
 }
 

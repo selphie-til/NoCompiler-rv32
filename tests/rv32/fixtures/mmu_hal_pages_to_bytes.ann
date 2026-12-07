@@ -1,0 +1,18 @@
+# mmu_hal_pages_to_bytes from esp32c61.elf (0x4080528c, 48 bytes, IRAM): pages to bytes, by the MMU
+# page size the SPI_MEM register holds.
+#
+#   mmu_hal_pages_to_bytes(mmu_id, pages):  k := (word at 0x60002384 >> 3) & 3;
+#       k == 0: a0 := 16; k == 1: a0 := 15; k == 2: a0 := 14;
+#       otherwise sp -= 16; save ra; abort()   -- `jal ra`, a stop: it never returns
+#   L: a0 := pages << a0; ret
+#
+# Safety only. The page size field may hold 3 (the value read from the window may be anything), so
+# the call to `abort` may be made: it is a stop (unit U20b), and the theorem is `MeetsStop` with
+# `abort`. The three sizes join at the shift.
+#: fn mmu_hal_pages_to_bytes [id, pages]
+#:   in     a0: int(id), a1: int(pages)
+#:   out    a0: int
+#:   stack  16
+
+[at .Lmmu_hal_pages_to_bytes_26]
+#: join a0: int
