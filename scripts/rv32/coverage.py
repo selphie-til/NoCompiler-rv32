@@ -23,7 +23,11 @@ counts are of the firmware's functions; the ROM's are counted apart.
 
 The blockers a function can have (each is a string `FAMILY:detail`):
 
-    PROFILE   an instruction outside RV32IMC (A, Zicsr, fence, ecall, Zcmp, Zb, ...)
+    PROFILE   an instruction outside RV32IMC and Zicsr (A, fence, ecall, wfi, ebreak, mret, Zcmp, Zb, ...)
+    CSR       (unit U19d) a CSR instruction on a live path that reads a CSR outside `csrRead` or writes one
+              outside `csrWrite` (`lean/NoCompiler/RV32/Step.lean`, read from the source): `CSR:NAME`, the
+              CSR's name in ESP32-C61 TRM v1.0, section 2.5.1 (`CSR:0x...` for a number without one). The
+              encoding decides whether it reads or writes (`CsrOp.reads`, `CsrOp.writes`), not the value
     SELECT    `--function NAME` cannot select the symbol (size 0, name used twice)
     RULE      an instruction the rule table `Instr.effect` has no rule for (lui, andi, sub, ...)
     PERIPH    an access to the peripheral window 0x60000000..0x600cffff (TRM v1.0, table 5.3-1) through a
@@ -76,7 +80,12 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               wait through a pointer read from memory that the loop does not write (`LOOP:poll-loaded`,
               U18d: `spi_flash_hal_poll_cmd_done`). A loop that carries a pointer and reads it through itself
               (`p = p->next`), branching on it or on a word read through it (`LOOP:list`, U18d): its length
-              is a property of memory, no measure of the point's variables
+              is a property of memory, no measure of the point's variables. A loop (a live backward
+              branch or jump that is no U16 tail, and the instructions between its target and it) with a
+              CSR instruction that reads its CSR (`LOOP:counter`, unit U19d): the read is an arbitrary
+              word after every step (U19a), so a loop that waits for a counter (`ets_delay_us` waits for
+              `mcycle`) has no measure. Like the `--assume` screen (U19b), any CSR read in the loop
+              counts, whether a branch looks at it or not
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
     CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
               variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
@@ -117,6 +126,52 @@ def read_io_deny():
 
 
 IO_DENY = read_io_deny()
+
+
+def read_csr_tables():
+    """`csrRead` and `csrWrite` of `lean/NoCompiler/RV32/Step.lean` (unit U19a), read from the source as
+    `ioDeny` is."""
+    with open(os.path.join(ROOT, "lean/NoCompiler/RV32/Step.lean"), encoding="utf-8") as fh:
+        text = fh.read()
+
+    def table(name):
+        m = re.search(r"def " + name + r" : List \(BitVec 12\) := \[([^\]]*)\]", text)
+        return {int(x, 16) for x in m.group(1).split(",")}
+    rd, wr = table("csrRead"), table("csrWrite")
+    assert rd and wr, (rd, wr)
+    return rd, wr
+
+
+CSR_READ, CSR_WRITE = read_csr_tables()
+# The names of the CSRs the firmware and the ROM touch (ESP32-C61 TRM v1.0, section 2.5.1)
+CSR_NAMES = {0x300: "mstatus", 0x304: "mie", 0x305: "mtvec", 0x307: "mtvt", 0x340: "mscratch", 0x341: "mepc",
+             0x342: "mcause", 0x343: "mtval", 0x344: "mip", 0x345: "mnxti", 0x347: "mintthresh",
+             0x7A0: "tselect", 0x7A1: "tdata1", 0x7A2: "tdata2", 0x7A5: "tcontrol", 0x7C1: "mhcr",
+             0x7E1: "mexstatus", 0xB00: "mcycle", 0xC00: "cycle", 0xF14: "mhartid", 0xFB1: "mintstatus"}
+# PMP (`pmpcfgn`, `pmpaddrn`) and PMA (`pma_cfgn`, `pma_addrn`) are one name each: one blocker per function
+CSR_NAMES.update({0x3A0 + n: "pmp" for n in range(0x20)})
+CSR_NAMES.update({0xBC0 + n: "pma" for n in range(0x20)})
+
+
+def csr_name(c):
+    return CSR_NAMES.get(c, f"{c:#x}")
+
+
+def csr_reads(i):
+    """`CsrOp.reads`: `csrrs`, `csrrc` and their immediate forms always read; `csrrw[i]` when rd is not x0."""
+    return not i.op.startswith("csrrw") or i.rd != 0
+
+
+def csr_writes(i):
+    """`CsrOp.writes`: `csrrw[i]` always writes; the others when rs1 (or uimm, in the same field) is not 0."""
+    return i.op.startswith("csrrw") or i.rs1 != 0
+
+
+def csr_refusal(i):
+    """The blocker of a CSR instruction the tables do not allow (`InstrOk`, `csrOk`), or None."""
+    if (csr_reads(i) and i.imm not in CSR_READ) or (csr_writes(i) and i.imm not in CSR_WRITE):
+        return "CSR:" + csr_name(i.imm)
+    return None
 # Parts of the span of `ioDeny` from CPU_APM to PMU's base (0x6009a000..0x600affff), counted apart: the
 # denied ranges of MODEM_SYSCON (0x600a9c00), MODEM_LPCON (0x600af000) and I2C_ANA_MST (0x600af800), the
 # bases of `soc/esp32c61/include/modem/reg_base.h` (since U18c a store may write their clock registers,
@@ -191,7 +246,12 @@ GROUPS = [
     ("pointers of unknown origin (more inference)", ["MEM:unknown-base"]),
     ("variable or inconsistent sp", ["FRAME:variable", "FRAME:inconsistent"]),
     ("profile: A (Zaamo, Zalrsc)", ["PROFILE:A"]),
-    ("profile: Zicsr / fence / ecall", ["PROFILE:Zicsr", "PROFILE:fence", "PROFILE:ecall-priv"]),
+    ("CSR accesses outside the tables (csrRead, csrWrite)", ["CSR:*"]),
+    ("loops that read a CSR (a measure on a counter)", ["LOOP:counter"]),
+    ("the mcycle wait: mcycle in csrRead and a measure on the counter", ["CSR:mcycle", "LOOP:counter"]),
+    ("profile: fence / ecall / wfi / ebreak / mret", ["PROFILE:fence", "PROFILE:ecall-priv"]),
+    ("CSR, its loops, fence and the rest of SYSTEM (U18's row)", ["CSR:*", "LOOP:counter", "PROFILE:fence",
+                                                                  "PROFILE:ecall-priv"]),
     ("profile: Zcmp / Zcb / Zcmt / Zb", ["PROFILE:Zcmp", "PROFILE:Zcb", "PROFILE:Zcmt", "PROFILE:Zb"]),
 ]
 # The order of the "first blocker". The checker meets the rule table early (`RULE`), but a missing
@@ -207,11 +267,11 @@ GREEDY = {
     "loaded pointers rooted at no argument (stack slots, joins, returned pointers)",
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
-    "profile: Zicsr / fence / ecall",
+    "CSR accesses outside the tables (csrRead, csrWrite)", "profile: fence / ecall / wfi / ebreak / mret",
 }
-ORDER = ["PROFILE", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
+ORDER = ["PROFILE", "CSR", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
          "CALLEE"]
-ORDER_HARD = ["PROFILE", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
+ORDER_HARD = ["PROFILE", "CSR", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
               "CALLEE", "RULE"]
 STT_OBJECT = 1
 GP_SYM = "__global_pointer$"
@@ -362,7 +422,8 @@ def classify_x(lo_s, hi_s):
     w = int(hi_s, 16) << 16 | lo
     opc, f3 = w & 0x7F, (w >> 12) & 7
     if opc == 0x73:
-        return "PROFILE:ecall-priv" if f3 == 0 else "PROFILE:Zicsr"
+        # the CSR instructions decode (U19a) and are `I` lines (U19d); funct3 4 is no instruction
+        return "PROFILE:ecall-priv" if f3 == 0 else "PROFILE:other"
     if opc == 0x0F:
         return "PROFILE:Zifencei" if f3 == 1 else "PROFILE:fence"
     if opc == 0x2F:
@@ -407,6 +468,7 @@ TY = ("TY", None)  # a number the type system knows: a linear form of typed valu
 # memory, the peripheral window included). It is typed (it has a variable), but its facts do not
 # mention the entry's variables, so a branch on it does not rule a path out (`FACT_KINDS`).
 TYF = ("TYF", None)
+CSR_KIND = TYF  # what a CSR read gives (U19d)
 
 # How the instructions are modelled (`--rules`).
 #   strict   what `Form.tyx` (RV32/Check.lean) does since U10: `lui` a constant, `sub`, `xori -1`, `sll`
@@ -867,7 +929,7 @@ def analyse(world, u, noreturn_addrs):
                 if rd != SP and v[0] in ("SPA", "SPX") and record:
                     ev["addr_taken"].append(i.pc)
 
-        if record and i.rd == SP and kind in ("lui", "auipc", "jal", "jalr", "ld", "iop", "sh", "rop"):
+        if record and i.rd == SP and kind in ("lui", "auipc", "jal", "jalr", "ld", "iop", "sh", "rop", "csr"):
             ok = kind == "iop" and i.op == "addi" and i.rs1 == SP
             ev["sp_writes"].append((i.pc, ok))
         if kind == "lui":
@@ -934,6 +996,9 @@ def analyse(world, u, noreturn_addrs):
                     del slots[s]
                 if w == 4:
                     slots[c] = K[i.rs2]
+        elif kind == "csr":
+            # `.write rd .any` (U19b, U19c): a fresh word each time, related to nothing
+            setr(i.rd, CSR_KIND)
         elif kind in ("jal", "jalr"):
             if i.rd == 1:
                 for r in TEMP_REGS + list(ARG_REGS) + [RA]:
@@ -1175,7 +1240,7 @@ def classify(world, u, noreturn_addrs):
             continue
         if GP in (i.rs1, i.rs2):
             u.uses_gp = True
-        if i.rd == GP and i.kind in ("lui", "auipc", "iop", "sh", "rop", "ld"):
+        if i.rd == GP and i.kind in ("lui", "auipc", "iop", "sh", "rop", "ld", "csr"):
             u.block("GP:write", i.pc, asm(i))
     # control
     for pc, why in ev["ctrl"]:
@@ -1432,7 +1497,7 @@ def classify(world, u, noreturn_addrs):
     reads = set(u.const_reads)
     lreads = set(u.loaded_reads)
     idx = {i.pc: k for k, i in enumerate(insns)}
-    writes = ("lui", "auipc", "iop", "sh", "rop", "ld")
+    writes = ("lui", "auipc", "iop", "sh", "rop", "ld", "csr")
     via = set()
 
     def polled(r, j, t, kept):
@@ -1531,6 +1596,28 @@ def classify(world, u, noreturn_addrs):
                          for j in sorted(body) if j >= t):
             r = min(chase)
             u.block("LOOP:list", i.pc, f"a loop from {insns[t].pc:#x} that walks a list (x{r} = *(x{r} + k))")
+    # CSR (U19d): a CSR instruction on a live path that the tables do not allow (`csrOk`; the checker refuses
+    # only the instructions it reaches since U19a)
+    csr_live = [k for k, i in enumerate(insns) if i.kind == "csr" and live[k]]
+    for k in csr_live:
+        i = insns[k]
+        b = csr_refusal(i)
+        if b:
+            u.block(b, i.pc, f"{i.op} x{i.rd}, {csr_name(i.imm)}, {i.rs1}")
+    # LOOP:counter (U19d): a CSR read between a live backward edge (no U16 tail) and its target
+    csr_reads_live = [k for k in csr_live if csr_reads(insns[k])]
+    for k, i in enumerate(insns):
+        if not csr_reads_live or not live[k] or i.pc in u.back_tails:
+            continue
+        if not (i.kind == "br" or (i.kind == "jal" and i.rd == 0)):
+            continue
+        t = idx.get((i.pc + i.imm) & M32)
+        if t is None or t > k:
+            continue
+        m = next((m for m in csr_reads_live if t <= m <= k), None)
+        if m is not None:
+            u.block("LOOP:counter", i.pc, f"a loop from {insns[t].pc:#x} that reads {csr_name(insns[m].imm)} at "
+                    f"{insns[m].pc:#x}")
     for pc, spk in ev["rets"]:
         if spk != ("SPA", 0):
             u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
@@ -1561,6 +1648,9 @@ def classify(world, u, noreturn_addrs):
 
 def screen_ok(u, ev, in_state, reach):
     if u.xs or not u.insns:
+        return False
+    # U19b, U19c: every CSR instruction, reached or not, is one the checker has a rule for
+    if any(i.kind == "csr" and csr_refusal(i) for i in u.insns):
         return False
     # U14d: an access at a constant address in the window that the model gets stuck at
     if u.io_bad:
@@ -1617,6 +1707,8 @@ def screen_ok(u, ev, in_state, reach):
     # U14d, U15d: no load at a constant address (a window word or a global) inside a loop (between a
     # backward edge and its target)
     reads = [idx[pc] for pc in u.const_reads if pc in idx]
+    # U19b: nor a CSR read
+    reads += [k for k, i in enumerate(insns) if i.kind == "csr" and csr_reads(i)]
     return not any(t <= m <= k for k in range(n) if seen[k] for t in succ[k] if t <= k for m in reads)
 
 
@@ -1816,8 +1908,15 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   "modem_clock_wifi_bb_44m_configure", "modem_clock_ble_mac_configure",
                   "modem_clock_ble_i154_bb_configure", "modem_clock_bt_apb_configure",
                   "modem_clock_bt_peripheral_configure", "modem_clock_etm_configure",
-                  "modem_clock_data_dump_configure", "modem_clock_coex_configure"]
-FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on why the checker refuses it)
+                  "modem_clock_data_dump_configure", "modem_clock_coex_configure",
+                  # U19b: CSR reads of csrRead (and the callees of `esp_log_timestamp` that U19b proved)
+                  "panic_prepare_frame_from_ctx", "xPortInIsrContext", "xTaskGetTickCountFromISR",
+                  # U19c: writes of mintthresh
+                  "vPortEnterCritical", "xPortSetInterruptMaskFromISR", "vPortClearInterruptMaskFromISR",
+                  "__atomic_fetch_or_8", "_multi_heap_lock", "esp_cache_sync_ops_enter_critical_section",
+                  "periph_rcc_enter", "periph_rcc_acquire_enter", "periph_rcc_release_enter"]
+FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the doc's own notes on why the checker
+    # refuses it)
     # reads PCR (U14b), then calls `__assert_func` when the word read is not 40: no entry fact rules it out
     "rtc_clk_xtal_freq_get": "CALL:noreturn",
     "esp_clk_xtal_freq": "CALLEE:blocked",  # its callee rtc_clk_xtal_freq_get may call `__assert_func`
@@ -1834,6 +1933,8 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have (the doc's own notes on wh
     "vListInsertEnd": "MEM:loaded-ptr-store",  # writes `pxIndex->pxPrevious`, a field it reads
     "pvTaskIncrementMutexHeldCount": "MEM:loaded-ptr-global",  # `pxCurrentTCBs`, read three times
     "find_desc_for_int.constprop.0": "LOOP:list",  # walks `vector_desc_head` to NULL
+    # U19c: its first instruction, `csrw mscratch, t0`, writes a CSR outside csrWrite (measured `[profile]`)
+    "rv_core_critical_regs_save": "CSR:mscratch",
 }
 # Candidates of the model that the checker refuses (U18d): where a field points is the `.ann`'s value, which
 # the model does not see, and the model does not check an index against its bound. Name -> why
@@ -1850,10 +1951,14 @@ FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_r
                       "esp_clk_cpu_freq", "multi_heap_in_rom_init", "esp_rom_get_bootloader_offset",
                       "__esp_sys_init_fn_init_bootloader_offset", "Cache_Get_Line_Size", "__lshrdi3", "__ashldi3",
                       "rtc_get_reset_reason", "ets_get_cpu_frequency", "ets_update_cpu_frequency",
-                      "ets_get_bootloader_offset", "multi_heap_os_funcs_init", "__call_Cache_Get_Line_Size"]
+                      "ets_get_bootloader_offset", "multi_heap_os_funcs_init", "__call_Cache_Get_Line_Size",
+                      # U19b: `rdcycle` and the ROM's ets_get_cpu_frequency; U19c: the ROM's mintthresh write
+                      "esp_log_early_timestamp", "esp_log_timestamp", "__call_ets_get_cpu_frequency",
+                      "esprv_intc_int_set_threshold"]
 FIXTURE_BLOCKED_ROM = {
     "delay_us": "CALLEE:blocked",  # its ROM callee ets_delay_us reads `mcycle`
-    "ets_delay_us": "PROFILE:Zicsr",
+    # U19d: `mcycle` is not in csrRead, and the loop waits for the difference of two reads (no measure)
+    "ets_delay_us": ("CSR:mcycle", "LOOP:counter"),
     # U17c: the `__clz_tab` index is a `srl` by a register (`proved_assuming` with both callees assumed; the
     # model does not see that the screen passes them, so it does not count the caller with --assume either)
     "__udivdi3": "MEM:unknown-base",
@@ -2040,6 +2145,21 @@ def main():
     P(md_table(["blocker", "functions"], sorted(prof.items(), key=lambda kv: -kv[1])))
     P(f"functions with at least one: {sum(1 for u in U if any(b.startswith('PROFILE') for b in u.own))}")
     P("")
+    # CSR instructions (U19): the tables csrRead and csrWrite, and the loops that read a CSR
+    with_csr = [u for u in U if any(i.kind == "csr" for i in u.insns)]
+    rom_csr = [u for u in world.units if u.rom and any(i.kind == "csr" for i in u.insns)]
+    P("== CSR instructions (U19: csrRead " + ", ".join(csr_name(c) for c in sorted(CSR_READ)) + "; csrWrite "
+      + ", ".join(csr_name(c) for c in sorted(CSR_WRITE)) + ") ==")
+    n_csr = sum(1 for u in with_csr for i in u.insns if i.kind == "csr")
+    P(f"functions with a CSR instruction: {len(with_csr)} ({n_csr} instructions); candidates: {sum(1 for u in with_csr if u in ok_all)}; with a CSR blocker: "
+      f"{sum(1 for u in with_csr if any(b.startswith('CSR:') for b in u.own))}; with LOOP:counter: "
+      f"{sum(1 for u in U if 'LOOP:counter' in u.own)}"
+      + (f"; ROM functions with one: {len(rom_csr)}, candidates {sum(1 for u in rom_csr if u in ok_all)}, with "
+         f"LOOP:counter {sum(1 for u in rom_csr if 'LOOP:counter' in u.own)}" if rom_csr else ""))
+    csrb = Counter(b for u in U for b in u.own if b.startswith("CSR:"))
+    P(md_table(["blocker", "functions"], sorted(csrb.items(), key=lambda kv: (-kv[1], kv[0]))))
+    P("candidates with a CSR instruction: " + ", ".join(u.name for u in with_csr if u in ok_all))
+    P("")
     # family tables
     fam_first, fam_any, fam_hard = Counter(), Counter(), Counter()
     first_names, any_names = Counter(), Counter()
@@ -2180,7 +2300,7 @@ def main():
     P("")
     # how entangled the blockers are: distinct families (all RULE:* is one) among the effective blockers
     def fams(u):
-        return {("RULE" if b.startswith("RULE") else b.split(":")[0] + ":" + b.split(":")[1] if b.split(":")[0] in ("CALL", "TAIL", "GLOBAL", "MEM", "FRAME", "PROFILE") else b.split(":")[0]) for b in eff[u]}
+        return {("RULE" if b.startswith("RULE") else b.split(":")[0] + ":" + b.split(":")[1] if b.split(":")[0] in ("CALL", "TAIL", "GLOBAL", "MEM", "FRAME", "PROFILE", "CSR") else b.split(":")[0]) for b in eff[u]}
     dist = Counter(len(fams(u)) for u in U)
     P("== number of distinct blocker kinds per function (all RULE:* counted once) ==")
     P(md_table(["kinds", "functions"], sorted(dist.items())))
@@ -2209,8 +2329,10 @@ def main():
             P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u else 'missing'}")
         for nm, b in blocked.items():
             u = byname.get(nm)
-            good = bool(u and b in eff[u])
+            bs = (b,) if isinstance(b, str) else b
+            good = bool(u and all(x in eff[u] for x in bs))
             bad += not good
+            b = " and ".join(bs)
             P(f"{nm}: {'has ' + b if good else 'does NOT have ' + b + ': ' + (str(sorted(eff[u])) if u else 'missing')}")
         for nm, why in FIXTURE_MODEL_ONLY.items():
             u = byname.get(nm)
