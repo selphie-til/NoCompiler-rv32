@@ -370,11 +370,11 @@ rom:systimer_hal_init: proved (closed set of 3: ...; 13.4 s)
 __call_systimer_hal_init: proved (closed set of 3: ...; calls rom:systimer_hal_init; ...; 13.4 s)
 ```
 
-手元（macOS、RAM 8GB）で 13.4 秒、最大常駐 1.8GB。一括証明の中では 3.0 秒（Lean のキャッシュが温まった状態）。ROM の `systimer_hal_init` だけの集合も `proved`（2.1 秒）。ファームウェアの関数の呼び出しは表の項 `__call_systimer_hal_init` への呼び出しで、表の項の `jal zero` が ROM の実装への末尾呼び出しなので、貸す規則は `callAfter` と `tailOk` の両方で働く。`--assume rom:systimer_hal_init=...` は `REJECTED [assume]`（終了コード 1）。
+手元（macOS、RAM 8GB）で 13.4 秒、最大常駐 1.8GB。一括証明の中では 3.0 秒（Lean のキャッシュが温まった状態）。ROM の `systimer_hal_init` だけの集合も `proved`（2.1 秒）。台帳（`--ledger`）の名前と集合も `rom:` を保つ。ファームウェアの関数の呼び出しは表の項 `__call_systimer_hal_init` への呼び出しで、表の項の `jal zero` が ROM の実装への末尾呼び出しなので、貸す規則は `callAfter` と `tailOk` の両方で働く。`--assume rom:systimer_hal_init=...` は `REJECTED [assume]`（終了コード 1）。
 
 ### テスト
 
-- `lean/TypedTests/RV32Lend.lean`（手書きの parcel）：`rw` を `rw` で貸す（`Meets`）、`ro` を `ro` で貸す（`MeetsStop`）、末尾呼び出しで貸す（`Meets`）、入口の制約で大域から離した範囲を貸す（受理）。拒否：大域と交わりうる範囲、callee の範囲にフィールド、呼び出し元にフィールド、大域から貸す（設計の質問 3）、借用より広い範囲、`ro` の借用から `rw`、交わりうる 2 つの範囲（一方が `rw`）。離れた 2 つの範囲は受理。定理の公理は標準の 3 つ。
+- `lean/TypedTests/RV32Lend.lean`（手書きの parcel）：`rw` を `rw` で貸す（`Meets`）、`ro` を `ro` で貸す（`MeetsStop`）、末尾呼び出しで貸す（`Meets`）、入口の制約で大域から離した範囲を貸す（受理）。拒否：大域と交わりうる範囲（`rw` と `ro`。`ro` でも大域のバイトは各ステップの後に変わりうる）、callee の範囲にフィールド、呼び出し元にフィールド、大域から貸す（設計の質問 3）、借用より広い範囲、`ro` の借用から `rw`、交わりうる 2 つの範囲（一方が `rw`、両方 `rw`）。離れた 2 つの範囲は受理。定理の公理は標準の 3 つ。
 - `crates/nocompiler-typed/tests/rv32_check.rs`：`a_call_lends_a_range_of_an_argument_borrow`（受理、拒否の 4 つの文、離す制約を書けば受理、`--assume` の拒否）。`a_call_the_rule_refuses_names_why` の「大域でない能力を持つ callee」は U22a で受理されるようになったので、呼び出し元の 12 バイトより広い 16 バイトを借りる callee（拒否のまま）に替えた。
 - `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals` に、Rust の記録を Lean が同じに決める集合を 4 つ足した（`LendOk` は Lean が `proved`、`LendReadOnly`、`LendShort`、`LendGlobal` は Lean も `Prog.ok` を拒否）。Lean の実行は今までどおり 1 回。
 - `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_a_call_that_lends_a_range`（`--rom` なしの `rom:` は終了コード 3、`--assume` は 1、閉じた集合の 3 行が `proved`）。Lean の実行は 1 回。
