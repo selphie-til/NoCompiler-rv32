@@ -82,7 +82,9 @@ The blockers a function can have (each is a string `FAMILY:detail`):
     LOOP      a loop whose every branch compares only words read at a constant address (the window or a
               global) in the same pass, through masks and shifts by constants (`LOOP:poll`, unit U17d): a
               wait for a status bit or a flag. The model reads every such word as arbitrary, so no measure
-              exists and the checker refuses the back edge (`[rank]`, `rtc_clk_cpu_freq_to_xtal`). The same
+              exists and the checker refuses the back edge (`[rank]`, `rtc_clk_cpu_freq_to_xtal`). An operand
+              that is a constant at the branch is no read (since U21d: `li a3, 1` before the loop head, which the
+              loop does not write, `spi_flash_encryption_hal_done`). The same
               wait through a pointer read from memory that the loop does not write (`LOOP:poll-loaded`,
               U18d: `spi_flash_hal_poll_cmd_done`). A loop that carries a pointer and reads it through itself
               (`p = p->next`), branching on it or on a word read through it (`LOOP:list`, U18d): its length
@@ -1547,6 +1549,14 @@ def classify(world, u, noreturn_addrs):
                     return bool(var) and all(polled(x, m, t, kept) for x in var)
                 return False
         return False
+
+    def compares_polled(j, t, kept):
+        """The branch `j` compares polled words with constants: an operand that is a constant at the branch
+        (`li a3, 1` before the loop head, which the loop does not write) needs no read in the pass (U21d)."""
+        if in_state[j] is None:
+            return False
+        var = [x for x in (insns[j].rs1, insns[j].rs2) if not is_const(in_state[j][0][x])]
+        return bool(var) and all(polled(x, j, t, kept) for x in var)
     for k, i in enumerate(insns):
         if i.pc in u.dead_pcs or in_state[k] is None or i.pc in u.back_tails:
             continue
@@ -1561,7 +1571,7 @@ def classify(world, u, noreturn_addrs):
         brs = [j for j in body if insns[j].kind == "br" and insns[j].pc not in u.dead_pcs]
         kept = set(range(32)) - {insns[j].rd for j in body if insns[j].kind in writes}
         via.clear()
-        if brs and all(polled(insns[j].rs1, j, t, kept) and polled(insns[j].rs2, j, t, kept) for j in brs):
+        if brs and all(compares_polled(j, t, kept) for j in brs):
             if via:
                 u.block("LOOP:poll-loaded", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read through "
                         "a loaded pointer")
@@ -2038,6 +2048,9 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     "vListInsertEnd": "MEM:loaded-ptr-store",  # writes `pxIndex->pxPrevious`, a field it reads
     "pvTaskIncrementMutexHeldCount": "MEM:loaded-ptr-global",  # `pxCurrentTCBs`, read three times
     "find_desc_for_int.constprop.0": "LOOP:list",  # walks `vector_desc_head` to NULL
+    # U21d: waits twice for XTS_STATE, against `li a3, 1` and `li a3, 3` set before each loop head (measured
+    # `[rank]` at +0xe and +0x30); it also stores to XTS_RELEASE, a word U21a left in `ioDeny`
+    "spi_flash_encryption_hal_done": ("LOOP:poll", "PERIPH:store-deny"),
     # U19c: its first instruction, `csrw mscratch, t0`, writes a CSR outside csrWrite (measured `[profile]`)
     "rv_core_critical_regs_save": "CSR:mscratch",
 }
@@ -2070,6 +2083,9 @@ FIXTURE_BLOCKED_ROM = {
     "rtc_time_us_to_slowclk": "CALLEE:blocked",
     # U17b: waits for a PCR bit after it writes the clock source ( at +0x5e)
     "rtc_clk_cpu_freq_to_xtal": "LOOP:poll",
+    # U21d: waits for bits 14..16 of 0x600A080C to be 7, set by `li a4, 7` before the loop head (measured
+    # `[rank]` at +0xe, `--rom`)
+    "phy_pwdet_wait_idle": "LOOP:poll",
     # U20d: the ROM's `abort` (0x40025e38) is no stop (measured `[call]`, `--rom`, with a `join` at +0x10)
     "__addvsi3": "CALL:noreturn",
     "apm_hal_enable_ctrl_filter_all": "PERIPH:store-deny",
