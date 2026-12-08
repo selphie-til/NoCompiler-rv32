@@ -780,8 +780,11 @@ What the theorem says is unchanged in form: a run from an entry state whose memo
 writes only what the signature allows. That other agents do not write the borrowed range while the
 function runs is the environment assumption FIELD-1 below, which since U18b carries safety: a task,
 an interrupt handler or a DMA transfer that rewrote a field would make the function follow a pointer
-the theorem did not assume. Nothing checks how a caller sets a field. `pmu_hal_hp_set_*.ann`,
-`spi_flash_hal_check_status.ann` and `spi_flash_hal_gpspi_check_status.ann` in
+the theorem did not assume. Nothing checks how the outermost caller sets a field: since unit U22b
+a callee's fields are checked at each call against the caller's (`Fn.fieldsLent`), but the fields
+of the function a closed set starts from are the annotation's claim. `pmu_hal_hp_set_*.ann`,
+`spi_flash_hal_check_status.ann`, `spi_flash_hal_gpspi_check_status.ann` and (unit U22b)
+`esp_task_wdt_impl_*.ann`, `wdt_hal_*.ann` and `modem_clock_modem_*_fe_configure.ann` in
 `tests/rv32/fixtures/` use fields; the value of a HAL context's pointer is the annotation's claim,
 not read from the firmware's initialization.
 
@@ -1054,7 +1057,9 @@ is part of a theorem:
   changes values the function reads but not where it writes.) The refusal of a borrow whose base the
   entry constraint fixes to one address (`infer::fixed_borrows`, unit U15a), which keeps a global
   written by interrupts from being named as a borrow with fields, is a check of the Rust front end
-  and is outside the theorem; a base narrowed to two addresses passes it.
+  and is outside the theorem; a base narrowed to two addresses passes it. Since unit U22b a callee's
+  range with fields is a range its caller lends (read-only), so the callee's FIELD-1 is the caller's
+  FIELD-1 for the same bytes over the call.
 - Nothing writable holds the code, and the code is not changed while it runs.
 - What a peripheral access may do: IO-1 to IO-4 ("The peripheral window" above; IO-4, the cross-core interrupt's handler returns, since unit U21a). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
 - A stop never comes back: ABORT-1 ("Stops" above, unit U20a). The `proved_may_stop` results

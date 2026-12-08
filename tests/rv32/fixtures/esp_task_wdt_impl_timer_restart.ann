@@ -9,7 +9,8 @@
 # `inst`, the one at + 4 the watchdog's registers. The fields say that `inst` is a main-system
 # watchdog (1 or 2) and the registers are TIMG0's (0x60008000). The firmware's watchdog is MWDT0:
 # esp_task_wdt_impl_timer_allocate calls `wdt_hal_init(&hal, 1, 20000, 1)` (at 0x42008380, through
-# `__call_wdt_hal_init`), and the ROM's wdt_hal_init stores 1 and 0x60008000 for instance 1. TIMG1
+# `__call_wdt_hal_init`) and returns that context through its out-pointer (`sw s0, 0(s3)` at
+# 0x420083d0); the ROM's wdt_hal_init stores 1 and 0x60008000 for instance 1. TIMG1
 # is not covered: with the registers a parameter (TIMG0 or TIMG1) the closed set is accepted by the
 # checkers but its Lean check did not end in 600 s (docs/rv32/u22-callee-cap-design.md, "U22b の完了").
 # The calls go to the ROM's jump-table entries
