@@ -332,6 +332,64 @@ V2 の空虚の危うさがある。発見法は定数の番地しか見ない�
 - `Perm.Nest` の変種の証明は書いていない。上の議論は `Step`、`Perm.lost`、`Perm.gained`、`Perm.spOk` の定義からの推定である。
 - 模型の「渡すものの種類」は、callee が基底に使う引数レジスタを callee の模型から引く。callee が受け取った番地をさらに別の callee に渡す場合（ROM の表の項）は、表の項自身は基底に使わないので数えない。
 
+## U22a の完了
+
+2026-12-08。人間の決定（`AGENTS.md` の「U22 の方式」）に従い、(L1) と質問 7 の (a) を入れた。信頼の根拠（`Spec`、`Step`、`Sem`、`Isa`、`Machine`、`Adequacy`、`Stop`）と共有の `Typed` は変えていない。変えたのは検査器（`RV32/Check.lean`）と、信頼の根拠の外にある健全性の証明（`Sound/Call.lean`、`Sound/Tail.lean`、`Sound/Main.lean`）だけである。CI は走らせていない（push していない）。LEND-1（質問 4）は作業単位の分け方どおり U22c に残した。
+
+### 規則（`RV32/Check.lean`）
+
+- `lendCap`：callee が貸してもらえる借用。ガードがなく、定数の範囲ではなく（大域は `globCap`）、入口と出口のフィールドがなく、ヒープでないバイトの範囲。
+- `calleeSigOk`：callee の借用は `globCap` か `lendCap` のどちらか。大域どうしの分離（`globSep`）はここから外し、呼び出しの時点の `lendSep` に移した。
+- `Fn.lendOk`（`Fn.coverOk` を置き換える。`callAfter` と `tailOk` の同じ位置）：callee の各借用について、大域なら今までどおり呼び出し元の大域が覆う（`coversCap`）。貸す範囲なら、callee のパラメータを呼び出し元の値（`callInst`）で置き換えた範囲を、呼び出し元の定数でない借用のどれかが含み、`rw` なら `rw` の借用が含む（`Fn.lendsFrom`：`B' ≤ B`、`0 ≤ L`、`B + L ≤ B' + L'` が事実から従う）。さらに呼び出し元のどの大域とも離れている（`Fn.missesGlobs`）。最後に callee の借用のどの 2 つも、両方 `ro` か、置き換えた範囲が事実から離れている（`Fn.lendSep`。大域どうしは `globApart`）。
+- 大域しか持たない callee では、貸す範囲がないので問い合わせは増えない（`lendSep` の大域どうしは数で決める）。
+
+### 健全性（`Sound/Call.lean`）
+
+- `CalleeSpec.borrow` を「`globCap` か `lendCap`」にし、`sep` を外した。
+- `CallerPerm`（呼び出し元の許可の形。`callerPerm_of_pre` で前提から作る）と `LendCtx`（呼び出しの時点で `lendOk` などが成り立つこと）を足した。`LendCtx.cover` が、callee の各範囲は呼び出し元の範囲（大域なら共有の範囲、貸す範囲なら引数の借用で、共有のバイト、スタックの領域、窓から離れている）の中にあり、モードが同じか強いことを示す。
+- `LendCtx.nest`：callee の許可は呼び出し元の許可に入る（`Perm.Nest`）。`LendCtx.enter`：それに加えて callee の前提が成り立ち（範囲が正しく分離している）、`VerifiedImg.call_widen` が足すバイトを callee は読まず、呼び出し元のスタックの領域のうち callee が書けるのは callee 自身のスタックだけである。これでスロットは今までどおり呼び出しを越えて残る。
+- `call_sound` は大域の補題（`perm_globs`）の代わりに `f.sigOk`、`CallerPerm`、パラメータの値の一致を受け取る。`Sound/Tail.lean` も同じ `LendCtx.enter` と `call_widen` を使う。
+- 消した補題：`globSep_pairwise`、`callee_cap`、`callee_range_sh`、`callee_sep`、`callee_pre`、`perm_globs`、`callee_cover`、`nest_glob`。大域の場合は `LendCtx` の中で同じことを示す。
+- `rw` で貸した範囲は、戻った後に callee が残した値を持つ。検査器は借用の範囲の中身を型に記録しないので、呼び出しの後の型は変わらない（質問 6 の (a)）。
+
+### Rust と CLI
+
+- `rv32/check.rs`：`lend_cap`、`callee_sig_ok`（大域か貸す範囲）、`lend_ok`（`cover_ok` を置き換える）。拒否の文は、覆う借用がない（`no argument borrow of this function is known to hold it`）、モードが弱い（`only a read-only borrow of this function holds it`）、大域と交わりうる（`which is not known to miss this function's global variable ...`）、callee の 2 つの範囲が交わりうる（`which are not known to be apart, and one of them is read-write`）。大域どうしが交わる文（`overlap and one of them is read-write`）は今までどおり。
+- `--assume` の callee の借用は Rust で拒否する（質問 5 の (a)、`REJECTED [assume] it borrows a range that is not a global variable; ...`）。定理の外の方針で、Lean の `Prog.okA` は同じ規則で健全である。
+- 質問 7 の (a)：`--function rom:NAME` と `--assume rom:NAME=FILE` が ROM の `NAME` を名指す（`rv32::ROM_PREFIX`、`bare_name`）。`--rom` がなければ終了コード 3。出力の行、集合、台帳は接頭辞つきの名前を使い、`.ann` の見出しは接頭辞なしの名前を書く。表の項の呼び出しの拒否の文は、実装と同じ名前の関数がファームウェアにあれば `rom:NAME` を案内する。
+- `tests/rv32/fixtures/systimer_hal_init.ann`（ファームウェア、`stack 16`）と `systimer_hal_init.rom.ann`（ROM、`stack 0`）。どちらも `borrow h ↦ bytes[4] rw`、`where 4 ∣ h`。
+
+### 対象の結果
+
+```text
+$ nocompiler safe prove esp32c61.elf --rom esp32c61_rev100_rom.elf \
+      --function systimer_hal_init --ann systimer_hal_init.ann \
+      --function rom:systimer_hal_init --ann systimer_hal_init.rom.ann
+systimer_hal_init: proved (closed set of 3: systimer_hal_init, rom:systimer_hal_init, __call_systimer_hal_init; calls __call_systimer_hal_init; rom esp32c61_rev100_rom.elf sha256 c4ee94d3…; peripheral reads SYSTIMER; peripheral writes SYSTIMER; theorem RV32Prove.set_systimer_hal_init.proved; axioms propext, Classical.choice, Quot.sound; 13.4 s)
+rom:systimer_hal_init: proved (closed set of 3: ...; 13.4 s)
+__call_systimer_hal_init: proved (closed set of 3: ...; calls rom:systimer_hal_init; ...; 13.4 s)
+```
+
+手元（macOS、RAM 8GB）で 13.4 秒、最大常駐 1.8GB。一括証明の中では 3.0 秒（Lean のキャッシュが温まった状態）。ROM の `systimer_hal_init` だけの集合も `proved`（2.1 秒）。ファームウェアの関数の呼び出しは表の項 `__call_systimer_hal_init` への呼び出しで、表の項の `jal zero` が ROM の実装への末尾呼び出しなので、貸す規則は `callAfter` と `tailOk` の両方で働く。`--assume rom:systimer_hal_init=...` は `REJECTED [assume]`（終了コード 1）。
+
+### テスト
+
+- `lean/TypedTests/RV32Lend.lean`（手書きの parcel）：`rw` を `rw` で貸す（`Meets`）、`ro` を `ro` で貸す（`MeetsStop`）、末尾呼び出しで貸す（`Meets`）、入口の制約で大域から離した範囲を貸す（受理）。拒否：大域と交わりうる範囲、callee の範囲にフィールド、呼び出し元にフィールド、大域から貸す（設計の質問 3）、借用より広い範囲、`ro` の借用から `rw`、交わりうる 2 つの範囲（一方が `rw`）。離れた 2 つの範囲は受理。定理の公理は標準の 3 つ。
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`a_call_lends_a_range_of_an_argument_borrow`（受理、拒否の 4 つの文、離す制約を書けば受理、`--assume` の拒否）。`a_call_the_rule_refuses_names_why` の「大域でない能力を持つ callee」は U22a で受理されるようになったので、呼び出し元の 12 バイトより広い 16 バイトを借りる callee（拒否のまま）に替えた。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals` に、Rust の記録を Lean が同じに決める集合を 4 つ足した（`LendOk` は Lean が `proved`、`LendReadOnly`、`LendShort`、`LendGlobal` は Lean も `Prog.ok` を拒否）。Lean の実行は今までどおり 1 回。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_a_call_that_lends_a_range`（`--rom` なしの `rom:` は終了コード 3、`--assume` は 1、閉じた集合の 3 行が `proved`）。Lean の実行は 1 回。
+- 結果（手元）：`lake build`（688 ジョブ）成功。`cargo test -p nocompiler-typed -p nocompiler-rel` 成功（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`SKIPPED` なし）。CLI の `--test rv32` は 43 件成功（`--test-threads=2`、220 秒）。`coverage.py` の自己検査は `--rom` の有無とも ok（候補は 267 と 277 で変わらない。模型の直しは U22d）。`cargo fmt --check`、`cargo clippy -D warnings` 成功。`sorry|admit|axiom|native_decide` の件数は 4 のまま。Lean の ISA のファイルは変えていないので `check-decode.py` は走らせていない。
+- 一括証明（`.ann` の 192 個）：OK は 185 から 187（増えたのは `systimer_hal_init` と `systimer_hal_init.rom`）。EXP は `__udivdi3`、`__umoddi3`。BAD の `nc_sum_contradiction` は一括証明のスクリプトが `.ann` の名前を記号の名前に使うためで、U20b 以降と同じ。
+
+### 同じであることの確認
+
+一括証明の 187 の集合について、`safe check --export-lean` の出力を U22a の前（Rust を変える前の `f1faf2c8` で作ったバイナリ）と後で比べた。前からある 185 の集合では、Lean のモジュールと `checked` の行（問い合わせの数を含む）がすべてバイト単位で同じ。違うのは新しい 2 つの集合だけで、前のバイナリは `rom:` を読めない（`no symbol named rom:systimer_hal_init`）。
+
+### 残ること
+
+- 呼び出し元の 2 つの借用から 1 つずつ貸し、一方が `rw` のとき、2 つが離れていることは呼び出し元の入口の制約に書かないと示せない（`Fn.globFacts` は `Separated` を持たない）。大域を持つ呼び出し元が範囲を貸すときも、離れていることを入口の制約に書く（`where 4 ∣ h ∧ (h + 4 ≤ 1082167332 ∨ 1082167336 ≤ h)`）。
+- 表の項の呼び出しの拒否の文は、実装が借用を持つときも `--assume rom:NAME=FILE.ann` を案内する。その `--assume` は上のとおり拒否される。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U9、U15、U18、U20、2026-12-08 の「U21 の後に広げる規則」）
