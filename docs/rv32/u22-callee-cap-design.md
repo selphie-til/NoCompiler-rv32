@@ -600,7 +600,7 @@ U22b の一括証明の集合（`scratchpad/u22b/sweep.txt` の 200 行）につ
 - 大域を貸すこと（L4、`CALLEE:cap-global`、114 関数）と大域のフィールド (d) は、一緒に決める（質問 3 の (a)）。模型では、貪欲な順序で 2 番目（+16）である。
 - 合流点の保存レジスタ（`JOIN:kept`、8 関数）は、`LOOP:kept`（55 関数）と同じ族として後で決める（質問 9 の (a)）。
 - 停止の経路（n4）は U22 では届かない（[`coverage.md`](coverage.md) の「U22 の後」）。
-- 既知の規則をすべて足しても候補は 482（`--rom`）で、369 関数は模型が分類していない。そのうち 323 は callee の連鎖で止まり、着く先は `LOOP:list`（`heap_caps_aligned_alloc_base`、`vListInsert` など）、`vPortYield` の `LOOP:poll`、ROM の `RULE:jal-link`、`ets_delay_us` に集まる（[`coverage.md`](coverage.md) の「模型が分類していない関数」）。
+- 既知の規則をすべて足しても候補は 482（`--rom`）で、369 関数は貪欲な順序の族の外の阻害要因で止まる（模型はすべてに理由を名指せる）。そのうち 323 は callee の連鎖で止まり、着く先は `LOOP:list`（`heap_caps_aligned_alloc_base`、`vListInsert` など）、`vPortYield` の `LOOP:poll`、ROM の `RULE:jal-link`、`ets_delay_us` に集まる（[`coverage.md`](coverage.md) の「既知の規則の族の外で止まる関数」）。
 
 ## 出典
 
