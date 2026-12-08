@@ -37,7 +37,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `JUMP` | `ret` でないレジスタ越しの `jalr x0`（ジャンプ表か、レジスタの末尾呼び出し） |
 | `CTRL` | シンボルの外への分岐、末尾から外へ落ちる制御 |
 | `FRAME` | スタックの番地が呼び出しに渡る・ストアされる（`addr-escape`）、sp を `addi sp, sp, imm` 以外で書く（`variable`）、sp が入口からの既知のオフセットでない、呼び出し元のフレームや現在の sp より下へのアクセス（`inconsistent`） |
-| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない。生きた後ろ向きの辺（U16 の戻り処理への辺を除く）とその行き先の間に、CSR を読む命令があるもの（`LOOP:counter`、U19d）。CSR は各ステップの後に任意なので、カウンタを待つループ（`ets_delay_us` の `mcycle`）は測度を持たない。`--assume` の発見法（U19b）と同じく、分岐がその値を見るかは問わない |
+| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない。生きた後ろ向きの辺（U16 の戻り処理への辺を除く）とその行き先の間に、CSR を読む命令があるもの（`LOOP:counter`、U19d）。CSR は各ステップの後に任意なので、カウンタを待つループ（`ets_delay_us` の `mcycle`）は測度を持たない。`--assume` の発見法（U19b）と同じく、分岐がその値を見るかは問わない。U21d から、`LOOP:poll` の分岐で比べる相手が分岐の点で定数なら（ループの頭より前の `li a3, 1`）読み出しを求めない。保存レジスタ（s0〜s11）を進め（本体の中のそのレジスタへの書き込みがすべて自分に足すもの、`addi s0, s0, 1`）、ループの頭での値を、ループを出る分岐で比べるか、ロードとストアの基底に使うもの（`LOOP:kept`、U21d）。`inv` は保存レジスタに型を書かせず、ループが書くレジスタは頭で任意の語になるので、数には上限も測度もない |
 | `CALLEE`（導出） | 直接の callee が受理されない（`blocked`）、callee が引数のポインタを通して読み書きする（`cap`。`calleeSigOk` は能力のある署名を拒否する） |
 
 「候補」は、阻害要因が空で、直接の callee がすべて（再帰的に）候補で、callee に能力が要らない関数である。末尾呼び出し先と呼び出し先は同じ扱いで、閉じた集合に入れる。`--assume` で仮定する callee を許した場合の数も別に出す（下記）。
@@ -786,6 +786,107 @@ U19 の後（243 から）と比べると、停止と一緒に止めていた阻
 | sp の可変な更新 | 2 | 483 |
 
 累計は U19 の後と同じ 483 である。U19 の後の先頭の「生きた経路の終わらない callee」+31 のうち 27 が受理済みになり、残りの `CALL:noreturn` は、ほかの規則を足した後の 9 番目に +15 で入る。`--rom` なしの貪欲な順序は、ROM の callee の契約 +52（312）、レジスタ越しの呼び出し +26、周辺レジスタ +19、callee に能力を渡す +15 と続き、累計 569 で止まる。
+
+## U21 の後
+
+2026-12-08。U21a〜c（周辺レジスタの残り、[`u21-periph-rest-design.md`](u21-periph-rest-design.md)）で `ioDeny` の 5 語を開けたので、模型の表の要素数の確認を 29 にし、自己検査の表に証明した 7 関数を足した（U21a〜c のコミット）。U21d では模型の 2 つの欠陥を直した（設計の質問 6 の (a)、`scripts(rv32/U21d)` の 2 コミット）。検査器と Lean は変えていない。
+
+- 修正 1（`LOOP:poll`）：分岐で比べる相手が分岐の点で定数なら、同じ周回での読み出しを求めない。前の `polled()` はループの本体の中だけで定義を探したので、ループの頭より前の `li a3, 1` と比べる待ち（`spi_flash_encryption_hal_done`）を見落とした。
+- 修正 2（`LOOP:kept`、新しい阻害要因）：ループが保存レジスタ（s0〜s11）を進め、ループの頭での値を、ループを出る分岐で比べるか、ロードとストアの基底に使う関数。「進める」は、本体の中のそのレジスタへの書き込みがすべて自分に足すもの（`addi s0, s0, 1`、`add s3, s3, a5`）であることをいう。本体は検査器の `infer.rs` の `writes` と同じ自然なループ（頭から最後の後ろ向きの辺までの点のうち、頭への後ろ向きの辺に届くもの）である。`inv` は保存レジスタに型を書かせず、ループが書くレジスタは頭で任意の語になる。前の模型は、ループの頭で数の値を `TY`（注釈で型を書けるループの数）としたので、保存レジスタの数にも型を書けると数えていた。ループの中で値を作り直す保存レジスタ（`srli s2, s2, 4`、周回ごとの `li s0, 0x68`）は数えない。頭での値が要らないからである。
+
+| 項目 | U21 の前（U20d の模型） | U21a〜c の後 | 修正 1 の後 | 修正 2 の後 |
+| --- | --- | --- | --- | --- |
+| 受理されうる関数（`--rom` なし） | 260 | 267 | 267 | 267 |
+| 受理されうる関数（`--rom`） | 270 | 277 | 277 | 277 |
+| `--assume` の callee も許したとき（`--rom` なし、`--rom`） | 260、270 | 267、277 | 267、277 | 267、277 |
+| ROM の関数のうち候補 | 312 | 314 | 313 | 313 |
+| `LOOP:poll` を持つファームウェアの関数 | 8 | 8 | 9 | 9 |
+| `LOOP:kept` を持つ関数（ファームウェア、ROM） | | | | 55、100 |
+| 自己検査 | 通る | 通る | 通る | 通る（`--rom` の有無とも） |
+
+**U21a〜c で増えた 7 関数（測定）。** U21a の前の模型（`626ee1a3` の親の `coverage.py` と `Step.lean`）と U21c の後の模型の `--json` を比べると、増えたのは `esp_cache_err_clear_active_err`、`panic_clear_active_interrupts`、`spi_flash_encryption_hal_enable`、`spi_flash_encryption_hal_destroy`、`spi_flash_encryption_hal_enable_pseudo_rounds`（U21b）、`esp_crosscore_int_send`、`esp_crosscore_int_send_yield`（U21c）で、U21b と U21c で証明した集合と同じである。減った関数はない（`--rom` の有無とも）。ROM の候補の +2 は ROM の `spi_flash_encryption_hal_enable` と `spi_flash_encryption_hal_destroy` である（表の項 `__call_*` も同じく増えた）。
+
+**修正で候補は変わらなかった（測定）。** 修正 1 で `LOOP:poll` が付いたのは、ファームウェアの `spi_flash_encryption_hal_done`、ROM の `spi_flash_encryption_hal_done`、`phy_pwdet_wait_idle`、`phy_pwdet_tone_start`、`jd_decomp` である。このうち候補だったのは ROM の `phy_pwdet_wait_idle`（`li a4, 7` と比べて `0x600A080C` のビット 14〜16 を待つ）だけで、ROM の候補が 314 から 313 に減った（表の項 `__call_phy_pwdet_wait_idle` も減った）。修正 2 で `LOOP:kept` が付いた 55 関数は、すべてほかの阻害要因も持っていた。
+
+### 検査器での確かめ（`safe check`）
+
+作業用の `.ann` で次を走らせた（2026-12-08。`target/release/nocompiler` は、それより新しいソースの変更がない U21c の後のビルド）。`.ann` はコミットしていない。`safe prove` は走らせていない。
+
+| 関数 | 模型 | 検査器 |
+| --- | --- | --- |
+| `spi_flash_encryption_hal_done`（ファームウェア） | `LOOP:poll`（修正 1）、`PERIPH:store-deny` | 2 つのループの頭に `inv [i] where 0 ≤ i decreases i` を書いた `.ann` で、`+0xe` と `+0x30` が `[rank]`（測度が下がらない）、`+0x22` の XTS_RELEASE へのストアが `[store]` |
+| `phy_pwdet_wait_idle`（ROM、`--rom`） | `LOOP:poll`（修正 1） | 同じ形の `.ann` で `+0xe` が `[rank]` |
+| `mmu_hal_paddr_to_vaddr` | `LOOP:kept`（修正 2）、`PERIPH:store-deny` | フィクスチャの `mmu_hal_pages_to_bytes`、`mmu_ll_check_valid_paddr_region.isra.0` と閉じた集合にし、`+0x64` に `inv [i] ... where 0 ≤ i ∧ i ≤ 511 decreases 512 − i`、`+0x6e` に `join` を書くと、入口の辺と `+0x70` の後ろ向きの辺が `[edge] the target's fact i >= 0 does not follow`（`i` を `s0` に結べない）。`+0x6e` にも `inv` を書くと `[struct] the loops at offsets 0x64 and 0x6e are neither nested nor apart` |
+| `esp_mspi_pin_reserve` | `LOOP:kept`（修正 2） | `esp_mspi_get_io` と `__ashldi3`（`--rom`）のフィクスチャの `.ann` と閉じた集合にし、`+0x1a` に `inv [i] a0: int where 0 ≤ i ∧ i ≤ 5 decreases 6 − i` を書くと、入口と `+0x38` の辺が `[edge] ... i >= 0 does not follow`、`+0x1c` の `esp_mspi_get_io` の呼び出しが入口の条件（`0 ≤ x ≤ 5`）を示せず `[call]` |
+| `__ultoa_invert` | `LOOP:kept`（修正 2） | U17c の測定（[`u17-rom-design.md`](u17-rom-design.md)）：数字を書く位置 `s3` に型を書けず `[store]` |
+| `mmu_hal_vaddr_to_paddr` | `PERIPH:store-deny` だけ（`LOOP:kept` なし） | 下の段落 |
+
+**`mmu_hal_vaddr_to_paddr` の後ろ向きの辺は拒否の理由でない（測定）。** 設計案は、`s0` を書き換えた後に `abort` の呼び出し（`+0x24`）へ戻る辺を `[edge] ... rebind s00` の拒否として挙げた。同じ `.ann` に `+0x24` の `join` を足すと、この拒否は消え、残る拒否は MMU_ITEM_INDEX（`+0x62`、`+0xba`）への 2 つの `[store]` だけだった（`mmu_hal_pages_to_bytes` はフィクスチャ、`mmu_hal_check_valid_ext_vaddr_region` は `out a0: int` の契約を `--assume`）。停止の呼び出しは辺が 1 本でも `join` を書けるので、この辺は `.ann` の書き方の問題で、模型の欠陥ではない。初めに戻り処理への後ろ向きの辺を数える規則を試したが、`__dtox_engine` の `+0x136` から共通の戻り処理（`+0x54`）への辺も同じく `join` で通ったので、規則は入れなかった。
+
+**模型が見ない拒否（測定）。** `__dtox_engine`（`--rom` で候補）は、2 つのループ（`+0x11a` と `+0x130`）が入れ子でも離れてもいないので、`inv` を 2 つ書くと `[struct]` で拒否される。`mmu_hal_paddr_to_vaddr` も同じ形である。模型はループの入れ子を見ないので、`__dtox_engine` を候補に数える。U21d では直していない。
+
+**検査器が受理する関数は減っていない（測定）。** 自己検査で、`proved` の関数（`FIXTURE_PROVED`、`--rom` の `FIXTURE_PROVED_ROM`）、`proved_may_stop` の 25 関数、`ensures false` で `checked` の 4 関数がすべて候補のままである。`tests/rv32/fixtures/` の `.ann` の関数も、ROM の関数（自己検査の ROM の表にある）、`--assume` だけで使う `__umoddi3`、その名前の関数がない `nc_sum_contradiction`、自己検査が拒否を確かめる `rtc_time_us_to_slowclk` を除いて、すべて候補である。自己検査に `spi_flash_encryption_hal_done`、`phy_pwdet_wait_idle`（`--rom`）の `LOOP:poll` と、`mmu_hal_paddr_to_vaddr`、`esp_mspi_pin_reserve`、`__ultoa_invert` の `LOOP:kept` を足した。`--rules lenient`（256）と `--n1-branches eq`（264）は、修正の前後で候補の数も自己検査の 12 の食い違いも変わらない。
+
+### 欠陥がほかの規則の増分をどれだけ多く見せていたか
+
+規則ごとに増える関数の名前を、修正の前、修正 1 の後、修正 2 の後で比べた（`coverage.py` をモジュールとして読み込む作業用のスクリプト、測定）。
+
+| 規則（`--rom`、277 から） | 修正の前 | 修正 1 の後 | 修正 2 の後 | 外れた関数 |
+| --- | --- | --- | --- | --- |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 9、9 | 8、8 | 7、7 | `spi_flash_encryption_hal_done`（修正 1）、`mmu_hal_paddr_to_vaddr`（修正 2） |
+| レジスタ越しの呼び出し、ジャンプ表 | 15 | 15 | 14 | `esp_vApplicationTickHook` |
+| callee に能力を渡す（スタックの番地を渡すことも含めると） | 13（20） | 13（20） | 12（18） | `esp_mspi_pin_reserve`（と `gpspi_flash_ll_get_buffer_data`） |
+| 出所不明のポインタの推論 | 7 | 7 | 6 | `__ultoa_invert` |
+
+`--rom` なし（267 から）では、ROM の callee の契約が 52 から 51（`__ultoa_invert`）、レジスタ越しの呼び出しが 15 から 14、周辺レジスタが 9 から 7、スタックの番地を渡すことを含めた callee に能力を渡す規則が 8 から 7（`gpspi_flash_ll_get_buffer_data`）になった。どの規則でも、欠陥による水増しは 1 か 2 だった。貪欲な順序の累計は、`--rom` で 483 から 482、`--rom` なしで 569 から 568 になった。1 減ったのは `spi_flash_encryption_hal_done` で、`LOOP:poll` は貪欲な順序の規則に入れていない。
+
+### 次に 1 つ足すと増える数（U21 の後、`--rom`、277 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| callee に能力を渡す（スタックの番地を渡すことも含めると） | 12（18） | 75（128） | 206（263） |
+| レジスタ越しの呼び出し、ジャンプ表 | 14 | 13 | 86 |
+| 読み出したポインタの残り（`MEM:loaded-ptr-*` 全部） | 9 | 12 | 116 |
+| CSR、そのループ、`fence` と SYSTEM の残り（U18 の行） | 8 | 10 | 21 |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 7、7 | 20、13 | 30、22 |
+| 出所不明のポインタの推論 | 6 | 10 | 40 |
+| `mcycle` の待ち（`mcycle` を読み出しの表に入れ、カウンタの測度を示す） | 6 | 0 | 1 |
+| `LOOP:poll` | 5 | 5 | 9 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 4 | 5 | 65 |
+| 停止でない終わらない callee | 4 | 8 | 26 |
+| 大域のフィールド（(d)）、呼び出しが返したポインタ | 3、3 | 5、10 | 48、47 |
+| 大域の残り、変わるフィールド（(a2)）、`fence`・`ecall`・`wfi`・`ebreak`・`mret`、`LOOP:poll-loaded` | 2 ずつ | 2 ずつ | 12、6、5、4 |
+| 保存レジスタを進めるループ（`LOOP:kept`、`inv` に s0〜s11 を書けるようにする） | 0 | 9 | 55 |
+| スタックの番地を渡す、表の外の CSR | 0、0 | 18、8 | 132、18 |
+
+U20 の後（270 から）と比べると、周辺レジスタは 16 から 7 になった。U21b と U21c で 7 関数を受理し、模型の欠陥で 2 関数（`spi_flash_encryption_hal_done`、`mmu_hal_paddr_to_vaddr`）が外れた。残る 7 は、U21 で開けないと決めた語に書く関数である。`apm_hal_enable_ctrl_filter_all`（APM の `FUNC_CTRL`）、`regi2c_enable_block`（I2C_ANA_MST の `ANA_CONF1`）、`spi_flash_hal_setup_read_suspend`、`spi_flash_hal_setup_auto_suspend_mode`、`spi_flash_hal_disable_auto_suspend_mode`（MSPI1 のサスペンドの設定）、`mmu_hal_unmap_region`（MMU_ITEM_INDEX と MMU_ITEM_CONTENT）、`mmu_hal_vaddr_to_paddr`（MMU_ITEM_INDEX だけ）の 7 つである。設計の質問 3 で後回しにした MMU_ITEM_INDEX は、上の測定によれば `mmu_hal_vaddr_to_paddr` の 1 関数を増やしうる（設計案は 0 と見積もった）。
+
+`LOOP:kept` だけで増える関数はない。ほかの規則と組むと増える（下の貪欲な順序で 7 番目に +11）。`LOOP:kept` を唯一の阻害要因にする 9 関数（`get_buffer_malloc`、`esp_mspi_pin_reserve`、`select_rtc_slow_clk`、`esp_sleep_config_gpio_isolate`、`esp_sleep_enable_gpio_switch`、`entries_stats`、`__ultoa_invert`、`panic_print_str`、`panic_print_hex`）は、どれも callee が拒否される。
+
+`--rom` なし（267 から）では、ROM の callee の契約が 51 で最も大きく、レジスタ越しの呼び出し 14、読み出したポインタの残り 8、周辺レジスタ 7、スタックの番地を渡すことを含めた callee に能力を渡す規則 7 と続く。
+
+### 貪欲な順序（U21 の後、`--rom`）
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| レジスタ越しの呼び出し、ジャンプ表 | 14 | 291 |
+| callee に能力を渡す | 24 | 315 |
+| フィールドを持つ関数の呼び出し（`MEM:loaded-ptr-call`） | 13 | 328 |
+| スタックの番地を渡す | 14 | 342 |
+| 出所不明のポインタの推論 | 40 | 382 |
+| 周辺レジスタ（全部） | 16 | 398 |
+| 保存レジスタを進めるループ（`LOOP:kept`） | 11 | 409 |
+| 大域のフィールド（(d)） | 13 | 422 |
+| 呼び出しが返したポインタ | 11 | 433 |
+| 停止でない終わらない callee | 15 | 448 |
+| 大域の残り | 8 | 456 |
+| 根が引数でない読み出したポインタ | 7 | 463 |
+| 変わるフィールド（(a2)） | 11 | 474 |
+| `fence`、`ecall`、`wfi`、`ebreak`、`mret` | 3 | 477 |
+| 表の外の CSR | 3 | 480 |
+| sp の可変な更新 | 2 | 482 |
+
+`LOOP:kept` で増える 11 は、`__ultoa_invert`、`esp_mspi_pin_reserve`、`esp_vApplicationTickHook`、`gpspi_flash_ll_get_buffer_data`、`mmu_hal_paddr_to_vaddr`、`spi_flash_chip_generic_wait_idle`、`spi_flash_chip_generic_write`、`spi_flash_chip_generic_write_encrypted`、`spi_flash_hal_common_command`、`spi_flash_hal_program_page`、`spi_flash_hal_read` である。`mmu_hal_paddr_to_vaddr` には上の `[struct]` も要る。`--rom` なしの貪欲な順序は、ROM の callee の契約 +51（318）、レジスタ越しの呼び出し +24、callee に能力を渡す +13、フィールドを持つ関数の呼び出し +13、スタックの番地を渡す +38、出所不明のポインタ +14、周辺レジスタ +19、表の外の CSR +16、`LOOP:kept` +12 と続き、累計 568 で止まる。
 
 ## 規則を 1 つ足すと何が増えるか
 
