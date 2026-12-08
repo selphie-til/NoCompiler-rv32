@@ -1,0 +1,17 @@
+# esp_panic_handler_disable_timg_wdts from esp32c61.elf (0x4200adf8, 98 bytes, flash): the panic
+# handler stops the main-system watchdogs of both timer groups through the ROM's watchdog HAL (unit
+# U22c: a range of the caller's stack lent to a callee).
+#
+#   esp_panic_handler_disable_timg_wdts():  wdt_hal_context_t wdt0 = {1, TIMG0}, wdt1 = {2, TIMG1};
+#       for each: wdt_hal_write_protect_disable(&w); wdt_hal_disable(&w);
+#       wdt_hal_write_protect_enable(&w)
+#
+# The contexts are 8 bytes of the frame: `sw` stores 1 and 0x60008000 at sp + 0 and sp + 4, then 2 and
+# 0x60009000 at sp + 8 and sp + 12, which become slots of those types. Each call passes sp or sp + 8
+# in a0 and lends the 8 bytes read-only to the jump-table entry `__call_wdt_hal_*`, which lends them on
+# to the ROM function (wdt_hal_*.timg.ann); the callees' `i` and `d`, which no register carries, are
+# the slots' types (unit U22c). The ranges are at or above sp at the call, so off the callees' stack.
+# The theorem assumes that no other task, interrupt handler or DMA transfer writes the frame while the
+# function runs (LEND-1). Safety only.
+#: fn esp_panic_handler_disable_timg_wdts []
+#:   stack  32

@@ -1370,6 +1370,7 @@ fn flash_variant(at: usize, patch: &[u16]) -> Vec<nocompiler_typed::rv32::check:
                 sig: infer::signature(n, &a).unwrap(),
                 dom: vec![(c.base, 2 * c.halves.len() as u64)],
                 stops: Vec::new(),
+                keeps: None,
             }
         })
         .collect();
@@ -2579,6 +2580,7 @@ fn a_caller_holds_the_stops_of_its_callees() {
                 } else {
                     vec![(ABORT.0, ABORT.1.to_string())]
                 },
+                keeps: None,
             }
         })
         .collect();
@@ -2775,6 +2777,91 @@ fn a_call_lends_a_range_of_an_argument_borrow() {
     assert!(
         matches!(&e, (_, Failure::Assume { msg, .. }) if msg.contains("an assumed callee may borrow only global variables")),
         "{e:?}"
+    );
+}
+
+// ---- unit U22c: a call lends a callee a range of the caller's stack ----
+
+/// The ROM's watchdog HAL that esp_panic_handler_disable_timg_wdts calls, with the `.timg`
+/// signatures (the registers TIMG0's or TIMG1's).
+const WDT_TIMG: [&str; 3] = [
+    "wdt_hal_write_protect_disable",
+    "wdt_hal_disable",
+    "wdt_hal_write_protect_enable",
+];
+
+/// esp_panic_handler_disable_timg_wdts lends two 8-byte contexts of its frame, read-only with the
+/// fields `{0: int(i), 4: int(d)}`, to three ROM functions through their jump-table entries; the
+/// callees' `i` and `d` are the types of the slots its stores made (unit U22c, `stackRange`,
+/// `stackFieldsLent`, `fieldInst`): accepted. Refused: a callee's field that is not the slot's type,
+/// and (the heuristic of question 4, outside the theorem) a callee that stores the address it is
+/// lent, here the ROM's wdt_hal_write_protect_enable patched to store a0.
+#[test]
+fn a_call_lends_a_range_of_the_stack() {
+    let elf = elf();
+    let caller = ann("esp_panic_handler_disable_timg_wdts");
+    let hal: Vec<(&str, String)> = WDT_TIMG
+        .iter()
+        .map(|n| (*n, ann(&format!("{n}.timg"))))
+        .collect();
+    let check = |rom: &nocompiler_typed::rv32::rom::Rom, hal: &[(&str, String)]| {
+        let mut fns: Vec<(&str, &str)> =
+            vec![("esp_panic_handler_disable_timg_wdts", caller.as_str())];
+        fns.extend(hal.iter().map(|(n, a)| (*n, a.as_str())));
+        nocompiler_typed::rv32::check_set_rom(&elf, Some(rom), &fns, &[]).unwrap()
+    };
+    let refused = |s: SetChecked| -> String {
+        let m = s
+            .members
+            .iter()
+            .find(|m| !m.outcome.accepted())
+            .expect("the set was accepted");
+        let r = &m.outcome.rejects[0];
+        assert_eq!(
+            m.record.name, "esp_panic_handler_disable_timg_wdts",
+            "{}",
+            r.msg
+        );
+        assert_eq!(r.rule, Rule::Call, "{}", r.msg);
+        r.msg.clone()
+    };
+    let rom = rom();
+    let s = check(&rom, &hal);
+    assert!(
+        s.members.iter().all(|m| m.outcome.accepted()),
+        "{:?}",
+        s.members
+            .iter()
+            .map(|m| &m.outcome.rejects)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(s.members.len(), 7);
+    // the callee's registers fixed at TIMG1's: the first context's slot at sp0 - 28 is TIMG0's
+    let mut one = hal.clone();
+    one[0].1 = mutate(
+        &mutate(
+            &mutate(&one[0].1, "[h, i, d]", "[h, i]"),
+            "4: int(d)",
+            "4: int(0x60009000)",
+        ),
+        " ∧ 0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 4 ∣ d",
+        "",
+    );
+    let msg = refused(check(&rom, &one));
+    assert!(
+        msg.contains("a range of this function's stack, and the callee's field at + 4 is 1610649600, but this function's slot at sp0 - 28 is 1610645504"),
+        "{msg}"
+    );
+    // wdt_hal_write_protect_enable's `sw zero, 100(a5)` (0x40020654) made `sw a0, 100(a5)`: it
+    // stores the address it is lent, so its jump-table entry may keep it too
+    let kept = nocompiler_typed::rv32::rom::Rom {
+        path: rom.path.clone(),
+        bytes: patched(&rom.bytes, 0x4002_0654, 0x06a7_a223),
+    };
+    let msg = refused(check(&kept, &hal));
+    assert!(
+        msg.contains("the callee calls `wdt_hal_write_protect_enable`, which stores a0 at 0x40020654, a word that holds the address of a range it borrows; the address of the stack is not lent to a callee that may keep it"),
+        "{msg}"
     );
 }
 

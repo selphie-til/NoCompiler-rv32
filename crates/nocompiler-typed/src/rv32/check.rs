@@ -835,6 +835,10 @@ pub struct Callee {
     /// ones its screen found): they are among the caller's (`Prog.okAS`), so a call or tail call to
     /// it may end at one of them.
     pub stops: Vec<(u32, String)>,
+    /// (Unit U22c) Why the callee may keep the address of a range it is lent after it returns
+    /// ([`Fn::keeps_borrow`], or it is assumed): a range of the caller's stack is not lent to it.
+    /// A heuristic outside the theorem (LEND-1 in docs/isa/trust.md); `None` when none is seen.
+    pub keeps: Option<String>,
 }
 
 /// (Unit U20b) `Dom.mem`: `x` lies in one of the ranges (`(x - base) mod 2^32 < bytes`).
@@ -2062,9 +2066,12 @@ impl Fn {
     /// stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`);
     /// (unit U22b) a range lent read-write misses this function's field words (`missesFields`), and
     /// each field of a range lent read-only is this function's field at the same address
-    /// (`fieldsLent`); and its borrows may be lent together (`lendSep`). Err completes "the callee
-    /// `NAME` ...".
-    fn lend_ok(&self, s: &Ty, theta: &Subst, g: &Sig) -> R<Result<(), String>> {
+    /// (`fieldsLent`); or (unit U22c), at a call (`stk`), the range is lent from this function's
+    /// stack ([`Fn::stack_range`], [`Fn::stack_fields_lent`]) and the callee is not seen to keep
+    /// its address (`Callee::keeps`, a heuristic outside the theorem); and its borrows may be lent
+    /// together (`lendSep`). Err completes "the callee `NAME` ...".
+    fn lend_ok(&self, s: &Ty, theta: &Subst, c: &Callee, stk: bool) -> R<Result<(), String>> {
+        let g = &c.sig;
         let mine: Vec<Glob> = self
             .sig
             .borrow
@@ -2105,76 +2112,124 @@ impl Fn {
                 self.show_lin(&ll),
                 if rw { "rw" } else { "ro" }
             );
-            // this function's argument borrows that hold the range, and whether one is read-write
-            let mut held = false;
-            let mut held_rw = false;
-            for y in &self.sig.borrow {
-                if super::witness::const_range(y) {
-                    continue;
-                }
-                let CapKind::Bytes {
-                    base: yb,
-                    len: yl,
-                    mode,
-                    ..
-                } = &y.kind
-                else {
-                    continue;
+            if let Err(m) = self.lends_from_args(s, theta, &bb, &ll, rw, len, fields, &what)? {
+                // (unit U22c) or from the stack, at a call
+                let Some((c0, n)) = self.stack_range(s, &bb, &ll) else {
+                    return Ok(Err(m));
                 };
-                let inside = Formula::le(yb, &bb).is_some_and(|f| self.ent(s, &f))
-                    && Formula::le(&Lin::konst(0), &ll).is_some_and(|f| self.ent(s, &f))
-                    && bb
-                        .add(&ll)
-                        .zip(yb.add(yl))
-                        .and_then(|(e, ye)| Formula::le(&e, &ye))
-                        .is_some_and(|f| self.ent(s, &f));
-                if inside {
-                    held = true;
-                    held_rw |= *mode == Mode::Rw;
-                    if held_rw || !rw {
-                        break;
-                    }
-                }
-            }
-            if !held {
-                return Ok(Err(format!(
-                    "{what}, and no argument borrow of this function is known to hold it (a global variable or the stack is not lent, unit U22a)"
-                )));
-            }
-            if rw && !held_rw {
-                return Ok(Err(format!(
-                    "{what}, and only a read-only borrow of this function holds it; a read-write range of the callee needs a read-write one here"
-                )));
-            }
-            for y in &self.sig.borrow {
-                if !super::witness::const_range(y) {
-                    continue;
-                }
-                let CapKind::Bytes {
-                    base: zb, len: zl, ..
-                } = &y.kind
-                else {
-                    continue;
-                };
-                if !apart(&bb, &ll, zb, zl).is_some_and(|f| self.ent(s, &f)) {
+                if !stk {
                     return Ok(Err(format!(
-                        "{what}, which is not known to miss this function's global variable bytes [{}, {} + {}) (the bytes of a global variable may change after every step)",
-                        self.show_lin(zb),
-                        self.show_lin(zb),
-                        self.show_lin(zl)
+                        "{what}, a range of this function's stack: the stack is lent at a call, not at a tail call (the frame is gone at the jump, unit U22c)"
+                    )));
+                }
+                if let Err(m) = self.stack_fields_lent(s, theta, fields, c0, n)? {
+                    return Ok(Err(format!(
+                        "{what}, a range of this function's stack, {m}"
+                    )));
+                }
+                if let Some(why) = &c.keeps {
+                    return Ok(Err(format!(
+                        "{what}, a range of this function's stack, and the callee {why}; the address of the stack is not lent to a callee that may keep it (a heuristic, outside the theorem: LEND-1 in docs/isa/trust.md, unit U22c)"
                     )));
                 }
             }
-            if rw {
-                if let Err(m) = self.misses_fields(s, &bb, &ll) {
-                    return Ok(Err(format!("{what}, {m}")));
-                }
-            }
-            if let Err(m) = self.fields_lent(s, theta, &bb, len, fields)? {
-                return Ok(Err(format!("{what}, {m}")));
-            }
             lent.push((bb, ll, rw, None));
         }
+        self.lend_sep_msg(s, &lent)
+    }
+
+    /// (Unit U22a, U22b) The range `[bb, bb + ll)` is lent from an argument borrow (`lendsFrom`,
+    /// `missesGlobs`, `missesFields`, `fieldsLent`). Err completes "the callee `NAME` ...".
+    #[allow(clippy::too_many_arguments)]
+    fn lends_from_args(
+        &self,
+        s: &Ty,
+        theta: &Subst,
+        bb: &Lin,
+        ll: &Lin,
+        rw: bool,
+        len: &Lin,
+        fields: &BTreeMap<i128, Lin>,
+        what: &str,
+    ) -> R<Result<(), String>> {
+        // this function's argument borrows that hold the range, and whether one is read-write
+        let mut held = false;
+        let mut held_rw = false;
+        for y in &self.sig.borrow {
+            if super::witness::const_range(y) {
+                continue;
+            }
+            let CapKind::Bytes {
+                base: yb,
+                len: yl,
+                mode,
+                ..
+            } = &y.kind
+            else {
+                continue;
+            };
+            let inside = Formula::le(yb, bb).is_some_and(|f| self.ent(s, &f))
+                && Formula::le(&Lin::konst(0), ll).is_some_and(|f| self.ent(s, &f))
+                && bb
+                    .add(ll)
+                    .zip(yb.add(yl))
+                    .and_then(|(e, ye)| Formula::le(&e, &ye))
+                    .is_some_and(|f| self.ent(s, &f));
+            if inside {
+                held = true;
+                held_rw |= *mode == Mode::Rw;
+                if held_rw || !rw {
+                    break;
+                }
+            }
+        }
+        if !held {
+            return Ok(Err(format!(
+                "{what}, and no argument borrow of this function is known to hold it (a global variable is not lent, unit U22a; a range of the stack is lent when it is [sp0 + c, sp0 + c + n) with c + n <= 0, at or above the sp at the call, unit U22c)"
+            )));
+        }
+        if rw && !held_rw {
+            return Ok(Err(format!(
+                "{what}, and only a read-only borrow of this function holds it; a read-write range of the callee needs a read-write one here"
+            )));
+        }
+        for y in &self.sig.borrow {
+            if !super::witness::const_range(y) {
+                continue;
+            }
+            let CapKind::Bytes {
+                base: zb, len: zl, ..
+            } = &y.kind
+            else {
+                continue;
+            };
+            if !apart(bb, ll, zb, zl).is_some_and(|f| self.ent(s, &f)) {
+                return Ok(Err(format!(
+                    "{what}, which is not known to miss this function's global variable bytes [{}, {} + {}) (the bytes of a global variable may change after every step)",
+                    self.show_lin(zb),
+                    self.show_lin(zb),
+                    self.show_lin(zl)
+                )));
+            }
+        }
+        if rw {
+            if let Err(m) = self.misses_fields(s, bb, ll) {
+                return Ok(Err(format!("{what}, {m}")));
+            }
+        }
+        if let Err(m) = self.fields_lent(s, theta, bb, len, fields)? {
+            return Ok(Err(format!("{what}, {m}")));
+        }
+        Ok(Ok(()))
+    }
+
+    /// (`lendSep`) The ranges lent to a callee may be lent together: two global variables are
+    /// apart or both read-only, any other two are known to be apart or both read-only.
+    fn lend_sep_msg(
+        &self,
+        s: &Ty,
+        lent: &[(Lin, Lin, bool, Option<Glob>)],
+    ) -> R<Result<(), String>> {
         for (i, x) in lent.iter().enumerate() {
             for y in &lent[i + 1..] {
                 if let (Some(gx), Some(gy)) = (&x.3, &y.3) {
@@ -2203,6 +2258,132 @@ impl Fn {
             }
         }
         Ok(Ok(()))
+    }
+
+    /// (Unit U22c, `stackRange`) The range `[b, b + l)` as a range of this function's stack,
+    /// `[sp0 + c, sp0 + c + n)`: `b` is `sp0 + c` ([`Fn::off_of`]), `l` the number `n`, and sp here
+    /// is `sp0 + d` with `-stack <= d <= c`, `0 <= n` and `c + n <= 0`. Numbers only, no query.
+    fn stack_range(&self, s: &Ty, b: &Lin, l: &Lin) -> Option<(i128, i128)> {
+        let c = self.off_of(b)?;
+        let d = self.off_of(&s.reg(SP)?)?;
+        let n = l.konst;
+        (l.terms.is_empty() && -self.sig.stack <= d && d <= c && 0 <= n && c + n <= 0)
+            .then_some((c, n))
+    }
+
+    /// (Unit U22c, `stackFieldsLent`) Each field `{off: int(t)}` of a range lent from the stack at
+    /// `sp0 + c`, `n` bytes long, lies inside it, `c + off` is a multiple of 4, and the slot at
+    /// `c + off` has the type `t` instantiated, modulo 2^32. Err names the field and what failed.
+    fn stack_fields_lent(
+        &self,
+        s: &Ty,
+        theta: &Subst,
+        fields: &BTreeMap<i128, Lin>,
+        c: i128,
+        n: i128,
+    ) -> R<Result<(), String>> {
+        for (off, t) in fields {
+            if off + 4 > n {
+                return Ok(Err(format!(
+                    "and the callee's field at + {off} does not lie inside it"
+                )));
+            }
+            let at = format!(
+                "sp0 {} {}",
+                if c + off < 0 { "-" } else { "+" },
+                (c + off).abs()
+            );
+            if (c + off).rem_euclid(4) != 0 {
+                return Ok(Err(format!(
+                    "and the callee's field at + {off} ({at}) is not 4-aligned"
+                )));
+            }
+            let want = Self::subst_lin(t, theta)?;
+            match s.slots.iter().find(|(d, _)| *d == c + off) {
+                Some((_, v)) if self.ent_eq(s, v, &want) => {}
+                Some((_, v)) => {
+                    return Ok(Err(format!(
+                        "and the callee's field at + {off} is {}, but this function's slot at {at} is {} (mod 2^32)",
+                        self.show_lin(&want),
+                        self.show_lin(v)
+                    )));
+                }
+                None => {
+                    return Ok(Err(format!(
+                        "and the callee's field at + {off} ({}) is at {at}, where this function has no slot (a word it stored there with a known type) to lend it (unit U22c)",
+                        self.show_lin(&want)
+                    )));
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// (Unit U22c, `keptSlot`) The slot at `sp0 + p` survives a call that lends `g` its borrows:
+    /// it misses every range lent read-write from the stack ([`Fn::stack_range`]), as numbers.
+    fn kept_slot(&self, s: &Ty, g: &Sig, theta: &Subst, p: i128) -> R<bool> {
+        for b in &g.borrow {
+            let Ok((base, len, rw, _)) = lend_cap(b) else {
+                continue;
+            };
+            if !rw {
+                continue;
+            }
+            let (bb, ll) = (Self::subst_lin(base, theta)?, Self::subst_lin(len, theta)?);
+            if let Some((c, n)) = self.stack_range(s, &bb, &ll) {
+                if !(p + 4 <= c || c + n <= p) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// (Unit U22c, docs/rv32/u22-callee-cap-design.md question 4) Why this function, once checked,
+    /// may keep the address of a range it is lent after it returns: a store, outside its own stack,
+    /// of a word whose type mentions a variable of the base of one of its borrows. A heuristic over
+    /// the record, not part of the theorem (LEND-1 in docs/isa/trust.md): a word with no type is not
+    /// looked at. `None` when none is seen.
+    pub fn keeps_borrow(&self, code: &Code) -> Option<String> {
+        let vars: BTreeSet<Var> = self
+            .sig
+            .borrow
+            .iter()
+            .filter_map(|b| match &b.kind {
+                CapKind::Bytes { base, .. } if !super::witness::const_range(b) => Some(base),
+                _ => None,
+            })
+            .flat_map(|e| e.vars().collect::<Vec<_>>())
+            .collect();
+        if vars.is_empty() {
+            return None;
+        }
+        for (k, s) in &self.types {
+            let Some(d) = fetch(code, *k) else {
+                continue;
+            };
+            let Instr::Store(_, rs1, rs2, off) = d.instr else {
+                continue;
+            };
+            let own = s
+                .reg(rs1.0)
+                .and_then(|e| e.add_const(i128::from(off.signed())))
+                .is_some_and(|a| self.off_of(&a).is_some());
+            if own {
+                continue;
+            }
+            if let Some(v) = s.reg(rs2.0) {
+                // a dead point is not looked at (asked last: it is an entailment query)
+                if v.vars().any(|x| vars.contains(&x)) && !self.dead(s) {
+                    return Some(format!(
+                        "stores {} at {:#010x}, a word that holds the address of a range it borrows",
+                        reg_name(rs2.0),
+                        self.entry.wrapping_add(2 * *k as u32)
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// (Unit U22b) The range `[b, b + l)` misses the 4 bytes of every word field of this function's
@@ -2290,7 +2471,8 @@ impl Fn {
     /// (Unit U22b, `fieldInst`) The value of the callee's parameter `y` that no `in` register gives:
     /// this function's field ([`Fn::field_ty`]) at the address of the first field of the callee
     /// whose type is `int(y)` and where this function has one, the callee's base instantiated by
-    /// `theta0`, the values the `in` registers give. Not trusted: [`Fn::fields_lent`] checks every
+    /// `theta0`, the values the `in` registers give; or (unit U22c) the slot there
+    /// ([`Fn::slot_ty`]). Not trusted: [`Fn::fields_lent`] and [`Fn::stack_fields_lent`] check every
     /// field of the callee.
     fn field_inst(&self, s: &Ty, g: &Sig, theta0: &Subst, y: Var) -> Option<Lin> {
         g.borrow.iter().find_map(|b| match &b.kind {
@@ -2301,7 +2483,7 @@ impl Fn {
                     return None;
                 }
                 let at = base.subst_all(theta0)?.add_const(*off)?;
-                self.field_ty(s, &at)
+                self.field_ty(s, &at).or_else(|| self.slot_ty(s, &at))
             }),
             CapKind::Token(_) => None,
         })
@@ -2384,7 +2566,8 @@ impl Fn {
 
     /// The type after a call returns (`afterCall`): the callee's `out` registers have its types
     /// (its `out` variables renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, the
-    /// exit constraint is a fact, the slots stay.
+    /// exit constraint is a fact, the slots stay but (unit U22c) those a range lent read-write
+    /// from the stack meets ([`Fn::kept_slot`]).
     fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<Ty> {
         let x = self.fresh_at(s).0;
         let mut rho = theta.clone();
@@ -2404,11 +2587,13 @@ impl Fn {
         let post = Self::subst_formula(&Formula::and(g.post.clone()), &rho)?;
         let mut facts = vec![post];
         facts.extend(s.facts.iter().cloned());
-        Ok(Ty {
-            regs,
-            facts,
-            slots: s.slots.clone(),
-        })
+        let mut slots = Vec::new();
+        for p in &s.slots {
+            if self.kept_slot(s, g, theta, p.0)? {
+                slots.push(p.clone());
+            }
+        }
+        Ok(Ty { regs, facts, slots })
     }
 
     /// The type after the call instruction `i` at point `k` of type `s`, if the call is allowed
@@ -2433,7 +2618,7 @@ impl Fn {
                 c.name
             ))
         })?;
-        self.lend_ok(s, &theta, g)?
+        self.lend_ok(s, &theta, c, true)?
             .map_err(|m| bad(format!("the callee `{}` {m}", c.name)))?;
         if g.no_return() {
             return Err(bad(format!(
@@ -2793,8 +2978,8 @@ impl Fn {
     /// A tail call (`tailOk`, unit U12): a jump without link to a callee of the table, which
     /// returns to this function's caller. At the jump the kept registers hold their entry values
     /// (the frame is torn down), the callee's `in` registers and entry constraint hold as at a
-    /// call, its stack fits in this function's, and this function's exit follows from the type
-    /// after the callee returns (without the slots).
+    /// call, but (unit U22c) not from the stack, its stack fits in this function's, and this
+    /// function's exit follows from the type after the callee returns (without the slots).
     fn tail_ok(&self, k: usize, s: &Ty, i: &Instr) -> R<()> {
         let bad = |m: String| {
             Reject::at(
@@ -2815,7 +3000,7 @@ impl Fn {
                 c.name
             ))
         })?;
-        self.lend_ok(s, &theta, g)?
+        self.lend_ok(s, &theta, c, false)?
             .map_err(|m| bad(format!("the callee `{}` {m}", c.name)))?;
         if g.no_return() {
             return Err(bad(format!(

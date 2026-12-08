@@ -3898,6 +3898,120 @@ fn safe_prove_proves_a_call_that_lends_fields() {
     assert!(lines[2].contains("peripheral writes TIMG0;"), "{text}");
 }
 
+/// (Unit U22c) A call lends a range of the caller's stack: the panic handler's
+/// `esp_panic_handler_disable_timg_wdts` stores two watchdog contexts in its frame, `{1, TIMG0}` and
+/// `{2, TIMG1}`, and lends each, read-only, to the ROM's watchdog HAL through the jump-table entries;
+/// the callees' `i` and `d` are the types of the slots. Without Lean: with wdt_hal_disable's
+/// registers fixed at TIMG0, as wdt_hal_*.ann of unit U22b fix them, the second context is refused
+/// (its slot is TIMG1's).
+/// With Lean: the closed set of seven with the `.timg` signatures is `proved`.
+#[test]
+fn safe_prove_proves_a_call_that_lends_the_stack() {
+    const TEST: &str = "safe_prove_proves_a_call_that_lends_the_stack";
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let hal = [
+        "wdt_hal_write_protect_disable",
+        "wdt_hal_disable",
+        "wdt_hal_write_protect_enable",
+    ];
+    let set = |suffix: &str| -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            elf.clone(),
+            "--rom".into(),
+            rom.clone(),
+            "--function".into(),
+            "esp_panic_handler_disable_timg_wdts".into(),
+            "--ann".into(),
+            fixture_ann("esp_panic_handler_disable_timg_wdts"),
+        ];
+        for n in hal {
+            args.extend([
+                "--function".into(),
+                n.into(),
+                "--ann".into(),
+                fixture_ann(&format!("{n}{suffix}")),
+            ]);
+        }
+        args
+    };
+    let dir = Scratch::new("prove-lend-stack");
+    let timg0 = dir.path("wdt_hal_disable.ann");
+    std::fs::write(
+        &timg0,
+        std::fs::read_to_string(fixture_ann("wdt_hal_disable.timg"))
+            .unwrap()
+            .replace("[h, i, d]", "[h, i]")
+            .replace("4: int(d)", "4: int(0x60008000)")
+            .replace(" ∧ 0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 4 ∣ d", ""),
+    )
+    .unwrap();
+    let mut args = vec!["safe".to_string(), "check".into()];
+    args.extend(set(".timg"));
+    let disable = args
+        .iter()
+        .position(|a| a.ends_with("wdt_hal_disable.timg.ann"))
+        .unwrap();
+    args[disable] = timg0.clone();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = nc(&args);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("but this function's slot at sp0 - 20 is 1610649600"),
+        "{all}"
+    );
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let mut args = vec!["safe".to_string(), "prove".into()];
+    args.extend(set(".timg"));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let all = [
+        "esp_panic_handler_disable_timg_wdts",
+        "wdt_hal_write_protect_disable",
+        "wdt_hal_disable",
+        "wdt_hal_write_protect_enable",
+        "__call_wdt_hal_write_protect_disable",
+        "__call_wdt_hal_write_protect_enable",
+        "__call_wdt_hal_disable",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), all.len(), "{text}");
+    for (name, line) in all.iter().zip(&lines) {
+        assert!(
+            line.starts_with(&format!("{name}: proved (closed set of 7: ")),
+            "{line}"
+        );
+        assert!(
+            line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    assert!(
+        lines[2].contains("peripheral writes TIMG0, TIMG1;"),
+        "{text}"
+    );
+}
+
 /// Firmware functions with CSR instructions (docs/rv32/u19-zicsr-design.md), proved in two Lean
 /// runs, and one caller with its CSR-writing callees assumed. Unit U19b (reads):
 /// `panic_prepare_frame_from_ctx` reads `mstatus`, `mtvec` and `mhartid`; `esp_log_early_timestamp`
