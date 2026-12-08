@@ -534,6 +534,74 @@ U22b の一括証明の集合（`scratchpad/u22b/sweep.txt` の 200 行）につ
 - フィールドのない `rw` の範囲をスタックから貸す関数はまだ実例がない（手書きの parcel だけ）。`mulShiftAll64` は join で保存レジスタに型を書けない件が残る。
 - U22b の TIMG0 に固定した `.ann`（タスクウォッチドッグ）は変えていない。`.timg` の形で TIMG1 も覆えるかは試していない（呼び出し元の `4 ∣ o` などの違いがある）。
 
+## U22d の完了
+
+2026-12-09。設計の質問 8 の (a) のとおり、`scripts/rv32/coverage.py` の模型を U22a〜c に合わせて直し、[`coverage.md`](coverage.md) に「U22 の後」を書いた。検査器（Lean と Rust）、信頼の根拠、`.ann` のフィクスチャは変えていない。CI は走らせていない（push していない）。
+
+### 模型の直し
+
+直しは 4 つのコミットに分けた。数は `--rom` で、この順に積み上げたものである（`--rom` なしの数と内訳は [`coverage.md`](coverage.md) の「U22 の後」）。
+
+| コミット | 直し | 候補（`--rom`） | 候補（`--rom` なし） |
+| --- | --- | --- | --- |
+| （U22c の後、`20e89a9e`） | | 277 | 267 |
+| `4821496f` | 修正 1：`CALLEE:cap` を渡すものの種類で分ける（引数と、引数を根とするフィールドのポインタは貸せる。大域、戻り値、根が引数でない読んだポインタ、出所不明の語、フィールドを持つ `rw` の範囲は拒否） | 283 | 269 |
+| `e51e8079` | 修正 2：`FRAME:addr-escape` を、借りる callee にスタックの番地を渡して L3 で貸せないとき（末尾呼び出し、添字つき、フレームの外、番地を持ち続ける callee）だけにする | 286 | 269 |
+| `1c780dad` | 修正 3：`MEM:loaded-ptr-call`（U18a の `fieldless`）をなくす | 290 | 273 |
+| `d05e89bc` | 修正 4：`JOIN:kept`（合流点で型を失う保存レジスタに、その後で型が要る） | 288 | 273 |
+
+自己検査は各コミットで `--rom` の有無とも通る。自己検査には U22a〜c の集合、模型だけの候補 3 つ、`mulShiftAll64` の `JOIN:kept` を足した。
+
+### 設計からの変更
+
+- 修正 3：設計（「作業単位」の U22d）は停止の呼び出しにだけ `fieldless` を当てない案だった。U22b が検査器から `fieldless` を規則ごと消したので、模型も規則ごと外した。設計が推定した 4 関数（`pmu_hp_system_init`、`pmu_lp_system_init`、SPI の 2 つ）がそのまま増え、SPI の 2 つは推定どおり `ioDeny` で拒否された（測定）。
+- 修正 4：設計の質問 9 の (a)（記録だけ）に従い、検査器は変えず、模型の阻害要因として記録した。最初は「合流点で値が違い、後で読まれる」とし、25 関数に付いた。`spi_flash_os_check_yield` のように値を借用にストアするだけの関数も含んでいた（型は要らない）。そこで「その後で型が要る（基底、呼び出しの引数レジスタ）」に狭め、8 関数になった。
+- 自己検査の `__retarget_lock_close`：U21 までは `FRAME:addr-escape` を期待していた。修正 2 の後はフレームの語を `_lock_close` に貸せるので、期待を `CALLEE:blocked` に替えた。`_lock_close` の callee の連鎖（`vQueueDelete`）が拒否されるので、この呼び出しを検査器で確かめる閉じた集合は作れなかった。
+
+### 対象の結果
+
+`--rom` の候補は 277 から 288 になった（設計の見込みは 284）。U22 で `proved` にした 7 関数（`systimer_hal_init`、`esp_task_wdt_impl_*` の 3 つ、`modem_clock_modem_*_fe_configure` の 2 つ、`esp_panic_handler_disable_timg_wdts`）はすべて候補になった。ほかに増えた 5 関数は作業用の `.ann` で検査器にかけた（測定。`.ann` はコミットしていない）。
+
+- `pmu_lp_system_init`、`pmu_hp_system_init`：`checked`。`pmu_lp_system_init` の `safe prove --timeout 600` は時間切れ（原因は調べていない）。`pmu_hp_system_init`（744 バイト）は `safe prove` を走らせていない。
+- `spi_flash_hal_configure_host_io_mode`、`spi_flash_hal_gpspi_configure_host_io_mode`：文脈のフィールドが指す MSPI1、SPI2 へのストアが `[store]`（`ioDeny`）。
+- `__esp_sys_init_fn_init_disable_rtc_wdt`：LP_WDT へのストア（U22b のテストで測定済みの `[store]`）。
+
+減ったのは `__dtox_engine` で、U21d の測定で検査器が `[struct]` で拒否する模型だけの候補だった。
+
+### 残ること
+
+- 修正 1 の模型は、貸す範囲が呼び出し元の範囲に入るか（`lendsFrom`）、大域とフィールドの語から離れているか（`missesGlobs`、`missesFields`）、フィールドとスロットの値が等しいか（`fieldsLent`、`stackFieldsLent`）を見ない。候補の数は上限である。
+- 番地を持ち続ける callee の模型は、`Fn::keeps_borrow` と同じく推移的で、`xTaskRemoveFromEventList` を通してキューの関数に広く伝わる（35 関数）。検査器の発見法は型のある語だけを見るので、模型と違うことがある。照合していない。
+- `JOIN:kept` は発見的で、callee が読まない引数レジスタでも数える。検査器で確かめたのは `mulShiftAll64` だけである。
+
+## U22 のまとめ
+
+2026-12-09。U22（callee に能力を渡す）は U22a〜d で完了した。人間の決定（`AGENTS.md` の「U22 の方式」）のとおり、(L1)、(L2)、(L3) を入れ、(L4)、`--assume` の callee への借用、所有の移転は入れていない。
+
+- 信頼の根拠（`Spec`、`Step`、`Sem`、`Isa`、`Machine`、`Adequacy`、`Stop`）と共有の `Typed` は変えていない。変えたのは RV32 の検査器（`RV32/Check.lean`、`rv32/check.rs`）、信頼の根拠の外にある健全性の証明（`Sound/Call.lean`、`Sound/Tail.lean`、`Sound/Main.lean`、新しい `Sound/Nest.lean`）、CLI（`--function rom:NAME`、`--assume rom:NAME=FILE`）、発見法（`Fn::keeps_borrow`）、文書（`trust.md` の LEND-1、`cli.md`）、模型である。
+- U18 の質問 4 の決定（フィールドを持つ関数は呼び出しをしない）は U22b で覆した。`rw` で貸す範囲は呼び出し元のフィールドの語から離れていなければならない。
+- `sorry|admit|axiom|native_decide` の件数は 4 のまま。定理の公理は標準の 3 つだけ。
+
+`proved` にした関数（手元、`--rom`）：
+
+| 単位 | ファームウェアの関数 | 一緒に `proved` にした ROM の関数（表の項 `__call_*` も） |
+| --- | --- | --- |
+| U22a | `systimer_hal_init` | `rom:systimer_hal_init` |
+| U22b | `esp_task_wdt_impl_timer_feed`、`esp_task_wdt_impl_timer_restart`、`esp_task_wdt_impl_timeout_triggered`、`modem_clock_modem_adc_common_fe_configure`、`modem_clock_modem_private_fe_configure` | `wdt_hal_write_protect_disable`、`wdt_hal_feed`、`wdt_hal_write_protect_enable`、`wdt_hal_enable`、`wdt_hal_handle_intr`（TIMG0 に固定した `.ann`） |
+| U22c | `esp_panic_handler_disable_timg_wdts` | `wdt_hal_write_protect_disable`、`wdt_hal_disable`、`wdt_hal_write_protect_enable`（TIMG0 と TIMG1 の `.timg` の `.ann`） |
+
+ファームウェアの関数は 7 で、設計の見込み（+7）と同じである。模型の候補は `--rom` で 277 から 288、`--rom` なしで 267 から 273 になった（U22d）。差の 4（`--rom`）は、`checked` になった PMU の 2 関数と、検査器が拒否する模型だけの候補 3 つから、外れた `__dtox_engine` を引いたものである。
+
+確かめたこと：U22c の後（`20e89a9e`）の CI run `48075592196` は全ジョブ成功（`core` の `safe prove` を含む。`gh run view` で確かめた）。U22d は `scripts/` と `docs/` だけを変え、CI は走らせていない。
+
+残ること：
+
+- TIMG1 のタスクウォッチドッグ：U22b の `.ann` は TIMG0 に固定している。`.timg` の形で覆えるかは試していない。U22b で見た、パラメータの番地を含む集合で Lean の検査が線形より速く遅くなる件は、原因を調べていない。
+- 大域を貸すこと（L4、`CALLEE:cap-global`、114 関数）と大域のフィールド (d) は、一緒に決める（質問 3 の (a)）。模型では、貪欲な順序で 2 番目（+16）である。
+- 合流点の保存レジスタ（`JOIN:kept`、8 関数）は、`LOOP:kept`（55 関数）と同じ族として後で決める（質問 9 の (a)）。
+- 停止の経路（n4）は U22 では届かない（[`coverage.md`](coverage.md) の「U22 の後」）。
+- 既知の規則をすべて足しても候補は 482（`--rom`）で、369 関数は模型が分類していない。そのうち 323 は callee の連鎖で止まり、着く先は `LOOP:list`（`heap_caps_aligned_alloc_base`、`vListInsert` など）、`vPortYield` の `LOOP:poll`、ROM の `RULE:jal-link`、`ets_delay_us` に集まる（[`coverage.md`](coverage.md) の「模型が分類していない関数」）。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U9、U15、U18、U20、2026-12-08 の「U21 の後に広げる規則」）
