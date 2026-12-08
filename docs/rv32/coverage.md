@@ -888,6 +888,131 @@ U20 の後（270 から）と比べると、周辺レジスタは 16 から 7 �
 
 `LOOP:kept` で増える 11 は、`__ultoa_invert`、`esp_mspi_pin_reserve`、`esp_vApplicationTickHook`、`gpspi_flash_ll_get_buffer_data`、`mmu_hal_paddr_to_vaddr`、`spi_flash_chip_generic_wait_idle`、`spi_flash_chip_generic_write`、`spi_flash_chip_generic_write_encrypted`、`spi_flash_hal_common_command`、`spi_flash_hal_program_page`、`spi_flash_hal_read` である。`mmu_hal_paddr_to_vaddr` には上の `[struct]` も要る。`--rom` なしの貪欲な順序は、ROM の callee の契約 +51（318）、レジスタ越しの呼び出し +24、callee に能力を渡す +13、フィールドを持つ関数の呼び出し +13、スタックの番地を渡す +38、出所不明のポインタ +14、周辺レジスタ +19、表の外の CSR +16、`LOOP:kept` +12 と続き、累計 568 で止まる。
 
+## U22 の後
+
+2026-12-09。U22a〜c（callee に能力を渡す、[`u22-callee-cap-design.md`](u22-callee-cap-design.md)）に合わせて、模型を 4 か所直した（設計の質問 8 の (a)、`scripts(rv32/U22d)` の 4 コミット）。検査器と Lean は変えていない。直しは下の順に入れ、数はその順に積み上げたものである。
+
+- 修正 1（`CALLEE:cap` を渡すものの種類で分ける）：関数が借りる引数を、自分がロードかストアの基底に使う引数と、callee に渡す引数のうち callee が借りるものの和とする（不動点。ROM の表の項 `__call_X` は実装の借りる引数を借りる）。ストアに使う引数は `rw` とする。呼び出しと末尾呼び出しの点ごとに、callee が借りる引数レジスタの値の種類を見る。自分の引数（U22a）と、引数を根とするフィールドから読んだポインタ（U22b）は阻害要因でない。スタックの番地は修正 2 に回す。それ以外は阻害要因で、大域の番地か gp（`CALLEE:cap-global`、L4）、callee の戻り値（`CALLEE:cap-returned`）、定数の番地から読んだか根が引数でないポインタ（`CALLEE:cap-loaded`）、それ以外の語（`CALLEE:cap-unknown`）に分ける。フィールドを持つ引数を通してストアする callee は、何を渡しても貸せない（`lendCap` は `rw` の範囲にフィールドを許さない）ので `CALLEE:cap-rw-fields` とする。前の模型は、callee 自身が引数を基底に使えば、渡すものによらず `CALLEE:cap` とし、callee の callee を見なかった。
+- 修正 2（`FRAME:addr-escape` の条件）：スタックの番地を、それを借りる callee に渡すときだけ見る。阻害要因になるのは、末尾呼び出し、添字つきの番地（`SPX`）、呼び出しの点の sp から入口の sp までのフレームの外、callee（かその callee）が借りたポインタを自分のスタックの外に書く関数のとき（`Fn::keeps_borrow` の模型、LEND-1）である。それ以外は L3（U22c）で貸せる。スタックの番地をメモリに書くことは阻害要因から外した（検査器は受理する。設計の要点 4、測定）。模型に見えない callee（レジスタ越し、`--rom` なしの ROM）に渡すものは阻害要因のままにした。
+- 修正 3（`MEM:loaded-ptr-call` をなくす）：U22b が検査器から `fieldless`（U18a、フィールドを持つ関数は呼び出しをしない）を消したので、模型からも消した。設計は停止の呼び出しだけを外す案だったが、設計の後に U22b が規則ごと消したので、模型も規則ごと外した。残る条件（`rw` で貸す範囲がフィールドの語と交わらない、`missesFields`）は模型に見えない。
+- 修正 4（`JOIN:kept`、新しい阻害要因）：前向きの合流点に入る辺が保存レジスタ（s0〜s11）に違う型を与え、その後で関数がそのレジスタ、またはそこから算術で作った語に型を要るとき（基底に使う、呼び出しか外への飛び越しの引数レジスタに置く）。合流点ではそのレジスタは任意の語になり、`join` は保存レジスタに型を書けない（`infer.rs`）。設計の質問 9 の (a) のとおり検査器は変えず、模型に記録しただけである。ストアの値、分岐、戻り値に使うだけなら型は要らないので数えない。型のない語の辺が混じる合流点も、合流の前から型がないので数えない。発見的な規則で、callee がその引数を読まない場合も数える。
+
+| 項目 | U22 の前（U21d の模型） | 修正 1 の後 | 修正 2 の後 | 修正 3 の後 | 修正 4 の後 |
+| --- | --- | --- | --- | --- | --- |
+| 受理されうる関数（`--rom`） | 277 | 283 | 286 | 290 | 288 |
+| 受理されうる関数（`--rom` なし） | 267 | 269 | 269 | 273 | 273 |
+| `--assume` の callee も許したとき（`--rom`、`--rom` なし） | 277、267 | 283、269 | 286、269 | 290、273 | 288、273 |
+| ROM の関数のうち候補 | 313 | 315 | 316 | 318 | 318 |
+| `CALLEE:cap*` を持つファームウェアの関数（`--rom`） | 206 | 175 | 175 | 175 | 175 |
+| `FRAME:addr-escape` を持つファームウェアの関数（`--rom`） | 132 | 132 | 71 | 71 | 71 |
+| `MEM:loaded-ptr-call`、`JOIN:kept` を持つ関数（`--rom`） | 65、 | 65、 | 65、 | 0、 | 0、8 |
+| 自己検査 | 通る | 通る | 通る | 通る | 通る（`--rom` の有無とも） |
+
+修正 1 の後の `CALLEE:cap-*` の内訳（ファームウェアの関数、重なりあり）は、`global` 114、`loaded` 42、`unknown` 37、`returned` 22、`rw-fields` 19 である。修正 2 で、スタックの番地をメモリに書くことを外しただけの効果は 75 から 71 で、候補は変わらなかった（作業用にその行だけ戻して数えた、測定）。残る 71 の理由（関数ごとの最初の 3 件）は、callee が借りたポインタを書く 35、模型に見えない callee に渡す 40（重なりあり）、フレームの外 1 である。callee が借りたポインタを書く理由の大部分は `xTaskRemoveFromEventList`（リストの項目の番地を書く）を経由したもので、キューの関数を通して広く伝わる。
+
+`--rules lenient`（260）と `--n1-branches eq`（271）は、修正 4 の前後で候補の数も自己検査の食い違い（12 と 11）も変わらない。
+
+### 増えた関数と、検査器での確かめ
+
+U22 の前の模型と修正 4 の後の模型の `--json` を比べた（測定）。`--rom` で増えたのは 12、減ったのは 1（277 から 288）。`--rom` なしでは 6 増え、減ったものはない（267 から 273）。
+
+| 関数 | 修正 | 結果 |
+| --- | --- | --- |
+| `systimer_hal_init` | 1 | `proved`（U22a。ROM の `systimer_hal_init` と表の項と） |
+| `esp_task_wdt_impl_timer_feed`、`esp_task_wdt_impl_timer_restart`、`esp_task_wdt_impl_timeout_triggered` | 1 | `proved`（U22b。ROM の `wdt_hal_*` と表の項と） |
+| `modem_clock_modem_adc_common_fe_configure`、`modem_clock_modem_private_fe_configure` | 1 | `proved`（U22b。`--rom` なしでも増える） |
+| `esp_panic_handler_disable_timg_wdts` | 2 | `proved`（U22c） |
+| `__esp_sys_init_fn_init_disable_rtc_wdt` | 2 | 検査器は拒否する。フレームの `{inst, &LP_WDT}` を貸した ROM の `wdt_hal_write_protect_disable` が LP_WDT（`ioDeny`）にストアする（U22b の `a_call_lends_word_fields` で測定した `[store]`） |
+| `pmu_lp_system_init` | 3 | 作業用の `.ann` で `checked`（2026-12-09、測定。`borrow c ↦ bytes[4] ro {0: int(h)}`、`borrow h ↦ bytes[4] ro {0: int(0x600B0000)}`、引数の構造体のフィールド 2 つとその先の 12 バイトずつ、`0 ≤ m ≤ 1`、`join` 2 つ）。`safe prove --timeout 600` は時間切れ（`NOT PROVED (timeout)`、途中で見た Lean の常駐は 0.4GB 前後。U22b の TIMG の集合の時間切れと似ているが、原因は調べていない） |
+| `pmu_hp_system_init` | 3 | 同じ形の `.ann`（フィールド 5 つ、`0 ≤ m ≤ 2`）で `checked`（20375 問い合わせ、測定）。744 バイトと大きいので `safe prove` は走らせていない |
+| `spi_flash_hal_configure_host_io_mode` | 3 | 検査器は拒否する。文脈の `+4` のフィールド（MSPI1）を通したストアが `[store]`（`+0x3e`、MSPI1 は `ioDeny`、測定） |
+| `spi_flash_hal_gpspi_configure_host_io_mode` | 3 | 検査器は拒否する。同じく SPI2 へのストアが `[store]`（`+0x1e`、測定） |
+| `mulShiftAll64`（修正 2 で増え、修正 4 で減った） | 2、4 | 検査器は拒否する。`__umul128`、`__shiftright128`、ROM の `__lshrdi3`、`__ashldi3` と閉じた集合にし、`join` を 19 個書いた `.ann` で、`+0x14e` の `__shiftright128` の呼び出しが `[call] a0 carries the callee's parameter `a` and has no type here`（`+0x124` の合流点で s4 が `sh` か 0、測定）。修正 4 の `JOIN:kept` はこの点を指す |
+| `__dtox_engine`（減った） | 4 | U21d の測定では、入れ子でも離れてもいない 2 つのループで `[struct]` になる模型だけの候補だった。修正 4 は、`+0x7c` の合流点で s2 の型が辺ごとに違い、それが `+0xec` の呼び出しの引数レジスタに届くことで外した。この拒否は検査器で確かめていない |
+
+設計の見込み（277 から 284）との違いは、PMU の 2 関数が受理されること（+2）、模型だけの候補が 3 つ増えたこと（+3）、`__dtox_engine` が外れたこと（−1）、設計が貸す規則で受理できるとした 7 関数がすべて候補になったこと（設計どおり）で説明できる。`--rom` なしの 267 から 273 のうち、設計の見込み（+2、modem の 2 つ）を超える 4 は修正 3 の 4 関数である。
+
+`__retarget_lock_close` は、U21 まで `FRAME:addr-escape` を持つ例として自己検査に入れていた。フレームの語（`sw a0, 12(sp)`、`addi a0, sp, 12`）を `_lock_close` に貸し、`_lock_close` はそこに 0 を書くだけでポインタを書かないので、修正 2 の後は L3 で貸せる。`_lock_close` が `vQueueDelete` を通して拒否されるので、自己検査の期待は `CALLEE:blocked` に替えた。この呼び出しを検査器で確かめる閉じた集合は作れない（模型）。
+
+自己検査に次を足した。`proved` の表に U22a〜c の集合（`modem_clock_modem_*_fe_configure`、`--rom` で `systimer_hal_init`、`rom:systimer_hal_init`、`__call_systimer_hal_init`、`esp_task_wdt_impl_*`、ROM の `wdt_hal_*` の 6 つ、`esp_panic_handler_disable_timg_wdts`）。`rom:NAME` は ROM の関数を引く（U22a の `--function rom:NAME` と同じ）。模型だけの候補に SPI の 2 関数と、`--rom` だけの表（`FIXTURE_MODEL_ONLY_ROM`）に `__esp_sys_init_fn_init_disable_rtc_wdt`。拒否の表に `mulShiftAll64` の `JOIN:kept`。`--json` は阻害要因ごとの理由（最初の 3 件）も出す。
+
+### 停止の経路（n4）
+
+U22 の後も届かない（模型）。ファームウェアの `abort` は `LOOP:kept`、`esp_system_abort` への `CALL:noreturn`、ROM の `strcat` に `CALLEE:cap-loaded`（`a1` は読んだポインタ）を持つ。`__assert_func` は `FRAME:inconsistent`（揃っていないスタックのアクセス）、`esp_system_abort` への `CALL:noreturn`、`memcpy` に `CALLEE:cap-global`（`a1` は文字列の定数）を持つ。`esp_system_abort` は `panic_abort` への `CALL:noreturn`、`panic_abort` は `PROFILE:illegal`（`unimp`）である。設計の要点 7 と同じで、スタックを貸す規則（L3）では足りない。
+
+### 次に 1 つ足すと増える数（U22 の後、`--rom`、288 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| レジスタ越しの呼び出し、ジャンプ表 | 26 | 24 | 86 |
+| callee に貸す規則の残り（`CALLEE:cap-*` 全部。スタックの番地も含めると） | 9（9） | 70（98） | 175（226） |
+| CSR、そのループ、`fence` と SYSTEM の残り（U18 の行） | 9 | 12 | 21 |
+| 出所不明のポインタの推論 | 8 | 11 | 40 |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 8、8 | 14、14 | 30、22 |
+| 大域を callee に貸す（L4、`CALLEE:cap-global`） | 7 | 41 | 114 |
+| 読み出したポインタの残り（`MEM:loaded-ptr-*` 全部） | 6 | 8 | 61 |
+| `mcycle` の待ち | 6 | 1 | 1 |
+| `LOOP:poll` | 5 | 5 | 9 |
+| 大域のフィールド（(d)）、停止でない終わらない callee、大域の残り | 4 ずつ | 5、10、3 | 48、26、12 |
+| 呼び出しが返したポインタ | 3 | 11 | 47 |
+| 保存レジスタ（`inv` と `join`。`JOIN:kept` だけでは） | 2（2） | 8（2） | 58（8） |
+| 読んだポインタを callee に貸す（`CALLEE:cap-loaded`） | 2 | 5 | 42 |
+| スタックの番地の残り（`FRAME:addr-escape`）、`LOOP:kept` だけ | 0、0 | 21、6 | 71、55 |
+| 出所不明の語、戻り値、フィールドを持つ `rw` の範囲を callee に貸す | 0 ずつ | 8、2、5 | 37、22、19 |
+
+U21 の後と比べると、callee に能力を渡す規則は 12（18）から 9（9）になった。U22 で 7 関数を受理し、残る `CALLEE:cap-*` は U22 で決めなかった貸し方（大域、読んだポインタ、戻り値、出所不明の語）である。最も大きいのはレジスタ越しの呼び出しで、修正 1 で 14 から 17、修正 3 で 26 になった。レジスタ越しの呼び出しだけを阻害要因に持つ 24 関数のうち 9 は、修正 3 の前は `MEM:loaded-ptr-call` も持っていた（`spi_flash_hal_erase_chip`、`spi_flash_hal_resume` など、フィールドを持ち文脈の関数ポインタを呼ぶ関数。測定）。
+
+`--rom` なし（273 から）では、ROM の callee の契約が 50 で最も大きく、レジスタ越しの呼び出し 26、周辺レジスタ 8、callee に貸す規則の残り 5 と続く。
+
+### 貪欲な順序（U22 の後、`--rom`）
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| レジスタ越しの呼び出し、ジャンプ表 | 26 | 314 |
+| 大域を callee に貸す（L4） | 16 | 330 |
+| 出所不明のポインタの推論 | 15 | 345 |
+| スタックの番地の残り | 32 | 377 |
+| 周辺レジスタ（全部） | 16 | 393 |
+| 大域のフィールド（(d)） | 9 | 402 |
+| 大域の残り | 6 | 408 |
+| 保存レジスタを進めるループ（`LOOP:kept`） | 6 | 414 |
+| 停止でない終わらない callee | 6 | 420 |
+| 読んだポインタを callee に貸す | 7 | 427 |
+| 呼び出しが返したポインタ | 12 | 439 |
+| 出所不明の語を callee に貸す | 11 | 450 |
+| 根が引数でない読み出したポインタ | 7 | 457 |
+| 変わるフィールド（(a2)） | 4 | 461 |
+| フィールドを持つ `rw` の範囲を callee に貸す | 7 | 468 |
+| 合流点の保存レジスタ（`JOIN:kept`） | 4 | 472 |
+| `fence`、`ecall`、`wfi`、`ebreak`、`mret` | 3 | 475 |
+| 表の外の CSR | 3 | 478 |
+| 戻り値を callee に貸す | 2 | 480 |
+| sp の可変な更新 | 2 | 482 |
+
+累計は U21 の後と同じ 482（57%）である。U22 で受理した関数と模型の直しで族の分け方は変わったが、既知の規則をすべて足したときに届く関数の集合の大きさは変わらなかった。`--rom` なしの累計も 568 のままである（ROM の callee の契約 +50 から始まる）。
+
+### 模型が分類していない関数（`--rom`、369）
+
+ここでいう「分類していない」は、貪欲な順序の規則（`GREEDY` の族）をすべて取り除いても候補にならない関数である。ファームウェアの 851 関数（別名を除いた入口の番地）のうち 369 で、`--rom` なしでは 283 である。一覧は `scripts/rv32/coverage.py` をモジュールとして読み込む作業用のスクリプトで出した（関数、番地、大きさ、残る最初の阻害要因。コミットしていない）。
+
+| 理由 | 関数 |
+| --- | --- |
+| 自分の阻害要因はすべて既知の規則で、callee の連鎖が止まる（`CALLEE:blocked`） | 323 |
+| リストをたどるループ（`LOOP:list`） | 17 |
+| 定数の番地の語を待つループ（`LOOP:poll`）、読んだポインタを通して待つループ（`LOOP:poll-loaded`） | 9、4 |
+| 選べないシンボル（大きさ 0 が 3、名前の重複が 2） | 5 |
+| 復号できない語（`PROFILE:illegal`。`panic_abort` などの `unimp`） | 3 |
+| シンボルの外への分岐、gp を書く、再帰、行き先の分からない呼び出し | 2 ずつ |
+
+323 の `CALLEE:blocked` は呼び出しの循環ではなく（根のない関数は 0）、callee をたどると自分の阻害要因が既知の規則の外にある関数に着く。着く先の理由で数えると（1 関数が複数に着く）、`LOOP:list` が 211、`LOOP:poll` が 184、ROM の `RULE:jal-link`（`jal t0` で呼ぶ ROM のレジスタ退避の共通処理）が 105、`LOOP:counter`（ROM の `ets_delay_us`）が 27、再帰が 8 である。86 関数は ROM の関数だけで止まる。多くの関数が着く先は次のとおりである（着く関数の数）。
+
+- `heap_caps_aligned_alloc_base`（164、`LOOP:list` ほか）、`vListInsert`（142、`LOOP:list`）、`heap_caps_free`（41）、`esp_log_linked_list_get_level`（60）：リストをたどるループ。
+- `vPortYield`（153、`LOOP:poll`）：割り込みが効くまで待つループ。
+- ROM の `ets_vprintf`（45）、`esprv_intc_int_enable` と `esprv_intc_int_disable`（21 ずつ）、`Cache_Freeze_Enable` と `Cache_Freeze_Disable`（15 ずつ）：`RULE:jal-link`。
+- ROM の `ets_delay_us`（27）：`mcycle` の待ち。
+
+したがって、分類していない 369 の大部分は、少数の共通の callee（リスト、`vPortYield` の待ち、ROM のレジスタ退避の共通処理、`ets_delay_us`）で止まっている。`RULE:jal-link` と `LOOP:list`、`LOOP:poll` は模型が理由を名指せる阻害要因だが、貪欲な順序の族に入れていない（規則として扱う方法を決めていない）。次の段階でこの 369 を分類するときは、関数ごとより先に、これらの着く先を 1 つずつ分類すると数が大きく動く。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
