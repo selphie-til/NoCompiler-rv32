@@ -59,10 +59,10 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               (`MEM:loaded-ptr-other`: a stack slot the model lost, a returned pointer, an indexed address,
               two roots met at a join). A pointer read through a chain of words at constant offsets from an
               argument is no blocker: frozen word fields of the argument's borrow type it (U18a, U18b),
-              unless the function stores into such a word (`MEM:loaded-ptr-store`: fields that change, (a2))
-              or makes a live call or tail call (`MEM:loaded-ptr-call`: `fieldless`; the caller cannot lend
-              fields either, `calleeSigOk`). Where the pointer points (`ioDeny`, U18c) the model does not
-              see: `FIXTURE_MODEL_ONLY`
+              unless the function stores into such a word (`MEM:loaded-ptr-store`: fields that change, (a2)).
+              A function with fields may call since U22b (`MEM:loaded-ptr-call`, U18a's `fieldless`, is gone
+              since U22d). Where the pointer points (`ioDeny`, U18c) the model does not see:
+              `FIXTURE_MODEL_ONLY`
     CALL      a call to ROM / through a register / to an unknown address / to a noreturn function / recursion
               (a noreturn call that an entry constraint can rule out, U11, is not a blocker: `dead_points`).
               A live call or jump to a stop (unit U20b: the firmware's `abort` and `__assert_func`, by address,
@@ -271,7 +271,6 @@ GROUPS = [
     ("lending to callees, all: the lines above and stack addresses", ["CALLEE:cap-*", "FRAME:addr-escape"]),
     ("loaded pointers read at a constant address (fields of globals, (d))", ["MEM:loaded-ptr-global"]),
     ("loaded pointers through fields the function writes (fields that change, (a2))", ["MEM:loaded-ptr-store"]),
-    ("word fields in a function that calls (fieldless, calleeSigOk)", ["MEM:loaded-ptr-call"]),
     ("loaded pointers rooted at no argument (stack slots, joins, returned pointers)", ["MEM:loaded-ptr-other"]),
     ("loaded pointers, all that remain", ["MEM:loaded-ptr-*"]),
     ("loops that wait for a word read through a loaded pointer", ["LOOP:poll-loaded"]),
@@ -301,7 +300,6 @@ GREEDY = {
     "lending a read-write range with word fields",
     "loaded pointers read at a constant address (fields of globals, (d))",
     "loaded pointers through fields the function writes (fields that change, (a2))",
-    "word fields in a function that calls (fieldless, calleeSigOk)",
     "loaded pointers rooted at no argument (stack slots, joins, returned pointers)",
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
@@ -1540,11 +1538,8 @@ def classify(world, u, noreturn_addrs):
         if hit:
             u.block("MEM:loaded-ptr-store", pc, f"a {w}-byte store into the field at +{hit[0][-1]:#x} of a{box[1]}"
                     + "".join(f"->+{x:#x}" for x in box[2:]))
-    # (a jump through a register, `JUMP:reg`, counts as a tail call: in these functions it is `jr a5` to a
-    # function pointer of the context, `spi_flash_hal_resume`; the model cannot tell a jump table from it)
-    out = [c[0] for c in ev["calls"] + ev["tails"]] + ev["jumpreg"]
-    if u.field_pcs and out:
-        u.block("MEM:loaded-ptr-call", min(out), "a function with word fields calls (`fieldless`)")
+    # (U22d) a function with word fields may call since U22b (`fieldless` is gone): a range it lends read-write
+    # must miss its field words (`missesFields`), which the model does not see
     # GLOBAL:value: an indexed access to a global inside a loop (a backward branch or jump and its target)
     # that a branch comparing a word read from memory with an index (a loop counter, an indexed address)
     # closes or leaves:
@@ -2268,6 +2263,11 @@ FIXTURE_MODEL_ONLY = {
     "spi_flash_hal_gpspi_device_config": "stores to SPI2, a block of `ioDeny` (U18d, measured `[store]`)",
     "uart_hal_write_txfifo": "`slli 16; srli 16` leaves the length only an upper bound, so the index of `lbu` "
                              "has no bound (the design's estimate, not run)",
+    # U22d: candidates since `fieldless` went (U22b); the field `+4` is the SPI block the context points at
+    "spi_flash_hal_configure_host_io_mode": "stores to MSPI1 through the field `+4`, a block of `ioDeny` (U22d, "
+                                            "measured `[store]` at +0x3e)",
+    "spi_flash_hal_gpspi_configure_host_io_mode": "stores to SPI2 through the field `+4`, a block of `ioDeny` (U22d, "
+                                                  "measured `[store]` at +0x1e)",
 }
 # The same with `--rom` (U22d)
 FIXTURE_MODEL_ONLY_ROM = {
