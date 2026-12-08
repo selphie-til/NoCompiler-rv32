@@ -26,10 +26,10 @@ It is `addi sp, -16`, `c.swsp ra, 12(sp)`, `c.jal callee`, `c.lwsp ra, 12(sp)`, 
 `ret`; `tcaller` (`stack 0`) is the tail call `c.j callee` alone. Accepted: a read-write range lent
 read-write, a read-only one lent read-only, one lent by a tail call, and one lent beside a global
 variable that the entry constraint says it misses. Refused, each by one reason (`check = false`): a
-lent range that may meet a global variable of the caller; a callee range with a field, and a caller
-with a field (unit U22b); a range lent from a global variable (design question 3); a callee range
-wider than the caller's; a read-write callee range from a read-only borrow; two callee ranges, one
-read-write, that may overlap.
+lent range that may meet a global variable of the caller (read-write and read-only); a callee range
+with a field, and a caller with a field (unit U22b); a range lent from a global variable (design question 3); a callee range
+wider than the caller's; a read-write callee range from a read-only borrow; two callee ranges that
+may overlap (one read-write, or both).
 
 Not part of the trusted base: nothing depends on this file.
 -/
@@ -151,6 +151,11 @@ example : (callerWith (callerSig [bw p 4 .rw, gRo]
 example : (callerWith (callerSig [bw p 4 .rw, gRo]) zeroSig 6).check imgZero = false := by
   decide +kernel
 
+/-- A read-only range that may meet the caller's global variable is refused too: the global's bytes
+    may change after every step, and the callee reads the range as the caller's own. -/
+example : (callerWith (callerSig [bw p 4 .ro, gRo]) peekSig 4).check imgPeek = false := by
+  decide +kernel
+
 /-- The callee's range has a field: a range with a field is not lent (unit U22b). -/
 example : (callerWith (callerSig [bw p 4 .rw]) (calleeSig [bw p 4 .rw [{ off := 0, ty := p }]]) 6).check
     imgZero = false := by decide +kernel
@@ -173,6 +178,10 @@ example : (callerWith (callerSig [bw p 4 .ro]) zeroSig 6).check imgZero = false 
 /-- Two callee ranges that may overlap, one read-write. -/
 example : (callerWith (callerSig [bw p 8 .rw])
     (calleeSig [bw p 4 .rw, bw (p.add (.lit 2)) 4 .ro]) 6).check imgZero = false := by decide +kernel
+
+/-- Two read-write callee ranges that may overlap. -/
+example : (callerWith (callerSig [bw p 8 .rw])
+    (calleeSig [bw p 4 .rw, bw (p.add (.lit 2)) 4 .rw]) 6).check imgZero = false := by decide +kernel
 
 /-- The same two ranges apart are lent together. -/
 example : (callerWith (callerSig [bw p 8 .rw])
