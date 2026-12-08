@@ -359,7 +359,7 @@ write may change the peripheral's state. The design and the choices are docs/rv3
 
 ```lean
 def ioWindow : Region := ⟨0x60000000, 0xD0000⟩          -- 0x60000000..0x600CFFFF, TRM v1.0 table 5.3-1
-def ioDeny : List Region := [⟨0x60002000, 0x1000⟩, ...]  -- 24 ranges no store may write
+def ioDeny : List Region := [⟨0x60002000, 0x344⟩, ...]   -- 29 ranges no store may write
 def ioMem (x : Word) : Prop := ioWindow.mem x
 def ioWritable (x : Word) : Prop := ioMem x ∧ ∀ r ∈ ioDeny, ¬ r.mem x
 
@@ -426,7 +426,7 @@ What this says.
 The blocks of `ioDeny` are those that fetch instructions or start DMA (MSPI0, MSPI1, CACHE, AHB_DMA,
 SPI2, PAU) and those of access permissions, interrupts, the watchdog and bus or memory monitoring
 (TEE, HP_APM, CPU_APM, LP_TEE, LP_APM, INTMTX, INTPRI, LP_WDT, BUS_MONITOR, MEM_MONITOR,
-PSARM_MEM_MONITOR). Unless the table below says otherwise, each runs from its base in ESP-IDF v6.1.1
+PSARM_MEM_MONITOR). Unless the tables below say otherwise, each runs from its base in ESP-IDF v6.1.1
 `components/soc/esp32c61/register/soc/reg_base.h` to the next base in that file, and CACHE to the end
 of the window. That covers any unnamed addresses after a block, so it denies more than the block may
 decode: SPI2 runs to SHA's base (`0x8000` bytes), INTMTX to SOC_ETM's (`0x3000`), PAU to HP_SYSTEM's
@@ -473,6 +473,35 @@ APB_MEM_SEL, DCMEM_VALID). The TRM lists `0x6009B000..0x600AFFFF` as reserved; i
 register of MODEM_SYSCON or MODEM_LPCON. The allowed words rest on the ESP-IDF headers and on how
 ESP-IDF's `modem_clock` driver uses them, not on the TRM.
 
+Since unit U21a (decided 2026-12-08, docs/rv32/u21-periph-rest-design.md, options (a1), (a2) and
+(a3)) the table has 29 entries: five words a store may write are cut out of MSPI0, INTPRI and CACHE,
+each split into the ranges before and after them. The register offsets are those of ESP-IDF v6.1.1
+`components/soc/esp32c61/register/soc/spi_mem_c_reg.h`, `intpri_reg.h` and `cache_reg.h`; a denied
+range is named by its first register, and MSPI0 + `0x390` to + `0x3EF`, which has no register, by the
+first one after it.
+
+| Range | Entry | Why |
+| --- | --- | --- |
+| `0x60002000..0x60002343` | MSPI0 | The flash controller's registers up to XTS_LINESIZE (+ `0x340`). |
+| `0x60002344..0x60002347` | (open) XTS_DESTINATION | The memory type of a manual encryption, 0 for flash (TRM v1.0 register 24.3). A setting of manual encryption only; the automatic decryption of instruction fetch does not use it (TRM 24.3). |
+| `0x60002348..0x60002353` | MSPI0_XTS_PHYSICAL_ADDRESS | XTS_PHYSICAL_ADDRESS, XTS_TRIGGER, XTS_RELEASE (+ `0x350`: hands the ciphertext to SPI1, whose next write puts it in flash; TRM 24.4.5 step 6). |
+| `0x60002354..0x60002357` | (open) XTS_DESTROY | 1 destroys the result of a manual encryption (TRM register 24.9, step 8 of 24.4.5). It clears internal state and writes no memory. |
+| `0x60002358..0x6000238B` | MSPI0_XTS_STATE | XTS_STATE, XTS_DATE, MMU_ITEM_CONTENT (+ `0x37C`, changes the mapping of flash and external RAM), MMU_ITEM_INDEX (+ `0x380`), MMU_POWER_CTRL, DPA_CTRL. |
+| `0x6000238C..0x6000238F` | (open) XTS_PSEUDO_ROUND_CONF | The pseudo-rounds of XTS-AES (TRM register 24.6). TRM 24.6.2: "The operations in the pseudo-round do not affect the original XTS-AES operation results"; only the time changes. |
+| `0x60002390..0x60002FFF` | MSPI0_REGISTERRND_ECO_HIGH | REGISTERRND_ECO_HIGH (+ `0x3F0`), REGISTERRND_ECO_LOW, DATE, and the unnamed bytes around them. |
+| `0x600C5000..0x600C508F` | INTPRI | The bytes before the first register `intpri_reg.h` names. |
+| `0x600C5090..0x600C5093` | (open) CPU_INTR_FROM_CPU_0 | 1 raises the software interrupt FROM_CPU_0, 0 clears it (TRM v1.0 register 10.63). ESP-IDF installs `esp_crosscore_isr` on it (`crosscore_int.c`). Allowed under IO-4 below. |
+| `0x600C5094..0x600C7FFF` | INTPRI_CPU_INTR_FROM_CPU_1 | FROM_CPU_1 to FROM_CPU_3, DATE, and the unnamed bytes to CACHE. |
+| `0x600C8000..0x600C816B` | CACHE | The cache's registers up to L1_CACHE_ACS_FAIL_INT_ENA (+ `0x168`). |
+| `0x600C816C..0x600C816F` | (open) L1_CACHE_ACS_FAIL_INT_CLR | A write-to-clear register: a 1 in bit 4 clears the cache access error interrupt (`cache_reg.h`). It raises no interrupt and does not change how the cache works. The header defines bit 4 only; ESP-IDF writes `0x1F` (`cache_ll_l1_clear_access_error_intr`), and the other bits are taken to do nothing, which no source states. |
+| `0x600C8170..0x600CFFFF` | CACHE_L1_CACHE_ACS_FAIL_INT_RAW | The rest of CACHE, to the end of the window. |
+
+The XTS_AES registers share MSPI0's addresses (TRM table 5.3-2, note 1). Every other register of
+these blocks stays denied, among them XTS_RELEASE, MMU_ITEM_INDEX and MMU_ITEM_CONTENT, which the
+design measured no function to need now or found to change instruction fetch (IO-1). The three XTS
+words and the CACHE word rest on the TRM and the headers as cited; the TRM describes no register of
+CACHE, so the CACHE word rests on `cache_reg.h` alone.
+
 Assumptions (not part of a theorem; the names are those of the design):
 
 - IO-1 (effect on memory): an access a function makes to the window does not change memory outside
@@ -490,10 +519,21 @@ Assumptions (not part of a theorem; the names are those of the design):
 - IO-3 (no stop): a write the function makes does not reset the chip, stop the CPU or put it to sleep
   during the call. `Meets` says the function returns; a write that breaks this has runs on the board
   that do not return. PMU and LP_AON are written by functions the design counted and are not denied.
+- IO-4 (unit U21a, the cross-core interrupt): the interrupt a function raises by writing 1 to
+  INTPRI's CPU_INTR_FROM_CPU_0 runs a handler that returns. ESP-IDF's handler `esp_crosscore_isr`
+  reads the reasons from the global variable `reason`: for `REASON_YIELD` it switches tasks and
+  returns after other tasks have run, for `REASON_PRINT_BACKTRACE` it prints a backtrace, and for
+  `REASON_TWDT_ABORT` it calls `task_wdt_timeout_abort`, which does not return. The reasons are in a
+  global variable, arbitrary after every step, so no signature can exclude the last; in the fixture
+  firmware the only caller of `esp_crosscore_int_send` found is `esp_crosscore_int_send_yield`
+  (`REASON_YIELD`), called only from `vPortYield` (by disassembly; no call through a register was
+  followed). What the other tasks and handlers do meanwhile is what the interrupt assumption and the
+  exclusivity of borrows already cover. Like CSR-3 this is an assumption about the whole program,
+  outside the theorem; when it fails, a run on the chip may not return though `Meets` says it does.
 - Interrupts a write raises are covered by the interrupt assumption below (handlers write only below
   the current sp and to memory the function holds no permission for, and restore every register); a
   handler that writes a peripheral register is covered by the havoc.
-- The theorem does not say which blocks a function touches; IO-1 to IO-3 are judged from the code
+- The theorem does not say which blocks a function touches; IO-1 to IO-4 are judged from the code
   or the Rust output (outside the trust).
 
 Not in U14a: the checker had no rule for the window. Since U14b it accepts a `lw` whose address it
@@ -505,7 +545,8 @@ nothing; a store into a block of `ioDeny` is `[store]`. Since U14d the `--assume
 has no step for, or a read of the window in a loop), and `safe check` and `safe prove` report the
 blocks each function reads and writes (`; peripheral reads EFUSE0`, `peripherals` in the row and the
 ledger), by the names of `reg_base.h` (since U18c, a range of a modem block by its first register,
-`; peripheral writes MODEM_SYSCON_CLK_CONF1`): a report of the Rust checker, which this theorem does not state. A value read from the window that
+`; peripheral writes MODEM_SYSCON_CLK_CONF1`, and since U21a a range of MSPI0, INTPRI or CACHE
+around a word U21a opened, `; peripheral writes CACHE_L1_CACHE_ACS_FAIL_INT_CLR`): a report of the Rust checker, which this theorem does not state. A value read from the window that
 decides a path to a function that never returns, and a loop that polls a status bit, are not covered
 (the design's question 7: recorded, not modelled).
 
@@ -971,7 +1012,7 @@ is part of a theorem:
   written by interrupts from being named as a borrow with fields, is a check of the Rust front end
   and is outside the theorem; a base narrowed to two addresses passes it.
 - Nothing writable holds the code, and the code is not changed while it runs.
-- What a peripheral access may do: IO-1 to IO-3 ("The peripheral window" above). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
+- What a peripheral access may do: IO-1 to IO-4 ("The peripheral window" above; IO-4, the cross-core interrupt's handler returns, since unit U21a). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM.
 - A stop never comes back: ABORT-1 ("Stops" above, unit U20a). The `proved_may_stop` results
   (unit U20b) rest on it.
 - ECALL, EBREAK, MRET, WFI, atomics and fences are not in the model. The CSR instructions are
