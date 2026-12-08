@@ -1281,7 +1281,15 @@ fn safe_prove_proves_the_modem_clock_functions() {
 /// (MSPI0 + 0x344, and HP_SYSTEM), `_destroy` (+ 0x354) and `_enable_pseudo_rounds` (+ 0x38c). Each
 /// line is `proved` with the range it writes in the report. Then, without Lean,
 /// `spi_flash_encryption_hal_done` is still refused: its two loops wait on XTS_STATE (`[rank]`), and
-/// its store to XTS_RELEASE, which U21a left denied, is `[store]`. Needs Lean (see the tests above).
+/// its store to XTS_RELEASE, which U21a left denied, is `[store]`.
+///
+/// U21c: INTPRI + 0x90 (CPU_INTR_FROM_CPU_0, under IO-4). A second Lean run: the closed set of
+/// `esp_crosscore_int_send_yield`, its tail callee `esp_crosscore_int_send`, and the critical
+/// section's `vPortEnterCritical`, `vPortExitCritical` and `vPortClearInterruptMaskFromISR`. The two
+/// senders are `proved_may_stop` with `__assert_func`, by `vPortExitCritical` (their own call to it
+/// is dead under `where c = 0`). Two runs, not one: the ten functions in one run took 61 s on the
+/// development machine, the two sets 18 s and 19 s. Then, without Lean, `esp_crosscore_isr` (which
+/// clears the same word) is refused at a call, not at its store. Needs Lean (see the tests above).
 #[test]
 fn safe_prove_proves_the_functions_of_the_opened_words() {
     const TEST: &str = "safe_prove_proves_the_functions_of_the_opened_words";
@@ -1372,6 +1380,66 @@ fn safe_prove_proves_the_functions_of_the_opened_words() {
         text.contains("spi_flash_encryption_hal_done: not proved (the Rust checker rejects it; Lean was not run)"),
         "{text}"
     );
+    // U21c: the cross-core interrupt, (name, stops)
+    let set: [(&str, bool); 5] = [
+        ("esp_crosscore_int_send_yield", true),
+        ("esp_crosscore_int_send", true),
+        ("vPortEnterCritical", false),
+        ("vPortExitCritical", true),
+        ("vPortClearInterruptMaskFromISR", false),
+    ];
+    let anns: Vec<String> = set.iter().map(|(n, _)| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str];
+    for ((n, _), a) in set.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for (n, stops) in set {
+        let head = if stops {
+            format!("{n}: proved_may_stop (stops __assert_func@0x40804036; closed set of 5: ")
+        } else {
+            format!("{n}: proved (closed set of 5: ")
+        };
+        assert!(
+            text.lines().any(|l| l.starts_with(&head)
+                && l.contains("theorem RV32Prove.set_esp_crosscore_int_send_yield.proved; axioms propext, Classical.choice, Quot.sound; ")),
+            "{head}\n{text}"
+        );
+    }
+    assert!(
+        text.lines().any(|l| l.starts_with("esp_crosscore_int_send: ")
+            && l.contains("; global reads reason; global writes reason; peripheral writes INTPRI_CPU_INTR_FROM_CPU_0; theorem ")),
+        "{text}"
+    );
+    // the handler: refused at its call to vPortYieldFromISR, its store of 0 to the word accepted
+    let isr = dir.path("isr.ann");
+    std::fs::write(
+        &isr,
+        "#: fn esp_crosscore_isr [a]\n#:   in     a0: int(a)\n#:   global reason rw\n#:   stack  64\n",
+    )
+    .unwrap();
+    let mut args = vec![
+        "safe",
+        "check",
+        &elf as &str,
+        "--function",
+        "esp_crosscore_isr",
+        "--ann",
+        &isr,
+    ];
+    for ((n, _), a) in set.iter().zip(&anns).skip(2) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("esp_crosscore_isr: REJECTED esp_crosscore_isr+0x26 (0x40801c5a): [call] the call goes to `vPortYieldFromISR`"),
+        "{text}"
+    );
+    assert!(!text.contains("[store]"), "{text}");
 }
 
 /// U18c: stores the narrowed `ioDeny` still refuses, through the same fields with another value:

@@ -2004,6 +2004,8 @@ FIXTURE_PROVED_STOP = {
     "esp_rtc_get_time_us": (("__assert_func",), True), "esp_clk_slowclk_cal_set": (("__assert_func",), True),
     "modem_clock_i2c_master_configure": (("__assert_func",), True),
     "enable_timer_group0_for_calibration": (("__assert_func",), True),
+    # U21c: INTPRI + 0x90 (IO-4); the stop is vPortExitCritical's, their own call to it is dead under `c = 0`
+    "esp_crosscore_int_send": (("__assert_func",), True), "esp_crosscore_int_send_yield": (("__assert_func",), True),
 }
 # (U20d) Never return, every path ending at a stop: `safe check` says `checked` with `ensures false` and `stack 16`
 # (measured, no fixture `.ann`), and `[ret]` without `ensures false`
