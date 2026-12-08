@@ -1660,9 +1660,10 @@ def classify(world, u, noreturn_addrs):
         return x in kept
 
     def steps(d, r):
-        """`d` adds to `r` (`addi s0, s0, 1`, `add s3, s3, a5`): a counter or a pointer the loop steps. A kept register
-        the loop recomputes (`srli s2, s2, 4`, `li s0, 0x68` on each pass) is any word at the head too, but no
-        measure or range needs its value there"""
+        """`d` adds to `r` (`addi s0, s0, 1`, `add s3, s3, a5`): a counter or a pointer the loop steps, what a linear
+        measure or a range would have to type. A heuristic: a kept register the loop shifts (`srli s2, s2, 4`) or
+        sets again on each pass (`li s0, 0x68`) does not count, and a stepped one in an exit test counts even when
+        another register carries the measure"""
         return d.rd == r and (d.op == "addi" and d.rs1 == r or d.op in ("add", "sub") and d.rs1 == r
                               or d.op == "add" and d.rs2 == r)
     last_of = {}
