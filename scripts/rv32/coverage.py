@@ -98,6 +98,10 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               head, in a branch that leaves the loop or as the base of a load or store (`LOOP:kept`, unit U21d):
               `inv` cannot type a kept register and a register the loop writes is any word at the head, so the
               counter has no bound and no measure (`[edge] ... i >= 0 does not follow`, `esp_mspi_pin_reserve`)
+    JOIN      (unit U22d) a kept register (s0 to s11) that the edges into a forward join give different types
+              and that then needs one, itself or through arithmetic: as a base, or in an argument register of a
+              call or a jump out (`JOIN:kept`). The join makes it any word and a `join` cannot type a kept
+              register (the U22 design's question 9: recorded, the checker is unchanged). A heuristic
     FRAME     a variable sp adjust, an inconsistent or out-of-frame use of sp, or a stack address that a
               callee borrows where the checker cannot lend it (`FRAME:addr-escape`, unit U22c, L3): at a tail
               call, an indexed address, one outside the frame above the call's sp, or to a callee that may
@@ -276,6 +280,8 @@ GROUPS = [
     ("loops that wait for a word read through a loaded pointer", ["LOOP:poll-loaded"]),
     ("loops that walk a list (p = p->next)", ["LOOP:list"]),
     ("loops that step a kept register (s0-s11 in inv)", ["LOOP:kept"]),
+    ("kept registers that differ at a join (s0-s11 in join)", ["JOIN:kept"]),
+    ("kept registers in inv and join", ["LOOP:kept", "JOIN:kept"]),
     ("pointers a callee returned (postconditions with capabilities)", ["MEM:returned-ptr"]),
     ("pointers of unknown origin (more inference)", ["MEM:unknown-base"]),
     ("variable or inconsistent sp", ["FRAME:variable", "FRAME:inconsistent"]),
@@ -304,11 +310,11 @@ GREEDY = {
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
     "CSR accesses outside the tables (csrRead, csrWrite)", "profile: fence / ecall / wfi / ebreak / mret",
-    "loops that step a kept register (s0-s11 in inv)",
+    "loops that step a kept register (s0-s11 in inv)", "kept registers that differ at a join (s0-s11 in join)",
 }
-ORDER = ["PROFILE", "CSR", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
+ORDER = ["PROFILE", "CSR", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP", "JOIN",
          "CALLEE"]
-ORDER_HARD = ["PROFILE", "CSR", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
+ORDER_HARD = ["PROFILE", "CSR", "SELECT", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP", "JOIN",
               "CALLEE", "RULE"]
 STT_OBJECT = 1
 GP_SYM = "__global_pointer$"
@@ -913,7 +919,7 @@ def analyse(world, u, noreturn_addrs):
     end = u.addr + u.size
     in_state = [None] * n
     ev = {"calls": [], "tails": [], "mem": [], "escapes": [], "ctrl": [], "frame": [], "rets": [], "jumpreg": [],
-          "addr_taken": [], "sp_writes": [], "args": {}, "stvals": []}
+          "addr_taken": [], "sp_writes": [], "args": {}, "stvals": [], "joins": []}
 
     def target_idx(i):
         t = (i.pc + i.imm) & M32
@@ -1095,6 +1101,36 @@ def analyse(world, u, noreturn_addrs):
                     work.append(s)
     dead = dead_points(world, u, insns, in_state, succ_of, noreturn_call, idx, noreturn_addrs)
     u.dead_pcs = {insns[k].pc for k in dead}
+    # (U22d) the kept registers (s0 to s11) that the live edges into a forward join disagree on: the checker
+    # makes them any word there, and a `join` cannot type them (`infer.rs`, the design's question 9). A loop
+    # head is LOOP:kept's
+    into = defaultdict(list)
+    for k, i in enumerate(insns):
+        if in_state[k] is None or k in dead:
+            continue
+        ss = [] if noreturn_call(in_state[k], i) else succ_of(k, i, in_state[k])
+        if ss:
+            out = transfer(k, i, in_state[k], False)
+            for x in ss:
+                if x not in dead:
+                    into[x].append((k, out[0]))
+    ev["joins"] = []
+    for x, es in into.items():
+        if len(es) < 2:
+            continue
+        if any(k >= x for k, _ in es):
+            seen, todo = set(), [x]
+            while todo:
+                y = todo.pop()
+                if y not in seen and in_state[y] is not None:
+                    seen.add(y)
+                    todo += succ_of(y, insns[y], in_state[y])
+            if any(k >= x and k in seen for k, _ in es):
+                continue  # a loop head
+        for r in S_REGS:
+            ks = {regs[r] for _, regs in es}
+            if len(ks) > 1 and all(typed(k) for k in ks):  # a word with no type on some edge has none anyway
+                ev["joins"].append((x, r))
     # --- the events, from the final states
     for k, i in enumerate(insns):
         st = in_state[k]
@@ -1736,6 +1772,36 @@ def classify(world, u, noreturn_addrs):
                 u.block("LOOP:kept", d.pc, f"a loop from {insns[t].pc:#x} needs x{uses[0]} at its head, a kept "
                         f"register it writes (no `inv` types it)")
                 break
+    # JOIN:kept (U22d): a kept register that the edges into a forward join give different types is any word there
+    # (no type; a `join` cannot give it one), and the function then needs a type for it, or for a word it computes
+    # from it: as the base of a load or a store, or in an argument register of a call or a jump out
+    # (`mulShiftAll64`: s4 is `sh` or 0 at +0x124, and `sub a0, a4, s4` reaches the call at +0x14e, measured
+    # `[call] a0 carries the callee's parameter `a` and has no type here`). Storing such a word, branching on it or
+    # returning it needs no type. A heuristic: a callee may not read the argument
+    for x, r in ev["joins"]:
+        seen, todo, used = set(), [(x, frozenset([r]))], None
+        while todo and used is None:
+            y, bad = todo.pop()
+            if (y, bad) in seen or not live[y] or not bad:
+                continue
+            seen.add((y, bad))
+            d = insns[y]
+            if d.kind in ("ld", "st") and d.rs1 in bad:
+                used = y
+            elif (d.kind in ("jal", "jalr") and (d.rd == RA or d.rd == 0 and not is_ret(d))
+                  and ((d.pc + d.imm) & M32 not in world.stop_addrs or d.kind == "jalr")
+                  and any(a in bad for a in ARG_REGS)):
+                used = y
+            else:
+                nb = set(bad)
+                if d.kind in writes and d.rd:
+                    srcs = (d.rs1, d.rs2) if d.kind == "rop" else (d.rs1,) if d.kind in ("iop", "sh") else ()
+                    (nb.add if any(q in bad for q in srcs) else nb.discard)(d.rd)
+                todo += [(z, frozenset(nb)) for z in succ_of(y, d, in_state[y])]
+        if used is not None:
+            u.block("JOIN:kept", insns[used].pc, f"x{r} has different types on the edges into {insns[x].pc:#x} (a join "
+                    f"cannot type a kept register), and {insns[used].pc:#x} needs a type for it or a word made from it")
+            break
     # CSR (U19d): a CSR instruction on a live path that the tables do not allow (`csrOk`; the checker refuses
     # only the instructions it reaches since U19a)
     csr_live = [k for k, i in enumerate(insns) if i.kind == "csr" and live[k]]
@@ -2252,6 +2318,9 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     "mmu_hal_paddr_to_vaddr": ("LOOP:kept", "PERIPH:store-deny"),
     "esp_mspi_pin_reserve": "LOOP:kept",  # `for (s0 = 0; s0 != 6; s0++)` around two calls (measured `[edge]`)
     "__ultoa_invert": "LOOP:kept",  # the digit pointer s3 (U17c, measured `[store]`)
+    # U22d: s4 is `sh` or 0 at the join at +0x124 and reaches __shiftright128's `in a0` at +0x14e (measured `[call] a0
+    # carries the callee's parameter `a` and has no type here`, scratch .anns with the closed set, --rom)
+    "mulShiftAll64": "JOIN:kept",
     # U19c: its first instruction, `csrw mscratch, t0`, writes a CSR outside csrWrite (measured `[profile]`)
     "rv_core_critical_regs_save": "CSR:mscratch",
 }
@@ -2274,8 +2343,6 @@ FIXTURE_MODEL_ONLY_ROM = {
     "__esp_sys_init_fn_init_disable_rtc_wdt": "lends a frame range whose field is LP_WDT (0x600B1C00) to the ROM's "
                                               "wdt_hal_write_protect_disable, which then stores to LP_WDT, a block of "
                                               "`ioDeny` (U22b, measured `[store]`, `a_call_lends_word_fields`)",
-    "mulShiftAll64": "s4 is `sh` on one path and 0 on the other at the join at +0x124, and a join cannot type a kept "
-                     "register (the design's question 9, measured `[annotation] s4 cannot be annotated`)",
 }
 # With `--rom` (U17d): the sets `safe prove --rom` proves (U17a, U17b; firmware callers and ROM functions),
 # and what keeps the others out
