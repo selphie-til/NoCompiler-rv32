@@ -364,3 +364,67 @@ U20c の一括証明の 181 の集合について、`safe check --export-lean` �
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。
 - `coverage.py` の自己検査：`--rom` の有無とも通った。
 - フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U20c の結果と 1 行ずつ同じで、違うのは時間、上の 5 関数の報告の名前、新しい 7 関数だけ。185 個が `proved` か `proved_may_stop`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。`esp_clk_slowclk_cal_set` の集合は 1586.8 秒（U20c では 201.8 秒）かかった。モジュールは前と同じバイト列なので、スワップによると推定する。
+
+## U21d の完了
+
+2026-12-08。質問 6 の (a) に従い、`coverage.py` の 2 つの欠陥を直し、直す前後の候補の数を [`coverage.md`](coverage.md) の「U21 の後」に記録した。コミットは `scripts(rv32/U21d)` の 2 つ（修正ごとに 1 つ）と、`docs(rv32/U21d)` の 2 つ（`coverage.md` とこの記録）。Lean、検査器、CLI、フィクスチャは変えていない。CI は走らせていない（push していない）。
+
+### 模型の修正
+
+- 修正 1（`LOOP:poll`）：分岐で比べる相手が分岐の点で定数なら、同じ周回での読み出しを求めない。`spi_flash_encryption_hal_done` の `li a3, 1` と `li a3, 3` のように、比べる定数をループの頭より前で置く待ちを数えるようになった。ROM の `phy_pwdet_wait_idle` が候補から外れた（ROM の候補は 314 から 313）。
+- 修正 2（`LOOP:kept`）：ループが保存レジスタを進め（本体の中の書き込みがすべて自分に足すもの）、ループの頭での値を、ループを出る分岐で比べるか、ロードとストアの基底に使う関数を阻害要因にした。本体は `infer.rs` の `writes` と同じ自然なループである。ファームウェアの 55 関数と ROM の 100 関数に付き、どれもほかの阻害要因を持つ。
+- 候補は `--rom` なしで 267、`--rom` で 277 のまま変わらない。規則の増分の水増しは規則ごとに 1 か 2 だった（周辺レジスタ 9 から 7 など、`coverage.md` の表）。
+
+### 検査器での確かめ（`safe check`、作業用の `.ann`）
+
+- `spi_flash_encryption_hal_done`：2 つの待ちの後ろ向きの辺（`+0xe`、`+0x30`）が `[rank]`。ROM の `phy_pwdet_wait_idle`（`--rom`）も `+0xe` が `[rank]`。
+- `mmu_hal_paddr_to_vaddr`：添字 `s0` に型を書けず、`+0x64` の `inv` の事実 `i >= 0` が入口と後ろ向きの辺で `[edge]`。2 つのループ（`+0x64`、`+0x6e`）が入れ子でも離れてもいないので、両方に `inv` を書くと `[struct]`。
+- `esp_mspi_pin_reserve`（模型だけで選んだ見本）：`for (s0 = 0; s0 != 6; s0++)` の `s0` に型を書けず `[edge]`、`esp_mspi_get_io` の入口の条件が `[call]`。
+- `__ultoa_invert`：U17c の測定（`s3` の `[store]`）と一致する。
+- `mmu_hal_vaddr_to_paddr`：設計案の要点 2 の「`abort` への後ろ向きの辺で `[edge] ... rebind s00`」は、`+0x24`（`abort` の呼び出し）に `join` を書くと消えた。残る拒否は MMU_ITEM_INDEX への 2 つの `[store]` だけである（`mmu_hal_check_valid_ext_vaddr_region` は `out a0: int` の契約を `--assume`）。この辺は模型の欠陥でなく、模型には規則を足していない。
+
+### 設計案からの違い
+
+- 要点 2 と「増える 16 関数」の表の `mmu_hal_vaddr_to_paddr` の行は、上のとおり当たらなかった。質問 3 の (a) で後回しにした MMU_ITEM_INDEX を開けると、`mmu_hal_vaddr_to_paddr` が増えうる（`mmu_hal_unmap_region` は MMU_ITEM_CONTENT にも書くので増えない）。推奨の (a4) の「増える関数 0」は 1 になる見込みである。`safe prove` と callee の証明はしていない。
+- 欠陥 (2) は「停止への後ろ向きの辺」を含めて 1 つの規則で直す予定だったが、その辺は拒否の理由でないので、ループの規則だけにした。戻り処理への後ろ向きの辺を数える規則を一度入れたが、`__dtox_engine` の戻り処理への辺も `join` で通ったので外した。
+- 模型が見ない拒否を 1 つ見つけた。`__dtox_engine`（`--rom` で候補）は 2 つのループが入れ子でも離れてもいないので、検査器が `[struct]` で拒否する。模型はループの入れ子を見ない。直していない。
+
+### 確かめたこと
+
+macOS arm64 で、1 つずつ順に走らせた。
+
+- `python3 -I scripts/rv32/coverage.py --no-build`（`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf` の有無とも）：各修正の後で自己検査が通る（終了コード 0）。自己検査に `LOOP:poll` の 2 関数と `LOOP:kept` の 3 関数を足した。
+- U21a の前の模型と U21c の後の模型の `--json` の比較：増えた 7 関数が U21b と U21c で証明した集合と同じ。修正の前後の比較：候補の増減なし（ROM の `phy_pwdet_wait_idle` だけが ROM の候補から外れた）。
+- フィクスチャの `.ann` の関数は、ROM の関数、`--assume` だけで使う `__umoddi3`、`nc_sum_contradiction`、拒否を確かめる `rtc_time_us_to_slowclk` を除いて、すべて候補のまま。
+- `--rules lenient`（256）と `--n1-branches eq`（264）：修正の前後で候補の数も自己検査の 12 の食い違いも同じ。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+
+## U21 のまとめ
+
+U21a〜d（2026-12-08）。人間の決定は `AGENTS.md` の 2026-12-08「U21 の方式」の行（質問 1〜6 はすべて推奨の答え）。CI は U21a（`5687b2e2`、run `47997629650`）と U21c（`79f07bd5`、run `48000875493`、U21b を含む）で成功した。U21d は push していない。
+
+### 信頼の根拠で変えたもの
+
+- `lean/NoCompiler/RV32/Step.lean` の `ioDeny`：24 から 29 の要素。開けた語は MSPI0 の `+0x344` `XTS_DESTINATION`、`+0x354` `XTS_DESTROY`、`+0x38C` `XTS_PSEUDO_ROUND_CONF`、INTPRI の `+0x90` `CPU_INTR_FROM_CPU_0`、CACHE の `+0x16C` `L1_CACHE_ACS_FAIL_INT_CLR` の 5 語、20 バイト。補題（`ioDeny_fits`、`iostore_sound`）は表の要素ごとに働くので、証明は変えていない。
+- `docs/isa/trust.md` の「The peripheral window」：開けた語、出典、基準に当たらない理由と、仮定 IO-4（関数が `CPU_INTR_FROM_CPU_0` に 1 を書いて起こす割り込みのハンドラは戻る。このファームウェアで `esp_crosscore_int_send` を呼ぶのは `REASON_YIELD` を渡す `esp_crosscore_int_send_yield` だけ）。
+- 窓、`InstrOk` の形、共有の `Typed`、`.ann` の構文、`Machine` は変えていない。
+
+### 証明した関数（7）
+
+| 単位 | 関数 | 結果 |
+| --- | --- | --- |
+| U21b | `esp_cache_err_clear_active_err`、`panic_clear_active_interrupts`、`spi_flash_encryption_hal_enable`、`spi_flash_encryption_hal_destroy`、`spi_flash_encryption_hal_enable_pseudo_rounds` | `proved` |
+| U21c | `esp_crosscore_int_send`、`esp_crosscore_int_send_yield` | `proved_may_stop`（`__assert_func`、`vPortExitCritical` の停止） |
+
+模型の候補は 270 から 277（`--rom` なしで 260 から 267）で、増えた 7 は上の 7 関数と同じである。U21d の模型の修正で候補の数は変わらず、周辺レジスタの規則の残りの増分は 7（`coverage.md` の「U21 の後」）。
+
+### 残る問題
+
+- **XTS_RELEASE と MMU_ITEM_INDEX（質問 3 の (a)、後回し）。** XTS_RELEASE を書く `spi_flash_encryption_hal_done` はポーリングの `[rank]` で止まるので、開けても増えない。MMU_ITEM_INDEX は、U21d の測定で `mmu_hal_vaddr_to_paddr` を増やしうると分かった（上の「設計案からの違い」）。改めて判断する。
+- **CACHE `+0x16C` のビット 0〜3。** ESP-IDF は `0x1F` を書くが、ヘッダが定めるのはビット 4 だけである。WT の消去のレジスタなので何も起こらないと推定したが、確かめていない。
+- **偽のラウンドと自動復号。** `XTS_PSEUDO_ROUND_CONF` の偽のラウンドが命令の取得の自動復号にも入るかは TRM に書かれていない。TRM 24.6.2 の「結果を変えない」に頼っている。
+- **`esp_intr_alloc` が許可する順（IO-4）。** CPU 間割り込みの線を、ハンドラを登録した後に許可するかは読んでいない（U19 の CSR-3 と同じ）。
+- **`esp_crosscore_int_send` への関数ポインタの経路。** `static` で、番地を取る命令は見つけていないが、すべての `auipc`/`addi` の組は調べていない。IO-4 の「渡る理由は `REASON_YIELD` だけ」はこの読みに頼る。
+- **模型が見ないループの構造。** 入れ子でも離れてもいない 2 つのループ（`__dtox_engine`、`mmu_hal_paddr_to_vaddr`）を検査器は `[struct]` で拒否するが、模型は数えない。`__dtox_engine` は `--rom` の候補に数えられたままである。
+- **手元の検証の遅さ。** U21c の CLI のテストは、並列の既定ではスワップが 7.8 GB に達して 30 分を過ぎても終わらず、`--test-threads=2` で 367 秒だった。開発機の RAM 8GB では、Lean のプロセスを並べない。
+- **`esp_clk_slowclk_cal_set` の時間。** U21c の一括証明で 1586.8 秒（U20c では 201.8 秒と 1166.5 秒）。モジュールは前と同じバイト列なのでスワップによると推定するが、確かめていない。CLI のテストには入っていない。
