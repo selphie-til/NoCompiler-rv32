@@ -9,14 +9,27 @@ caller with the callee-saved registers as they were at the jump, so as at this f
 with its exit conditions, from which `exitOk` derives this function's: the callee's return is this
 function's (`Spec.Done`). (Units U15b, U22a) The callee's borrows are lent as at a call (`Fn.lendOk`,
 `LendCtx.enter`); (unit U22b) so are fields: the callee's hold on entry, and this function's still hold
-when the callee returns, for the exit (`LendCtx.callee_fields`, `LendCtx.fields_kept`).
+when the callee returns, for the exit (`LendCtx.callee_fields`, `LendCtx.fields_kept`). (Unit U22c) No
+range of the stack is lent at a tail call (`lendOk` with `stk` false): at the jump sp is back at the
+entry sp, so there is no slot (`slots_nil`), and the caller's frame is gone when the callee runs.
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 
-/-- `callInst` reads the registers' types and (unit U22b) the facts, not the slots. -/
-theorem callInst_slots {f : Fn} {S : Ty} {g : Typed.Sig} {l : List (Int × IExpr)} :
-    f.callInst { S with slots := l } g = f.callInst S g := rfl
+/-- (unit U22c) Where sp is back at the entry sp, a type has no slot: a slot lies below the entry sp
+    and not below sp (`Holds.slotsAbove`). -/
+theorem slots_nil {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} (h : Holds f ι0 S s ι)
+    (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat) (hspv : ∃ x, f.spVar = some x)
+    (hsp0 : s.reg Reg.sp = s0.reg Reg.sp) : { S with slots := [] } = S := by
+  obtain ⟨x, hx⟩ := hspv
+  cases hsl : S.slots with
+  | nil => rcases S with ⟨a, b, c, d⟩; simp only at hsl; rw [hsl]
+  | cons p l =>
+    have hp : p ∈ S.slots := by rw [hsl]; exact List.mem_cons_self ..
+    obtain ⟨-, r2, -⟩ := h.slots p hp x hx
+    have ha := h.slotsAbove p hp x hx
+    rw [hsp0, hsp x hx] at ha
+    omega
 
 /-- The instructions `tailOk` accepts: `jal x0` and `jalr x0`. -/
 theorem tail_shape {f : Fn} {k : Nat} {S : Ty} {i : Instr} (h : f.tailOk k S i = true) :
@@ -151,19 +164,21 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   -- this function's shared regions add (`VerifiedImg.call_widen`)
   have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
     rw [h.prot y (param_protected hy)]; exact entryVal_param (structOk_spec hst).2.2.1 ιp s0 hy
-  have C := h.lendCtx hs hok hcov hι (callerPerm_of_pre hs hpre)
+  have C := h.lendCtx (e := (s'.reg Reg.sp).toNat) hs hok hcov hι (callerPerm_of_pre hs hpre)
+    (fun h => absurd h Bool.false_ne_true)
   have hpar0 : ∀ y ∈ f.sig.params, f.entryVal ιp s0 y = ι y :=
     fun y hy => (h.prot y (param_protected hy)).symm
   -- (unit U22b) the fields of what the callee is lent hold, being this function's
   have hfm1 : f.FieldsHold (f.entryVal ιp s0) s'.mem :=
     h.fields.frame fun y hy => hmem' y (hfc y hy).2.1 (hfc y hy).2.2
   obtain ⟨hN, hgpre, hX, -⟩ := C.enter
-    (T := T) (F := F) rfl hpre.2.2.2.2.2.2.2 (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre)
+    (T := T) (F := F) rfl rfl hpre.2.2.2.2.2.2.2 (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre)
     (nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
       (by rw [hr', hsp0]; exact Nat.le_refl _)) hinreg hprec hn
-    (fun b hb x hk => C.callee_fields h hfm1 hb hk)
+    (fun b hb x hk => C.callee_fields h hfm1 (fun p hp => absurd hp (by
+      rw [← slots_nil h hsp hspv hsp0]; exact List.not_mem_nil)) hb hk)
   have hkf := C.fields_kept hpar0 hN rfl hfc
-  refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry hgpre hn hsub hN hX
+  refine VerifiedImgStop.call_widenAt hmeets (ιc, F) hentry hgpre hn hsub hN hX
     (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hdone | hds
@@ -184,7 +199,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     have hxs := (hfc y hy).2.2
     rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem' y (hfc y hy).2.1 hxs]
     exact hm y (hkf y hy)
-  obtain ⟨hθ1', hθ2'⟩ := Fn.callInst_spec hs hpf (callInst_slots.trans hI : f.callInst { S with slots := [] } g = some θ)
+  obtain ⟨hθ1', hθ2'⟩ := Fn.callInst_spec hs hpf ((congrArg (f.callInst · g) (slots_nil h hsp hspv hsp0)).trans hI)
   have hH := afterCall_holds hpf hgv h0 hok hθ1' hθ2' hag hregs hpost
     (fun r hr => by rw [hpres r hr, hr'])
     (fun p hp => absurd hp List.not_mem_nil) hfl2

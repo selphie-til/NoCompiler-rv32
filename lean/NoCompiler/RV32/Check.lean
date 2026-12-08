@@ -82,7 +82,12 @@ call, as a borrowed range always does here. (Unit U22b, (L2)) A range lent read-
 fields: a parameter that no `in` register gives is the type of this function's field at the address
 of the callee's field of type `int(y)` (`fieldInst`, not trusted), each field of the callee is a field
 of this function at the same address with an equal type (`fieldsLent`), and a range lent read-write
-misses this function's field words (`missesFields`).
+misses this function's field words (`missesFields`). (Unit U22c, (L3)) A call (not a tail call) may
+lend a range of this function's stack: a range `[sp₀ + c, sp₀ + c + n)` at or above the sp at the
+call (`stackRange`), whose fields are the slots at the same offsets (`stackFieldsLent`); a parameter
+may be the type of such a slot (`fieldInst`). The stack region misses the global variables and the
+fields, so nothing else is asked. After the call the slots that a range lent read-write meets are
+dropped (`keptSlot`): the callee may have written them.
 
 The `in` clause of a kept register (unit U15c, `in gp: int(c)`, where `c` is `__global_pointer$`) is a
 fact about the variable of the register's entry value (`keptInFacts`, part of `globFacts`), not the
@@ -807,11 +812,16 @@ variable (f : Fn)
 /-- (unit U22b, docs/rv32/u22-callee-cap-design.md (L2)) The value of the callee's parameter `y` that
     no `in` register gives: this function's field (`fieldTy`) at the address of a word field of the
     callee whose type is `int(y)`, the callee's base read under `θ0`, the values the `in` registers
-    give. Not trusted: `fieldsLent` checks every field of the callee against this function's. -/
+    give; or (unit U22c) the slot there. Not trusted: `fieldsLent` and `stackFieldsLent` check every
+    field of the callee against this function's. -/
 def fieldInst (S : Ty) (g : Sig) (θ0 : Subst) (y : Var) : Option IExpr :=
   g.borrow.findSome? fun b => match b.cap.kind with
     | .bytes x => x.fields.findSome? fun fl =>
-        if fl.ty.asVar == some y then f.fieldTy S ((x.base.subst θ0).add (.lit fl.off)) else none
+        if fl.ty.asVar == some y then
+          match f.fieldTy S ((x.base.subst θ0).add (.lit fl.off)) with
+          | some v => some v
+          | none => f.slotTy S ((x.base.subst θ0).add (.lit fl.off))
+        else none
     | .token _ => none
 
 /-- The values of the callee's parameters: a register's type (`callInst0`), or (unit U22b) a field
@@ -874,23 +884,55 @@ def fieldsLent (S : Ty) (θ : Subst) (x : BytesCap) : Bool :=
       | some v => f.entEq S v (fl.ty.subst θ)
       | none => false
 
+/-- (unit U22c, docs/rv32/u22-callee-cap-design.md (L3)) The range `[B, B + L)` as a range of this
+    function's stack, `[sp₀ + c, sp₀ + c + n)`: `B` is `sp₀ + c` (`offOf`), `L` the number `n`, and sp
+    at the point is `sp₀ + d` with `-stack ≤ d ≤ c`, `0 ≤ n` and `c + n ≤ 0`. The range then lies in
+    the stack region at or above sp, so off the stack region of a callee called there. Numbers only,
+    no query. -/
+def stackRange (S : Ty) (B L : IExpr) : Option (Int × Int) :=
+  match f.offOf B, (S.reg Reg.sp).bind f.offOf with
+  | some c, some d =>
+    if L.terms.isEmpty && decide (-(f.sig.stack : Int) ≤ d) && decide (d ≤ c) && decide (0 ≤ L.const) &&
+        decide (c + L.const ≤ 0) then some (c, L.const) else none
+  | _, _ => none
+
+/-- (unit U22c) Each field of the range `x` lent from the stack at `sp₀ + c`, `n` bytes long, holds
+    where this function's slots do: it is a word field, its 4 bytes lie inside the range, `c + off` is
+    a multiple of 4 (sp₀ is a multiple of 16), and the slot at `c + off` has the field's type modulo
+    2^32. -/
+def stackFieldsLent (S : Ty) (θ : Subst) (x : BytesCap) (c n : Int) : Bool :=
+  x.fields.all fun fl =>
+    !fl.byte && decide ((fl.off : Int) + 4 ≤ n) && decide ((c + fl.off) % 4 = 0) &&
+      match S.slots.lookup (c + fl.off) with
+      | some v => f.entEq S v (fl.ty.subst θ)
+      | none => false
+
+/-- (unit U22c) The callee's range `x`, instantiated by θ, is lent from this function's stack
+    (`stackRange`, `stackFieldsLent`). -/
+def lendsStack (S : Ty) (θ : Subst) (x : BytesCap) : Bool :=
+  match f.stackRange S (x.base.subst θ) (x.len.subst θ) with
+  | some (c, n) => f.stackFieldsLent S θ x c n
+  | none => false
+
 /-- What a call at a point of type `S` lends the callee `g`, whose parameters θ instantiates: each
     global variable it borrows is covered by one this function borrows (`coversCap`, unit U15b: the
     callee touches only bytes this function already treats as shared); (unit U22a) each range it
     may be lent (`lendCap`) lies inside an argument borrow of this function of the same or a
     stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); (unit
     U22b) a range lent read-write misses this function's field words (`missesFields`), and the
-    fields of a range lent read-only are this function's (`fieldsLent`); and its borrows may be lent
+    fields of a range lent read-only are this function's (`fieldsLent`); or (unit U22c), at a call
+    (`stk`), the range is lent from this function's stack (`lendsStack`); and its borrows may be lent
     together (`lendSep`). -/
-def lendOk (S : Ty) (θ : Subst) (g : Sig) : Bool :=
+def lendOk (S : Ty) (θ : Subst) (g : Sig) (stk : Bool) : Bool :=
   (g.borrow.all fun b =>
     match globCap b, lendCap b with
     | some _, _ => f.sig.borrow.any fun b' => coversCap b' b
     | none, some x =>
-      f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
+      (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
         (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
-        f.fieldsLent S θ x
+        f.fieldsLent S θ x) ||
+      (stk && f.lendsStack S θ x)
     | none, none => false) &&
   f.lendSep S θ g.borrow
 
@@ -913,17 +955,29 @@ def callStackOk (S : Ty) (g : Sig) : Bool :=
     f.ent S1 (.le es (.var x)) && f.ent S1 (.dvd 16 es)
   | _, _ => false
 
+/-- (unit U22c) The slot `p` survives a call that lends `g` its borrows: it misses every range lent
+    read-write from the stack (`stackRange`), as numbers. A range lent read-write from an argument
+    borrow is off the stack. -/
+def keptSlot (S : Ty) (θ : Subst) (g : Sig) (p : Int × IExpr) : Bool :=
+  g.borrow.all fun b => match lendCap b with
+    | some x => x.mode == .ro ||
+        match f.stackRange S (x.base.subst θ) (x.len.subst θ) with
+        | some (c, n) => decide (p.1 + 4 ≤ c) || decide (c + n ≤ p.1)
+        | none => true
+    | none => true
+
 /-- The type after a call returns: the callee's `out` registers have its types (its `out` variables
     renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, no other register is typed; the
     callee's exit constraint is a fact; the slots stay (the callee does not touch the stack above
-    the sp it was called with). -/
+    the sp it was called with), except (unit U22c) those a range lent read-write from the stack meets
+    (`keptSlot`). -/
 def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
   let x := f.freshAt S
   let ρ : Subst := θ ++ g.outVars.zipIdx.map fun (p : Var × Nat) => (p.1, IExpr.var (x + p.2))
   { regs := g.outRegs.map (fun p => (p.1, p.2.subst ρ)) ++ S.regs.filter (fun p => preservedRegs.contains p.1)
     facts := g.post.subst ρ :: S.facts
     certs := S.certs
-    slots := S.slots }
+    slots := S.slots.filter (f.keptSlot S θ g) }
 
 /-- The type after the call instruction `i` at point `k` of type `S`, if the call is allowed: the
     target is a callee of the table, at an even address, in a region apart from this function's,
@@ -940,7 +994,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
       match f.callInst S g with
       | none => none
       | some θ =>
-        if calleeSigOk g && f.lendOk S θ g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
+        if calleeSigOk g && f.lendOk S θ g true && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
@@ -1032,8 +1086,9 @@ def retOk (S : Ty) : Bool := f.keptOk S && f.exitOk S
     which returns to this function's caller. At the jump the kept registers hold their entry values
     (`keptOk`: the frame is torn down, ra and the callee-saved registers are restored, sp is `sp₀`),
     the callee's `in` registers and entry constraint hold and its borrows are lent (`lendOk`) as at
-    a call, its stack fits in this function's, and this function's exit follows from the callee's: `exitOk` of the type after the
-    callee returns (`afterCall`; no slots, since the stack below `sp₀` is the callee's). -/
+    a call, but (unit U22c) not from the stack, whose frame is gone at the jump; its stack fits in
+    this function's, and this function's exit follows from the callee's: `exitOk` of the type after
+    the callee returns (`afterCall`; no slots, since the stack below `sp₀` is the callee's). -/
 def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
   (match i with
    | .jal rd _ => decide (rd = 0)
@@ -1048,7 +1103,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
       match f.callInst S g with
       | none => false
       | some θ =>
-        calleeSigOk g && f.lendOk S θ g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
+        calleeSigOk g && f.lendOk S θ g false && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
           (g.inRegs.all fun p => match S.reg p.1 with
             | some e => f.entEq S e (p.2.subst θ)
             | none => false) &&

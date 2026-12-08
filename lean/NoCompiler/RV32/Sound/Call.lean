@@ -1,6 +1,6 @@
 import NoCompiler.RV32.Sound.Rules
-import NoCompiler.RV32.Call
-import NoCompiler.RV32.Stop
+import NoCompiler.RV32.Sound.Stack
+import NoCompiler.RV32.Sound.Nest
 
 /-
 Calls (unit U9b): what the rule of `Fn.callAfter` gives the proof. The callee's signature has the
@@ -28,6 +28,16 @@ callee's fields hold on entry because the caller's do at the same addresses with
 callee writes none of their bytes (`LendCtx.fields_kept`): its stack, its global variables and the
 window miss them (`Fn.FieldsClear`), and a range lent read-write misses them (`Fn.missesFields`).
 This replaces U18a's "a function with fields makes no call".
+
+(Unit U22c, (L3)) At a call (not a tail call) a range may be lent from the caller's stack
+(`Fn.lendsStack`): `[sp₀ + c, sp₀ + c + n)`, at or above the sp at the call (`stackRange_sound`, from
+what `StackAt` says of sp there). Its bytes are not in a range of the caller, so the callee's permission
+nests in the caller's as `Perm.NestAt` says (RV32/Sound/Nest.lean): they are bytes of the caller's stack
+region not below any sp the callee may set. They miss the window, the shared bytes and the fields (the
+stack region does, `Sig.Pre`, `FieldsClear`) and the callee's own stack region (they are at or above its
+top). The fields of a range lent read-only are the caller's slots at the same offsets
+(`Fn.stackFieldsLent`). Of the caller's stack region the callee may now write its own stack region and
+the ranges lent read-write (`Fn.LentStk`); the slots `afterCall` keeps miss the latter (`Fn.keptSlot`).
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -316,32 +326,99 @@ theorem fieldTy_vars {f : Fn} (hs : f.sigOk = true) {S : Ty} {e v : IExpr}
     exact (hf fl hfl).2
   · cases hv
 
+/-- (unit U22c) What a call that may lend the stack knows of the stack: the entry sp's variable is the
+    entry sp, a multiple of 16 and at least `stack`; and `e`, the sp at the call, is `sp₀ + d` for the
+    offset `d` of sp's type (`offOf`) when `-stack ≤ d ≤ 0`. -/
+def StackAt (f : Fn) (S : Ty) (ι : Val) (s0 : State) (e : Nat) : Prop :=
+  ∃ x, f.spVar = some x ∧ ι x = (s0.reg Reg.sp).toNat ∧ (s0.reg Reg.sp).toNat % 16 = 0 ∧
+    f.sig.stack ≤ (s0.reg Reg.sp).toNat ∧
+    ∀ d, (S.reg Reg.sp).bind f.offOf = some d → -(f.sig.stack : Int) ≤ d → d ≤ 0 → (e : Int) = ι x + d
+
+theorem stackRegion_base {s : State} {n : Nat} (h : n ≤ (s.reg Reg.sp).toNat) :
+    (Spec.stackRegion s n).base.toNat = (s.reg Reg.sp).toNat - n := by
+  have := (s.reg Reg.sp).isLt
+  simp only [Spec.stackRegion]
+  rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
+  omega
+
+/-- (unit U22c) What `stackRange` checked: `B` is `sp₀ + c`, `L` the number `n`, and sp at the point
+    is `sp₀ + d` with `-stack ≤ d ≤ c`, `0 ≤ n` and `c + n ≤ 0`. -/
+theorem stackRange_spec {f : Fn} {S : Ty} {B L : IExpr} {c n : Int}
+    (h : f.stackRange S B L = some (c, n)) :
+    f.offOf B = some c ∧ L.terms = [] ∧ L.const = n ∧ ∃ d, (S.reg Reg.sp).bind f.offOf = some d ∧
+      -(f.sig.stack : Int) ≤ d ∧ d ≤ c ∧ 0 ≤ n ∧ c + n ≤ 0 := by
+  unfold Fn.stackRange at h
+  split at h
+  · rename_i c' d' hc hd
+    split at h
+    · rename_i hcond
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp only [Bool.and_eq_true, List.isEmpty_iff, decide_eq_true_eq] at hcond
+      obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := hcond
+      exact ⟨hc, h1, rfl, d', hd, h2, h3, h4, h5⟩
+    · cases h
+  · cases h
+
+/-- (unit U22c) **A range lent from the stack** (`stackRange`), where `StackAt` holds: `[sp₀ + c,
+    sp₀ + c + n)`, in the address space, each byte in the stack region and at or above the sp at the
+    call. -/
+theorem stackRange_sound {f : Fn} {S : Ty} {ι : Val} {s0 : State} {e : Nat} (hA : StackAt f S ι s0 e)
+    {B L : IExpr} {c n : Int} (h : f.stackRange S B L = some (c, n)) :
+    ∃ x, f.spVar = some x ∧ ι x = (s0.reg Reg.sp).toNat ∧ (s0.reg Reg.sp).toNat % 16 = 0 ∧
+      B.eval ι = ι x + c ∧ L.eval ι = n ∧ 0 ≤ B.eval ι ∧ 0 ≤ L.eval ι ∧ B.eval ι + L.eval ι ≤ 2 ^ 32 ∧
+      ∀ w : Word, B.eval ι ≤ w.toNat → (w.toNat : Int) < B.eval ι + L.eval ι →
+        (Spec.stackRegion s0 f.sig.stack).mem w ∧ e ≤ w.toNat := by
+  obtain ⟨hoff, hL, hn, d, hd, h1, h2, h3, h4⟩ := stackRange_spec h
+  obtain ⟨x, hx, hι, hal, hstk, hat⟩ := hA
+  obtain ⟨x', hx', hB⟩ := offOf_sound hoff ι
+  rw [hx] at hx'
+  cases hx'
+  have hLe : L.eval ι = n := by simp [IExpr.eval, hL, hn]
+  have he := hat d hd h1 (by omega)
+  have hlt := (s0.reg Reg.sp).isLt
+  refine ⟨x, hx, hι, hal, hB, hLe, by omega, by omega, by omega, fun w hw1 hw2 => ⟨?_, by omega⟩⟩
+  have hb := stackRegion_base (s := s0) (n := f.sig.stack) hstk
+  have hsz : (Spec.stackRegion s0 f.sig.stack).size = f.sig.stack := rfl
+  rw [Region.mem_iff (by rw [hb, hsz]; omega), hb, hsz]
+  omega
+
+/-- (unit U22c) `y` is a byte of a range the call lends `g` read-write from the stack (`stackRange`). -/
+def Fn.LentStk (f : Fn) (S : Ty) (θ : Subst) (g : Typed.Sig) (ι : Val) (y : Word) : Prop :=
+  ∃ b ∈ g.borrow, ∃ x, lendCap b = some x ∧ x.mode = .rw ∧ ∃ c n,
+    f.stackRange S (x.base.subst θ) (x.len.subst θ) = some (c, n) ∧ ∃ v, f.spVar = some v ∧
+      ι v + c ≤ y.toNat ∧ (y.toNat : Int) < ι v + c + n
+
 /-- (unit U22a) The context of a call or tail call at a point of type `S` that holds under `ι`: the
     caller's parameters are as the valuation `ιp` of its signature has them, its permission `P` is
     what `CallerPerm` says, the callee `g` has the shape of `calleeSigOk`, and the call lends it what
     `lendOk` says under θ, the instantiation of its parameters. The callee's valuation is
-    `IExpr.upd ι θ`. -/
+    `IExpr.upd ι θ`. (Unit U22c) `stk` is true at a call, which may lend the stack; `e` is the sp
+    there, and `StackAt` holds. -/
 structure LendCtx (f : Fn) (S : Ty) (θ : Subst) (g : Typed.Sig) (ι ιp : Val) (P : Perm)
-    (s0 : State) : Prop where
+    (s0 : State) (stk : Bool) (e : Nat) : Prop where
   sig : f.sigOk = true
   callee : CalleeSpec g
-  lend : f.lendOk S θ g = true
+  lend : f.lendOk S θ g stk = true
   ent : ∀ ψ, f.ent S ψ = true → ψ.holds ι
   glob : ∀ p ∈ f.globFacts, p.holds ι
   params : ∀ y ∈ f.sig.params, ι y = ιp y
   perm : CallerPerm f P ιp s0
+  stack : stk = true → StackAt f S ι s0 e
 
 theorem Holds.lendCtx {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
-    (hs : f.sigOk = true) {θ : Subst} {g : Typed.Sig} (hok : CalleeSpec g)
-    (hlend : f.lendOk S θ g = true) {ιp : Val} (hι : ∀ y ∈ f.sig.params, ι y = ιp y) {P : Perm}
-    {s0 : State} (hcp : CallerPerm f P ιp s0) : LendCtx f S θ g ι ιp P s0 :=
-  ⟨hs, hok, hlend, fun _ he => h.ent he, h.glob, hι, hcp⟩
+    (hs : f.sigOk = true) {θ : Subst} {g : Typed.Sig} (hok : CalleeSpec g) {stk : Bool} {e : Nat}
+    (hlend : f.lendOk S θ g stk = true) {ιp : Val} (hι : ∀ y ∈ f.sig.params, ι y = ιp y) {P : Perm}
+    {s0 : State} (hcp : CallerPerm f P ιp s0) (hst : stk = true → StackAt f S ι s0 e) :
+    LendCtx f S θ g ι ιp P s0 stk e :=
+  ⟨hs, hok, hlend, fun _ he => h.ent he, h.glob, hι, hcp, hst⟩
 
 namespace LendCtx
 variable {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : Val} {P : Perm} {s0 : State}
+  {stk : Bool} {e : Nat}
 
 /-- A borrowed range of the caller is in the address space (its `capFactsOf`). -/
-theorem capFacts (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow)
+theorem capFacts (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow)
     {x : Typed.BytesCap} (hk : b.cap.kind = .bytes x) :
     x.base.eval ι = x.base.eval ιp ∧ x.len.eval ι = x.len.eval ιp ∧
       0 ≤ x.base.eval ιp ∧ 0 ≤ x.len.eval ιp ∧ x.base.eval ιp + x.len.eval ιp ≤ 2 ^ 32 := by
@@ -355,7 +432,7 @@ theorem capFacts (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b �
 
 /-- A range `[B, B + L)` that `lendsFrom` lends from the caller's borrow `b'`: in the address space,
     inside `b'`'s range, which is an argument borrow (not a constant range), read-write if asked. -/
-theorem lendsFrom_sound (C : LendCtx f S θ g ι ιp P s0) {B L : IExpr} {rw : Bool}
+theorem lendsFrom_sound (C : LendCtx f S θ g ι ιp P s0 stk e) {B L : IExpr} {rw : Bool}
     {b' : Typed.Borrow} (hb' : b' ∈ f.sig.borrow) (hl : f.lendsFrom S B L rw b' = true) :
     ∃ y, b'.cap.kind = .bytes y ∧ (rw = true → y.mode = .rw) ∧
       0 ≤ B.eval ι ∧ 0 ≤ L.eval ι ∧ B.eval ι + L.eval ι ≤ 2 ^ 32 ∧
@@ -384,7 +461,7 @@ theorem lendsFrom_sound (C : LendCtx f S θ g ι ιp P s0) {B L : IExpr} {rw : B
       omega
 
 /-- A range that `missesGlobs` accepts holds no shared byte of the caller. -/
-theorem misses (C : LendCtx f S θ g ι ιp P s0) {B L : IExpr} (hm : f.missesGlobs S B L = true)
+theorem misses (C : LendCtx f S θ g ι ιp P s0 stk e) {B L : IExpr} (hm : f.missesGlobs S B L = true)
     {w : Word} (hw : B.eval ι ≤ w.toNat ∧ (w.toNat : Int) < B.eval ι + L.eval ι) : ¬ P.shMem w := by
   intro hsh
   obtain ⟨g', hg', hcr, z, hz, hmz⟩ := C.perm.sh w hsh
@@ -409,31 +486,55 @@ theorem globCap_none {b : Typed.Borrow} {x : Typed.BytesCap} (h : lendCap b = so
     rw [(globCap_spec hg).2.2.2.2.2.2.2.2.2] at h2
     cases h2
 
-/-- A range the call lends (unit U22a): in the address space under the callee's valuation, inside
-    an argument borrow `b'` of the caller (read-write if the range is), and off the caller's shared
-    bytes. -/
-theorem lent (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ g.borrow)
+/-- What `lendOk` asks of a range `lendCap` accepts: lent from an argument borrow (unit U22a, U22b),
+    or (unit U22c), at a call, from the stack. -/
+theorem lent_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (hb : b ∈ g.borrow)
     {x : Typed.BytesCap} (hlc : lendCap b = some x) :
+    ((f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
+        f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        f.fieldsLent S θ x) = true) ∨
+    (stk = true ∧ ∃ c n, f.stackRange S (x.base.subst θ) (x.len.subst θ) = some (c, n) ∧
+      f.stackFieldsLent S θ x c n = true) := by
+  have hl := C.lend
+  unfold Fn.lendOk at hl
+  simp only [Bool.and_eq_true, List.all_eq_true] at hl
+  have hb1 := hl.1 b hb
+  rw [globCap_none hlc, hlc] at hb1
+  simp only [Bool.or_eq_true] at hb1
+  rcases hb1 with h | h
+  · exact .inl (by simpa only [Bool.and_eq_true] using h)
+  · simp only [Bool.and_eq_true] at h
+    obtain ⟨hs, h⟩ := h
+    unfold Fn.lendsStack at h
+    split at h
+    · rename_i c n hr
+      exact .inr ⟨hs, c, n, hr, h⟩
+    · cases h
+
+/-- A range the call lends from an argument borrow (unit U22a): in the address space under the
+    callee's valuation, inside an argument borrow `b'` of the caller (read-write if the range is), and
+    off the caller's shared bytes. -/
+theorem lent (C : LendCtx f S θ g ι ιp P s0 stk e) {x : Typed.BytesCap}
+    (harg : (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
+        f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        f.fieldsLent S θ x) = true) :
     ∃ b' ∈ f.sig.borrow, ∃ y, b'.cap.kind = .bytes y ∧ (x.mode = .rw → y.mode = .rw) ∧
       0 ≤ x.base.eval (IExpr.upd ι θ) ∧ 0 ≤ x.len.eval (IExpr.upd ι θ) ∧
       x.base.eval (IExpr.upd ι θ) + x.len.eval (IExpr.upd ι θ) ≤ 2 ^ 32 ∧
       (BytesCap.region (IExpr.upd ι θ) x).within (BytesCap.region ιp y) ∧
       ∀ w : Word, x.base.eval (IExpr.upd ι θ) ≤ w.toNat →
         (w.toNat : Int) < x.base.eval (IExpr.upd ι θ) + x.len.eval (IExpr.upd ι θ) → ¬ P.shMem w := by
-  have hl := C.lend
-  unfold Fn.lendOk at hl
-  simp only [Bool.and_eq_true, List.all_eq_true] at hl
-  have hb1 := hl.1 b hb
-  rw [globCap_none hlc, hlc] at hb1
-  simp only [Bool.and_eq_true, List.any_eq_true] at hb1
-  obtain ⟨⟨⟨⟨b', hb', hfrom⟩, hmiss⟩, -⟩, -⟩ := hb1
+  simp only [Bool.and_eq_true, List.any_eq_true] at harg
+  obtain ⟨⟨⟨⟨b', hb', hfrom⟩, hmiss⟩, -⟩, -⟩ := harg
   obtain ⟨y, hky, hmode, v1, v2, v3, hw⟩ := C.lendsFrom_sound hb' hfrom
   simp only [IExpr.eval_subst] at v1 v2 v3 hw
   refine ⟨b', hb', y, hky, fun hr => hmode (by simp [hr]), v1, v2, v3, hw, fun w h1 h2 => ?_⟩
   exact C.misses hmiss (by simp only [IExpr.eval_subst]; exact ⟨h1, h2⟩)
 
 /-- A global variable of the callee (unit U15b): covered by one of the caller's. -/
-theorem globl (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ g.borrow)
+theorem globl (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (hb : b ∈ g.borrow)
     {x : Typed.BytesCap} (hgc : globCap b = some x) :
     ∃ b' ∈ f.sig.borrow, coversCap b' b = true := by
   have hl := C.lend
@@ -444,7 +545,7 @@ theorem globl (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ 
   simpa using hb1
 
 /-- A capability of the callee is valid: its range lies in the address space. -/
-theorem valid (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ g.borrow)
+theorem valid (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (hb : b ∈ g.borrow)
     {x : Typed.BytesCap} (hk : b.cap.kind = .bytes x) :
     0 ≤ x.base.eval (IExpr.upd ι θ) ∧ 0 ≤ x.len.eval (IExpr.upd ι θ) ∧
       x.base.eval (IExpr.upd ι θ) + x.len.eval (IExpr.upd ι θ) ≤ 2 ^ 32 := by
@@ -457,18 +558,26 @@ theorem valid (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ 
   · obtain ⟨-, hk', -⟩ := lendCap_spec hx
     rw [hk] at hk'
     cases hk'
-    obtain ⟨-, -, -, -, -, v1, v2, v3, -⟩ := C.lent hb hx
-    exact ⟨v1, v2, v3⟩
+    rcases C.lent_cases hb hx with harg | ⟨hs, c, n, hr, -⟩
+    · obtain ⟨-, -, -, -, -, v1, v2, v3, -⟩ := C.lent harg
+      exact ⟨v1, v2, v3⟩
+    · obtain ⟨-, -, -, -, -, -, v1, v2, v3, -⟩ := stackRange_sound (C.stack hs) hr
+      simp only [IExpr.eval_subst] at v1 v2 v3
+      exact ⟨v1, v2, v3⟩
 
 /-- **The ranges of the callee lie in the caller's.** A global variable inside the caller's that
     covers it, a shared region; (unit U22a) a lent range inside the argument borrow it is lent from,
-    off the caller's shared bytes, stack region and the window. -/
-theorem cover (C : LendCtx f S θ g ι ιp P s0) {F : TokFp} {c : Typed.Cap} (hc : c ∈ g.entryCaps)
+    off the caller's shared bytes, stack region and the window; or (unit U22c) a range lent from the
+    stack: each byte in the caller's stack region at or above the sp at the call, and a byte of a range
+    lent read-write from the stack (`Fn.LentStk`) when the callee may write it. -/
+theorem cover (C : LendCtx f S θ g ι ιp P s0 stk e) {F : TokFp} {c : Typed.Cap} (hc : c ∈ g.entryCaps)
     {r : Region} (hr : r ∈ Cap.regions (IExpr.upd ι θ) F c) :
-    ∃ r' ∈ P.rd ++ P.wr, r.within r' ∧ (c.exclusive = true → r' ∈ P.wr) ∧
+    (∃ r' ∈ P.rd ++ P.wr, r.within r' ∧ (c.exclusive = true → r' ∈ P.wr) ∧
       (Cap.constRange c = true → r' ∈ P.sh) ∧
       (Cap.constRange c = false → ∀ y, r.mem y →
-        ¬ P.shMem y ∧ ¬ (Spec.stackRegion s0 f.sig.stack).mem y ∧ ¬ ioMem y) := by
+        ¬ P.shMem y ∧ ¬ (Spec.stackRegion s0 f.sig.stack).mem y ∧ ¬ ioMem y)) ∨
+    (Cap.constRange c = false ∧ ∀ y, r.mem y → (Spec.stackRegion s0 f.sig.stack).mem y ∧
+      e ≤ y.toNat ∧ (c.exclusive = true → f.LentStk S θ g ι y)) := by
   rw [callee_entryCaps C.callee] at hc
   obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
   rcases C.callee.borrow b hb with ⟨x, hx⟩ | ⟨x, hx⟩
@@ -481,29 +590,38 @@ theorem cover (C : LendCtx f S θ g ι ιp P s0) {F : TokFp} {c : Typed.Cap} (hc
     rw [callee_regions C.callee hb hk, List.mem_singleton] at hr
     subst hr
     obtain ⟨h1, h2, -⟩ := C.perm.caps b' hb' x' hk'
-    refine ⟨_, h1, hw _ ιp, fun he => h2 (hm ?_), fun _ => C.perm.globs b' hb' x' hx',
+    refine .inl ⟨_, h1, hw _ ιp, fun he => h2 (hm ?_), fun _ => C.perm.globs b' hb' x' hx',
       fun h => absurd h (by simp [hcr])⟩
     simp only [Typed.Cap.exclusive, hk, beq_iff_eq] at he
     exact he
   · obtain ⟨-, hk, -, -, hcr⟩ := lendCap_spec hx
-    obtain ⟨b', hb', y, hky, hmode, v1, v2, v3, hw, hsh⟩ := C.lent hb hx
     rw [callee_regions C.callee hb hk, List.mem_singleton] at hr
     subst hr
-    obtain ⟨h1, h2, h3⟩ := C.perm.caps b' hb' y hky
-    refine ⟨_, h1, hw, fun he => h2 (hmode ?_), fun h => absurd h (by simp [hcr]),
-      fun _ w hm => ?_⟩
-    · simp only [Typed.Cap.exclusive, hk, beq_iff_eq] at he
-      exact he
-    · have hi := mem_int v1 v2 v3 hm
-      exact ⟨hsh w hi.1 hi.2, h3 w (Region.mem_of_within hm hw)⟩
+    rcases C.lent_cases hb hx with harg | ⟨hs, c, n, hrg, -⟩
+    · obtain ⟨b', hb', y, hky, hmode, v1, v2, v3, hw, hsh⟩ := C.lent harg
+      obtain ⟨h1, h2, h3⟩ := C.perm.caps b' hb' y hky
+      refine .inl ⟨_, h1, hw, fun he => h2 (hmode ?_), fun h => absurd h (by simp [hcr]),
+        fun _ w hm => ?_⟩
+      · simp only [Typed.Cap.exclusive, hk, beq_iff_eq] at he
+        exact he
+      · have hi := mem_int v1 v2 v3 hm
+        exact ⟨hsh w hi.1 hi.2, h3 w (Region.mem_of_within hm hw)⟩
+    · obtain ⟨v, hv, -, -, hB, hL, v1, v2, v3, hw⟩ := stackRange_sound (C.stack hs) hrg
+      simp only [IExpr.eval_subst] at hB hL v1 v2 v3 hw
+      refine .inr ⟨hcr, fun w hm => ?_⟩
+      have hi := mem_int v1 v2 v3 hm
+      obtain ⟨h1, h2⟩ := hw w hi.1 hi.2
+      refine ⟨h1, h2, fun he => ⟨b, hb, x, hx, ?_, c, n, hrg, v, hv, by omega, by omega⟩⟩
+      simpa only [Typed.Cap.exclusive, hk, beq_iff_eq] using he
 
 /-- A byte of a range of the callee's permission: one of its shared bytes (a global variable), or
     (unit U22a) a lent byte, off the caller's shared bytes, stack region and the window. -/
-theorem range_cases (C : LendCtx f S θ g ι ιp P s0) {T : TokEnv} {F : TokFp} {s1 : State} {y : Word}
+theorem range_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {T : TokEnv} {F : TokFp} {s1 : State} {y : Word}
     (hy : ∃ r ∈ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).rd ++
       ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).wr, r.mem y) :
     ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).shMem y ∨
-      (¬ P.shMem y ∧ ¬ (Spec.stackRegion s0 f.sig.stack).mem y ∧ ¬ ioMem y) := by
+      (¬ P.shMem y ∧ ¬ (Spec.stackRegion s0 f.sig.stack).mem y ∧ ¬ ioMem y) ∨
+      ((Spec.stackRegion s0 f.sig.stack).mem y ∧ e ≤ y.toNat) := by
   obtain ⟨r, hr, hm⟩ := hy
   have hr' : r ∈ Sig.readRegions g (IExpr.upd ι θ) F ++ Sig.writeRegions g (IExpr.upd ι θ) F := hr
   simp only [Sig.readRegions, Sig.writeRegions, List.mem_append, List.mem_flatMap,
@@ -513,8 +631,10 @@ theorem range_cases (C : LendCtx f S θ g ι ιp P s0) {T : TokEnv} {F : TokFp} 
   cases hcr : Cap.constRange c with
   | true => exact .inl (callee_fp_sh hc hcr ⟨r, hrc, hm⟩)
   | false =>
-    obtain ⟨-, -, -, -, -, h⟩ := C.cover hc hrc
-    exact .inr (h hcr y hm)
+    rcases C.cover hc hrc with ⟨-, -, -, -, -, h⟩ | ⟨-, h⟩
+    · exact .inr (.inl (h hcr y hm))
+    · obtain ⟨h1, h2, -⟩ := h y hm
+      exact .inr (.inr ⟨h1, h2⟩)
 
 theorem lendSep_pairwise {S : Ty} {θ : Subst} : ∀ {bs : List Typed.Borrow}, f.lendSep S θ bs = true →
     bs.Pairwise fun b b' => f.lendApart S θ b b' = true
@@ -525,7 +645,7 @@ theorem lendSep_pairwise {S : Ty} {θ : Subst} : ∀ {bs : List Typed.Borrow}, f
 
 /-- Two borrows of the callee that `lendApart` lets be lent together, one of them exclusive, have no
     byte in common. -/
-theorem apart_sound (C : LendCtx f S θ g ι ιp P s0) {F : TokFp} {b b' : Typed.Borrow}
+theorem apart_sound (C : LendCtx f S θ g ι ιp P s0 stk e) {F : TokFp} {b b' : Typed.Borrow}
     (hb : b ∈ g.borrow) (hb' : b' ∈ g.borrow) (hap : f.lendApart S θ b b' = true)
     (hex : b.cap.exclusive = true ∨ b'.cap.exclusive = true) {w : Word}
     (h1 : Cap.fp (IExpr.upd ι θ) F b.cap w) (h2 : Cap.fp (IExpr.upd ι θ) F b'.cap w) : False := by
@@ -574,7 +694,7 @@ theorem apart_sound (C : LendCtx f S θ g ι ιp P s0) {F : TokFp} {b b' : Typed
       omega
 
 /-- The callee's capabilities may be lent together (`Separated`): `lendSep` decided it. -/
-theorem sep (C : LendCtx f S θ g ι ιp P s0) (F : TokFp) : Separated (IExpr.upd ι θ) F g.entryCaps := by
+theorem sep (C : LendCtx f S θ g ι ιp P s0 stk e) (F : TokFp) : Separated (IExpr.upd ι θ) F g.entryCaps := by
   have he := callee_entryCaps C.callee
   have hl := C.lend
   unfold Fn.lendOk at hl
@@ -593,20 +713,18 @@ theorem sep (C : LendCtx f S θ g ι ιp P s0) (F : TokFp) : Separated (IExpr.up
   · exact C.apart_sound (List.getElem_mem hj') (List.getElem_mem hi') (hpw j i hj' hi' h)
       (.inr hex) hyj hyi
 
-/-- (unit U22b) What `lendOk` asks of a range `lendCap` accepts: it misses this function's field
-    words when it is read-write (`missesFields`), and its fields are this function's
+/-- (unit U22b) What `lendOk` asks of a range lent from an argument borrow: it misses this function's
+    field words when it is read-write (`missesFields`), and its fields are this function's
     (`fieldsLent`). -/
-theorem lent_fields (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ g.borrow)
-    {x : Typed.BytesCap} (hlc : lendCap b = some x) :
+theorem lent_fields {x : Typed.BytesCap}
+    (harg : (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
+        f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        f.fieldsLent S θ x) = true) :
     (x.mode = .rw → f.missesFields S (x.base.subst θ) (x.len.subst θ) = true) ∧
       f.fieldsLent S θ x = true := by
-  have hl := C.lend
-  unfold Fn.lendOk at hl
-  simp only [Bool.and_eq_true, List.all_eq_true] at hl
-  have hb1 := hl.1 b hb
-  rw [globCap_none hlc, hlc] at hb1
-  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hb1
-  obtain ⟨⟨-, hmf⟩, hfl⟩ := hb1
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at harg
+  obtain ⟨⟨-, hmf⟩, hfl⟩ := harg
   refine ⟨fun hr => ?_, hfl⟩
   rcases hmf with hm | hm
   · rw [hr] at hm; cases hm
@@ -614,9 +732,13 @@ theorem lent_fields (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : 
 
 /-- (unit U22b) **The fields of the callee's ranges hold** in a memory `m` where this function's do:
     a global variable has none, and each field of a lent range lies inside it, is 4-aligned, and is
-    a field of this function at the same address whose type is equal modulo 2^32 (`fieldsLent`). -/
-theorem callee_fields (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val} {s : State}
-    (h : Holds f ι0 S s ι) {m : Word → Byte} (hfm : f.FieldsHold ι0 m) {b : Typed.Borrow}
+    a field of this function at the same address whose type is equal modulo 2^32 (`fieldsLent`); or
+    (unit U22c), for a range lent from the stack, a slot of this function at the same offset, whose word
+    `m` holds (`hsl`, `stackFieldsLent`). -/
+theorem callee_fields (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val} {s : State}
+    (h : Holds f ι0 S s ι) {m : Word → Byte} (hfm : f.FieldsHold ι0 m)
+    (hsl : ∀ p ∈ S.slots, ∀ v, f.spVar = some v →
+      HasInt ι (read32 m (BitVec.ofInt 32 (ι v + p.1))) p.2) {b : Typed.Borrow}
     (hb : b ∈ g.borrow) {x : Typed.BytesCap} (hk : b.cap.kind = .bytes x) :
     ∀ fl ∈ x.fields, Cap.Field.holds (IExpr.upd ι θ) m x fl := by
   intro fl hfl
@@ -629,7 +751,29 @@ theorem callee_fields (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val} {s : State}
   · obtain ⟨-, hk', -⟩ := lendCap_spec hx
     rw [hk] at hk'
     cases hk'
-    have hq := List.all_eq_true.1 (C.lent_fields hb hx).2 fl hfl
+    rcases C.lent_cases hb hx with harg | ⟨hs, c, n, hrg, hsf⟩
+    case inr =>
+      -- (unit U22c) lent from the stack: the field is the slot at `c + off`
+      have hq := List.all_eq_true.1 hsf fl hfl
+      simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hq
+      obtain ⟨⟨⟨hby, e1⟩, e2⟩, e3⟩ := hq
+      split at e3
+      case h_2 => cases e3
+      rename_i w hw
+      obtain ⟨v, hv, hιv, hal, hB, hL, -⟩ := stackRange_sound (C.stack hs) hrg
+      simp only [IExpr.eval_subst] at hB hL
+      have hrd := hsl _ (Typed.lookup_mem hw) v hv
+      have he := h.entEq e3
+      unfold Cap.Field.holds
+      simp only [hby, Bool.false_eq_true, ↓reduceIte]
+      refine ⟨by omega, by omega, ?_⟩
+      have ha : x.base.eval (IExpr.upd ι θ) + fl.off = ι v + (c + fl.off) := by omega
+      rw [ha]
+      unfold HasInt at hrd ⊢
+      rw [IExpr.eval_subst] at he
+      simp only at hrd
+      omega
+    have hq := List.all_eq_true.1 (lent_fields harg).2 fl hfl
     simp only [Bool.and_eq_true, Bool.not_eq_true'] at hq
     obtain ⟨⟨⟨hby, e1⟩, e2⟩, e3⟩ := hq
     split at e3
@@ -665,9 +809,9 @@ theorem callee_fields (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val} {s : State}
     region, the window and the shared bytes (`FieldsClear`), so off the callee's stack, which lies in
     this function's, and off its global variables, which are shared bytes of this function; and a
     range lent read-write misses it (`missesFields`). -/
-theorem fields_kept (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val}
+theorem fields_kept (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val}
     (hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y) {T : TokEnv} {F : TokFp} {s1 : State}
-    (hN : ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).Nest P)
+    (hN : ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).NestAt P)
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack) (hfc : f.FieldsClear ι0 s0 P) :
     ∀ y, f.FieldByte ι0 y → ¬ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).writable y := by
   intro y hy hw
@@ -689,9 +833,15 @@ theorem fields_kept (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val}
         subst hrc
         have hrw : x.mode = .rw := by
           simpa only [Typed.Cap.exclusive, hk, beq_iff_eq] using hex
-        have hmf := (C.lent_fields hb hx).1 hrw
         obtain ⟨a1, a2, a3⟩ := C.valid hb hk
         have hi := mem_int a1 a2 a3 hm
+        rcases C.lent_cases hb hx with harg | ⟨hs, c, n, hrg, -⟩
+        case inr =>
+          -- (unit U22c) lent from the stack: a field byte is off the stack region
+          obtain ⟨-, -, -, -, -, -, -, -, -, hw⟩ := stackRange_sound (C.stack hs) hrg
+          simp only [IExpr.eval_subst] at hw
+          exact hstk (hw y hi.1 hi.2).1
+        have hmf := (lent_fields harg).1 hrw
         obtain ⟨b', hb', y', hky, fl, hfl, i, hi4, -, -, -, hyv, -⟩ :=
           fieldByte_spec C.glob (fieldByte_params C.sig hpar0 hy)
         unfold Fn.missesFields at hmf
@@ -701,7 +851,7 @@ theorem fields_kept (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val}
         simp only [Fn.apart, Fn.fieldAt, Constr.holds, Constr.eval, decide_eq_true_eq,
           IExpr.eval_add, IExpr.eval_lit, IExpr.eval_subst, Bool.or_eq_true] at c
         omega
-  · exact hstk (hstkP ▸ hN.stk_mem hw)
+  · exact hstk (hstkP ▸ hN.stk.stk_mem (Pg := Perm.stkPart _) hw)
   · exact hio hw
   · exact hsh (hN.sh y hw)
 
@@ -854,9 +1004,16 @@ theorem Fn.callInst_spec {f : Fn} (hs : f.sigOk = true) (hpf : ∀ y ∈ f.prote
     split at hv
     · obtain ⟨fl, -, hv⟩ := List.exists_of_findSome?_eq_some hv
       split at hv
-      · have hfa := f.freshAt_ge S
-        refine maxVar_lt (Nat.lt_of_le_of_lt (Nat.zero_le _) (f.freshAt_gt S)) (fun z hz => ?_)
-        exact Nat.lt_of_lt_of_le (hpf z (param_protected (fieldTy_vars hs hv z hz))) hfa
+      · split at hv
+        · rename_i v hv'
+          cases hv
+          have hfa := f.freshAt_ge S
+          refine maxVar_lt (Nat.lt_of_le_of_lt (Nat.zero_le _) (f.freshAt_gt S)) (fun z hz => ?_)
+          exact Nat.lt_of_lt_of_le (hpf z (param_protected (fieldTy_vars hs hv' z hz))) hfa
+        · -- (unit U22c) a slot's type
+          unfold Fn.slotTy at hv
+          obtain ⟨c, -, hv⟩ := Option.bind_eq_some_iff.1 hv
+          exact Nat.lt_of_le_of_lt (Ty.le_maxVar_slot (Typed.lookup_mem hv)) (f.freshAt_gt S)
       · cases hv
     · cases hv
 
@@ -874,7 +1031,7 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     (hag : ∀ y, y ∉ g.outVars → ιg' y = IExpr.upd ι θ y)
     (hregs : Sig.RegsHave ιg' s2 g.outRegs) (hpost : g.post.holds ιg')
     (hkept : ∀ r ∈ preservedRegs, s2.reg r = s.reg r)
-    (hslots : ∀ p ∈ S.slots, ∀ x, f.spVar = some x →
+    (hslots : ∀ p ∈ S.slots, f.keptSlot S θ g p = true → ∀ x, f.spVar = some x →
       read32 s2.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι x + p.1)))
     (hfl : f.FieldsHold ι0 s2.mem) :
     Holds f ι0 (f.afterCall S g θ) s2 (setFrom ι (f.freshAt S) (g.outVars.map ιg')) := by
@@ -907,20 +1064,21 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
       (h.glob p hp)
   · rw [hbelow y (Nat.lt_of_lt_of_le (hpf y hy) hxf)]
     exact h.prot y hy
-  · have hp' : p ∈ S.slots := hp
+  · simp only [Fn.afterCall, List.mem_filter] at hp
+    obtain ⟨hp', hkp⟩ := hp
     obtain ⟨r1, r2, r3⟩ := h.slots p hp' y hy
     have hy' : y < (f.freshAt S : Nat) := Nat.lt_of_lt_of_le (hpf y (spVar_protected hy)) hxf
-    rw [hbelow y hy', hslots p hp' y hy]
+    rw [hbelow y hy', hslots p hp' hkp y hy]
     exact ⟨r1, r2, r3.of_eq (IExpr.eval_congr_max (fun z hz => by
       have := Ty.le_maxVar_slot hp'
       exact (hbelow z (by omega)).symm))⟩
   · have hy' : y < (f.freshAt S : Nat) := Nat.lt_of_lt_of_le (hpf y (spVar_protected hy)) hxf
     rw [hbelow y hy', hsp]
     exact h.spLe y hy
-  · have hp' : p ∈ S.slots := hp
+  · simp only [Fn.afterCall, List.mem_filter] at hp
     have hy' : y < (f.freshAt S : Nat) := Nat.lt_of_lt_of_le (hpf y (spVar_protected hy)) hxf
     rw [hbelow y hy', hsp]
-    exact h.slotsAbove p hp' y hy
+    exact h.slotsAbove p hp.1 y hy
 
 /-! ### The call instruction -/
 
@@ -989,38 +1147,51 @@ theorem callStack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} 
 
 /-! ### The callee is entered, and the caller's permission holds its run -/
 
-/-- **The callee's permission nests in the caller's** (units U15b, U22a): its stack region lies inside
-    the caller's (`hstk`, from `nest_call`), each of its ranges inside a range of the caller
-    (`LendCtx.cover`), and its shared bytes, its global variables, are the caller's. -/
+/-- **The callee's permission nests in the caller's** (units U15b, U22a, U22c): its stack region lies
+    inside the caller's (`hstk`, from `nest_call`), each of its ranges inside a range of the caller or
+    (unit U22c) in the caller's stack region at or above the sp at the call, `e`, which is the top of
+    the callee's stack region (`LendCtx.cover`), and its shared bytes, its global variables, are the
+    caller's. -/
 theorem LendCtx.nest {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : Val} {P : Perm}
-    {s0 : State} (C : LendCtx f S θ g ι ιp P s0) {T : TokEnv} {F : TokFp} {s1 : State}
+    {s0 : State} {stk : Bool} {e : Nat} (C : LendCtx f S θ g ι ιp P s0 stk e) {T : TokEnv} {F : TokFp}
+    {s1 : State} (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack) (he : e = (s1.reg Reg.sp).toNat)
     (hstk : Perm.Nest { rd := [], wr := [], stk := Spec.stackRegion s1 g.stack } P) :
-    ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).Nest P := by
+    ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).NestAt P := by
+  have htop : ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).top = s1.reg Reg.sp := Spec.top_of_stk rfl
+  have hup : ∀ y, (Spec.stackRegion s0 f.sig.stack).mem y → e ≤ y.toNat →
+      P.stk.mem y ∧ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).top.toNat ≤ y.toNat :=
+    fun y h1 h2 => ⟨hstkP ▸ h1, by rw [htop, ← he]; exact h2⟩
   refine ⟨fun r hr => ?_, fun r hr => ?_, hstk.gStk, hstk.pStk, hstk.lo, hstk.hi, fun y hy => ?_⟩
   · have hr' : r ∈ Sig.readRegions g (IExpr.upd ι θ) F := hr
     obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
-    obtain ⟨r', h1, h2, -⟩ := C.cover (List.mem_filter.1 hc).1 hrc
-    exact ⟨r', h1, h2⟩
+    rcases C.cover (List.mem_filter.1 hc).1 hrc with ⟨r', h1, h2, -⟩ | ⟨-, h⟩
+    · exact .inl ⟨r', h1, h2⟩
+    · exact .inr fun y hy => hup y (h y hy).1 (h y hy).2.1
   · have hr' : r ∈ Sig.writeRegions g (IExpr.upd ι θ) F := hr
     obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
-    obtain ⟨r', -, h2, h3, -⟩ := C.cover (List.mem_filter.1 hc).1 hrc
-    exact ⟨r', h3 (List.mem_filter.1 hc).2, h2⟩
+    rcases C.cover (List.mem_filter.1 hc).1 hrc with ⟨r', -, h2, h3, -⟩ | ⟨-, h⟩
+    · exact .inl ⟨r', h3 (List.mem_filter.1 hc).2, h2⟩
+    · exact .inr fun y hy => hup y (h y hy).1 (h y hy).2.1
   · obtain ⟨r, hr, hm⟩ := hy
     have hr' : r ∈ Sig.sharedRegions g (IExpr.upd ι θ) F := hr
     obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
-    obtain ⟨r', -, h2, -, h4, -⟩ := C.cover (List.mem_filter.1 hc).1 hrc
-    exact ⟨r', h4 (List.mem_filter.1 hc).2, Region.mem_of_within hm h2⟩
+    rcases C.cover (List.mem_filter.1 hc).1 hrc with ⟨r', -, h2, -, h4, -⟩ | ⟨h, -⟩
+    · exact ⟨r', h4 (List.mem_filter.1 hc).2, Region.mem_of_within hm h2⟩
+    · rw [(List.mem_filter.1 hc).2] at h; cases h
 
 /-- **The callee is entered** (units U9b, U15b, U22a). At a call or tail call whose callee's `in`
     registers and entry constraint hold as the rule checked and whose stack region lies inside the
     caller's (`hstk`): the callee's permission nests in the caller's; its precondition holds (its
     ranges are valid and separated as `lendOk` decided, and miss its stack region and the window,
-    being the caller's shared bytes or lent from the caller's borrows, which miss both); it reads no
-    byte that the caller's shared regions add (`VerifiedImg.call_widen`: its global variables are
-    shared bytes of its own, its lent ranges miss the caller's); and of the caller's stack region it
-    may write only its own stack region. -/
+    being the caller's shared bytes or lent from the caller's borrows, which miss both, or (unit
+    U22c) lent from the caller's stack at or above the sp, which is off the window and above the
+    callee's stack region); it reads no byte that the caller's shared regions add
+    (`VerifiedImg.call_widen`: its global variables are shared bytes of its own, its lent ranges miss
+    the caller's); and of the caller's stack region it may write only its own stack region and (unit
+    U22c) the ranges lent to it read-write from the stack (`Fn.LentStk`). -/
 theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : Val} {P : Perm}
-    {s0 : State} (C : LendCtx f S θ g ι ιp P s0) {T : TokEnv} {F : TokFp} {s1 : State}
+    {s0 : State} {stk : Bool} {e : Nat} (C : LendCtx f S θ g ι ιp P s0 stk e) {T : TokEnv} {F : TokFp}
+    {s1 : State} (he : e = (s1.reg Reg.sp).toNat)
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
     (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x)
     (hstksh : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ P.shMem x)
@@ -1030,17 +1201,24 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
     (hn : g.stack ≤ (s1.reg Reg.sp).toNat)
     (hfl : ∀ b ∈ g.borrow, ∀ x, b.cap.kind = .bytes x → ∀ fl ∈ x.fields,
       Cap.Field.holds (IExpr.upd ι θ) s1.mem x fl) :
-    ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).Nest P ∧ (Sig.spec g T).pre (IExpr.upd ι θ, F) s1 ∧
+    ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).NestAt P ∧ (Sig.spec g T).pre (IExpr.upd ι θ, F) s1 ∧
       (∀ x, ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).New P.sh x →
         (¬ ∃ r ∈ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).rd ++
           ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).wr, r.mem x) ∧
         ¬ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).stk.mem x ∧ ¬ ioMem x) ∧
       (∀ x, (Spec.stackRegion s0 f.sig.stack).mem x →
         ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).writable x →
-        (Spec.stackRegion s1 g.stack).mem x) := by
-  have hN := C.nest (T := T) (F := F) hstk
+        (Spec.stackRegion s1 g.stack).mem x ∨ f.LentStk S θ g ι x) := by
+  have hN := C.nest (T := T) (F := F) hstkP he hstk
   have hin0 : ∀ x, (Spec.stackRegion s1 g.stack).mem x → (Spec.stackRegion s0 f.sig.stack).mem x :=
-    fun x hm => hstkP ▸ hN.stk_mem hm
+    fun x hm => hstkP ▸ hN.stk.stk_mem (Pg := Perm.stkPart _) hm
+  -- (unit U22c) a byte at or above the callee's sp is not in its stack region
+  have habove : ∀ x : Word, e ≤ x.toNat → ¬ (Spec.stackRegion s1 g.stack).mem x := fun x hx hm => by
+    have hb := stackRegion_base (s := s1) (n := g.stack) hn
+    have hsz' : (Spec.stackRegion s1 g.stack).size = g.stack := rfl
+    have := (s1.reg Reg.sp).isLt
+    rw [Region.mem_iff (by rw [hsz', hb]; omega), hsz', hb] at hm
+    omega
   refine ⟨hN, ?_, fun x hx => ⟨fun hr => ?_, fun hm => hstksh x (hin0 x hm) hx.1, hshio x hx.1⟩,
     fun x hx hw => ?_⟩
   · show Sig.Pre g T (IExpr.upd ι θ) F s1
@@ -1052,9 +1230,11 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
         have hsh := hN.sh x (callee_fp_sh (T := T) (s1 := s1) hc hcr ⟨r, hrc, hm⟩)
         exact ⟨fun hm' => hstksh x (hin0 x hm') hsh, hshio x hsh⟩
       | false =>
-        obtain ⟨-, -, -, -, -, h⟩ := C.cover hc hrc
-        obtain ⟨-, h2, h3⟩ := h hcr x hm
-        exact ⟨fun hm' => h2 (hin0 x hm'), h3⟩
+        rcases C.cover hc hrc with ⟨-, -, -, -, -, h⟩ | ⟨-, h⟩
+        · obtain ⟨-, h2, h3⟩ := h hcr x hm
+          exact ⟨fun hm' => h2 (hin0 x hm'), h3⟩
+        · obtain ⟨h1, h2, -⟩ := h x hm
+          exact ⟨habove x h2, hstkio x h1⟩
     refine ⟨hin, hpre, fun c hc => ?_, C.sep F, fun c hc x hx => (hfp c hc x hx).1, hn,
       fun c hc x hx => (hfp c hc x hx).2, fun x hm => hstkio x (hin0 x hm)⟩
     rw [callee_entryCaps C.callee] at hc
@@ -1062,15 +1242,21 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
     obtain ⟨hg, x, hk, hh⟩ := callee_shape C.callee hb
     rw [cap_valid_bytes hg hk hh]
     exact ⟨C.valid hb hk, hfl b hb x hk⟩
-  · rcases C.range_cases hr with h | h
+  · rcases C.range_cases hr with h | h | h
     · exact hx.2 h
     · exact h.1 hx.1
+    · exact hstksh x h.1 hx.1
   · rcases hw with ⟨r, hr, hm⟩ | hw | hw | hw
-    · rcases C.range_cases (T := T) (s1 := s1) (F := F) ⟨r, List.mem_append_right _ hr, hm⟩ with
-        h | h
-      · exact absurd (hN.sh x h) (hstksh x hx)
-      · exact absurd hx h.2.1
-    · exact hw
+    · have hr' : r ∈ Sig.writeRegions g (IExpr.upd ι θ) F := hr
+      obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
+      rcases C.cover (List.mem_filter.1 hc).1 hrc with ⟨r', -, h2, -, h4, h5⟩ | ⟨-, h⟩
+      · cases hcr : Cap.constRange c with
+        | true =>
+          exact absurd (hN.sh x (callee_fp_sh (T := T) (s1 := s1) (List.mem_filter.1 hc).1 hcr
+            ⟨r, hrc, hm⟩)) (hstksh x hx)
+        | false => exact absurd hx (h5 hcr x hm).2.1
+      · exact .inr ((h x hm).2.2 (List.mem_filter.1 hc).2)
+    · exact .inl hw
     · exact absurd hw (hstkio x hx)
     · exact absurd (hN.sh x hw) (hstksh x hx)
 
@@ -1079,13 +1265,6 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
 theorem callee_io {Pg P : Perm} {s0 : State} {sf : Nat} (hN : Pg.Nest P)
     (hP : P.stk = Spec.stackRegion s0 sf) (hio : ∀ x, (Spec.stackRegion s0 sf).mem x → ¬ ioMem x) :
     ∀ x, Pg.stk.mem x → ¬ ioMem x := fun x hx => hio x (hP ▸ hN.stk_mem hx)
-
-theorem stackRegion_base {s : State} {n : Nat} (h : n ≤ (s.reg Reg.sp).toNat) :
-    (Spec.stackRegion s n).base.toNat = (s.reg Reg.sp).toNat - n := by
-  have := (s.reg Reg.sp).isLt
-  simp only [Spec.stackRegion]
-  rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
-  omega
 
 /-- The callee's stack region, `[sp - g.stack, sp)`, lies inside the caller's, and it asks for no
     range of the caller. -/
@@ -1214,15 +1393,44 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   -- what it is lent hold, being this function's, whose bytes the call did not change), it reads no
   -- byte the caller's shared regions add, and of the caller's stack it writes only its own stack
   -- region
-  have C := h.lendCtx hs hok hcov hι hcp
+  -- (unit U22c) what a call that lends the stack knows of it: the sp at the call is `sp₀ + d`
+  have hA : StackAt f S ι s0 (s.reg Reg.sp).toNat := by
+    obtain ⟨x, hx⟩ := hspv
+    refine ⟨x, hx, hsp x hx, hal, hstkle, fun d hd h1 h2 => ?_⟩
+    cases hr : S.reg Reg.sp with
+    | none => rw [hr] at hd; cases hd
+    | some es =>
+      rw [hr] at hd
+      obtain ⟨x', hx', hev⟩ := offOf_sound (ι := ι) hd
+      rw [hx] at hx'
+      cases hx'
+      have hv := h.reg hr
+      unfold HasInt at hv
+      have hlt := (s.reg Reg.sp).isLt
+      have hlt0 := (s0.reg Reg.sp).isLt
+      have hx0 := hsp x hx
+      omega
+  have C := h.lendCtx hs hok hcov hι hcp (fun _ => hA)
   have hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
   have hfm1 : f.FieldsHold ι0 s1'.mem :=
     h.fields.frame fun y hy => hmem1 y (hfc y hy).2.1 (hfc y hy).2.2
-  obtain ⟨hN, hgpre, hX, hwr⟩ := C.enter (T := T) (F := F) hstkP
+  -- (unit U22c) the slots, the fields of a range lent from the stack, as they were at the call
+  have hslw : ∀ p ∈ S.slots, ∀ v, f.spVar = some v →
+      HasInt ι (read32 s1'.mem (BitVec.ofInt 32 (ι v + p.1))) p.2 := fun p hp v hv => by
+    obtain ⟨r1, r2, r3⟩ := h.slots p hp v hv
+    have he : read32 s1'.mem (BitVec.ofInt 32 (ι v + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι v + p.1)) := by
+      unfold read32
+      congr 1
+      refine readLE_congr _ _ 4 _ (fun i hi => ?_)
+      have hm := (slot_mem (f := f) (s0 := s0) (hsp v hv) hstkle r1 r2 hi).1
+      exact hmem1 _ (hstkio _ hm) (hstksh _ hm)
+    rw [he]
+    exact r3
+  obtain ⟨hN, hgpre, hX, hwr⟩ := C.enter (T := T) (F := F) (by rw [hsp1]) hstkP
     hstkio hstksh hshio (nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2))
-    hinreg hprec hn (fun b hb x hk => C.callee_fields h hfm1 hb hk)
+    hinreg hprec hn (fun b hb x hk => C.callee_fields h hfm1 hslw hb hk)
   have hkept := C.fields_kept hpar0 hN hstkP hfc
-  refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry hgpre hn hsub hN hX
+  refine VerifiedImgStop.call_widenAt hmeets (ιc, F) hentry hgpre hn hsub hN hX
     (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hd | hds
@@ -1233,12 +1441,14 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨hpc2, hpres, ιg', F', hag, hregs, hpost, -⟩ := hd
   have hr2 : ∀ r, s2.reg r = u.reg r := fun r => (hagu.reg r).symm
   -- (unit U22a) of the caller's stack region the callee wrote only its own: a byte above it, a slot,
-  -- is as it was (a range lent read-write lies in a borrowed range, off the stack region)
+  -- is as it was (a range lent read-write lies in a borrowed range, off the stack region), but for
+  -- (unit U22c) the ranges lent read-write from the stack
   have hm2 : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x →
-      ¬ (Spec.stackRegion s1' g.stack).mem x → s2.mem x = s.mem x := fun x hx0 hx => by
-    have hxs := hstksh x hx0
-    rw [← hagu.mem x (fun hn => hxs hn.1), ← hmem1 x (hstkio x hx0) hxs]
-    exact hm x (fun hw => hx (hwr x hx0 hw))
+      ¬ (Spec.stackRegion s1' g.stack).mem x → ¬ f.LentStk S θ g ι x → s2.mem x = s.mem x :=
+    fun x hx0 hx hl => by
+      have hxs := hstksh x hx0
+      rw [← hagu.mem x (fun hn => hxs hn.1), ← hmem1 x (hstkio x hx0) hxs]
+      exact hm x (fun hw => (hwr x hx0 hw).elim hx hl)
   refine ⟨(k + d.len / 2, f.afterCall S g θ), List.mem_singleton_self _, ?_,
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [← hagu.pc, hpc2, hra1]
@@ -1248,7 +1458,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem1 y (hfc y hy).2.1 hxs]
       exact hm y (hkept y hy)
     refine afterCall_holds hpf hgv h hok hθ1 hθ2 hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
-      (fun r hr => ?_) (fun p hp x hx => ?_) hfl2
+      (fun r hr => ?_) (fun p hp hkp x hx => ?_) hfl2
     · have hne : r ≠ Reg.ra := by
         have : ∀ r ∈ preservedRegs, r ≠ Reg.ra := by decide
         exact this r hr
@@ -1258,7 +1468,20 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       unfold read32
       congr 1
       refine readLE_congr _ _ 4 _ (fun i hi => hm2 _
-        (slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi).1 ?_)
+        (slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi).1 ?_ ?_)
+      rotate_left
+      · -- (unit U22c) a slot `afterCall` keeps misses every range lent read-write from the stack
+        obtain ⟨-, hv⟩ := slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi
+        rintro ⟨b, hb, y, hy, hrw, c', n', hr, v, hv', l1, l2⟩
+        rw [hx] at hv'
+        cases hv'
+        unfold Fn.keptSlot at hkp
+        have hk := List.all_eq_true.1 hkp b hb
+        rw [hy] at hk
+        simp only [hrw, hr, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, reduceCtorEq,
+          false_or] at hk
+        rw [hv] at l1 l2
+        omega
       obtain ⟨-, hv⟩ := slot_mem (f := f) (s0 := s0) (hsp x hx) hstkle r1 r2 hi
       have hb := stackRegion_base (s := s1') (n := g.stack) (by omega)
       have hsz' : (Spec.stackRegion s1' g.stack).size = g.stack := rfl
