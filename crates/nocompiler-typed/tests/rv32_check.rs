@@ -1605,6 +1605,18 @@ fn a_word_of_the_window_outside_the_deny_list_may_be_written() {
 }
 
 #[test]
+fn the_words_unit_u21a_opened_may_be_written() {
+    for (name, from, to) in io::STORE_OPENED {
+        let c = io_check(name, &mutate(&io::ann(name), from, to));
+        assert!(
+            c.outcome.accepted(),
+            "{name}: {to}: {:?}",
+            c.outcome.rejects
+        );
+    }
+}
+
+#[test]
 fn the_clock_registers_of_the_modem_blocks_may_be_written() {
     for (name, from, to) in io::STORE_MODEM {
         let c = io_check(name, &mutate(&io::ann(name), from, to));
@@ -1659,8 +1671,8 @@ fn a_store_that_is_not_a_writable_word_of_the_window_is_refused() {
         );
         // ios_straddle fails the window's end first, before the deny list
         let block = match *name {
-            "ios_cache" => Some("CACHE [0x600c8000, 0x600d0000)"),
-            "ios_first" => Some("MSPI0 [0x60002000, 0x60003000)"),
+            "ios_cache" => Some("CACHE [0x600c8000, 0x600c816c)"),
+            "ios_first" => Some("MSPI0 [0x60002000, 0x60002344)"),
             "ios_last" => Some("MSPI1 [0x60003000, 0x60004000)"),
             _ => None,
         };
@@ -1690,14 +1702,29 @@ fn the_firmware_functions_that_write_the_window_are_checked() {
     );
     let (_, rs, msg) = rejected("esp_reset_reason_set_hint", &wide);
     assert_eq!(rs[0], (Rule::Sp, Some(0x6)), "{msg}");
-    // a store to CACHE, a block of the deny list
-    let (_, rs, msg) = rejected(
+    // unit U21a: CACHE + 0x16c (L1_CACHE_ACS_FAIL_INT_CLR) is a word a store may write
+    let c = run(
         "esp_cache_err_clear_active_err",
         "#: fn esp_cache_err_clear_active_err []\n#:   stack  0\n",
+    )
+    .unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    // stores to FUNC_CTRL of HP_APM, LP_APM and CPU_APM, blocks of the deny list
+    let (_, rs, msg) = rejected(
+        "apm_hal_enable_ctrl_filter_all",
+        "#: fn apm_hal_enable_ctrl_filter_all [e]\n#:   in     a0: int(e)\n#:   stack  0\n",
     );
-    assert_eq!(rs, vec![(Rule::Store, Some(0xa))], "{msg}");
+    assert_eq!(
+        rs,
+        vec![
+            (Rule::Store, Some(0x8)),
+            (Rule::Store, Some(0x10)),
+            (Rule::Store, Some(0x18))
+        ],
+        "{msg}"
+    );
     assert!(
-        msg.contains("is not known to be apart from CACHE [0x600c8000, 0x600d0000)"),
+        msg.contains("is not known to be apart from HP_APM [0x60099000, 0x6009a000)"),
         "{msg}"
     );
 }
@@ -1718,7 +1745,11 @@ fn the_blocks_a_function_reads_and_writes_are_reported() {
     let c = io_check("io_guard", &io::ann("io_guard"));
     assert_eq!(blocks(&c), (vec!["BUS_MONITOR"], none.clone()));
     let c = io_check("io_last", &io::ann("io_last"));
-    assert_eq!(blocks(&c), (vec!["CACHE"], none.clone()));
+    // (0x600cfffc: since unit U21a the range of CACHE after L1_CACHE_ACS_FAIL_INT_CLR)
+    assert_eq!(
+        blocks(&c),
+        (vec!["CACHE_L1_CACHE_ACS_FAIL_INT_RAW"], none.clone())
+    );
     // a parameter anywhere in the window may be any block; one inside HP_SYSTEM only that one
     let c = io_check("io_param", &io::ann("io_param"));
     assert_eq!(

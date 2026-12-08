@@ -63,9 +63,15 @@ pub fn code(name: &str) -> Option<Code> {
         // lui a5, 0x60004; sw a0, 0(a5); ret  (0x60004000, the word after MSPI1)
         "ios_after" => &[0x47b7, 0x6000, 0xc388, 0x8082],
         // lui a5, 0x600c8; addi a5, a5, 0; li a4, 31; sw a4, 364(a5); ret
-        // (the bytes of esp_cache_err_clear_active_err: 0x600c816c, CACHE)
-        "ios_cache" => &[
+        // (the bytes of esp_cache_err_clear_active_err: 0x600c816c, CACHE's
+        // L1_CACHE_ACS_FAIL_INT_CLR, a word unit U21a opened)
+        "ios_cache_clr" => &[
             0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa623, 0x16e7, 0x8082,
+        ],
+        // lui a5, 0x600c8; addi a5, a5, 0; li a4, 31; sw a4, 4(a5); ret
+        // (0x600c8004, CACHE's L1_CACHE_CTRL, still denied)
+        "ios_cache" => &[
+            0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa223, 0x00e7, 0x8082,
         ],
         // lui a5, 0x60002; sw a0, 0(a5); ret  (0x60002000, the first word of MSPI0)
         "ios_first" => &[0x27b7, 0x6000, 0xc388, 0x8082],
@@ -170,6 +176,7 @@ pub const STORE_NAMES: &[&str] = &[
     "ios_frame",
     "ios_before",
     "ios_after",
+    "ios_cache_clr",
 ];
 
 /// (name, from, to, byte offset): a variant of `ios_param`'s `.ann` whose range for `p` reaches a
@@ -225,6 +232,63 @@ pub const STORE_REFUSED: &[(&str, &str, &str, u32)] = &[
         "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
         "1610723324 ≤ p ∧ p + 4 ≤ 1610723328",
         0,
+    ),
+    // unit U21a: p may be MSPI0 + 0x348 to + 0x350 (XTS_PHYSICAL_ADDRESS, XTS_TRIGGER,
+    // XTS_RELEASE), between XTS_DESTINATION and XTS_DESTROY
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1610621764 ≤ p ∧ p + 4 ≤ 1610621784",
+        0,
+    ),
+    // p may be INTPRI + 0x94 (CPU_INTR_FROM_CPU_1)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611419792 ≤ p ∧ p + 4 ≤ 1611419800",
+        0,
+    ),
+    // p may be CACHE + 0x168 (L1_CACHE_ACS_FAIL_INT_ENA)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611432296 ≤ p ∧ p + 4 ≤ 1611432304",
+        0,
+    ),
+];
+
+/// (name, from, to): a variant of `ios_param`'s `.ann` whose range for `p` is one of the words unit
+/// U21a cut out of MSPI0, INTPRI and CACHE; the checker accepts it.
+pub const STORE_OPENED: &[(&str, &str, &str)] = &[
+    // MSPI0 + 0x344 (XTS_DESTINATION)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1610621764 ≤ p ∧ p + 4 ≤ 1610621768",
+    ),
+    // MSPI0 + 0x354 (XTS_DESTROY)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1610621780 ≤ p ∧ p + 4 ≤ 1610621784",
+    ),
+    // MSPI0 + 0x38c (XTS_PSEUDO_ROUND_CONF)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1610621836 ≤ p ∧ p + 4 ≤ 1610621840",
+    ),
+    // INTPRI + 0x90 (CPU_INTR_FROM_CPU_0)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611419792 ≤ p ∧ p + 4 ≤ 1611419796",
+    ),
+    // CACHE + 0x16c (L1_CACHE_ACS_FAIL_INT_CLR)
+    (
+        "ios_param",
+        "1611223040 ≤ p ∧ p + 4 ≤ 1611227136",
+        "1611432300 ≤ p ∧ p + 4 ≤ 1611432304",
     ),
 ];
 

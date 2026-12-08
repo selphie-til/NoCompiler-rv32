@@ -549,13 +549,17 @@ mod tests {
         // a constant outside the window is no peripheral (strcmp's mask: lui a5, 0x7f7f8)
         assert_eq!(screen_bare(&code(&[0x87b7, 0x7f7f, RET])), Ok(()));
         // esp_cache_err_clear_active_err: lui a5, 0x600c8; addi a5, a5, 0; li a4, 31;
-        // sw a4, 364(a5) (CACHE, denied)
+        // sw a4, 364(a5) (CACHE's L1_CACHE_ACS_FAIL_INT_CLR, a word unit U21a opened)
+        let clr = [0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa623, 0x16e7, RET];
+        assert_eq!(screen_bare(&code(&clr)), Ok(()));
+        // the same with sw a4, 4(a5): CACHE's L1_CACHE_CTRL, denied
         let e = screen_bare(&code(&[
-            0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa623, 0x16e7, RET,
+            0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa223, 0x00e7, RET,
         ]))
         .unwrap_err();
         assert!(
-            e.contains("store at 0x4080000a (+0xa) writes 0x600c816c") && e.contains("CACHE"),
+            e.contains("store at 0x4080000a (+0xa) writes 0x600c8004")
+                && e.contains("CACHE [0x600c8000, 0x600c816c)"),
             "{e}"
         );
         // lui a5, 0x60004 (I2C); sw zero, -2048(a5): the address is in MSPI1, a denied block

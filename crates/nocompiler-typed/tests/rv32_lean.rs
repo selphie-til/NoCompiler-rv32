@@ -519,6 +519,14 @@ fn cases() -> Vec<(&'static str, &'static str, String, bool)> {
             true,
         ));
     }
+    for (name, from, to) in io::STORE_OPENED {
+        v.push((
+            name,
+            "a word unit U21a opened",
+            mutate(&io::ann(name), from, to),
+            true,
+        ));
+    }
     for (name, from, to, _) in io::STORE_REFUSED {
         v.push((
             name,
@@ -931,6 +939,7 @@ fn lean_decides_what_rust_decides() {
             + 2
             + io::STORE_NAMES.len()
             + io::STORE_MODEM.len()
+            + io::STORE_OPENED.len()
             + backtail::NAMES.len()
             + 1
             + 6 // unit U18b: word fields

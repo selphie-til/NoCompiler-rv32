@@ -63,14 +63,24 @@ pub const IO_HI: i128 = 0x600D_0000;
 /// MODEM_LPCON (`0x600AF000`) and I2C_ANA_MST (`0x600AF800`), the bases of
 /// `soc/esp32c61/include/modem/reg_base.h`, and around the clock registers a store may write: each
 /// range of a modem block is named by its first register (`modem_syscon_reg.h`,
-/// `modem_lpcon_reg.h`). `denied`: no store may write the block, the table `ioDeny` of
-/// `RV32/Step.lean` (units U14a and U18c), which [`io_deny`] lists and `rv32_lean.rs` checks
-/// against Lean. The other blocks are only names, for the report of the blocks a function touches
-/// ([`io_block_at`]).
-pub const IO_BLOCKS: [(&str, i128, bool); 66] = [
+/// `modem_lpcon_reg.h`). Unit U21a (docs/rv32/u21-periph-rest-design.md) cuts five words a store
+/// may write out of MSPI0 (XTS_DESTINATION, XTS_DESTROY, XTS_PSEUDO_ROUND_CONF), INTPRI
+/// (CPU_INTR_FROM_CPU_0) and CACHE (L1_CACHE_ACS_FAIL_INT_CLR); each range is named by its first
+/// register (`spi_mem_c_reg.h`, `intpri_reg.h`, `cache_reg.h`), and MSPI0 + `0x390` to + `0x3ef`,
+/// which has none, by the first one after it, REGISTERRND_ECO_HIGH. `denied`: no store may write
+/// the block, the table `ioDeny` of `RV32/Step.lean` (units U14a, U18c and U21a), which
+/// [`io_deny`] lists and `rv32_lean.rs` checks against Lean. The other blocks are only names, for
+/// the report of the blocks a function touches ([`io_block_at`]).
+pub const IO_BLOCKS: [(&str, i128, bool); 76] = [
     ("UART0", 0x6000_0000, false),
     ("UART1", 0x6000_1000, false),
     ("MSPI0", 0x6000_2000, true),
+    ("MSPI0_XTS_DESTINATION", 0x6000_2344, false),
+    ("MSPI0_XTS_PHYSICAL_ADDRESS", 0x6000_2348, true),
+    ("MSPI0_XTS_DESTROY", 0x6000_2354, false),
+    ("MSPI0_XTS_STATE", 0x6000_2358, true),
+    ("MSPI0_XTS_PSEUDO_ROUND_CONF", 0x6000_238C, false),
+    ("MSPI0_REGISTERRND_ECO_HIGH", 0x6000_2390, true),
     ("MSPI1", 0x6000_3000, true),
     ("I2C", 0x6000_4000, false),
     ("UART2", 0x6000_6000, false),
@@ -133,7 +143,11 @@ pub const IO_BLOCKS: [(&str, i128, bool); 66] = [
     ("TRACE", 0x600C_0000, false),
     ("BUS_MONITOR", 0x600C_2000, true),
     ("INTPRI", 0x600C_5000, true),
+    ("INTPRI_CPU_INTR_FROM_CPU_0", 0x600C_5090, false),
+    ("INTPRI_CPU_INTR_FROM_CPU_1", 0x600C_5094, true),
     ("CACHE", 0x600C_8000, true),
+    ("CACHE_L1_CACHE_ACS_FAIL_INT_CLR", 0x600C_816C, false),
+    ("CACHE_L1_CACHE_ACS_FAIL_INT_RAW", 0x600C_8170, true),
 ];
 
 /// The end of the `i`th block of [`IO_BLOCKS`]: the next base, or [`IO_HI`] for the last.
@@ -3199,23 +3213,36 @@ mod tests {
             io_block_at(0x600A_9C10),
             Some("MODEM_SYSCON_CLK_CONF_FORCE_ON")
         );
-        assert_eq!(io_block_at(0x600C_FFFC), Some("CACHE"));
+        assert_eq!(io_block_at(0x600C_8004), Some("CACHE"));
+        assert_eq!(
+            io_block_at(0x600C_FFFC),
+            Some("CACHE_L1_CACHE_ACS_FAIL_INT_RAW")
+        );
         assert_eq!(io_block_at(IO_HI), None);
         assert_eq!(io_block_at(IO_LO - 4), None);
         // one name per block, so the report of a function's blocks has no name twice
         let names: BTreeSet<_> = IO_BLOCKS.iter().map(|b| b.0).collect();
         assert_eq!(names.len(), IO_BLOCKS.len());
-        // the denied blocks and their sizes (base to the next base), as U14a and U18c fixed them
+        // the denied blocks and their sizes (base to the next base), as U14a, U18c and U21a fixed
+        // them
         let deny: Vec<_> = io_deny().map(|(n, _, size)| (n, size)).collect();
-        assert_eq!(deny.len(), 24);
-        assert!(deny.contains(&("CPU_APM", 0xFC00)) && deny.contains(&("CACHE", 0x8000)));
+        assert_eq!(deny.len(), 29);
+        assert!(deny.contains(&("CPU_APM", 0xFC00)) && deny.contains(&("CACHE", 0x16C)));
         assert!(deny.contains(&("PAU", 0x2000)) && deny.contains(&("PSARM_MEM_MONITOR", 0x1000)));
+        assert!(deny.contains(&("MSPI0", 0x344)) && deny.contains(&("INTPRI", 0x90)));
+        // the bytes a store may write in `[lo, hi)`
+        let open = |lo: i128, hi: i128| -> i128 {
+            io_blocks()
+                .zip(IO_BLOCKS)
+                .filter(|((_, b, _), d)| (lo..hi).contains(b) && !d.2)
+                .map(|((_, b, end), _)| end - b)
+                .sum()
+        };
         // between CPU_APM and PMU a store may write the modem clock registers only: 24 bytes
-        let open: i128 = io_blocks()
-            .zip(IO_BLOCKS)
-            .filter(|((_, b, _), d)| (0x6009_A000..0x600B_0000).contains(b) && !d.2)
-            .map(|((_, b, end), _)| end - b)
-            .sum();
-        assert_eq!(open, 0x18);
+        assert_eq!(open(0x6009_A000, 0x600B_0000), 0x18);
+        // U21a: three words of MSPI0, one of INTPRI, one of CACHE
+        assert_eq!(open(0x6000_2000, 0x6000_3000), 0xC);
+        assert_eq!(open(0x600C_5000, 0x600C_8000), 0x4);
+        assert_eq!(open(0x600C_8000, IO_HI), 0x4);
     }
 }

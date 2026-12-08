@@ -555,16 +555,17 @@ fn safe_check_rejects_with_the_rule_and_the_offset() {
     assert!(module.contains("example : fn.instr code 9 = false"));
 }
 
-/// A store to a block of the peripheral window that no store may write (U14c, CACHE) is a `[store]`
-/// rejection that names the block, and `safe prove` does not run Lean.
+/// A store to a block of the peripheral window that no store may write (U14c; HP_APM since unit
+/// U21a opened the CACHE word this test used) is a `[store]` rejection that names the block, and
+/// `safe prove` does not run Lean.
 #[test]
 fn safe_check_and_prove_refuse_a_store_to_a_denied_block() {
     let elf = fixture_elf();
     let dir = Scratch::new("reject-deny");
-    let ann = dir.path("clear.ann");
+    let ann = dir.path("apm.ann");
     std::fs::write(
         &ann,
-        "#: fn esp_cache_err_clear_active_err []\n#:   stack  0\n",
+        "#: fn apm_hal_enable_ctrl_filter_all [e]\n#:   in     a0: int(e)\n#:   stack  0\n",
     )
     .unwrap();
     for cmd in ["check", "prove"] {
@@ -573,18 +574,18 @@ fn safe_check_and_prove_refuse_a_store_to_a_denied_block() {
             cmd,
             &elf,
             "--function",
-            "esp_cache_err_clear_active_err",
+            "apm_hal_enable_ctrl_filter_all",
             "--ann",
             &ann,
         ]);
         let all = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{all}{}", stderr(&out));
         assert!(
-            all.contains("esp_cache_err_clear_active_err: REJECTED esp_cache_err_clear_active_err+0xa (0x420012a8): [store] "),
+            all.contains("apm_hal_enable_ctrl_filter_all: REJECTED apm_hal_enable_ctrl_filter_all+0x8 (0x42008d70): [store] "),
             "{all}"
         );
         assert!(
-            all.contains("is not known to be apart from CACHE [0x600c8000, 0x600d0000), a block no store may write"),
+            all.contains("is not known to be apart from HP_APM [0x60099000, 0x6009a000), a block no store may write"),
             "{all}"
         );
     }
@@ -2630,10 +2631,10 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         (out.status.code(), all)
     };
     for cmd in ["check", "prove"] {
-        // stores into CACHE, a block of ioDeny (unit U14d): the model has no step for the store, so
-        // the contract could not hold; refused, and the message says what the screen checks and
-        // that it is no proof
-        let a = ann_for("esp_cache_err_clear_active_err");
+        // stores into HP_APM, a block of ioDeny (unit U14d; CACHE's word before unit U21a opened
+        // it): the model has no step for the store, so the contract could not hold; refused, and
+        // the message says what the screen checks and that it is no proof
+        let a = ann_for("apm_hal_enable_ctrl_filter_all");
         let (code, all) = run(
             cmd,
             &[
@@ -2647,7 +2648,7 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         );
         assert_eq!(code, Some(1), "{cmd}: {all}");
         assert!(
-            all.contains("esp_cache_err_clear_active_err: REJECTED [assume] the 4-byte store at 0x420012a8 (+0xa) writes 0x600c816c, in the peripheral window, but CACHE [0x600c8000, 0x600d0000) is a block no store may write (ioDeny)")
+            all.contains("apm_hal_enable_ctrl_filter_all: REJECTED [assume] the 4-byte store at 0x42008d70 (+0x8) writes 0x600990c4, in the peripheral window, but HP_APM [0x60099000, 0x6009a000) is a block no store may write (ioDeny)")
                 && all.contains("What the screen checks:")
                 && all.contains("not a proof"),
             "{cmd}: {all}"
