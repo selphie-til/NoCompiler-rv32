@@ -390,6 +390,77 @@ __call_systimer_hal_init: proved (closed set of 3: ...; calls rom:systimer_hal_i
 - 呼び出し元の 2 つの借用から 1 つずつ貸し、一方が `rw` のとき、2 つが離れていることは呼び出し元の入口の制約に書かないと示せない（`Fn.globFacts` は `Separated` を持たない）。大域を持つ呼び出し元が範囲を貸すときも、離れていることを入口の制約に書く（`where 4 ∣ h ∧ (h + 4 ≤ 1082167332 ∨ 1082167336 ≤ h)`）。
 - 表の項の呼び出しの拒否の文は、実装が借用を持つときも `--assume rom:NAME=FILE.ann` を案内する。その `--assume` は上のとおり拒否される。
 
+## U22b の完了
+
+2026-12-08。(L2) を入れた。信頼の根拠（`Spec`、`Step`、`Sem`、`Isa`、`Machine`、`Adequacy`、`Stop`）と共有の `Typed` は変えていない。変えたのは検査器（`RV32/Check.lean`）と、信頼の根拠の外にある健全性の証明（`Sound/Call.lean`、`Sound/Tail.lean`、`Sound/Main.lean`）だけである。CI は走らせていない（push していない）。U22c（スタックの範囲、LEND-1）と U22d（`coverage.py` の模型）には手を付けていない。
+
+### 規則（`RV32/Check.lean`）
+
+- `lendCap`：`ro` の範囲はフィールドを持ってよい。出口のフィールドは、ないか入口と同じ（Rust の書き出しは `->` のない借用の出口のフィールドを入口のものにする）。バイトのフィールドと、フィールドを持つ `rw` の範囲は貸さない。
+- `Fn.callInst`（`Fn` の中に移した）：callee のパラメータを `in` レジスタで決め、決まらないものは、そのパラメータを型に持つ callee の最初のフィールドの番地にある呼び出し元のフィールドで決める（`Fn.fieldInst`、`instBy`）。信頼しない手がかりで、具体化の結果は以下の規則と `in` レジスタと入口の制約で確かめる。
+- `Fn.missesFields`：`rw` で貸す範囲は、呼び出し元のどのフィールドの 4 バイトとも離れている。
+- `Fn.fieldsLent`：callee の各フィールドは、貸す範囲の中にあり、4 バイト境界にあり、同じ番地にある呼び出し元のフィールドと 2^32 を法として等しい（`fieldTy` と `entEq`）。
+- `Fn.lendOk` の貸す範囲の枝は `lendsFrom ∧ missesGlobs ∧ (ro ∨ missesFields) ∧ fieldsLent`。U18a の `fieldless`（フィールドを持つ関数は呼び出しをしない）は消した。`callAfter` と `tailOk` は同じ規則を使う。
+
+### 健全性（`Sound/Call.lean`、`Sound/Tail.lean`）
+
+- `lendCap_spec` は「フィールドがないか、`ro` でバイトのフィールドがない」を返す。`callee_shape` からフィールドの条件を外した。
+- `LendCtx.callee_fields`：呼び出し命令の後の状態でも呼び出し元のフィールドは成り立つ（変わるのは窓と共有のバイトだけで、`FieldsClear` によりフィールドはどちらとも交わらない）。そこから callee のフィールドが入口で成り立つ。`LendCtx.enter` はこれを callee の前提に使う。
+- `LendCtx.fields_kept`：callee は呼び出し元のフィールドのバイトを書かない。`rw` で貸した範囲はフィールドと離れ、大域と窓はフィールドが交わらないバイトで、callee のスタックは呼び出し元のスタックの領域の中にある。これで戻った後も `Holds.fields` が成り立つ。末尾呼び出しでは出口のフィールドに使う。
+- `Fn.callInst_spec`、`instBy_spec`、`fieldTy_spec`、`fieldTy_vars`、`maxVar_lt` を足し、`fieldsHold_of_fieldless` を消した。`call_sound` と `tail_sound` は `FieldsClear` を受け取る（`Sound/Main.lean` が渡す）。
+- 公理は標準の 3 つだけ。`sorry|admit|axiom|native_decide` の件数は 4 のまま。
+
+### Rust と CLI
+
+- `rv32/check.rs`：`lend_cap`、`field_inst`、`call_inst`、`misses_fields`、`fields_lent`、`lend_ok`。`fieldless` と `FIELDS_CALL` は消した。拒否の文は次の 5 つ。
+  - パラメータが決まらない：`the callee's parameter `i` is not given by an `in` register as `int(i)`, nor by a field of this function at the address of a field of the callee of type `int(i)` (unit U22b)`
+  - 値が違う：`... and the callee's field at + 4 is 0x60009000, but this function's field at o + 4 is 0x60008000 (mod 2^32)`
+  - 呼び出し元にフィールドがない：`... where this function has no field to lend it ...`
+  - `rw` の範囲がフィールドと交わりうる：`... which is read-write and is not known to miss this function's field word at h + 0 ...`
+  - callee の `rw` の範囲にフィールド：`... it is read-write and has fields ...`
+- `tests/rv32/fixtures/`：`esp_task_wdt_impl_timer_feed.ann`、`esp_task_wdt_impl_timer_restart.ann`、`esp_task_wdt_impl_timeout_triggered.ann`（ファームウェア、`stack 16`）、ROM の `wdt_hal_write_protect_disable.ann`、`wdt_hal_write_protect_enable.ann`、`wdt_hal_feed.ann`、`wdt_hal_enable.ann`、`wdt_hal_handle_intr.ann`（`stack 0`）、`modem_clock_modem_adc_common_fe_configure.ann`、`modem_clock_modem_private_fe_configure.ann`。
+
+### 対象の結果
+
+手元（macOS、RAM 8GB）。`--rom esp32c61_rev100_rom.elf` で、表の項 `__call_wdt_hal_*` は自動で集合に入る。
+
+| 関数 | 集合 | 結果 | 時間 | 最大常駐 |
+| --- | --- | --- | --- | --- |
+| `esp_task_wdt_impl_timer_feed` | 7（ROM の 3 関数と表の項 3） | `proved` | 12.2 秒 | 2.3GB |
+| `esp_task_wdt_impl_timer_restart` | 9（ROM の 4 関数と表の項 4） | `proved` | 17.1 秒 | 2.7GB |
+| `esp_task_wdt_impl_timeout_triggered` | 7（ROM の 3 関数と表の項 3。最後は `t1` による末尾呼び出し） | `proved` | 5.5 秒 | 2.4GB |
+| `modem_clock_modem_adc_common_fe_configure` | 2（`modem_clock_hal_enable_modem_common_fe_clock`） | `proved` | 5.3 秒 | 2.0GB |
+| `modem_clock_modem_private_fe_configure` | 2（`modem_clock_hal_enable_modem_private_fe_clock`） | `proved` | 5.1 秒 | 2.5GB |
+
+集合の各関数（ROM の `wdt_hal_*` と表の項を含む）がすべて `proved` になった。
+
+タスクウォッチドッグの 3 関数の `.ann` は `{0: int(i), 4: int(0x60008000)}`、`1 ≤ i ∧ i ≤ 2` で、ROM の関数の `i` は `in` レジスタになく、呼び出し元のフィールドから決まる（`fieldInst`）。作業の指示は TIMG0 と TIMG1 の両方（`4: int(d)`、`d` は 0x60008000 か 0x60009000）だったが、レジスタの番地をパラメータにすると、検査器（Rust と Lean）は受理するのに Lean のカーネル検査が 600 秒で終わらなかった。そのため TIMG0 に固定した。TIMG1 は覆っていない。
+
+- 試した形：`d = 0x60008000 ∨ d = 0x60009000`、`0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 0x1000 ∣ d`、`... ∧ 4 ∣ d`。どれも timer_feed の集合が 300〜600 秒で時間切れ。
+- ROM の関数を 1 つずつ証明すると通る（`wdt_hal_feed` は 20.0 秒、`write_protect_*` も `proved`）。
+- 切り分け：同じモジュールで `fn_i.check code` を 1 つずつ `decide +kernel` にすると各 10 秒前後、2 つの定理に分けると合わせて 22 秒。ところが `Prog.ok code [fn_2, fn_4]` や `(fn_2.check code && fn_4.check code) = true` を 1 つの `decide +kernel` にすると 60〜100 秒で終わらない。1 回のカーネルの判定の中で、パラメータの番地を含む検査が重なると時間が線形より速く増える。原因は調べていない。直すには書き出すモジュールの形（`chk` を関数ごとに分けるなど）を変える必要があり、U22b の範囲の外なので、人間の判断を待つ。
+- TIMG0 に固定した根拠：ファームウェアの `esp_task_wdt_impl_timer_allocate` は `wdt_hal_init(&hal, 1, 20000, 1)` を呼ぶ（0x42008380、表の項 `__call_wdt_hal_init` を通る）。ROM の `wdt_hal_init` は、インスタンス 1 のとき `inst` に 1、`mwdt_dev` に 0x60008000 を書く（0x4002035e〜0x4002036c）。どちらも逆アセンブルで確かめた。`i` を 1 に固定しないのは、ROM の関数の `i` を呼び出し元のフィールドから決める経路を対象の上で使うためである。
+
+### テスト
+
+- `lean/TypedTests/RV32LendField.lean`（手書きの parcel）：受理は、フィールドを貸す呼び出し（`MeetsStop`）、末尾呼び出し（`Meets`）、`in` レジスタにないパラメータをフィールドから決める呼び出し（`q = 7`）、フィールドを持つ関数がフィールドから離れた `rw` の範囲を貸す呼び出し（`Meets`）。拒否は、値の違うフィールド、呼び出し元にフィールドがない（`callInst ... = none` も確かめる）、オフセット 4 のフィールド、フィールドの語に重なる `rw` の範囲（`missesFields ... = false` も確かめる）。定理の公理は標準の 3 つ。`RV32Lend.lean` の「呼び出し元にフィールド」の拒否は、「callee の `ro` の範囲にフィールドがあり、呼び出し元にない」の拒否に替えた。`RV32Field.lean` の `fsWith` は、フィールドを持つ関数の呼び出しが受理されることを確かめる形にした。
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`a_call_lends_word_fields`（timer_feed の集合の受理、パラメータが決まらない、値が違う、`rw` の範囲がフィールドに重なると拒否し隣なら受理、callee の `rw` の範囲にフィールド、`PAU_instance` の callee（`pau_hal_set_regdma_wait_timeout`、`{0: int(0x60093000)}`）と `__esp_sys_init_fn_init_disable_rtc_wdt` の callee（`wdt_hal_write_protect_disable`、`{0: int(0), 4: int(0x600B1C00)}`）が `ioDeny` で `[store]` になる）。U18b の「フィールドを持つ関数は呼び出しをしない」のテストは受理を確かめる形にした。
+- `crates/nocompiler-typed/tests/rv32_lean.rs`：`lean_decides_callee_globals` に 4 つの集合を足した（`LendFieldOk` は Lean が `proved`、`LendFieldWrong`、`LendFieldNone`、`LendFieldRw` は Lean も `Prog.ok` を拒否）。Lean の実行は今までどおり 1 回。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_a_call_that_lends_fields`（フィールドのない呼び出し元は終了コード 1、`esp_task_wdt_impl_timeout_triggered` の閉じた集合の 7 行が `proved`）。Lean の実行は 1 回。
+
+- 結果（手元）：`lake build`（689 ジョブ）成功。`cargo test -p nocompiler-typed -p nocompiler-rel` は 189 件成功（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`SKIPPED` なし）。CLI の `--test rv32` は 44 件成功（`--test-threads=2`）。U18b の `safe_prove_refuses_word_fields_it_cannot_prove` から「フィールドを持つ関数が呼び出しをする」の拒否を外した（U22b で受理されるため）。`coverage.py` の自己検査は `--rom` の有無とも ok で、表は変えていない（模型の直しは U22d）。`cargo fmt --check`、`cargo clippy -D warnings` 成功。`sorry|admit|axiom|native_decide` の件数は 4 のまま。Lean の ISA のファイルは変えていないので `check-decode.py` は走らせていない。
+- 一括証明（`.ann` の 200 個）：OK は 187 から 197（増えたのは上の 5 関数と ROM の `wdt_hal_*` の 5 つ）。EXP は `__udivdi3`、`__umoddi3`。BAD の `nc_sum_contradiction` は U22a と同じ理由（一括証明のスクリプトが `.ann` の名前を記号の名前に使う）。
+
+### 同じであることの確認
+
+一括証明の 197 の集合について、`safe check --export-lean` の出力を U22b の前（U22a の Rust で作ったバイナリ）と後で比べた。フィールドを貸さない 192 の集合（U22a からある 187 と、ROM の `wdt_hal_*` だけの 5 つ）では、Lean のモジュールと `checked` の行（問い合わせの数を含む）がすべてバイト単位で同じ。違うのはフィールドを貸す 5 つの集合だけで、前のバイナリはこれを拒否する（`the callee's parameter `i` is not given by an `in` register`、`a tail call ...: the callee ... has a signature a call cannot use`）。
+
+### 残ること
+
+- TIMG1：上の「対象の結果」のとおり、レジスタの番地をパラメータにした `.ann` は Lean の検査が終わらない。書き出すモジュールで `chk` を関数ごとに分ければ線形に戻る見込みだが、確かめていない（同じモジュールの検査を 2 つの定理に分けると 22 秒だった）。モジュールの形と監査が固定する文面が変わるので、人間の判断が要る。
+- 「呼び出し元にフィールドがない」の文（`where this function has no field to lend it`）は Lean のテスト（オフセット 4 のフィールド）で確かめた。ファームウェアの関数でこの文になる例は作っていない（フィールドから決まるパラメータが先に `fieldInst` で拒否されるため）。
+- callee の `rw` の範囲はフィールドを持てない。フィールドを持つ範囲に書く callee（HAL の初期化など）は U22b の対象外である。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U9、U15、U18、U20、2026-12-08 の「U21 の後に広げる規則」）
