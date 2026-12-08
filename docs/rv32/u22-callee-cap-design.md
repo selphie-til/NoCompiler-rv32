@@ -461,6 +461,79 @@ __call_systimer_hal_init: proved (closed set of 3: ...; calls rom:systimer_hal_i
 - 「呼び出し元にフィールドがない」の文（`where this function has no field to lend it`）は Lean のテスト（オフセット 4 のフィールド）で確かめた。ファームウェアの関数でこの文になる例は作っていない（フィールドから決まるパラメータが先に `fieldInst` で拒否されるため）。
 - callee の `rw` の範囲はフィールドを持てない。フィールドを持つ範囲に書く callee（HAL の初期化など）は U22b の対象外である。
 
+## U22c の完了
+
+2026-12-08。(L3) を入れた。信頼の根拠（`Spec`、`Step`、`Sem`、`Isa`、`Machine`、`Adequacy`、`Stop`）と共有の `Typed` は変えていない。変えたのは検査器（`RV32/Check.lean`）と、信頼の根拠の外にある健全性の証明（新しい `Sound/Nest.lean`、`Sound/Call.lean`、`Sound/Tail.lean`）だけである。`Perm.Nest` の変種は設計では `RV32/Call.lean` に置く予定だったが、`VerifiedImgStop.call_widen`（`RV32/Stop.lean`）の版も要るので、両方を import する `Sound/Nest.lean` に置いた。CI は走らせていない（push していない）。U22d（`coverage.py` の模型）には手を付けていない。
+
+### 規則（`RV32/Check.lean`）
+
+- `Fn.stackRange`：callee の範囲を θ で具体化した `[B, B + L)` が、`B = sp₀ + c`（`offOf`）、`L` が数 `n`、その点の sp が `sp₀ + d` で `-stack ≤ d ≤ c`、`0 ≤ n`、`c + n ≤ 0` のとき、スタックの範囲 `(c, n)` を返す。数だけを見て、問い合わせはしない。
+- `Fn.stackFieldsLent`：callee の各フィールドは語のフィールドで、範囲の中にあり、`c + off` が 4 の倍数で、`c + off` のスロットの型と 2^32 を法として等しい（`entEq`）。
+- `Fn.lendOk` に引数 `stk` を足した。貸す範囲の枝は「引数の借用から（U22a、U22b の条件）」か「`stk` が真で、スタックから（`lendsStack`）」。`callAfter` は `stk = true`、`tailOk` は `stk = false`（末尾呼び出しではフレームがもうない）。スタックの範囲には `missesGlobs` と `missesFields` を求めない（スタックの領域は大域、窓、フィールドと交わらない。健全性で示す）。
+- `Fn.keptSlot`、`afterCall`：`rw` でスタックから貸した範囲と交わるスロットを、呼び出しの後の型から消す。数で比べる。
+- `Fn.fieldInst`：呼び出し元のフィールドがないときは、その番地のスロットの型を使う（`slotTy`。信頼しない手がかり）。
+- 引数の枝が先なので、スタックを貸さない今の集合では、規則の判定も問い合わせも変わらない（下の「同じであることの確認」）。
+
+### 健全性（`Sound/Nest.lean`、`Sound/Call.lean`、`Sound/Tail.lean`）
+
+- `Perm.NestAt Pg P`：callee の各範囲は、呼び出し元の範囲の中にある（`rw` なら `rw` の範囲）か、各バイトが呼び出し元のスタックの領域にあって callee のスタックの領域の上端（呼び出しの時点の sp、`Perm.top`）以上にある。スタックの領域と共有のバイトの条件は `Perm.Nest` と同じ。
+- `NestAt.readableAt`、`writableAt`、`instrOk`：callee の sp が自分の範囲にある（`spOk`）とき、callee が触れてよいバイトは呼び出し元もその sp で触れてよい。貸したバイトは上端以上、上端は sp 以上なので `Perm.stackAt` になる。状態の sp が効くのはここだけなので、`Step.nestAt_up` は callee の sp の条件を受け取る。callee の実行の各状態はこれを満たす（`Step.inv`）。
+- `NestAt.stk`：sp の範囲と、sp の上げ下げで動くバイト（`Perm.lost`、`gained`）はスタックの領域しか読まないので、範囲を空にした `Perm.stkPart` について `Perm.Nest` が成り立ち、`RV32/Call.lean` の補題をそのまま使える。
+- `Step.nestAt_down`、`Reach.bindAt`、`VerifiedImgStop.call_widenAt`：`Step.nest_down`、`Reach.bind`、`VerifiedImgStop.call_widen` の `NestAt` 版。
+- `StackAt`、`stackRange_sound`：呼び出しの点では、sp の変数が入口の sp で 16 の倍数、sp は `sp₀ + d`（`Holds.reg`、`offOf_sound`、`spLe`）。そこから、スタックから貸す範囲は番地空間にあり、各バイトが呼び出し元のスタックの領域にあって呼び出しの時点の sp 以上にある。
+- `LendCtx` に `stk` と呼び出しの時点の sp `e` を足した。`LendCtx.lent_cases`（どちらの枝か）、`cover`（範囲は呼び出し元の範囲の中か、スタックの領域の `e` 以上。`rw` なら `Fn.LentStk`）、`range_cases`（3 つ目の場合）、`nest`（`NestAt` を返す）、`enter`（呼び出し元のスタックで callee が書けるのは、自分のスタックの領域か `rw` で貸した範囲）、`callee_fields`（スタックの範囲のフィールドはスロットから。呼び出し命令の後もスロットの語は変わらない）、`fields_kept`（スタックのバイトはフィールドと交わらない）。
+- `call_sound`：`hm2` は「callee のスタックの領域でも `LentStk` でもないバイトは変わらない」。`afterCall` に残すスロットは `keptSlot` で `rw` の範囲と離れるので変わらない。`Fn.callInst_spec` はスロットの型の変数も新しい変数より小さいことを示す（`Ty.le_maxVar_slot`）。
+- `tail_sound`：U22b の `callInst_slots`（`rfl`）は、`fieldInst` がスロットを読むようになって成り立たない。末尾呼び出しの点では sp が入口の sp なので、`slotsAbove` によりスロットはない（`slots_nil`）。これで同じ結論を得る。
+- 公理は標準の 3 つだけ。`sorry|admit|axiom|native_decide` の件数は 4 のまま。
+
+### Rust と CLI
+
+- `rv32/check.rs`：`stack_range`、`stack_fields_lent`、`kept_slot`、`lend_ok`（引数の枝を `lends_from_args`、組の分離を `lend_sep_msg` に分けた）、`field_inst`、`after_call`、`call_after` と `tail_ok`（`stk`）。
+- 番地を持ち続ける callee の発見法（質問 4 の (a)、定理の外）：`Fn::keeps_borrow` は、検査した記録の各点で、自分のスタックの外へのストアの値の型が、借用の基底の変数を含むかを見る。型のない語は見ない。`Callee::keeps` は、その関数自身か、集合の中で呼ぶ関数のどれかがそうなら理由を持つ。`--assume` の callee は常に持つ。スタックの範囲を貸すのは `keeps` が `None` の callee だけ。表の項 `__call_X` は ROM の関数を呼ぶので、ROM の関数の理由を受け継ぐ。
+- 拒否の文：
+  - フィールドがスロットの型と違う：`... a range of this function's stack, and the callee's field at + 4 is 1610645504, but this function's slot at sp0 - 20 is 1610649600 (mod 2^32)`
+  - スロットがない：`... where this function has no slot (a word it stored there with a known type) to lend it (unit U22c)`
+  - 末尾呼び出し：`..., a range of this function's stack: the stack is lent at a call, not at a tail call (the frame is gone at the jump, unit U22c)`
+  - 番地を持ち続ける callee：`..., a range of this function's stack, and the callee calls `wdt_hal_write_protect_enable`, which stores a0 at 0x40020654, a word that holds the address of a range it borrows; the address of the stack is not lent to a callee that may keep it (a heuristic, outside the theorem: LEND-1 in docs/isa/trust.md, unit U22c)`
+  - 引数の借用の枝の文（`no argument borrow of this function is known to hold it`）の括弧書きを、スタックを貸す条件を言う形に変えた。
+- `tests/rv32/fixtures/`：`esp_panic_handler_disable_timg_wdts.ann`（`stack 32`、引数なし）と、ROM の `wdt_hal_write_protect_disable.timg.ann`、`wdt_hal_disable.timg.ann`、`wdt_hal_write_protect_enable.timg.ann`。U22b の `wdt_hal_*.ann`（TIMG0 に固定）は変えていない。`.timg` の 3 つは `{0: int(i), 4: int(d)}`、`1 ≤ i ∧ i ≤ 2 ∧ 0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 4 ∣ d` で、入口の制約に `4 ∣ h` を書かない（呼び出し元の `ent` はスタックの番地の境界を `spFacts` なしでは示せない。callee の中では +0 のフィールドが 4 バイト境界を与える）。
+- `docs/isa/trust.md`：「Lending the stack」の項と LEND-1。`docs/typed/cli.md`：「a callee is not lent a range of the caller's stack」を直し、スタックを貸す段落を足した。
+
+### 対象の結果
+
+手元（macOS、RAM 8GB）。`--rom esp32c61_rev100_rom.elf` で、表の項 `__call_wdt_hal_*` は自動で集合に入る。
+
+| 集合 | 結果 | 時間 | 最大常駐 |
+| --- | --- | --- | --- |
+| `esp_panic_handler_disable_timg_wdts` と ROM の `.timg` の 3 関数と表の項 3（7） | すべて `proved` | 39.6 秒 | 3.5GB |
+| ROM の `.timg` の 3 関数だけ（3） | すべて `proved` | 17.0 秒 | 未計測 |
+| ROM の `write_protect_disable`、`write_protect_enable` の `.timg` の 2 つ（2） | すべて `proved` | 8.0 秒 | 未計測 |
+| ROM の `write_protect_enable` の `.timg` だけ（1） | `proved` | 15.2 秒 | 未計測 |
+
+最大常駐は `/usr/bin/time -l` の値で、`nocompiler` と Lean を合わせた値である。
+
+TIMG1 も覆った。U22b では、レジスタの番地をパラメータにした `.ann` は Lean の検査が 600 秒で終わらなかった。U22c の調査でも、`4: int(0x60007000 + 4096i)`（レジスタを `i` で決める形、`4 ∣ h` あり）の ROM の 2 関数の集合は 600 秒で終わらず（最大常駐 0.06GB、Lean は 0.5GB 前後で CPU を使い続けた）、1 関数なら 48.2 秒（最大常駐 2.5GB）だった。`d` を別のパラメータにして区間で縛り、`4 ∣ h` を外した形（上の `.timg`）では、1 関数 15 秒、3 関数 17 秒、7 関数 40 秒で終わった。U22b の「試した形」には同じ区間の形があり、そのときは timer_feed の集合が 300〜600 秒で時間切れだった。違いは、U22b の呼び出し元はフィールドを持ち `4 ∣ o` を入口の制約に持つこと、ROM の関数に `4 ∣ h` があることである。どれが効いているかは切り分けていない。
+
+ほかに新たに受理される関数は調べていない。一括証明の集合（下の「同じであることの確認」）では受理と拒否が前と同じで、増えたのは新しい `.ann` の `esp_panic_handler_disable_timg_wdts` の集合だけである。`.ann` のない関数で増えるものの見積もりは U22d の模型で行う。
+
+### テスト
+
+- `lean/TypedTests/RV32LendStack.lean`（手書きの parcel）：受理は、フレームの 1 バイトを `rw` で貸す呼び出し（`Meets`、`afterCall` が ra のスロットを残すことも確かめる）と、フレームの語をフィールド付きで `ro` で貸し、callee のパラメータをスロットの型 7 から決める呼び出し（`MeetsStop`、`callInst` も確かめる）。拒否は、呼び出しの時点の sp より下の範囲と入口の sp をまたぐ範囲（`stackRange = none`）、末尾呼び出し（`lendOk ... false = false`、`true` なら受理）、ra のスロットを `rw` で貸す呼び出し（`afterCall` がスロットを消し、`ret` が拒否される）。定理の公理は標準の 3 つ。
+- `crates/nocompiler-typed/tests/rv32_check.rs`：`a_call_lends_a_range_of_the_stack`（7 関数の集合の受理、callee のフィールドをスロットと違う数にすると拒否、ROM の `wdt_hal_write_protect_enable` の `sw zero, 100(a5)` を `sw a0, 100(a5)` に書き換えた ROM で発見法が拒否）。
+- `crates/nocompiler-cli/tests/rv32.rs`：`safe_prove_proves_a_call_that_lends_the_stack`（`wdt_hal_disable` のレジスタを TIMG0 に固定すると 2 つ目の文脈で終了コード 1、`.timg` の集合の 7 行が `proved`）。Lean の実行は 1 回。
+
+- 結果（手元）：`lake build`（693 ジョブ）成功。`cargo test -p nocompiler-typed -p nocompiler-rel` は 190 件成功（`NOCOMPILER_REQUIRE_RV32_ORACLES=1`、`SKIPPED` なし、237 秒、最大常駐 1.8GB）。CLI の `--test rv32` は 45 件成功（`--test-threads=2`、281 秒、最大常駐 2.8GB）。`coverage.py` の自己検査は `--rom` の有無とも ok で、表は変えていない（模型の直しは U22d）。`cargo fmt --check`、`cargo clippy -D warnings` 成功。`sorry|admit|axiom|native_decide` の件数は 4 のまま。Lean の ISA のファイルは変えていないので `check-decode.py` は走らせていない。`rv32_lean.rs`（Rust と Lean の判定の一致を 1 回の Lean で確かめるテスト）にはスタックを貸す集合を足していない。受理は CLI のテストが Lean で確かめ、拒否の Lean 側は `RV32LendStack.lean` の parcel だけである。
+
+### 同じであることの確認
+
+U22b の一括証明の集合（`scratchpad/u22b/sweep.txt` の 200 行）について、`safe check --export-lean` の出力を U22c の前（`bb861c6b` の Rust で作ったバイナリ）と後で比べた。書き出した Lean のモジュール 197 個はすべてバイト単位で同じ。`checked` の行は、問い合わせの数だけが 2 つの集合で 1 増えた（`vListInitialise` 31 から 32、`vTaskGetSnapshot` 187 から 188）。発見法が、借用の基底の変数を含む値のストアを見つけ、その点が死んでいないかを 1 回問い合わせたためである（どちらもリストの番地を自分の中に書く）。判定と書き出しは変わらない。
+
+### 残ること
+
+- 発見法は型のある語しか見ない。番地をマスクしたり、検査器が追わない命令で作った語を書く callee は見逃す。定理の外である（LEND-1）。
+- フィールドのない `rw` の範囲をスタックから貸す関数はまだ実例がない（手書きの parcel だけ）。`mulShiftAll64` は join で保存レジスタに型を書けない件が残る。
+- U22b の TIMG0 に固定した `.ann`（タスクウォッチドッグ）は変えていない。`.timg` の形で TIMG1 も覆えるかは試していない（呼び出し元の `4 ∣ o` などの違いがある）。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U9、U15、U18、U20、2026-12-08 の「U21 の後に広げる規則」）
