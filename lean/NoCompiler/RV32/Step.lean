@@ -82,9 +82,20 @@ def ioWindow : Region := ⟨0x60000000, 0xD0000⟩
       PMU's base every byte is denied except four ranges of clock registers (24 bytes), which a store
       may write: MODEM_SYSCON + `0x4` (CLK_CONF) and + `0x14` (CLK_CONF1), MODEM_LPCON + `0x4` to + `0xF`
       (the low-power clock selects) and + `0x18` (CLK_CONF). Each denied range there is named by its first
-      register, and I2C_ANA_MST (`0x600AF800`) runs to PMU. -/
+      register, and I2C_ANA_MST (`0x600AF800`) runs to PMU;
+    * (unit U21a, docs/rv32/u21-periph-rest-design.md) four more words a store may write, each cut out
+      of its block: MSPI0 + `0x344` (XTS_DESTINATION), + `0x354` (XTS_DESTROY) and + `0x38C`
+      (XTS_PSEUDO_ROUND_CONF), the manual-encryption registers of XTS_AES; INTPRI + `0x90`
+      (CPU_INTR_FROM_CPU_0), which raises the cross-core software interrupt (assumption IO-4 of
+      docs/isa/trust.md); CACHE + `0x16C` (L1_CACHE_ACS_FAIL_INT_CLR), which clears the cache access
+      error interrupt. A denied range after an open word is named by its first register
+      (`spi_mem_c_reg.h`, `intpri_reg.h`, `cache_reg.h`); MSPI0 + `0x390` to + `0x3EF` has no register,
+      so the last MSPI0 range is named by the first one after it, REGISTERRND_ECO_HIGH (+ `0x3F0`). -/
 def ioDeny : List Region :=
-  [ ⟨0x60002000, 0x1000⟩    -- MSPI0
+  [ ⟨0x60002000, 0x344⟩     -- MSPI0
+  , ⟨0x60002348, 0xC⟩       -- MSPI0_XTS_PHYSICAL_ADDRESS
+  , ⟨0x60002358, 0x34⟩      -- MSPI0_XTS_STATE
+  , ⟨0x60002390, 0xC70⟩     -- MSPI0_REGISTERRND_ECO_HIGH
   , ⟨0x60003000, 0x1000⟩    -- MSPI1
   , ⟨0x60010000, 0x3000⟩    -- INTMTX
   , ⟨0x6001A000, 0x1000⟩    -- PSARM_MEM_MONITOR
@@ -106,8 +117,10 @@ def ioDeny : List Region :=
   , ⟨0x600B3400, 0x400⟩     -- LP_TEE
   , ⟨0x600B3800, 0x800⟩     -- LP_APM
   , ⟨0x600C2000, 0x3000⟩    -- BUS_MONITOR
-  , ⟨0x600C5000, 0x3000⟩    -- INTPRI
-  , ⟨0x600C8000, 0x8000⟩ ]  -- CACHE
+  , ⟨0x600C5000, 0x90⟩      -- INTPRI
+  , ⟨0x600C5094, 0x2F6C⟩    -- INTPRI_CPU_INTR_FROM_CPU_1
+  , ⟨0x600C8000, 0x16C⟩     -- CACHE
+  , ⟨0x600C8170, 0x7E90⟩ ]  -- CACHE_L1_CACHE_ACS_FAIL_INT_RAW
 
 /-- The byte at `x` is a byte of the peripheral window. -/
 def ioMem (x : Word) : Prop := ioWindow.mem x

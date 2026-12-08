@@ -11,15 +11,17 @@ change.
   `lui a4, 0x60095` (HP_SYSTEM), `c.lw a5, 0(a4)`, `c.andi a5, -2`, `c.sw a5, 0(a4)`, `ret`. It
   meets the safety-only signature.
 * `esp_cache_err_clear_active_err` (0x4200129e, flash, real bytes): `sw a4, 364(a5)` to
-  `0x600C816C`, CACHE, a block of `ioDeny`: refused at the store.
+  `0x600C816C`, CACHE's L1_CACHE_ACS_FAIL_INT_CLR, a word unit U21a cut out of the CACHE block: it
+  meets the safety-only signature. The same bytes with `sw a4, 4(a5)`, to `0x600C8004`
+  (L1_CACHE_CTRL, still denied), are refused at the store.
 * Hand-written (llvm-mc `-triple=riscv32 -mattr=+m,+c`): `sw a0` to the words just before and after
   the run MSPI0 + MSPI1 (accepted) and to its first and last word (refused); `sb` and `sh` to a
   word a `sw` may write (refused); `c.sw a1, 0(a0)` with the entry constraint
   `0x60095000 ≤ p ∧ p + 4 ≤ 0x60096000 ∧ 4 ∣ p` (accepted), and with a range that reaches the
   first word of TEE (refused).
 * `ioStoreOk` on constant addresses: the first and last word of every block of `ioDeny`, the words
-  just outside each run of adjacent blocks, the end of the window, a misaligned word, widths 1
-  and 2.
+  just outside each run of adjacent blocks, the words around the ones unit U21a opened, the end of
+  the window, a misaligned word, widths 1 and 2.
 
 Not part of the trusted base: nothing depends on this file.
 -/
@@ -78,10 +80,30 @@ def clear : Fn :=
   { sig := sig0, entry := 0x4200129e, size := 8, regVar := keptVars, fresh := 30,
     types := [(0, E0), (2, S2), (4, S2), (5, S5), (7, S5)] }
 
-/-- Refused at the store: `0x600C816C` lies in CACHE. -/
-example : clear.check clearCode = false := by decide +kernel
-example : clear.instr clearCode 4 = true := by decide +kernel
-example : clear.instr clearCode 5 = false := by decide +kernel
+/-- Accepted (unit U21a): `0x600C816C`, L1_CACHE_ACS_FAIL_INT_CLR, is a word a store may write. -/
+theorem clear_check : clear.check clearCode = true := by decide +kernel
+
+/-- `esp_cache_err_clear_active_err` meets its signature on its 16 bytes: it writes `0x1F` to the
+    register that clears the cache access error interrupt. -/
+theorem clear_meets (T : TokEnv) :
+    Meets clearCode [(0x4200129e, 16)] 0x4200129e T sig0 :=
+  clear.check_sound clearCode T clear_check rfl
+
+/-- info: 'TypedTests.RV32IoStore.clear_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms clear_meets
+
+/-- The same bytes with `sw a4, 4(a5)` (llvm-mc `-triple=riscv32 -mattr=+m`): `0x600C8004`,
+    L1_CACHE_CTRL, a word of CACHE that stays denied. -/
+def ctrlCode : Code :=
+  Code.single 0x4200129e #[0x87b7, 0x600c, 0x8793, 0x0007, 0x477d, 0xa223, 0x00e7, 0x8082]
+
+example : ctrlCode.fetch 0x420012a8 = some ⟨.store .sw a5 a4 4, 4⟩ := by decide
+
+/-- Refused at the store: `0x600C8004` lies in CACHE. -/
+example : clear.check ctrlCode = false := by decide +kernel
+example : clear.instr ctrlCode 4 = true := by decide +kernel
+example : clear.instr ctrlCode 5 = false := by decide +kernel
 
 /-! ## The edges of the run MSPI0 + MSPI1, `[0x60002000, 0x60004000)` -/
 
@@ -180,13 +202,26 @@ example : ioDeny.all (fun r => !disable.ioStoreOk E0 (.lit r.base.toNat) 4 &&
     !disable.ioStoreOk E0 (.lit (r.base.toNat + r.size - 4)) 4) = true := by decide +kernel
 
 /-- The words just before and just after each run of adjacent ranges of `ioDeny` are accepted (the
-    last run, BUS_MONITOR + INTPRI + CACHE, ends at the end of the window). Between CPU_APM and PMU
-    these are the clock registers of MODEM_SYSCON (+ `0x4`, + `0x14`) and MODEM_LPCON (+ `0x4` to
-    + `0xF`, + `0x18`), unit U18c. -/
-example : [0x60001FFC, 0x60004000, 0x6000FFFC, 0x60013000, 0x60019FFC, 0x6001B000, 0x6007FFFC,
-    0x60089000, 0x60091FFC, 0x60095000, 0x60097FFC, 0x600A9C04, 0x600A9C14, 0x600AF004, 0x600AF008,
-    0x600AF00C, 0x600AF018, 0x600B0000, 0x600B1BFC, 0x600B2800, 0x600B33FC, 0x600B4000,
-    0x600C1FFC].all (fun (c : Int) => disable.ioStoreOk E0 (.lit c) 4) = true := by decide +kernel
+    last run, from CACHE + `0x170`, ends at the end of the window). Between CPU_APM and PMU these are
+    the clock registers of MODEM_SYSCON (+ `0x4`, + `0x14`) and MODEM_LPCON (+ `0x4` to + `0xF`,
+    + `0x18`), unit U18c. Inside MSPI0, INTPRI and CACHE these are the words of unit U21a: MSPI0
+    + `0x344` (XTS_DESTINATION), + `0x354` (XTS_DESTROY), + `0x38C` (XTS_PSEUDO_ROUND_CONF), INTPRI
+    + `0x90` (CPU_INTR_FROM_CPU_0) and CACHE + `0x16C` (L1_CACHE_ACS_FAIL_INT_CLR). -/
+example : [0x60001FFC, 0x60002344, 0x60002354, 0x6000238C, 0x60004000, 0x6000FFFC, 0x60013000,
+    0x60019FFC, 0x6001B000, 0x6007FFFC, 0x60089000, 0x60091FFC, 0x60095000, 0x60097FFC, 0x600A9C04,
+    0x600A9C14, 0x600AF004, 0x600AF008, 0x600AF00C, 0x600AF018, 0x600B0000, 0x600B1BFC, 0x600B2800,
+    0x600B33FC, 0x600B4000, 0x600C1FFC, 0x600C5090, 0x600C816C].all
+    (fun (c : Int) => disable.ioStoreOk E0 (.lit c) 4) = true := by decide +kernel
+
+/-- Refused (unit U21a): the registers next to the words U21a opened, and the ones the design keeps
+    denied: MSPI0's XTS_LINESIZE (+ `0x340`), XTS_PHYSICAL_ADDRESS (+ `0x348`), XTS_TRIGGER
+    (+ `0x34C`), XTS_RELEASE (+ `0x350`), XTS_STATE (+ `0x358`), MMU_ITEM_CONTENT (+ `0x37C`),
+    MMU_ITEM_INDEX (+ `0x380`), DPA_CTRL (+ `0x388`) and the word after XTS_PSEUDO_ROUND_CONF
+    (+ `0x390`); INTPRI + `0x8C` and CPU_INTR_FROM_CPU_1 (+ `0x94`); CACHE's L1_CACHE_CTRL (+ `0x4`),
+    L1_CACHE_ACS_FAIL_INT_ENA (+ `0x168`) and L1_CACHE_ACS_FAIL_INT_RAW (+ `0x170`). -/
+example : [0x60002340, 0x60002348, 0x6000234C, 0x60002350, 0x60002358, 0x6000237C, 0x60002380,
+    0x60002388, 0x60002390, 0x600C508C, 0x600C5094, 0x600C8004, 0x600C8168, 0x600C8170].all
+    (fun (c : Int) => !disable.ioStoreOk E0 (.lit c) 4) = true := by decide +kernel
 
 /-- Refused (unit U18c): PAU's start register (REGDMA_CONF) and its REGDMA link addresses, the reset
     registers of MODEM_SYSCON (+ `0x10`) and MODEM_LPCON (+ `0x24`), the first reserved word after

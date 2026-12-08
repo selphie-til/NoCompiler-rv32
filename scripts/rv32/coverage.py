@@ -127,7 +127,7 @@ def read_io_deny():
     body = body[:body.index("\n\n")]
     blocks = [(m.group(3), int(m.group(1), 16), int(m.group(2), 16))
               for m in re.finditer(r"⟨(0x[0-9A-Fa-f]+), (0x[0-9A-Fa-f]+)⟩\s*\]?\s*-- (\w+)", body)]
-    assert len(blocks) == 24, blocks
+    assert len(blocks) == 29, blocks
     return blocks
 
 
@@ -2019,7 +2019,9 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     "prvDeleteTCB": "CALL:noreturn",
     "delay_us": "CALL:rom",
     "__retarget_lock_close": "FRAME:addr-escape",
-    "esp_cache_err_clear_active_err": "PERIPH:store-deny",  # writes CACHE, a block of `ioDeny` (U14c)
+    # writes FUNC_CTRL of HP_APM, LP_APM and CPU_APM, blocks of `ioDeny` (U14c; before U21a this was
+    # `esp_cache_err_clear_active_err`, whose CACHE word U21a opened)
+    "apm_hal_enable_ctrl_filter_all": "PERIPH:store-deny",
     # U15c: the loop bound is `s_log_cache_entry_count`, a value read from memory
     "fix_cache_generation_overflow": "GLOBAL:value",
     "call_start_cpu0": "GP:write",  # `auipc gp` / `addi gp` at start-up (U15c: gp is never written)
@@ -2064,7 +2066,7 @@ FIXTURE_BLOCKED_ROM = {
     "rtc_clk_cpu_freq_to_xtal": "LOOP:poll",
     # U20d: the ROM's `abort` (0x40025e38) is no stop (measured `[call]`, `--rom`, with a `join` at +0x10)
     "__addvsi3": "CALL:noreturn",
-    "esp_cache_err_clear_active_err": "PERIPH:store-deny",
+    "apm_hal_enable_ctrl_filter_all": "PERIPH:store-deny",
 }
 
 
