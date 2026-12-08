@@ -253,7 +253,8 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
           exact Core.Reach.mono (fun s2 hl => hl.elim (fun hl => .inr (land_sound hst hk hgv hi0 hl))
               (fun hs2 => .inl ⟨hs2.1, .inr hs2.2⟩))
             (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
-              (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) (perm_globs hs T ιp F s0) hspv
+              (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) hs (callerPerm_of_pre hs hpre) hι
+              hspv
               hpf hgv hev hsz hk h hpc hf' hlen hk'
               hDf hcalls hcl hca)
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=

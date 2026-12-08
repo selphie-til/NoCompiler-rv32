@@ -68,10 +68,16 @@ for (a parameter is the type of the register that carries it), its entry constra
 returns, sp, gp, tp and s0 to s11 keep their types and the slots stay; the `out` registers have the
 callee's types and the exit constraint is a fact; every other register is an unknown word. `auipc rd`
 gives `rd` a constant. Calls through a register of unknown value are refused, and so is a callee with
-a partial signature or a capability other than a borrowed global variable. (Unit U15b) A callee may
-borrow global variables (constant-range capabilities, `globCap`) when this function borrows each of
-them in a constant-range capability of the same or a stronger mode (`coverOk`): the callee then
-touches only bytes this function already treats as shared.
+a partial signature, a capability other than a borrowed byte range, or a range with fields. (Unit
+U15b) A callee may borrow global variables (constant-range capabilities, `globCap`) when this function
+borrows each of them in a constant-range capability of the same or a stronger mode: the callee then
+touches only bytes this function already treats as shared. (Unit U22a,
+docs/rv32/u22-callee-cap-design.md (L1)) A callee may borrow a range over its parameters
+(`lendCap`) that the call lends from an argument borrow of this function (`lendsFrom`): instantiated,
+it lies inside that borrow, which is read-write if the callee's is, and misses this function's global
+variables (`missesGlobs`), and the callee's borrows may be lent together (`lendSep`); all of it is
+`lendOk`. Nothing of the lent bytes is recorded, so a range lent read-write holds any value after the
+call, as a borrowed range always does here.
 
 The `in` clause of a kept register (unit U15c, `in gp: int(c)`, where `c` is `__global_pointer$`) is a
 fact about the variable of the register's entry value (`keptInFacts`, part of `globFacts`), not the
@@ -735,10 +741,16 @@ def globApart (b b' : Borrow) : Bool :=
       decide (y.base.const + y.len.const ≤ x.base.const)
   | _, _ => false
 
-/-- Every two borrows of the list may be lent together (`globApart`). -/
-def globSep : List Borrow → Bool
-  | [] => true
-  | b :: bs => bs.all (globApart b) && globSep bs
+/-- (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)) A borrow a callee may be lent from an
+    argument borrow of its caller: an unguarded byte range that is not a constant range (a global
+    variable is `globCap`), without fields on entry or exit, not on the heap. The result is its
+    byte range. -/
+def lendCap (b : Borrow) : Option BytesCap :=
+  if b.cap.guard == .tt && !Cap.constRange b.cap && b.outFields.isEmpty then
+    match b.cap.kind with
+    | .bytes x => if !x.heap && x.fields.isEmpty then some x else none
+    | .token _ => none
+  else none
 
 /-- (unit U15b) The caller's borrow `b'` covers the callee's `b`: both are global variables
     (`globCap`), `b'` is read-write if `b` is, and `b`'s range lies inside `b'`'s. -/
@@ -750,11 +762,12 @@ def coversCap (b' b : Borrow) : Bool :=
   | _, _ => false
 
 /-- The shape of a callee's signature that a call can use: its only capabilities are borrowed global
-    variables (`globCap`, unit U15b), which may be lent together (`globSep`), not partial, `in`
-    registers other than ra (which the call overwrites) over its parameters, and every variable of
-    the entry and exit constraints and of the `out` registers in scope. -/
+    variables (`globCap`, unit U15b) and (unit U22a) ranges a caller may lend (`lendCap`), not
+    partial, `in` registers other than ra (which the call overwrites) over its parameters, and every
+    variable of the entry and exit constraints and of the `out` registers in scope. Whether the
+    borrows may be lent together is decided at the call (`Fn.lendOk`). -/
 def calleeSigOk (g : Sig) : Bool :=
-  g.borrow.all (fun b => (globCap b).isSome) && globSep g.borrow &&
+  g.borrow.all (fun b => (globCap b).isSome || (lendCap b).isSome) &&
   g.take.isEmpty && g.give.isEmpty && !g.isPartial &&
   (g.inRegs.all fun p => p.1 != Reg.ra && p.2.vars.all g.params.contains) &&
   g.pre.vars.all g.params.contains &&
@@ -790,9 +803,54 @@ def fieldless : Bool := f.sig.borrow.all fun b => match b.cap.kind with
   | .bytes x => x.fields.isEmpty
   | .token _ => true
 
-/-- (unit U15b) Each global variable the callee `g` borrows is covered by one this function borrows
-    (`coversCap`): a call lends the callee only bytes the caller already treats as shared. -/
-def coverOk (g : Sig) : Bool := g.borrow.all fun b => f.sig.borrow.any fun b' => coversCap b' b
+/-- (unit U22a) This function's borrow `b'` covers the range `[B, B + L)` (a callee's lent range,
+    instantiated): `b'` is not a constant range (a global variable is not lent, design question 3),
+    it is read-write if `rw` is asked, and `B' ≤ B`, `0 ≤ L` and `B + L ≤ B' + L'` follow. -/
+def lendsFrom (S : Ty) (B L : IExpr) (rw : Bool) (b' : Borrow) : Bool :=
+  !Cap.constRange b'.cap && match b'.cap.kind with
+    | .bytes y => (y.mode == .rw || !rw) && f.ent S (.le y.base B) && f.ent S (.le (.lit 0) L) &&
+        f.ent S (.le (B.add L) (y.base.add y.len))
+    | .token _ => false
+
+/-- (unit U22a) The range `[B, B + L)` misses every constant range of the signature (its global
+    variables, whose bytes may change after every step), by the facts. -/
+def missesGlobs (S : Ty) (B L : IExpr) : Bool :=
+  f.sig.borrow.all fun g' => !Cap.constRange g'.cap || match g'.cap.kind with
+    | .bytes z => f.ent S (apart B L z.base z.len)
+    | .token _ => false
+
+/-- (unit U22a) Two borrows of a callee's signature may be lent together (its `Separated`): two
+    global variables as `globApart` decides; any other two both read-only, or with ranges,
+    instantiated by θ, apart by the facts. -/
+def lendApart (S : Ty) (θ : Subst) (b b' : Borrow) : Bool :=
+  match globCap b, globCap b' with
+  | some _, some _ => globApart b b'
+  | _, _ =>
+    match b.cap.kind, b'.cap.kind with
+    | .bytes x, .bytes y => (x.mode == .ro && y.mode == .ro) ||
+        f.ent S (apart (x.base.subst θ) (x.len.subst θ) (y.base.subst θ) (y.len.subst θ))
+    | _, _ => false
+
+/-- Every two borrows of the list may be lent together (`lendApart`). -/
+def lendSep (S : Ty) (θ : Subst) : List Borrow → Bool
+  | [] => true
+  | b :: bs => bs.all (f.lendApart S θ b) && lendSep S θ bs
+
+/-- What a call at a point of type `S` lends the callee `g`, whose parameters θ instantiates: each
+    global variable it borrows is covered by one this function borrows (`coversCap`, unit U15b: the
+    callee touches only bytes this function already treats as shared); (unit U22a) each range it
+    may be lent (`lendCap`) lies inside an argument borrow of this function of the same or a
+    stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); and
+    its borrows may be lent together (`lendSep`). -/
+def lendOk (S : Ty) (θ : Subst) (g : Sig) : Bool :=
+  (g.borrow.all fun b =>
+    match globCap b, lendCap b with
+    | some _, _ => f.sig.borrow.any fun b' => coversCap b' b
+    | none, some x =>
+      f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
+        f.missesGlobs S (x.base.subst θ) (x.len.subst θ)
+    | none, none => false) &&
+  f.lendSep S θ g.borrow
 
 /-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
     `jal`'s, or `jalr`'s when the register is a known constant. -/
@@ -827,9 +885,9 @@ def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
 
 /-- The type after the call instruction `i` at point `k` of type `S`, if the call is allowed: the
     target is a callee of the table, at an even address, in a region apart from this function's,
-    the callee's signature has the shape of `calleeSigOk` and this function covers its global
-    variables (`coverOk`), its `in` registers have the types it asks for, its entry constraint
-    follows, and the stack fits (`callStackOk`). -/
+    the callee's signature has the shape of `calleeSigOk` and this function lends it its borrows
+    (`lendOk`), its `in` registers have the types it asks for, its entry constraint follows, and
+    the stack fits (`callStackOk`). -/
 def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
   match f.callTarget k S i with
   | none => none
@@ -840,7 +898,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
       match callInst S g with
       | none => none
       | some θ =>
-        if calleeSigOk g && f.coverOk g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
+        if calleeSigOk g && f.lendOk S θ g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
@@ -931,8 +989,8 @@ def retOk (S : Ty) : Bool := f.keptOk S && f.exitOk S
 /-- A tail call (unit U12, docs/rv32/u12-tail.md): `jal x0` or `jalr x0` to a callee of the table,
     which returns to this function's caller. At the jump the kept registers hold their entry values
     (`keptOk`: the frame is torn down, ra and the callee-saved registers are restored, sp is `sp₀`),
-    the callee's `in` registers and entry constraint hold and its global variables are covered
-    (`coverOk`) as at a call, its stack fits in this function's, and this function's exit follows from the callee's: `exitOk` of the type after the
+    the callee's `in` registers and entry constraint hold and its borrows are lent (`lendOk`) as at
+    a call, its stack fits in this function's, and this function's exit follows from the callee's: `exitOk` of the type after the
     callee returns (`afterCall`; no slots, since the stack below `sp₀` is the callee's). -/
 def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
   (match i with
@@ -948,7 +1006,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
       match callInst S g with
       | none => false
       | some θ =>
-        calleeSigOk g && f.coverOk g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
+        calleeSigOk g && f.lendOk S θ g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
           (g.inRegs.all fun p => match S.reg p.1 with
             | some e => f.entEq S e (p.2.subst θ)
             | none => false) &&

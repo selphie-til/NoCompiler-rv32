@@ -7,8 +7,8 @@ or `jalr x0`) links nothing, so the callee is entered with this function's entry
 sp, gp, tp and s0 to s11 back at their entry values too. The callee returns to this function's
 caller with the callee-saved registers as they were at the jump, so as at this function's entry, and
 with its exit conditions, from which `exitOk` derives this function's: the callee's return is this
-function's (`Spec.Done`). (Unit U15b) The callee's global variables are covered as at a call
-(`Fn.coverOk`, `nest_glob`).
+function's (`Spec.Done`). (Units U15b, U22a) The callee's borrows are lent as at a call (`Fn.lendOk`,
+`LendCtx.enter`).
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -146,23 +146,16 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   have hentry : Entry Dg t s' :=
     ⟨hpc', by rw [hr', hra]; exact fun hm => he.ret (hsub _ hm),
       by rw [hr', hra]; exact he.retAligned, by rw [hr', hsp0]; exact he.sp⟩
-  have hN : ((Sig.spec g T).perm (ιc, F) s').Nest ((Sig.spec f.sig T).perm (ιp, F) s0) :=
-    nest_glob hok hcov (perm_globs (structOk_spec hst).1 T ιp F s0)
-      (nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
-        (by rw [hr', hsp0]; exact Nat.le_refl _))
-  have hgio : ∀ x, (Spec.stackRegion s' g.stack).mem x → ¬ ioMem x :=
-    callee_io hN rfl hpre.2.2.2.2.2.2.2
-  -- the callee's shared bytes (its global variables) are this function's, so off its stack region,
-  -- which holds the callee's, and off the window
-  have hgsh : ∀ x, ((Sig.spec g T).perm (ιc, F) s').shMem x →
-      ¬ (Spec.stackRegion s' g.stack).mem x ∧ ¬ ioMem x := fun x hx =>
-    ⟨fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 (hN.sh x hx), sh_clear_io hpre x (hN.sh x hx)⟩
-  -- this function's shared regions may change while the callee runs (`VerifiedImg.call_widen`): the
-  -- callee reads no byte of them it does not share, since its ranges are shared bytes (its global
-  -- variables) and its stack region is in this function's
-  refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry (callee_pre hok hinreg hprec hn hgio hgsh)
-    hn hsub hN (fun x hx => ⟨fun hr => hx.2 (callee_range_sh hok hr),
-      fun hm => (stk_clear hpre x (hN.stk_mem hm)).2 hx.1, sh_clear_io hpre x hx.1⟩)
+  -- the callee's permission nests in this function's, its precondition holds, and it reads no byte
+  -- this function's shared regions add (`VerifiedImg.call_widen`)
+  have hs := (structOk_spec hst).1
+  have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
+    rw [h.prot y (param_protected hy)]; exact entryVal_param (structOk_spec hst).2.2.1 ιp s0 hy
+  obtain ⟨hN, hgpre, hX, -⟩ := (h.lendCtx hs hok hcov hι (callerPerm_of_pre hs hpre)).enter
+    (T := T) (F := F) rfl hpre.2.2.2.2.2.2.2 (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre)
+    (nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
+      (by rw [hr', hsp0]; exact Nat.le_refl _)) hinreg hprec hn
+  refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry hgpre hn hsub hN hX
     (fun s2 ⟨u, hagu, hds, _⟩ => .done ?_)
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hdone | hds
