@@ -107,7 +107,8 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               call, an indexed address, one outside the frame above the call's sp, or to a callee that may
               keep a pointer it borrows (`Fn::keeps_borrow`, LEND-1); or a stack address passed to a callee
               the model does not see (a register, the ROM without `--rom`). Since U22d a stack address stored
-              to memory or passed to a callee that does not borrow it is no blocker (the checker accepts both)
+              to memory or passed to a callee that does not borrow it is no blocker (the U22 design: the
+              second measured, the first not run)
     CALLEE    (derived) a direct callee that is itself blocked, or a call cycle. A callee with global
               variables is no blocker (U15b: the caller names them too). A callee that borrows an argument
               (uses it as the base of a load or a store, itself or through its own callees) is lent what the
@@ -1435,8 +1436,8 @@ def classify(world, u, noreturn_addrs):
             if entry["kind"] in ("rom", "unknown"):
                 u.block("FRAME:addr-escape", pc, "stack address in a tail call to a callee the model does not see")
         u.tails.append(entry)
-    # (U22d) a stack address stored to memory is no blocker: the checker types the word and the borrow's bytes
-    # hold any word (the design's point 4, measured)
+    # (U22d) a stack address stored to memory is no blocker: a store checks its address, not the word it writes
+    # (the U22 design's "現状"; not run: no proved function stores one)
     u.addr_stored = [pc for pc, how in ev["escapes"]]
     u.addr_escape |= bool(u.addr_stored)
     u.addr_taken = bool(ev["addr_taken"])
