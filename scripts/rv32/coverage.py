@@ -98,7 +98,12 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               head, in a branch that leaves the loop or as the base of a load or store (`LOOP:kept`, unit U21d):
               `inv` cannot type a kept register and a register the loop writes is any word at the head, so the
               counter has no bound and no measure (`[edge] ... i >= 0 does not follow`, `esp_mspi_pin_reserve`)
-    FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
+    FRAME     a variable sp adjust, an inconsistent or out-of-frame use of sp, or a stack address that a
+              callee borrows where the checker cannot lend it (`FRAME:addr-escape`, unit U22c, L3): at a tail
+              call, an indexed address, one outside the frame above the call's sp, or to a callee that may
+              keep a pointer it borrows (`Fn::keeps_borrow`, LEND-1); or a stack address passed to a callee
+              the model does not see (a register, the ROM without `--rom`). Since U22d a stack address stored
+              to memory or passed to a callee that does not borrow it is no blocker (the checker accepts both)
     CALLEE    (derived) a direct callee that is itself blocked, or a call cycle. A callee with global
               variables is no blocker (U15b: the caller names them too). A callee that borrows an argument
               (uses it as the base of a load or a store, itself or through its own callees) is lent what the
@@ -783,6 +788,7 @@ class Unit:
         self.site_args = {}
         self.base_ld, self.base_st = set(), set()
         self.keep_stores = []
+        self.addr_stored = []
         self.keeps_own = None
         self.keeps = None
         self.cap_blocks = {}  # (U22d) a CALLEE:cap-* or FRAME:addr-escape blocker of a site -> the callees behind it
@@ -1363,7 +1369,11 @@ def classify(world, u, noreturn_addrs):
                 entry["kind"] = "unknown"
         if spargs:
             u.addr_escape = True
-            u.block("FRAME:addr-escape", pc, "stack address in " + ",".join(f"a{r - 10}" for r in spargs))
+            # (U22d) to a callee of the world `lend` decides whether it borrows the address; one the model does
+            # not see might
+            if entry["kind"] in ("reg", "self", "rom", "unknown"):
+                u.block("FRAME:addr-escape", pc, "stack address in " + ",".join(f"a{r - 10}" for r in spargs)
+                        + " to a callee the model does not see")
         u.calls.append(entry)
     for pc, t, spargs, _ in ev["tails"]:
         entry = {"pc": pc, "target": t}
@@ -1388,11 +1398,13 @@ def classify(world, u, noreturn_addrs):
             entry["kind"] = "unknown"
         if spargs:
             u.addr_escape = True
-            u.block("FRAME:addr-escape", pc, "stack address in a tail call")
+            if entry["kind"] in ("rom", "unknown"):
+                u.block("FRAME:addr-escape", pc, "stack address in a tail call to a callee the model does not see")
         u.tails.append(entry)
-    for pc, how in ev["escapes"]:
-        u.addr_escape = True
-        u.block("FRAME:addr-escape", pc, "stack address " + how)
+    # (U22d) a stack address stored to memory is no blocker: the checker types the word and the borrow's bytes
+    # hold any word (the design's point 4, measured)
+    u.addr_stored = [pc for pc, how in ev["escapes"]]
+    u.addr_escape |= bool(u.addr_stored)
     u.addr_taken = bool(ev["addr_taken"])
     # (U22d) the stores outside its own stack of a pointer it may borrow: `lend` decides whether it keeps one
     u.keep_stores = [(pc, v) for pc, b, v in ev["stvals"] if b[0] not in ("SPA", "SPX")
@@ -2023,11 +2035,22 @@ def lend(world):
         for pc, v, tail in u.sites:
             kinds = u.site_args[pc][0]
             rw_fields = {p[1] for p in v.fields if p[0] == "arg"} & v.base_st
+            spk = u.site_args[pc][1]
             for j in sorted(v.base_ld | v.base_st):
                 k = kinds[j]
                 if j in rw_fields:
                     blk = "CALLEE:cap-rw-fields"
-                elif k[0] in ("ARG", "ARGX", "SPA", "SPX") or (k[0] == "LOADED" and isinstance(k[1], tuple)):
+                elif k[0] in ("SPA", "SPX"):
+                    why = ("a tail call (the frame is gone at the jump)" if tail else
+                           "an indexed stack address" if k[0] == "SPX" else
+                           "not inside the frame above sp" if not (spk[0] == "SPA" and spk[1] <= k[1] < 0) else
+                           f"the callee may keep it ({v.keeps[0]} stores a borrowed pointer at {v.keeps[1]:#x})"
+                           if v.keeps else None)
+                    if why is None:
+                        continue  # L3 (U22c): a range of the frame lent at a call
+                    blk = "FRAME:addr-escape"
+                    k = (f"sp{k[1]:+d}" if k[0] == "SPA" else "SPX", why)
+                elif k[0] in ("ARG", "ARGX") or (k[0] == "LOADED" and isinstance(k[1], tuple)):
                     continue
                 elif k[0] in ("CONSTX", "GP", "GPX") or (k[0] == "CONST" and addr_like(k[1])):
                     blk = "CALLEE:cap-global"
@@ -2037,8 +2060,9 @@ def lend(world):
                     blk = "CALLEE:cap-loaded"
                 else:
                     blk = "CALLEE:cap-unknown"
-                u.block(blk, pc, f"a{j} ({k[0]}) to {v.name}")
-                u.cap_blocks.setdefault(blk, set()).add(v)
+                u.block(blk, pc, f"a{j} ({k[0]}) to {v.name}" + (f": {k[1]}" if blk == "FRAME:addr-escape" else ""))
+                if blk != "FRAME:addr-escape":
+                    u.cap_blocks.setdefault(blk, set()).add(v)
 
 
 def closure_without_rom(world):
@@ -2207,7 +2231,10 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     "esp_system_abort": "CALL:noreturn", "panic_restart": "CALL:noreturn", "_vector_table": "CALL:noreturn",
     "prvDeleteTCB": "CALL:noreturn",
     "delay_us": "CALL:rom",
-    "__retarget_lock_close": "FRAME:addr-escape",
+    # lends its stack slot (`sw a0, 12(sp)`, `addi a0, sp, 12`) read-write to `_lock_close`, which writes 0 there
+    # and keeps no pointer: L3 since U22c (model, not run: `_lock_close` calls `vQueueDelete`, which is blocked
+    # through its own callees, so no closed set reaches this call). Before U22d: FRAME:addr-escape
+    "__retarget_lock_close": "CALLEE:blocked",
     # writes FUNC_CTRL of HP_APM, LP_APM and CPU_APM, blocks of `ioDeny` (U14c; before U21a this was
     # `esp_cache_err_clear_active_err`, whose CACHE word U21a opened)
     "apm_hal_enable_ctrl_filter_all": "PERIPH:store-deny",
@@ -2242,6 +2269,14 @@ FIXTURE_MODEL_ONLY = {
     "uart_hal_write_txfifo": "`slli 16; srli 16` leaves the length only an upper bound, so the index of `lbu` "
                              "has no bound (the design's estimate, not run)",
 }
+# The same with `--rom` (U22d)
+FIXTURE_MODEL_ONLY_ROM = {
+    "__esp_sys_init_fn_init_disable_rtc_wdt": "lends a frame range whose field is LP_WDT (0x600B1C00) to the ROM's "
+                                              "wdt_hal_write_protect_disable, which then stores to LP_WDT, a block of "
+                                              "`ioDeny` (U22b, measured `[store]`, `a_call_lends_word_fields`)",
+    "mulShiftAll64": "s4 is `sh` on one path and 0 on the other at the join at +0x124, and a join cannot type a kept "
+                     "register (the design's question 9, measured `[annotation] s4 cannot be annotated`)",
+}
 # With `--rom` (U17d): the sets `safe prove --rom` proves (U17a, U17b; firmware callers and ROM functions),
 # and what keeps the others out
 FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_reset_reason_init",
@@ -2257,7 +2292,9 @@ FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_r
                       # U22b: word fields lent to the ROM's wdt_hal_* (L2)
                       "esp_task_wdt_impl_timer_feed", "esp_task_wdt_impl_timer_restart",
                       "esp_task_wdt_impl_timeout_triggered", "wdt_hal_write_protect_disable", "wdt_hal_feed",
-                      "wdt_hal_write_protect_enable", "wdt_hal_enable", "wdt_hal_handle_intr"]
+                      "wdt_hal_write_protect_enable", "wdt_hal_enable", "wdt_hal_handle_intr",
+                      # U22c: a range of the frame lent read-only (L3)
+                      "esp_panic_handler_disable_timg_wdts", "wdt_hal_disable"]
 FIXTURE_BLOCKED_ROM = {
     "delay_us": "CALLEE:blocked",  # its ROM callee ets_delay_us reads `mcycle`
     # U19d: `mcycle` is not in csrRead, and the loop waits for the difference of two reads (no measure)
@@ -2670,7 +2707,7 @@ def main():
             bad += not good
             b = " and ".join(bs)
             P(f"{nm}: {'has ' + b if good else 'does NOT have ' + b + ': ' + (str(sorted(eff[u])) if u else 'missing')}")
-        for nm, why in FIXTURE_MODEL_ONLY.items():
+        for nm, why in ({**FIXTURE_MODEL_ONLY, **FIXTURE_MODEL_ONLY_ROM} if a.rom else FIXTURE_MODEL_ONLY).items():
             u = byname.get(nm)
             good = u in ok_all
             bad += not good
@@ -2709,6 +2746,7 @@ def main():
                 "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
                 "screen": u.screen, "candidate_assuming": u in ok_asm,
                 "stops": sorted(world.stop_addrs[t] for t in u.stops), "may_return": getattr(u, "may_return", None),
+                "reasons": {b: [[pc, text] for pc, text in r] for b, r in sorted(u.reasons.items()) if r},
             })
         with open(a.json, "w") as fh:
             json.dump(recs, fh, indent=1)
