@@ -283,3 +283,84 @@ ESP-IDF v6.1.1 のファイルは 2026-12-08 に `raw.githubusercontent.com/espr
 - ESP-IDF v6.1.1：`components/soc/esp32c61/register/soc/{reg_base,spi_mem_c_reg,spi1_mem_reg,cache_reg,intpri_reg,hp_apm_reg,lp_apm_reg,cpu_apm_reg,clic_reg,bus_monitor_reg}.h`、`components/soc/esp32c61/include/modem/i2c_ana_mst_reg.h`、`components/hal/esp32c61/include/hal/{crosscore_int_ll,mmu_ll,cache_ll}.h`、`components/esp_hal_mspi/esp32c61/include/hal/{spi_flash_encrypted_ll,spimem_flash_ll}.h`、`components/esp_hal_mspi/spi_flash_encrypt_hal_iram.c`、`components/esp_hal_regi2c/esp32c61/{regi2c_impl.c,include/hal/regi2c_ctrl_ll.h}`、`components/esp_system/crosscore_int.c`、`components/esp_system/port/soc/esp32c61/cache_err_int.c`。
 - フィクスチャ：`tests/rv32/fixtures/esp32c61.elf`、`esp32c61_rev100_rom.elf`、既存の `.ann`（`vPortEnterCritical`、`vPortExitCritical`、`vPortClearInterruptMaskFromISR`、`mmu_hal_pages_to_bytes`、`mmu_ll_check_valid_paddr_region.isra.0`）。
 - [`u14-periph-design.md`](u14-periph-design.md)、[`u18-loaded-ptr-design.md`](u18-loaded-ptr-design.md) の U18c、[`u19-zicsr-design.md`](u19-zicsr-design.md) の CSR-3、[`coverage.md`](coverage.md) の「U20 の後」、`docs/isa/trust.md` の「The peripheral window」。
+
+## U21a の完了
+
+2026-12-08。人間の決定（`AGENTS.md` の「U21 の方式」）に従い、推奨案の (a1)、(a2)、(a3) を入れた。信頼の根拠で変えたのは `RV32/Step.lean` の `ioDeny` の表とそのコメント、`docs/isa/trust.md` の表と仮定 IO-4 だけである。補題（`ioDeny_fits`、`iostore_sound`）は表の要素ごとに働くので、証明は変えていない。CI は走らせていない（push していない）。
+
+### `ioDeny`（24 から 29 の要素）
+
+```diff
+-  [ ⟨0x60002000, 0x1000⟩    -- MSPI0
++  [ ⟨0x60002000, 0x344⟩     -- MSPI0
++  , ⟨0x60002348, 0xC⟩       -- MSPI0_XTS_PHYSICAL_ADDRESS
++  , ⟨0x60002358, 0x34⟩      -- MSPI0_XTS_STATE
++  , ⟨0x60002390, 0xC70⟩     -- MSPI0_REGISTERRND_ECO_HIGH
+   ...
+-  , ⟨0x600C5000, 0x3000⟩    -- INTPRI
+-  , ⟨0x600C8000, 0x8000⟩ ]  -- CACHE
++  , ⟨0x600C5000, 0x90⟩      -- INTPRI
++  , ⟨0x600C5094, 0x2F6C⟩    -- INTPRI_CPU_INTR_FROM_CPU_1
++  , ⟨0x600C8000, 0x16C⟩     -- CACHE
++  , ⟨0x600C8170, 0x7E90⟩ ]  -- CACHE_L1_CACHE_ACS_FAIL_INT_RAW
+```
+
+書けるようになったのは MSPI0 の +0x344（XTS_DESTINATION）、+0x354（XTS_DESTROY）、+0x38C（XTS_PSEUDO_ROUND_CONF）、INTPRI の +0x90（CPU_INTR_FROM_CPU_0）、CACHE の +0x16C（L1_CACHE_ACS_FAIL_INT_CLR）の 5 語、20 バイトである。範囲の名前は各範囲の最初のレジスタで付けた。設計案が「実装のときに決める」とした MSPI0 の +0x390〜+0x3EF にはレジスタがないので、最後の MSPI0 の範囲は設計案の下書きどおり、その後の最初のレジスタ REGISTERRND_ECO_HIGH（+0x3F0）で名付けた。
+
+### Rust と道具
+
+- `check::IO_BLOCKS`：66 から 76 の区画。開けた 5 語を `denied = false` の区画にし、前後を上の名前で切った。`io_deny()` は 29 の要素を返し、`lean_io_deny_is_the_rust_table` が Lean と `rfl` で一致を確かめる。単体テストは、MSPI0 で 12 バイト、INTPRI で 4 バイト、CACHE で 4 バイトが書けることを確かめる。
+- 出力の名前：窓を読む関数の報告は区画の名前を使うので、CACHE の +0x170 以降を読む `esp_cache_err_has_active_err`、`esp_cache_err_get_panic_info`（と `panic_soc_check_pseudo_cause` の callee）は `peripheral reads CACHE_L1_CACHE_ACS_FAIL_INT_RAW`、MSPI0 の +0x358〜+0x38B を読む `mmu_hal_pages_to_bytes`、`mmu_ll_check_valid_paddr_region.isra.0` は `peripheral reads MSPI0_XTS_STATE` になった（U18c の MODEM と同じ扱い）。
+- `coverage.py`：表の要素数の確認を 29 にし、自己検査の `PERIPH:store-deny` の例を `esp_cache_err_clear_active_err` から `apm_hal_enable_ctrl_filter_all`（HP_APM、LP_APM、CPU_APM の FUNC_CTRL）に替えた。候補（`candidate now`）は `--rom` なしで 260 から 267、`--rom` で 270 から 277（U20 の後の数は [`coverage.md`](coverage.md)）。増えた 7 は設計案の模型の数と同じ。自己検査は `--rom` の有無とも通った。模型の欠陥の修正（質問 6）は U21d に残した。
+
+### テスト
+
+- `lean/TypedTests/RV32IoStore.lean`：`esp_cache_err_clear_active_err` の実際のバイトが安全性のみの署名を満たすこと（`clear_meets`、公理は標準の 3 つ）。拒否の例は同じバイトの `sw a4, 364(a5)` を `sw a4, 4(a5)`（`0x600C8004`、L1_CACHE_CTRL）に替えたもの。禁止の範囲の並びのすぐ外の語に開けた 5 語を足し、その隣のレジスタ（XTS_LINESIZE、PHYSICAL_ADDRESS、TRIGGER、RELEASE、STATE、MMU_ITEM_CONTENT、MMU_ITEM_INDEX、DPA_CTRL、+0x390、INTPRI の +0x8C と FROM_CPU_1、L1_CACHE_CTRL、ACS_FAIL_INT_ENA と _RAW）が拒否されることを足した。
+- `crates/nocompiler-typed/tests/io/mod.rs`：`ios_cache` は `0x600c8004` に書く（拒否）、元のバイトは `ios_cache_clr`（受理）。`ios_param` の範囲を開けた各語にした変種（受理、`STORE_OPENED`）と、XTS_PHYSICAL_ADDRESS〜RELEASE、FROM_CPU_1、ACS_FAIL_INT_ENA に届く変種（拒否）。`rv32_check.rs` と `rv32_lean.rs` の両方で走る。
+- CACHE の語を拒否の例に使っていたテスト（`rv32_check.rs` のファームウェアの拒否、CLI の `safe_check_and_prove_refuse_a_store_to_a_denied_block`、`--assume` の発見法の CLI テストと単体テスト）は、`apm_hal_enable_ctrl_filter_all`（HP_APM +0xc4）か `0x600c8004` に替えた。
+
+### 同じであることの確認
+
+U20c の一括証明の 181 の集合について、`safe check --export-lean` の出力を U21a の前（`87416a45` のバイナリ）と後で比べた。Lean のモジュール 178 個はすべてバイト単位で同じ。`checked` の行で違うのは、窓に書く関数の問い合わせの数（ストア 1 つにつき、増えた 5 要素の 2 回ずつで 10 増える）と、上の 5 関数の報告の名前だけである。
+
+## U21b の完了
+
+2026-12-08。`.ann` を 5 つ `tests/rv32/fixtures/` に置いた。
+
+| 関数 | 書く語 | `safe prove`（手元） |
+| --- | --- | --- |
+| `esp_cache_err_clear_active_err` | CACHE +0x16C | `proved`、11.9 秒 |
+| `panic_clear_active_interrupts` | （上への末尾呼び出し。`borrow p ↦ bytes[140] ro`、`4 ∣ p`） | `proved`（上と閉じた集合）、4.3 秒 |
+| `spi_flash_encryption_hal_enable` | HP_SYSTEM と MSPI0 +0x344 | `proved`、2.3 秒 |
+| `spi_flash_encryption_hal_destroy` | MSPI0 +0x354 | `proved`、1.9 秒 |
+| `spi_flash_encryption_hal_enable_pseudo_rounds` | MSPI0 +0x38C（5 回） | `proved`、5.7 秒 |
+
+時間は `safe prove` が出力する Lean の検査の時間（測定、1 回ずつ）。5 関数を 1 回の実行にすると 18.4 秒だった。`esp_cache_err_clear_active_err` の 11.9 秒は単独の 1 回だけの値で、2 関数の集合では 4.3 秒なので、Lean のライブラリを読む時間の揺れと推定する。`panic_clear_active_interrupts` は単独では末尾呼び出しの `[call]` で拒否される（測定）。
+
+`spi_flash_encryption_hal_done` は拒否のまま（測定）：ポーリングの 2 つのループで `[rank]`（+0xe と +0x30）、禁止のままの XTS_RELEASE（+0x350）へのストアで `[store]`（+0x22、`MSPI0_XTS_PHYSICAL_ADDRESS [0x60002348, 0x60002354)` を名指す）。
+
+テスト：`safe_prove_proves_the_functions_of_the_opened_words` が 5 関数を 1 回の Lean の実行で `proved` にし、各行の報告の名前を確かめ、Lean を使わずに `spi_flash_encryption_hal_done` の拒否を確かめる。`coverage.py` の `FIXTURE_PROVED` に 5 関数を足した。
+
+## U21c の完了
+
+2026-12-08。`.ann` を 2 つ置いた。`esp_crosscore_int_send` は `in a0: int(c), a1: int(m)`、`where c = 0`、`global reason rw` と臨界区間の 2 つの大域、`stack 48`（自分の 32 と `vPortExitCritical` の 16）。`esp_crosscore_int_send_yield` は同じ署名から `m` を除いたもの（`li a1, 1` の後の末尾呼び出し）。フィクスチャの `vPortEnterCritical`、`vPortExitCritical`、`vPortClearInterruptMaskFromISR` と閉じた集合にし、`safe prove` で 2 関数とも `proved_may_stop`（`__assert_func`）になった（19.1 秒、測定）。自分の `__assert_func` の呼び出しは `c = 0` で到達不能で、停止は `vPortExitCritical` のもの（U20c）である。
+
+`esp_crosscore_isr` は、臨界区間の 3 関数と閉じた集合にしても `vPortYieldFromISR` への `[call]` で拒否され、`[store]` は出ない（測定、検査器）。模型でも阻害要因は `CALL:noreturn`（`task_wdt_timeout_abort`）と `CALLEE:blocked` で、`PERIPH:store-deny` はなくなった。ただし U21a の前のバイナリも同じ `.ann` で `[call]` だけを出すので、検査器の出力でストアの扱いが変わったことは示せていない。
+
+テスト：同じテストに 2 回目の Lean の実行として加えた。10 関数を 1 回の実行にすると 61.2 秒、2 つの集合では 18.4 秒と 19.1 秒だった（手元、各 1 回）ので、2 回に分けた。Lean を使わずに `esp_crosscore_isr` の拒否も確かめる。`coverage.py` の `FIXTURE_PROVED_STOP` に 2 関数を足した。
+
+### 設計案と指示からの違い
+
+- `coverage.py` を U21a〜U21c でも変えた（要素数の確認、自己検査の例、証明した関数の表）。自己検査が U21a の時点で通るようにするためで、模型の 2 つの欠陥と「U21 の後」の数は U21d に残した。
+- U21c は U21b と同じ 1 回の Lean の実行にしなかった（上記の時間による）。
+- IO-4 は、U19 の CSR-3 と同じく、`esp_intr_alloc` が線を許可する順を読んでいない。
+
+### 手元の確認（2026-12-08、macOS arm64）
+
+- `lake build`：687 ジョブで成功（`TypedTests.RV32IoStore` を含む）。禁止語の数は 4 のまま。`scripts/rv32/check-decode.py` は成功。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`：すべて成功（`rv32_check` 88 件、`rv32_lean` 6 件を含む。`lean_io_deny_is_the_rust_table` と `lean_decides_what_rust_decides` が Lean で走った）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=2`：42 件すべて成功（367 秒）。並列の既定で走らせた 1 回目は、ほかのアプリでスワップが 7.8 GB に達し、並んだ Lean のプロセスがそれぞれ CPU を 1% ほどしか使えず 30 分を過ぎても終わらなかったので止めた（失敗したテストはなかった）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：通った。
+- `coverage.py` の自己検査：`--rom` の有無とも通った。
+- フィクスチャの一括証明（U17c と同じスクリプト、`--rom` 付き）：U20c の結果と 1 行ずつ同じで、違うのは時間、上の 5 関数の報告の名前、新しい 7 関数だけ。185 個が `proved` か `proved_may_stop`、`__udivdi3` と `__umoddi3` は単独では予期どおり拒否、`nc_sum_contradiction` はその名前の関数がない（前と同じ）。`esp_clk_slowclk_cal_set` の集合は 1586.8 秒（U20c では 201.8 秒）かかった。モジュールは前と同じバイト列なので、スワップによると推定する。
