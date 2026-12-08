@@ -27,7 +27,8 @@ It is `addi sp, -16`, `c.swsp ra, 12(sp)`, `c.jal callee`, `c.lwsp ra, 12(sp)`, 
 read-write, a read-only one lent read-only, one lent by a tail call, and one lent beside a global
 variable that the entry constraint says it misses. Refused, each by one reason (`check = false`): a
 lent range that may meet a global variable of the caller (read-write and read-only); a callee range
-with a field, and a caller with a field (unit U22b); a range lent from a global variable (design question 3); a callee range
+with a field that the caller does not have (read-write or read-only; TypedTests/RV32LendField.lean lends
+fields, unit U22b); a range lent from a global variable (design question 3); a callee range
 wider than the caller's; a read-write callee range from a read-only borrow; two callee ranges that
 may overlap (one read-write, or both).
 
@@ -156,13 +157,15 @@ example : (callerWith (callerSig [bw p 4 .rw, gRo]) zeroSig 6).check imgZero = f
 example : (callerWith (callerSig [bw p 4 .ro, gRo]) peekSig 4).check imgPeek = false := by
   decide +kernel
 
-/-- The callee's range has a field: a range with a field is not lent (unit U22b). -/
+/-- The callee's range has a field and is read-write: a read-write range with a field is not lent
+    (unit U22b). -/
 example : (callerWith (callerSig [bw p 4 .rw]) (calleeSig [bw p 4 .rw [{ off := 0, ty := p }]]) 6).check
     imgZero = false := by decide +kernel
 
-/-- The caller has a field: a function with fields makes no call (unit U18a; U22b). -/
-example : (callerWith (callerSig [bw p 4 .ro [{ off := 0, ty := p }]]) peekSig 4).check imgPeek
-    = false := by decide +kernel
+/-- The callee's range has a field and is read-only: the caller has no field to lend it
+    (TypedTests/RV32LendField.lean lends one, unit U22b). -/
+example : (callerWith (callerSig [bw p 4 .ro]) (calleeSig [bw p 4 .ro [{ off := 0, ty := p }]]) 4).check
+    imgPeek = false := by decide +kernel
 
 /-- The range would be lent from a global variable (design question 3): `p` is its address. -/
 example : (callerWith (callerSig [bw (.lit 0x40800000) 4 .rw] (.eq p (.lit 0x40800000))) zeroSig 6).check

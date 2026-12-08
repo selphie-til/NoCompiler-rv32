@@ -7,7 +7,8 @@ Frozen word fields on borrowed ranges (unit U18a, docs/rv32/u18-loaded-ptr-desig
 borrow `c ↦ bytes[n]` may carry word fields `{off: int(e)}` over the parameters, which hold at every
 point. A 4-byte load at a field's address gets the field's type (`Fn.fieldTy`), so a pointer read out
 of memory can be followed; no store touches a field's 4 bytes (`Fn.storeOk`); the fields miss every
-constant range (`Fn.fieldsOk`); a function with fields makes no call (`Fn.fieldless`).
+constant range (`Fn.fieldsOk`). (Unit U22b) A function with fields may call: a call lends no
+read-write range that meets a field (`Fn.missesFields`, TypedTests/RV32LendField.lean).
 
 Hand-written (llvm-mc `-triple=riscv32 -mattr=+m,+c`), at 0x42000000:
 
@@ -29,8 +30,7 @@ memory holds the two words (`Wit.words`).
 
 The refused cases, each next to the accepted one it differs from: a store into a field's bytes
 (TypedTests/RV32Store.lean, `item_field16` against `item_field0`); a witness whose field does not
-hold, or whose range with fields lies on the code; a field and a live call or a tail call
-(`flash_init_state` of TypedTests/RV32Tail.lean with a borrow); a field that may meet a constant
+hold, or whose range with fields lies on the code; a field that may meet a constant
 range; a field on a constant range; a half-word load at a field (no type, so the next load is
 refused).
 
@@ -187,19 +187,14 @@ example : (onConstFn [{ off := 0, ty := .lit 7 }]).structOk = false := by decide
 
 open TypedTests.RV32Tail in
 /-- `flash_init_state` (TypedTests/RV32Tail.lean: a live call at point 2, a tail call at point 5)
-    with a read-only borrow of a parameter, with or without a field. -/
+    with a read-only borrow of a parameter, with or without a field. (Unit U22b) The callees borrow
+    nothing, so the field is accepted at the call and at the tail call; before U22b it was refused
+    there (a function with fields made no call). -/
 def fsWith (fields : List Field) : Fn :=
   { fs with sig := { sigFs with params := [0], borrow := [roBorrow c (.lit 4) fields] } }
 
 example : (fsWith []).check TypedTests.RV32Tail.code = true := by decide +kernel
-example : (fsWith [{ off := 0, ty := .lit 7 }]).check TypedTests.RV32Tail.code = false := by
-  decide +kernel
-/-- Refused at the call and at the tail call, nowhere else. -/
-example : (fsWith [{ off := 0, ty := .lit 7 }]).instr TypedTests.RV32Tail.code 2 = false := by
-  decide +kernel
-example : (fsWith [{ off := 0, ty := .lit 7 }]).instr TypedTests.RV32Tail.code 5 = false := by
-  decide +kernel
-example : (fsWith [{ off := 0, ty := .lit 7 }]).instr TypedTests.RV32Tail.code 3 = true := by
+example : (fsWith [{ off := 0, ty := .lit 7 }]).check TypedTests.RV32Tail.code = true := by
   decide +kernel
 
 end TypedTests.RV32Field

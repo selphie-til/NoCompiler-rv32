@@ -19,6 +19,15 @@ separated as `Fn.lendOk` decided), the bytes `VerifiedImg.call_widen` newly free
 may read, and of the caller's stack region the callee may write only its own (`LendCtx.enter`). The
 slots then survive the call as before; a range lent read-write holds what the callee left, which the
 type after the call does not record (the checker records nothing of a borrowed range).
+
+(Unit U22b, (L2)) A range lent read-only may have word fields. A parameter of the callee may be the
+type of the caller's field at the address of a field of the callee (`Fn.fieldInst`, not trusted:
+`Fn.callInst_spec` asks only that every parameter has a value below the fresh variables). The
+callee's fields hold on entry because the caller's do at the same addresses with equal types
+(`Fn.fieldsLent`, `LendCtx.callee_fields`); the caller's fields hold after the call because the
+callee writes none of their bytes (`LendCtx.fields_kept`): its stack, its global variables and the
+window miss them (`Fn.FieldsClear`), and a range lent read-write misses them (`Fn.missesFields`).
+This replaces U18a's "a function with fields makes no call".
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -174,10 +183,11 @@ theorem coversCap_spec {b' b : Typed.Borrow} (h : coversCap b' b = true) :
 
 /-! ### Ranges lent to a callee (unit U22a) -/
 
-/-- What `lendCap` says of a borrow: an unguarded byte range without fields, not on the heap, not a
-    constant range. -/
+/-- What `lendCap` says of a borrow: an unguarded byte range, not on the heap, not a constant range,
+    without fields or (unit U22b) read-only with word fields only. -/
 theorem lendCap_spec {b : Typed.Borrow} {x : Typed.BytesCap} (h : lendCap b = some x) :
-    b.cap.guard = .tt ∧ b.cap.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] ∧
+    b.cap.guard = .tt ∧ b.cap.kind = .bytes x ∧ x.heap = false ∧
+      (x.fields = [] ∨ (x.mode = .ro ∧ ∀ fl ∈ x.fields, fl.byte = false)) ∧
       Cap.constRange b.cap = false := by
   unfold lendCap at h
   split at h
@@ -193,17 +203,18 @@ theorem lendCap_spec {b : Typed.Borrow} {x : Typed.BytesCap} (h : lendCap b = so
   rename_i hc2
   simp only [Option.some.injEq] at h
   subst h
-  simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff] at hc2
+  simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff, Bool.or_eq_true, beq_iff_eq,
+    List.all_eq_true] at hc2
   exact ⟨hg, hy, hc2.1, hc2.2, hcr⟩
 
-/-- A borrow of a callee is an unguarded byte range without fields, not on the heap. -/
+/-- A borrow of a callee is an unguarded byte range, not on the heap. -/
 theorem callee_shape {g : Typed.Sig} (hok : CalleeSpec g) {b : Typed.Borrow} (hb : b ∈ g.borrow) :
-    b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false ∧ x.fields = [] := by
+    b.cap.guard = .tt ∧ ∃ x, b.cap.kind = .bytes x ∧ x.heap = false := by
   rcases hok.borrow b hb with ⟨x, hx⟩ | ⟨x, hx⟩
-  · obtain ⟨hg, hk, hh, hf, -⟩ := globCap_spec hx
-    exact ⟨hg, x, hk, hh, hf⟩
-  · obtain ⟨hg, hk, hh, hf, -⟩ := lendCap_spec hx
-    exact ⟨hg, x, hk, hh, hf⟩
+  · obtain ⟨hg, hk, hh, -⟩ := globCap_spec hx
+    exact ⟨hg, x, hk, hh⟩
+  · obtain ⟨hg, hk, hh, -⟩ := lendCap_spec hx
+    exact ⟨hg, x, hk, hh⟩
 
 theorem callee_entryCaps {g : Typed.Sig} (hok : CalleeSpec g) : g.entryCaps = g.borrow.map (·.cap) := by
   simp [Typed.Sig.entryCaps, hok.take]
@@ -263,6 +274,47 @@ theorem callerPerm_of_pre {f : Fn} (hs : f.sigOk = true) {T : TokEnv} {ιp : Val
       simp [Cap.regions, hg, hk, Typed.Constr.eval]
     rw [this, List.mem_singleton] at hrc
     exact hrc ▸ hm
+
+/-- (unit U22b) Where `fieldTy` finds a type: at the address of a field of this function, whose
+    type it is. -/
+theorem fieldTy_spec {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTy S e = some v) {a : Word}
+    (ha : HasInt ι a e) : ∃ b ∈ f.sig.borrow, ∃ x, b.cap.kind = .bytes x ∧ ∃ fl ∈ x.fields,
+      a = fieldAddr ι0 x fl ∧ v = fl.ty := by
+  unfold Fn.fieldTy at hv
+  obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
+  obtain ⟨-, x, hk, -, -, -, hbv, -⟩ := cap_shape hs hb
+  rw [hk] at hv
+  simp only at hv
+  obtain ⟨fl, hfl, hv⟩ := List.exists_of_findSome?_eq_some hv
+  split at hv
+  · rename_i heq
+    cases hv
+    have hpar : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
+    have hd := h.entEq heq
+    simp only [Fn.fieldAt, IExpr.eval_add, IExpr.eval_lit] at hd
+    refine ⟨b, hb, x, hk, fl, hfl, ?_, rfl⟩
+    apply BitVec.eq_of_toNat_eq
+    unfold HasInt at ha
+    unfold fieldAddr
+    rw [BitVec.toNat_ofInt, eval_params hbv hpar]
+    have := a.isLt
+    omega
+  · cases hv
+
+/-- (unit U22b) The type `fieldTy` finds is a field's, over this function's parameters. -/
+theorem fieldTy_vars {f : Fn} (hs : f.sigOk = true) {S : Ty} {e v : IExpr}
+    (hv : f.fieldTy S e = some v) : ∀ y ∈ v.vars, y ∈ f.sig.params := by
+  unfold Fn.fieldTy at hv
+  obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
+  obtain ⟨-, x, hk, -, hf, -⟩ := cap_shape hs hb
+  rw [hk] at hv
+  simp only at hv
+  obtain ⟨fl, hfl, hv⟩ := List.exists_of_findSome?_eq_some hv
+  split at hv
+  · cases hv
+    exact (hf fl hfl).2
+  · cases hv
 
 /-- (unit U22a) The context of a call or tail call at a point of type `S` that holds under `ι`: the
     caller's parameters are as the valuation `ιp` of its signature has them, its permission `P` is
@@ -374,7 +426,7 @@ theorem lent (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ g
   have hb1 := hl.1 b hb
   rw [globCap_none hlc, hlc] at hb1
   simp only [Bool.and_eq_true, List.any_eq_true] at hb1
-  obtain ⟨⟨b', hb', hfrom⟩, hmiss⟩ := hb1
+  obtain ⟨⟨⟨⟨b', hb', hfrom⟩, hmiss⟩, -⟩, -⟩ := hb1
   obtain ⟨y, hky, hmode, v1, v2, v3, hw⟩ := C.lendsFrom_sound hb' hfrom
   simp only [IExpr.eval_subst] at v1 v2 v3 hw
   refine ⟨b', hb', y, hky, fun hr => hmode (by simp [hr]), v1, v2, v3, hw, fun w h1 h2 => ?_⟩
@@ -541,6 +593,118 @@ theorem sep (C : LendCtx f S θ g ι ιp P s0) (F : TokFp) : Separated (IExpr.up
   · exact C.apart_sound (List.getElem_mem hj') (List.getElem_mem hi') (hpw j i hj' hi' h)
       (.inr hex) hyj hyi
 
+/-- (unit U22b) What `lendOk` asks of a range `lendCap` accepts: it misses this function's field
+    words when it is read-write (`missesFields`), and its fields are this function's
+    (`fieldsLent`). -/
+theorem lent_fields (C : LendCtx f S θ g ι ιp P s0) {b : Typed.Borrow} (hb : b ∈ g.borrow)
+    {x : Typed.BytesCap} (hlc : lendCap b = some x) :
+    (x.mode = .rw → f.missesFields S (x.base.subst θ) (x.len.subst θ) = true) ∧
+      f.fieldsLent S θ x = true := by
+  have hl := C.lend
+  unfold Fn.lendOk at hl
+  simp only [Bool.and_eq_true, List.all_eq_true] at hl
+  have hb1 := hl.1 b hb
+  rw [globCap_none hlc, hlc] at hb1
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hb1
+  obtain ⟨⟨-, hmf⟩, hfl⟩ := hb1
+  refine ⟨fun hr => ?_, hfl⟩
+  rcases hmf with hm | hm
+  · rw [hr] at hm; cases hm
+  · exact hm
+
+/-- (unit U22b) **The fields of the callee's ranges hold** in a memory `m` where this function's do:
+    a global variable has none, and each field of a lent range lies inside it, is 4-aligned, and is
+    a field of this function at the same address whose type is equal modulo 2^32 (`fieldsLent`). -/
+theorem callee_fields (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val} {s : State}
+    (h : Holds f ι0 S s ι) {m : Word → Byte} (hfm : f.FieldsHold ι0 m) {b : Typed.Borrow}
+    (hb : b ∈ g.borrow) {x : Typed.BytesCap} (hk : b.cap.kind = .bytes x) :
+    ∀ fl ∈ x.fields, Cap.Field.holds (IExpr.upd ι θ) m x fl := by
+  intro fl hfl
+  rcases C.callee.borrow b hb with ⟨x', hx⟩ | ⟨x', hx⟩
+  · obtain ⟨-, hk', -, hf, -⟩ := globCap_spec hx
+    rw [hk] at hk'
+    cases hk'
+    rw [hf] at hfl
+    cases hfl
+  · obtain ⟨-, hk', -⟩ := lendCap_spec hx
+    rw [hk] at hk'
+    cases hk'
+    have hq := List.all_eq_true.1 (C.lent_fields hb hx).2 fl hfl
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hq
+    obtain ⟨⟨⟨hby, e1⟩, e2⟩, e3⟩ := hq
+    split at e3
+    case h_2 => cases e3
+    rename_i v hv
+    have c1 := C.ent _ e1
+    have c2 := C.ent _ e2
+    simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add,
+      IExpr.eval_subst] at c1 c2
+    unfold Cap.Field.holds
+    simp only [hby, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨c1, c2, ?_⟩
+    have ha : HasInt ι (BitVec.ofInt 32 (x.base.eval (IExpr.upd ι θ) + fl.off))
+        ((x.base.subst θ).add (.lit fl.off)) := by
+      unfold HasInt
+      simp only [IExpr.eval_add, IExpr.eval_lit, IExpr.eval_subst]
+      rw [BitVec.toNat_ofInt]
+      omega
+    obtain ⟨b', hb', y, hky, fl', hfl', hae, rfl⟩ := fieldTy_spec C.sig h hv ha
+    have hw := hfm b' hb' y hky fl' hfl'
+    rw [← hae] at hw
+    obtain ⟨-, y', hky', -, hf', -⟩ := cap_shape C.sig hb'
+    rw [hky] at hky'
+    cases hky'
+    have he := h.entEq e3
+    have hp : fl'.ty.eval ι0 = fl'.ty.eval ι :=
+      eval_params (hf' fl' hfl').2 (fun z hz => (h.prot z (param_protected hz)).symm)
+    unfold HasInt at hw ⊢
+    rw [IExpr.eval_subst] at he
+    omega
+
+/-- (unit U22b) **The callee writes no field of this function.** A byte of a field is off the stack
+    region, the window and the shared bytes (`FieldsClear`), so off the callee's stack, which lies in
+    this function's, and off its global variables, which are shared bytes of this function; and a
+    range lent read-write misses it (`missesFields`). -/
+theorem fields_kept (C : LendCtx f S θ g ι ιp P s0) {ι0 : Val}
+    (hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y) {T : TokEnv} {F : TokFp} {s1 : State}
+    (hN : ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).Nest P)
+    (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack) (hfc : f.FieldsClear ι0 s0 P) :
+    ∀ y, f.FieldByte ι0 y → ¬ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).writable y := by
+  intro y hy hw
+  obtain ⟨hstk, hio, hsh⟩ := hfc y hy
+  rcases hw with ⟨r, hr, hm⟩ | hw | hw | hw
+  · have hr' : r ∈ Sig.writeRegions g (IExpr.upd ι θ) F := hr
+    obtain ⟨c, hc, hrc⟩ := List.mem_flatMap.1 hr'
+    obtain ⟨hc, hex⟩ := List.mem_filter.1 hc
+    cases hcr : Cap.constRange c with
+    | true => exact hsh (hN.sh y (callee_fp_sh (T := T) (s1 := s1) hc hcr ⟨r, hrc, hm⟩))
+    | false =>
+      rw [callee_entryCaps C.callee] at hc
+      obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
+      rcases C.callee.borrow b hb with ⟨x, hx⟩ | ⟨x, hx⟩
+      · rw [(globCap_spec hx).2.2.2.2.2.2.2.2.2] at hcr
+        cases hcr
+      · obtain ⟨-, hk, -⟩ := lendCap_spec hx
+        rw [callee_regions C.callee hb hk, List.mem_singleton] at hrc
+        subst hrc
+        have hrw : x.mode = .rw := by
+          simpa only [Typed.Cap.exclusive, hk, beq_iff_eq] using hex
+        have hmf := (C.lent_fields hb hx).1 hrw
+        obtain ⟨a1, a2, a3⟩ := C.valid hb hk
+        have hi := mem_int a1 a2 a3 hm
+        obtain ⟨b', hb', y', hky, fl, hfl, i, hi4, -, -, -, hyv, -⟩ :=
+          fieldByte_spec C.glob (fieldByte_params C.sig hpar0 hy)
+        unfold Fn.missesFields at hmf
+        have hq := List.all_eq_true.1 hmf b' hb'
+        rw [hky] at hq
+        have c := C.ent _ (List.all_eq_true.1 hq fl hfl)
+        simp only [Fn.apart, Fn.fieldAt, Constr.holds, Constr.eval, decide_eq_true_eq,
+          IExpr.eval_add, IExpr.eval_lit, IExpr.eval_subst, Bool.or_eq_true] at c
+        omega
+  · exact hstk (hstkP ▸ hN.stk_mem hw)
+  · exact hio hw
+  · exact hsh (hN.sh y hw)
+
 end LendCtx
 
 theorem Ty.reg_maxVar {S : Ty} {r : Reg} {e : IExpr} (h : S.reg r = some e) : e.maxVar ≤ S.maxVar := by
@@ -556,29 +720,30 @@ theorem callInst0_maxVar {S : Ty} {g : Typed.Sig} {y : Var} {e : IExpr}
   · exact Ty.reg_maxVar h
   · cases h
 
-theorem instOf_spec {S : Ty} {g : Typed.Sig} : ∀ {ys : List Var} {θ : Subst},
-    instOf S g ys = some θ →
-    (∀ p ∈ θ, p.1 ∈ ys ∧ p.2.maxVar ≤ S.maxVar) ∧ ∀ y ∈ ys, ∃ e, θ.lookup y = some e
+/-- The values `instBy` gives: every parameter one, each satisfying what `v`'s values do. -/
+theorem instBy_spec {v : Var → Option IExpr} {Q : IExpr → Prop} (hv : ∀ y e, v y = some e → Q e) :
+    ∀ {ys : List Var} {θ : Subst}, instBy v ys = some θ →
+    (∀ p ∈ θ, p.1 ∈ ys ∧ Q p.2) ∧ ∀ y ∈ ys, ∃ e, θ.lookup y = some e
   | [], θ, h => by
-    simp only [instOf, Option.some.injEq] at h
+    simp only [instBy, Option.some.injEq] at h
     subst h
     simp
   | y :: ys, θ, h => by
-    simp only [instOf] at h
-    cases hc : callInst0 S g y with
+    simp only [instBy] at h
+    cases hc : v y with
     | none => rw [hc] at h; cases h
     | some e =>
       rw [hc] at h
-      cases hr : instOf S g ys with
+      cases hr : instBy v ys with
       | none => rw [hr] at h; cases h
       | some θ' =>
         rw [hr] at h
         simp only [Option.map_some, Option.some.injEq] at h
         subst h
-        obtain ⟨h1, h2⟩ := instOf_spec hr
+        obtain ⟨h1, h2⟩ := instBy_spec hv hr
         refine ⟨fun p hp => ?_, fun z hz => ?_⟩
         · rcases List.mem_cons.1 hp with rfl | hp
-          · exact ⟨List.mem_cons_self .., callInst0_maxVar hc⟩
+          · exact ⟨List.mem_cons_self .., hv _ _ hc⟩
           · obtain ⟨a, b⟩ := h1 p hp
             exact ⟨List.mem_cons_of_mem _ a, b⟩
         · by_cases hzy : z = y
@@ -592,9 +757,16 @@ theorem instOf_spec {S : Ty} {g : Typed.Sig} : ∀ {ys : List Var} {θ : Subst},
               rw [this]
               exact he'
 
-theorem callInst_spec {S : Ty} {g : Typed.Sig} {θ : Subst} (h : callInst S g = some θ) :
-    (∀ p ∈ θ, p.1 ∈ g.params ∧ p.2.maxVar ≤ S.maxVar) ∧ ∀ y ∈ g.params, ∃ e, θ.lookup y = some e :=
-  instOf_spec h
+/-- An expression whose variables are below `n > 0` has its largest variable below `n`. -/
+theorem maxVar_lt {e : IExpr} {n : Nat} (h0 : 0 < n) (h : ∀ y ∈ e.vars, y < n) : e.maxVar < n := by
+  obtain ⟨c, ts⟩ := e
+  simp only [IExpr.maxVar, IExpr.vars] at h ⊢
+  induction ts with
+  | nil => simpa using h0
+  | cons t ts ih =>
+    simp only [List.map_cons, List.mem_cons, forall_eq_or_imp] at h
+    simp only [List.foldr_cons]
+    exact Nat.max_lt.2 ⟨h.1, ih h.2⟩
 
 theorem Dom.apart_spec {D E : Dom} (h : Dom.apart D E = true) : ∀ x, D.mem x → ¬ E.mem x := by
   intro x hx hy
@@ -665,16 +837,28 @@ theorem Fn.freshAt_gt (f : Fn) (S : Ty) : S.maxVar < f.freshAt S := by unfold Fn
 
 theorem Fn.freshAt_ge (f : Fn) (S : Ty) : f.fresh ≤ f.freshAt S := by unfold Fn.freshAt; omega
 
-/-- (unit U18a) A function without fields has nothing for `Holds.fields` to say. -/
-theorem fieldsHold_of_fieldless {f : Fn} (h : f.fieldless = true) {ι : Val} {m : Word → Byte} :
-    f.FieldsHold ι m := by
-  intro b hb x hk fl hfl
-  unfold Fn.fieldless at h
-  have := List.all_eq_true.1 h b hb
-  rw [hk] at this
-  simp only [List.isEmpty_iff] at this
-  rw [this] at hfl
-  cases hfl
+/-- The instantiation of a callee's parameters (`Fn.callInst`): every parameter a value, each
+    below the fresh variables of the point: a register's type mentions variables of `S`, (unit U22b)
+    a field's type parameters of this function. -/
+theorem Fn.callInst_spec {f : Fn} (hs : f.sigOk = true) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
+    {S : Ty} {g : Typed.Sig} {θ : Subst} (h : f.callInst S g = some θ) :
+    (∀ p ∈ θ, p.1 ∈ g.params ∧ p.2.maxVar < f.freshAt S) ∧ ∀ y ∈ g.params, ∃ e, θ.lookup y = some e := by
+  unfold Fn.callInst at h
+  refine instBy_spec (Q := fun e => e.maxVar < f.freshAt S) (fun y e hv => ?_) h
+  split at hv
+  · rename_i e' he'
+    cases hv
+    exact Nat.lt_of_le_of_lt (callInst0_maxVar he') (f.freshAt_gt S)
+  · unfold Fn.fieldInst at hv
+    obtain ⟨b, -, hv⟩ := List.exists_of_findSome?_eq_some hv
+    split at hv
+    · obtain ⟨fl, -, hv⟩ := List.exists_of_findSome?_eq_some hv
+      split at hv
+      · have hfa := f.freshAt_ge S
+        refine maxVar_lt (Nat.lt_of_le_of_lt (Nat.zero_le _) (f.freshAt_gt S)) (fun z hz => ?_)
+        exact Nat.lt_of_lt_of_le (hpf z (param_protected (fieldTy_vars hs hv z hz))) hfa
+      · cases hv
+    · cases hv
 
 /-- **After a call.** The callee returned in `s2`: the registers it keeps are as they were, its
     `out` registers and exit constraint are as its signature says (under a valuation `ιg'` that
@@ -685,7 +869,8 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f ι0 S s ι) {g : Typed.Sig} (hok : CalleeSpec g) {θ : Subst}
-    (hθ : callInst S g = some θ) {ιg' : Val}
+    (hθ1 : ∀ p ∈ θ, p.1 ∈ g.params ∧ p.2.maxVar < f.freshAt S)
+    (hθ2 : ∀ y ∈ g.params, ∃ e, θ.lookup y = some e) {ιg' : Val}
     (hag : ∀ y, y ∉ g.outVars → ιg' y = IExpr.upd ι θ y)
     (hregs : Sig.RegsHave ιg' s2 g.outRegs) (hpost : g.post.holds ιg')
     (hkept : ∀ r ∈ preservedRegs, s2.reg r = s.reg r)
@@ -693,8 +878,10 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
       read32 s2.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι x + p.1)))
     (hfl : f.FieldsHold ι0 s2.mem) :
     Holds f ι0 (f.afterCall S g θ) s2 (setFrom ι (f.freshAt S) (g.outVars.map ιg')) := by
-  obtain ⟨hθ1, hθ2⟩ := callInst_spec hθ
   have hx : S.maxVar < (f.freshAt S : Nat) := f.freshAt_gt S
+  have hθ1' : ∀ p ∈ θ, p.1 ∈ g.params ∧ p.2.maxVar ≤ f.freshAt S - 1 :=
+    fun p hp => ⟨(hθ1 p hp).1, Nat.le_sub_one_of_lt (hθ1 p hp).2⟩
+  have hx' : f.freshAt S - 1 < f.freshAt S := Nat.sub_one_lt (Nat.ne_of_gt (Nat.lt_of_le_of_lt (Nat.zero_le _) hx))
   have hxf : f.fresh ≤ (f.freshAt S : Nat) := f.freshAt_ge S
   have hbelow : ∀ y : Nat, y < (f.freshAt S : Nat) → setFrom ι (f.freshAt S) (g.outVars.map ιg') y = ι y :=
     fun y hy => setFrom_below hy
@@ -703,7 +890,7 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     fun y hy => ?_, fun p hp y hy => ?_, hfl⟩
   · simp only [Fn.afterCall, List.mem_append, List.mem_map, List.mem_filter] at hp
     rcases hp with ⟨q, hq, rfl⟩ | ⟨hp, hpr⟩
-    · exact (hregs q hq).of_eq (eval_rename hok hθ1 hθ2 hx hag (hok.outScoped q hq)).symm
+    · exact (hregs q hq).of_eq (eval_rename hok hθ1' hθ2 hx' hag (hok.outScoped q hq)).symm
     · have hr : preservedRegs.contains p.1 = true := hpr
       have hr' : p.1 ∈ preservedRegs := List.contains_iff_mem.1 hr
       rw [hkept _ hr']
@@ -712,7 +899,7 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
         exact (hbelow z (by omega)).symm))
   · simp only [Fn.afterCall, List.mem_cons] at hp
     rcases hp with rfl | hp
-    · exact holds_rename hok hθ1 hθ2 hx hag (fun y hy => hok.postScoped y hy) hpost
+    · exact holds_rename hok hθ1' hθ2 hx' hag (fun y hy => hok.postScoped y hy) hpost
     · exact (Typed.Constr.holds_congr (fun z hz => by
         have := Ty.le_maxVar_fact hp
         exact (hbelow z (by omega)))).2 (h.facts p hp)
@@ -840,7 +1027,9 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
     (hshio : ∀ x, P.shMem x → ¬ ioMem x)
     (hstk : Perm.Nest { rd := [], wr := [], stk := Spec.stackRegion s1 g.stack } P)
     (hin : Sig.RegsHave (IExpr.upd ι θ) s1 g.inRegs) (hpre : g.pre.holds (IExpr.upd ι θ))
-    (hn : g.stack ≤ (s1.reg Reg.sp).toNat) :
+    (hn : g.stack ≤ (s1.reg Reg.sp).toNat)
+    (hfl : ∀ b ∈ g.borrow, ∀ x, b.cap.kind = .bytes x → ∀ fl ∈ x.fields,
+      Cap.Field.holds (IExpr.upd ι θ) s1.mem x fl) :
     ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).Nest P ∧ (Sig.spec g T).pre (IExpr.upd ι θ, F) s1 ∧
       (∀ x, ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).New P.sh x →
         (¬ ∃ r ∈ ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).rd ++
@@ -870,9 +1059,9 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
       fun c hc x hx => (hfp c hc x hx).2, fun x hm => hstkio x (hin0 x hm)⟩
     rw [callee_entryCaps C.callee] at hc
     obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
-    obtain ⟨hg, x, hk, hh, hf⟩ := callee_shape C.callee hb
-    rw [cap_valid_iff hg hk hf hh]
-    exact C.valid hb hk
+    obtain ⟨hg, x, hk, hh⟩ := callee_shape C.callee hb
+    rw [cap_valid_bytes hg hk hh]
+    exact ⟨C.valid hb hk, hfl b hb x hk⟩
   · rcases C.range_cases hr with h | h
     · exact hx.2 h
     · exact h.1 hx.1
@@ -937,7 +1126,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hcp : CallerPerm f P ιp s0) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
-    (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size)
+    (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size) (hfc : f.FieldsClear ι0 s0 P)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
     (hlen : d.len = 2 ∨ d.len = 4) (hk' : k + d.len / 2 < f.size) (hDf : f.dom.sub D)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
@@ -954,7 +1143,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   · rw [hL] at hs; cases hs
   rw [hL] at hs
   dsimp only at hs
-  rcases hI : callInst S g with _ | θ
+  rcases hI : f.callInst S g with _ | θ
   · rw [hI] at hs; cases hs
   rw [hI] at hs
   dsimp only at hs
@@ -964,9 +1153,9 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   simp only [Option.some.injEq] at hs
   subst hs
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcond
-  obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩, hfless⟩ := hcond
+  obtain ⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
   have hok := calleeSigOk_spec hsig
-  obtain ⟨hθ1, hθ2⟩ := callInst_spec hI
+  obtain ⟨hθ1, hθ2⟩ := Fn.callInst_spec hs hpf hI
   obtain ⟨⟨Sg, hmeets, hSg⟩, hsub⟩ := hcalls t g Dg hL
   have hex := call_exec (len := d.len) h hpc hc hT ht
   obtain ⟨s1, hs1⟩ : ∃ s1, s1 = (s.setReg Reg.ra (s.pc + BitVec.ofNat 32 d.len)).setPc t := ⟨_, rfl⟩
@@ -1021,11 +1210,18 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   have hentry : Entry Dg t s1' :=
     ⟨hpc1, by rw [hra1]; exact hnd, by rw [hra1]; exact Fn.pcOf_aligned hev _,
       by rw [hsp1]; unfold aligned; exact cs3⟩
-  -- the callee's permission nests in the caller's, its precondition holds, it reads no byte the
-  -- caller's shared regions add, and of the caller's stack it writes only its own stack region
-  obtain ⟨hN, hgpre, hX, hwr⟩ := (h.lendCtx hs hok hcov hι hcp).enter (T := T) (F := F) hstkP
+  -- the callee's permission nests in the caller's, its precondition holds (unit U22b: the fields of
+  -- what it is lent hold, being this function's, whose bytes the call did not change), it reads no
+  -- byte the caller's shared regions add, and of the caller's stack it writes only its own stack
+  -- region
+  have C := h.lendCtx hs hok hcov hι hcp
+  have hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
+  have hfm1 : f.FieldsHold ι0 s1'.mem :=
+    h.fields.frame fun y hy => hmem1 y (hfc y hy).2.1 (hfc y hy).2.2
+  obtain ⟨hN, hgpre, hX, hwr⟩ := C.enter (T := T) (F := F) hstkP
     hstkio hstksh hshio (nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2))
-    hinreg hprec hn
+    hinreg hprec hn (fun b hb x hk => C.callee_fields h hfm1 hb hk)
+  have hkept := C.fields_kept hpar0 hN hstkP hfc
   refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry hgpre hn hsub hN hX
     (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
@@ -1046,8 +1242,13 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   refine ⟨(k + d.len / 2, f.afterCall S g θ), List.mem_singleton_self _, ?_,
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [← hagu.pc, hpc2, hra1]
-  · refine afterCall_holds hpf hgv h hok hI hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
-      (fun r hr => ?_) (fun p hp x hx => ?_) (fieldsHold_of_fieldless hfless)
+  · -- (unit U22b) the fields: the callee wrote none of their bytes (`fields_kept`)
+    have hfl2 : f.FieldsHold ι0 s2.mem := h.fields.frame fun y hy => by
+      have hxs := (hfc y hy).2.2
+      rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem1 y (hfc y hy).2.1 hxs]
+      exact hm y (hkept y hy)
+    refine afterCall_holds hpf hgv h hok hθ1 hθ2 hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
+      (fun r hr => ?_) (fun p hp x hx => ?_) hfl2
     · have hne : r ≠ Reg.ra := by
         have : ∀ r ∈ preservedRegs, r ≠ Reg.ra := by decide
         exact this r hr

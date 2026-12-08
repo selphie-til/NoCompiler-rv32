@@ -188,7 +188,7 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
         simpa using this
       exact Core.Reach.mono (fun _ hq => .inl hq)
-        (tail_sound hst he hpre hsp hspv hpf hgv h hpc hf' hd hcalls htl)
+        (tail_sound hst he hpre hsp hspv hpf hgv hfc h hpc hf' hd hcalls htl)
     -- a stop (U20b): the run leaves the region at the stop's entry
     cases hso : f.stopOk k S d.instr
     case true =>
@@ -255,7 +255,7 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
             (call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
               (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) hs (callerPerm_of_pre hs hpre) hι
               hspv
-              hpf hgv hev hsz hk h hpc hf' hlen hk'
+              hpf hgv hev hsz hk hfc h hpc hf' hlen hk'
               hDf hcalls hcl hca)
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
           succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp

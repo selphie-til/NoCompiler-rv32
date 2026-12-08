@@ -22,8 +22,9 @@ The data shape:
   global fact (`Fn.globFacts`, with the entry constraint) that every entailment reads. (Unit U18a,
   docs/rv32/u18-loaded-ptr-design.md, (a1)) A borrowed range may have word fields, the same at every
   point: `globFacts` says where each lies, a 4-byte load at one gets the field's type (`fieldTy`), no
-  store touches one (`storeOk`), its bytes miss every constant range (`fieldsOk`), and a function with
-  fields makes no call or tail call (`fieldless`).
+  store touches one (`storeOk`), and its bytes miss every constant range (`fieldsOk`). (Unit U22b)
+  A call or tail call lends no read-write range that meets a field word (`missesFields`), so the
+  fields hold after it too.
 * `Fn`: the record. The points are parcel indices, `pcOf k = entry + 2k` (so a function may start at
   an address that is 2 mod 4, as nc_qmul does), `size` is the number of 16-bit parcels, and `types`
   has an entry for the first parcel of each instruction and for no other. `loops` are intervals of
@@ -68,7 +69,7 @@ for (a parameter is the type of the register that carries it), its entry constra
 returns, sp, gp, tp and s0 to s11 keep their types and the slots stay; the `out` registers have the
 callee's types and the exit constraint is a fact; every other register is an unknown word. `auipc rd`
 gives `rd` a constant. Calls through a register of unknown value are refused, and so is a callee with
-a partial signature, a capability other than a borrowed byte range, or a range with fields. (Unit
+a partial signature or a capability other than a borrowed byte range. (Unit
 U15b) A callee may borrow global variables (constant-range capabilities, `globCap`) when this function
 borrows each of them in a constant-range capability of the same or a stronger mode: the callee then
 touches only bytes this function already treats as shared. (Unit U22a,
@@ -77,7 +78,11 @@ docs/rv32/u22-callee-cap-design.md (L1)) A callee may borrow a range over its pa
 it lies inside that borrow, which is read-write if the callee's is, and misses this function's global
 variables (`missesGlobs`), and the callee's borrows may be lent together (`lendSep`); all of it is
 `lendOk`. Nothing of the lent bytes is recorded, so a range lent read-write holds any value after the
-call, as a borrowed range always does here.
+call, as a borrowed range always does here. (Unit U22b, (L2)) A range lent read-only may have word
+fields: a parameter that no `in` register gives is the type of this function's field at the address
+of the callee's field of type `int(y)` (`fieldInst`, not trusted), each field of the callee is a field
+of this function at the same address with an equal type (`fieldsLent`), and a range lent read-write
+misses this function's field words (`missesFields`).
 
 The `in` clause of a kept register (unit U15c, `in gp: int(c)`, where `c` is `__global_pointer$`) is a
 fact about the variable of the register's entry value (`keptInFacts`, part of `globFacts`), not the
@@ -743,12 +748,15 @@ def globApart (b b' : Borrow) : Bool :=
 
 /-- (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)) A borrow a callee may be lent from an
     argument borrow of its caller: an unguarded byte range that is not a constant range (a global
-    variable is `globCap`), without fields on entry or exit, not on the heap. The result is its
-    byte range. -/
+    variable is `globCap`), without exit fields, not on the heap, and without fields or (unit U22b,
+    (L2)) read-only with word fields only. The result is its byte range. -/
 def lendCap (b : Borrow) : Option BytesCap :=
   if b.cap.guard == .tt && !Cap.constRange b.cap && b.outFields.isEmpty then
     match b.cap.kind with
-    | .bytes x => if !x.heap && x.fields.isEmpty then some x else none
+    | .bytes x =>
+      if !x.heap && (x.fields.isEmpty || (x.mode == .ro && x.fields.all fun fl => !fl.byte)) then
+        some x
+      else none
     | .token _ => none
   else none
 
@@ -783,25 +791,34 @@ def callInst0 (S : Ty) (g : Sig) (y : Var) : Option IExpr :=
   | some (r, _) => S.reg r
   | none => none
 
-/-- The values of the parameters `ys`, if every one has one. -/
-def instOf (S : Ty) (g : Sig) : List Var → Option Subst
+/-- The values `v` gives the parameters `ys`, if every one has one. -/
+def instBy (v : Var → Option IExpr) : List Var → Option Subst
   | [] => some []
   | y :: ys =>
-    match callInst0 S g y with
-    | some e => (instOf S g ys).map ((y, e) :: ·)
+    match v y with
+    | some e => (instBy v ys).map ((y, e) :: ·)
     | none => none
-
-def callInst (S : Ty) (g : Sig) : Option Subst := instOf S g g.params
 
 namespace Fn
 variable (f : Fn)
 
-/-- (unit U18a) No borrowed range of the signature has a field. A function with fields makes no call
-    and no tail call: a callee may write memory the caller borrows (docs/rv32/u18-loaded-ptr-design.md,
-    question 4). -/
-def fieldless : Bool := f.sig.borrow.all fun b => match b.cap.kind with
-  | .bytes x => x.fields.isEmpty
-  | .token _ => true
+/-- (unit U22b, docs/rv32/u22-callee-cap-design.md (L2)) The value of the callee's parameter `y` that
+    no `in` register gives: this function's field (`fieldTy`) at the address of a word field of the
+    callee whose type is `int(y)`, the callee's base read under `θ0`, the values the `in` registers
+    give. Not trusted: `fieldsLent` checks every field of the callee against this function's. -/
+def fieldInst (S : Ty) (g : Sig) (θ0 : Subst) (y : Var) : Option IExpr :=
+  g.borrow.findSome? fun b => match b.cap.kind with
+    | .bytes x => x.fields.findSome? fun fl =>
+        if fl.ty.asVar == some y then f.fieldTy S ((x.base.subst θ0).add (.lit fl.off)) else none
+    | .token _ => none
+
+/-- The values of the callee's parameters: a register's type (`callInst0`), or (unit U22b) a field
+    of this function (`fieldInst`). Not trusted. -/
+def callInst (S : Ty) (g : Sig) : Option Subst :=
+  let θ0 := g.params.filterMap fun y => (callInst0 S g y).map ((y, ·))
+  instBy (fun y => match callInst0 S g y with
+    | some e => some e
+    | none => f.fieldInst S g θ0 y) g.params
 
 /-- (unit U22a) This function's borrow `b'` covers the range `[B, B + L)` (a callee's lent range,
     instantiated): `b'` is not a constant range (a global variable is not lent, design question 3),
@@ -836,19 +853,42 @@ def lendSep (S : Ty) (θ : Subst) : List Borrow → Bool
   | [] => true
   | b :: bs => bs.all (f.lendApart S θ b) && lendSep S θ bs
 
+/-- (unit U22b) The range `[B, B + L)` misses the 4 bytes of every word field of this function's
+    borrows, by the facts: a callee that may write it leaves the fields as they are. -/
+def missesFields (S : Ty) (B L : IExpr) : Bool :=
+  f.sig.borrow.all fun b => match b.cap.kind with
+    | .bytes y => y.fields.all fun fl => f.ent S (apart B L (fieldAt y fl) (.lit 4))
+    | .token _ => true
+
+/-- (unit U22b, (L2)) Each field of the range `x` lent to the callee, instantiated by θ, holds where
+    this function's fields do: it is a word field, its 4 bytes lie inside the range and are
+    4-aligned, and at its address this function has a field (`fieldTy`) whose type is the callee
+    field's, modulo 2^32. A range without fields asks nothing. -/
+def fieldsLent (S : Ty) (θ : Subst) (x : BytesCap) : Bool :=
+  x.fields.all fun fl =>
+    !fl.byte && f.ent S (.le (.lit ((fl.off : Int) + 4)) (x.len.subst θ)) &&
+      f.ent S (.dvd 4 ((x.base.subst θ).add (.lit fl.off))) &&
+      match f.fieldTy S ((x.base.subst θ).add (.lit fl.off)) with
+      | some v => f.entEq S v (fl.ty.subst θ)
+      | none => false
+
 /-- What a call at a point of type `S` lends the callee `g`, whose parameters θ instantiates: each
     global variable it borrows is covered by one this function borrows (`coversCap`, unit U15b: the
     callee touches only bytes this function already treats as shared); (unit U22a) each range it
     may be lent (`lendCap`) lies inside an argument borrow of this function of the same or a
-    stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); and
-    its borrows may be lent together (`lendSep`). -/
+    stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); (unit
+    U22b) a range lent read-write misses this function's field words (`missesFields`), and the
+    fields of a range lent read-only are this function's (`fieldsLent`); and its borrows may be lent
+    together (`lendSep`). -/
 def lendOk (S : Ty) (θ : Subst) (g : Sig) : Bool :=
   (g.borrow.all fun b =>
     match globCap b, lendCap b with
     | some _, _ => f.sig.borrow.any fun b' => coversCap b' b
     | none, some x =>
       f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
-        f.missesGlobs S (x.base.subst θ) (x.len.subst θ)
+        f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        f.fieldsLent S θ x
     | none, none => false) &&
   f.lendSep S θ g.borrow
 
@@ -895,14 +935,14 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
     match f.callees.lookup t with
     | none => none
     | some (g, Dg) =>
-      match callInst S g with
+      match f.callInst S g with
       | none => none
       | some θ =>
         if calleeSigOk g && f.lendOk S θ g && decide (t.toNat % 2 = 0) && Dom.apart f.dom Dg &&
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
-            f.ent S (g.pre.subst θ) && f.callStackOk S g && f.fieldless then
+            f.ent S (g.pre.subst θ) && f.callStackOk S g then
           some (f.afterCall S g θ)
         else none
 
@@ -1003,7 +1043,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
     match f.callees.lookup t with
     | none => false
     | some (g, _) =>
-      match callInst S g with
+      match f.callInst S g with
       | none => false
       | some θ =>
         calleeSigOk g && f.lendOk S θ g && decide (t.toNat % 2 = 0) && decide (g.stack ≤ f.sig.stack) &&
@@ -1011,7 +1051,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
             | some e => f.entEq S e (p.2.subst θ)
             | none => false) &&
           f.ent S (g.pre.subst θ) && f.keptOk S &&
-          f.exitOk (f.afterCall { S with slots := [] } g θ) && f.fieldless
+          f.exitOk (f.afterCall { S with slots := [] } g θ)
 
 /-- (unit U20b, docs/rv32/u20-noreturn-design.md) A call or jump to a stop: `jal` or `jalr` that
     links ra or nothing, to a known address (`callTarget`) of `stops`, even, outside the function's

@@ -8,18 +8,15 @@ sp, gp, tp and s0 to s11 back at their entry values too. The callee returns to t
 caller with the callee-saved registers as they were at the jump, so as at this function's entry, and
 with its exit conditions, from which `exitOk` derives this function's: the callee's return is this
 function's (`Spec.Done`). (Units U15b, U22a) The callee's borrows are lent as at a call (`Fn.lendOk`,
-`LendCtx.enter`).
+`LendCtx.enter`); (unit U22b) so are fields: the callee's hold on entry, and this function's still hold
+when the callee returns, for the exit (`LendCtx.callee_fields`, `LendCtx.fields_kept`).
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 
-/-- `callInst` reads the registers' types only. -/
-theorem instOf_slots {S : Ty} {g : Typed.Sig} {l : List (Int × IExpr)} :
-    ∀ ys, instOf { S with slots := l } g ys = instOf S g ys
-  | [] => rfl
-  | y :: ys => by
-    unfold instOf
-    rw [show callInst0 { S with slots := l } g y = callInst0 S g y from rfl, instOf_slots ys]
+/-- `callInst` reads the registers' types and (unit U22b) the facts, not the slots. -/
+theorem callInst_slots {f : Fn} {S : Ty} {g : Typed.Sig} {l : List (Int × IExpr)} :
+    f.callInst { S with slots := l } g = f.callInst S g := rfl
 
 /-- The instructions `tailOk` accepts: `jal x0` and `jalr x0`. -/
 theorem tail_shape {f : Fn} {k : Nat} {S : Ty} {i : Instr} (h : f.tailOk k S i = true) :
@@ -79,6 +76,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
+    (hfc : f.FieldsClear (f.entryVal ιp s0) s0 ((Sig.spec f.sig T).perm (ιp, F) s0))
     (h : Holds f (f.entryVal ιp s0) S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
     (hd : InD D s)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
@@ -99,12 +97,12 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   · rw [hL] at htl; cases htl
   rw [hL] at htl
   dsimp only at htl
-  rcases hI : callInst S g with _ | θ
+  rcases hI : f.callInst S g with _ | θ
   · rw [hI] at htl; cases htl
   rw [hI] at htl
   dsimp only at htl
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at htl
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩, hfless⟩ := htl
+  obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩ := htl
   have hok := calleeSigOk_spec hsig
   obtain ⟨⟨Sg, hmeets, hSg⟩, hsub⟩ := hcalls t g Dg hL
   have hk0 := kept_eq hst h hkept
@@ -121,8 +119,11 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   -- the callee is entered from `s'`: the jump's result, but for the bytes of the peripheral window
   have hr' : ∀ r, s'.reg r = s.reg r := fun r => by simp only [State.reg, hh.regs, State.setPc]
   have hpc' : s'.pc = t := hh.pc
+  have hmem' : ∀ x, ¬ ioMem x → ¬ ((Sig.spec f.sig T).perm (ιp, F) s0).shMem x → s'.mem x = s.mem x :=
+    fun x hx hxs => hh.mem_of_sp rfl x hx hxs
   -- the callee's entry: this function's ra, and sp at the entry sp
-  obtain ⟨hθ1, hθ2⟩ := callInst_spec hI
+  have hs := (structOk_spec hst).1
+  obtain ⟨hθ1, hθ2⟩ := Fn.callInst_spec hs hpf hI
   let ιc : Val := IExpr.upd ι θ
   have hinreg : Sig.RegsHave ιc s' g.inRegs := by
     intro p hp
@@ -148,15 +149,22 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
       by rw [hr', hra]; exact he.retAligned, by rw [hr', hsp0]; exact he.sp⟩
   -- the callee's permission nests in this function's, its precondition holds, and it reads no byte
   -- this function's shared regions add (`VerifiedImg.call_widen`)
-  have hs := (structOk_spec hst).1
   have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
     rw [h.prot y (param_protected hy)]; exact entryVal_param (structOk_spec hst).2.2.1 ιp s0 hy
-  obtain ⟨hN, hgpre, hX, -⟩ := (h.lendCtx hs hok hcov hι (callerPerm_of_pre hs hpre)).enter
+  have C := h.lendCtx hs hok hcov hι (callerPerm_of_pre hs hpre)
+  have hpar0 : ∀ y ∈ f.sig.params, f.entryVal ιp s0 y = ι y :=
+    fun y hy => (h.prot y (param_protected hy)).symm
+  -- (unit U22b) the fields of what the callee is lent hold, being this function's
+  have hfm1 : f.FieldsHold (f.entryVal ιp s0) s'.mem :=
+    h.fields.frame fun y hy => hmem' y (hfc y hy).2.1 (hfc y hy).2.2
+  obtain ⟨hN, hgpre, hX, -⟩ := C.enter
     (T := T) (F := F) rfl hpre.2.2.2.2.2.2.2 (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre)
     (nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
       (by rw [hr', hsp0]; exact Nat.le_refl _)) hinreg hprec hn
+    (fun b hb x hk => C.callee_fields h hfm1 hb hk)
+  have hkf := C.fields_kept hpar0 hN rfl hfc
   refine VerifiedImgStop.call_widen hmeets (ιc, F) hentry hgpre hn hsub hN hX
-    (fun s2 ⟨u, hagu, hds, _⟩ => .done ?_)
+    (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hdone | hds
   case inr =>
@@ -171,9 +179,15 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   -- the type after the callee returns, without the slots, describes `s2`
   have h0 : Holds f (f.entryVal ιp s0) { S with slots := [] } s ι :=
     h.slots_sub rfl rfl (fun p hp => absurd hp List.not_mem_nil)
-  have hH := afterCall_holds hpf hgv h0 hok ((instOf_slots g.params).trans hI) hag hregs hpost
+  -- (unit U22b) the fields: the callee wrote none of their bytes (`fields_kept`)
+  have hfl2 : f.FieldsHold (f.entryVal ιp s0) s2.mem := h.fields.frame fun y hy => by
+    have hxs := (hfc y hy).2.2
+    rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem' y (hfc y hy).2.1 hxs]
+    exact hm y (hkf y hy)
+  obtain ⟨hθ1', hθ2'⟩ := Fn.callInst_spec hs hpf (callInst_slots.trans hI : f.callInst { S with slots := [] } g = some θ)
+  have hH := afterCall_holds hpf hgv h0 hok hθ1' hθ2' hag hregs hpost
     (fun r hr => by rw [hpres r hr, hr'])
-    (fun p hp => absurd hp List.not_mem_nil) (fieldsHold_of_fieldless hfless)
+    (fun p hp => absurd hp List.not_mem_nil) hfl2
   refine ⟨by unfold InD; rw [hpc2']; exact he.ret, .inl ⟨hpc2', fun r hr => ?_,
     exit_sound hst hpre hH hexit⟩⟩
   rw [hpres r hr, hr']
