@@ -1,0 +1,9 @@
+# spi_flash_encryption_hal_destroy from esp32c61.elf (0x40801ecc, 18 bytes, IRAM): destroys the
+# result of a manual encryption.
+#
+#   spi_flash_encryption_hal_destroy():  *(uint32 *)0x60002354 |= 1; ret
+#
+# Safety only. A read-modify-write of MSPI0 + 0x354 (XTS_DESTROY), a word unit U21a cut out of the
+# MSPI0 block of `ioDeny` (docs/rv32/u21-periph-rest-design.md, (a2)).
+#: fn spi_flash_encryption_hal_destroy []
+#:   stack  0

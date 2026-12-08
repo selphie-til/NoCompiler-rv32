@@ -1977,7 +1977,11 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   # U19c: writes of mintthresh
                   "vPortEnterCritical", "xPortSetInterruptMaskFromISR", "vPortClearInterruptMaskFromISR",
                   "__atomic_fetch_or_8", "_multi_heap_lock", "esp_cache_sync_ops_enter_critical_section",
-                  "periph_rcc_enter", "periph_rcc_acquire_enter", "periph_rcc_release_enter"]
+                  "periph_rcc_enter", "periph_rcc_acquire_enter", "periph_rcc_release_enter",
+                  # U21b: the words U21a opened in CACHE and MSPI0 (XTS_AES)
+                  "esp_cache_err_clear_active_err", "panic_clear_active_interrupts",
+                  "spi_flash_encryption_hal_enable", "spi_flash_encryption_hal_destroy",
+                  "spi_flash_encryption_hal_enable_pseudo_rounds"]
 # (U20b, U20c) The functions `safe prove` proves `proved_may_stop` (fixture `.ann`s), name -> (their stops, whether
 # they may return). The model must make them candidates with these stops; a function of FIXTURE_PROVED has none
 FIXTURE_PROVED_STOP = {

@@ -1275,6 +1275,105 @@ fn safe_prove_proves_the_modem_clock_functions() {
     }
 }
 
+/// U21b: the words unit U21a cut out of CACHE and MSPI0 (docs/rv32/u21-periph-rest-design.md).
+/// One run (one Lean process) of `esp_cache_err_clear_active_err` (CACHE + 0x16c), its tail caller
+/// `panic_clear_active_interrupts`, and the XTS_AES functions `spi_flash_encryption_hal_enable`
+/// (MSPI0 + 0x344, and HP_SYSTEM), `_destroy` (+ 0x354) and `_enable_pseudo_rounds` (+ 0x38c). Each
+/// line is `proved` with the range it writes in the report. Then, without Lean,
+/// `spi_flash_encryption_hal_done` is still refused: its two loops wait on XTS_STATE (`[rank]`), and
+/// its store to XTS_RELEASE, which U21a left denied, is `[store]`. Needs Lean (see the tests above).
+#[test]
+fn safe_prove_proves_the_functions_of_the_opened_words() {
+    const TEST: &str = "safe_prove_proves_the_functions_of_the_opened_words";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-opened");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    // (name, the head of its line after `proved (`, up to `theorem`)
+    let set: [(&str, &str); 5] = [
+        (
+            "esp_cache_err_clear_active_err",
+            "peripheral writes CACHE_L1_CACHE_ACS_FAIL_INT_CLR; ",
+        ),
+        ("panic_clear_active_interrupts", ""),
+        (
+            "spi_flash_encryption_hal_enable",
+            "peripheral reads MSPI0_XTS_DESTINATION, HP_SYSTEM; peripheral writes MSPI0_XTS_DESTINATION, HP_SYSTEM; ",
+        ),
+        (
+            "spi_flash_encryption_hal_destroy",
+            "peripheral reads MSPI0_XTS_DESTROY; peripheral writes MSPI0_XTS_DESTROY; ",
+        ),
+        (
+            "spi_flash_encryption_hal_enable_pseudo_rounds",
+            "peripheral reads MSPI0_XTS_PSEUDO_ROUND_CONF; peripheral writes MSPI0_XTS_PSEUDO_ROUND_CONF; ",
+        ),
+    ];
+    let anns: Vec<String> = set.iter().map(|(n, _)| fixture_ann(n)).collect();
+    let mut args = vec!["safe", "prove", &elf as &str];
+    for ((n, _), a) in set.iter().zip(&anns) {
+        args.extend(["--function", n, "--ann", a]);
+    }
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    for (n, report) in set {
+        let head = format!("{n}: proved (closed set of {}: ", set.len());
+        assert!(
+            text.lines().any(|l| l.starts_with(&head)
+                && l.contains(&format!("{report}theorem RV32Prove.set_esp_cache_err_clear_active_err.proved; axioms propext, Classical.choice, Quot.sound; "))),
+            "{head}{report}\n{text}"
+        );
+    }
+    // `spi_flash_encryption_hal_done`: the polling loops have no measure, and XTS_RELEASE
+    // (MSPI0 + 0x350) stays denied (no Lean is run)
+    let done = dir.path("done.ann");
+    std::fs::write(
+        &done,
+        "#: fn spi_flash_encryption_hal_done []\n#:   out    a0: int\n#:   stack  0\n",
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "spi_flash_encryption_hal_done",
+        "--ann",
+        &done,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}{}", stderr(&out));
+    for at in ["+0xe (0x40801ea4): [rank] ", "+0x30 (0x40801ec6): [rank] "] {
+        assert!(text.contains(at), "{at}: {text}");
+    }
+    assert!(
+        text.contains("+0x22 (0x40801eb8): [store] ")
+            && text.contains("the 4-byte store at 1610621776 is not known to be apart from MSPI0_XTS_PHYSICAL_ADDRESS [0x60002348, 0x60002354), a block no store may write"),
+        "{text}"
+    );
+    assert!(
+        text.contains("spi_flash_encryption_hal_done: not proved (the Rust checker rejects it; Lean was not run)"),
+        "{text}"
+    );
+}
+
 /// U18c: stores the narrowed `ioDeny` still refuses, through the same fields with another value:
 /// PAU's REGDMA link addresses (`pau_hal_set_regdma_entry_link_addr`), MODEM_LPCON + 0x24 (its
 /// reset register), MODEM_SYSCON + 0x10 (its reset register) and a word of PSARM_MEM_MONITOR. Each
