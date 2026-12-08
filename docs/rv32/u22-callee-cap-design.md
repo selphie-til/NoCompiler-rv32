@@ -1,0 +1,346 @@
+# U22 の設計案：callee に能力を渡す
+
+2026-12-08 時点。対象はブランチ `feat/rv32-esp32c61` の `a13bf444`。これは設計案で、コードは変更していない。推奨案は RV32 の検査器（`RV32/Check.lean`）とその健全性の証明、信頼の根拠の外にある合成の補題（`RV32/Call.lean`）を変える。`RV32/Spec.lean`、`RV32/Step.lean`、`RV32/Sem.lean`、共有の `Typed`、`.ann` の構文は変えない。ただし U18 の決定（フィールドを持つ関数は呼び出しをしない、[`u18-loaded-ptr-design.md`](u18-loaded-ptr-design.md) の質問 4）を覆す案を含むので、実装は人間の決定の後に始める（`AGENTS.md` の「解釈、範囲の拡大、破壊的変更は、選択肢と推奨案を示して人間の決定を待つ」）。
+
+数え方は 3 通りあり、本文では出所を書き分ける。
+
+- 模型：`scripts/rv32/coverage.py`（`a13bf444`、`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf --no-build`、既定の `--rules strict` と `--n1-branches all`）。模型を写した作業用のスクリプトで、呼び出しごとの引数レジスタの値の種類（引数、スタックの番地、大域の定数、読んだポインタ、callee の戻り値、不明）と、callee がどの引数レジスタを基底にしてロード・ストアするかを記録した。スクリプトはコミットしていない。模型の数は上限である。
+- 測定：`target/release/nocompiler safe check`（U21c の後のビルド。それより新しいソースの変更はない）を作業用の `.ann` で走らせた結果。`.ann` はコミットしていない。`safe prove` は走らせていない。
+- 逆アセンブル：`nocompiler safe disasm` の出力とシンボル表（`tests/rv32/fixtures/esp32c61.txt`）から読んだこと。検査器を走らせていないものは「推定」と書く。
+
+## 目的
+
+人間は、U21 の次に広げる規則として「callee に能力を渡す」を選んだ（`AGENTS.md` の 2026-12-08「U21 の後に広げる規則」）。[`coverage.md`](coverage.md) の「U21 の後」では、`--rom` で受理されうる関数が 277 から +12 増え、スタックの番地を渡すことも含めると +18 増える（模型）。阻害要因は `CALLEE:cap`（callee が引数を通してメモリに触れる）と `FRAME:addr-escape`（スタックの番地を呼び出しに渡す、またはメモリに書く）である。停止の経路の検証（U20 の設計の (n4)）の前提でもある。
+
+今の呼び出しの規則（`Fn.callAfter`、`Fn.tailOk`）は、callee の能力を「呼び出し元が覆う大域」に限る（U15b の `calleeSigOk`）。この文書は、引数の借用、スタックの範囲、フィールド、大域を callee に渡すときに何が要るかを調べ、選択肢、推奨案、作業単位、人間が決めることを示す。
+
+## 要点
+
+調べて分かったことのうち、設計の前提を変えるものを先に書く。
+
+1. **模型の数は再現した（模型）。** `--rom` で 277 から `CALLEE:cap` を除くと +12、`FRAME:addr-escape` も除くと +18。唯一の阻害要因は 75（128）、いずれかを持つ関数は 206（263）。`--rom` なしでは 267 から +6（+7）。
+2. **+18 は上限で、渡す規則だけで受理できるのは 7 である（測定と逆アセンブル）。** 18 関数を 1 つずつ検査器で調べた（下の「18 関数の分類」）。引数の借用を渡すだけで足りるのは 1（`systimer_hal_init`）、フィールドを渡す規則も要るのが 5（`esp_task_wdt_impl_*` の 3 つ、`modem_clock_modem_*_fe_configure` の 2 つ）、スタックの範囲を渡すのが 1（`esp_panic_handler_disable_timg_wdts`）。大域を渡す規則が要るのが 2（`esp_gpio_reserve`、`esp_mmu_map_init`）。残りの 9 は別の規則が要る。PAU と LP_WDT への書き込み（`ioDeny`、測定）、大域のフィールド (d)、変わるフィールド (a2)、join で保存レジスタに型を書けないこと（`mulShiftAll64`、測定）である。
+3. **最も大きい実際の増分（5）は、フィールドを渡す規則で得られ、U18 の決定を覆すことを要する。** callee の署名がフィールドの値をパラメータで書くと、今の `callInst` はパラメータを `in` レジスタからしか決めないので拒否する（測定：`[call] the callee's parameter i is not given by an in register as int(i)`）。さらに、これら 5 つの呼び出し元は渡す範囲のフィールドを自分の署名に持つ必要があり、`fieldless`（U18 の質問 4 の決定）が呼び出しを拒否する。
+4. **`FRAME:addr-escape` は模型の代理で、検査器の規則ではない（測定）。** 能力を持たない callee にスタックの番地を数として渡すことは、今も受理される。`esp_panic_handler_disable_timg_wdts` に能力のない callee の署名を与えると `checked` だった。
+5. **健全性の境目（Lean のソースから）。** 引数の借用（フィールドなし）を渡すことは、今の `Perm.Nest`（callee の `rd` が呼び出し元の `rd ++ wr` に、`wr` が `wr` に入る）と `VerifiedImg.call`、`call_widen` で足りる。スタックの範囲を渡すと、callee の `wr` が呼び出し元の `P.stk` に入るので `Nest` が成り立たない。呼び出しの時点の sp 以上の `P.stk` のバイトを許す `Nest` の変種と、その合成の補題が要る（`RV32/Call.lean`、信頼の根拠の外）。大域を排他的な引数の借用として渡すことは、U15 の (h1) の下では健全でない。`call_widen` は、呼び出し元が任意にするバイトを callee が読まないことを求める。
+6. **ROM の `systimer_hal_init` は名前で選べない（測定）。** ファームウェアにも同じ名前の関数があり、`--function systimer_hal_init` はファームウェアの関数を指す。2 回書くと `REJECTED [set] systimer_hal_init is named twice`、`--assume` では `REJECTED [assume] it is also named as a function of the set`。
+7. **停止の経路（n4）は U22 だけでは届かない（模型）。** ファームウェアの `abort` には `LOOP:kept` が残り、ROM の `memset`、`itoa`、`strcat` を呼ぶ（`strcat` は長さの分からない文字列を読む）。`__assert_func` には `FRAME:inconsistent`（揃っていないスタックのアクセス）が残る。どちらも `esp_system_abort` から `panic_abort` の `unimp` に進む。
+8. **RV64 の前例は、共有の `Typed` を変えずに写せる（ソース）。** RV64 の検査器は、callee の `borrow` 句を呼び出し元が持つ能力から貸す（`Typed/Check.lean` の `lends`、`lendFrom`、`fieldsLent`、`lendsApart`、`clearLent`、`afterBorrow`）。フレームの番地を取る範囲は `frame F slots k addr [o, o+l)` で書き、プロローグが能力を作る（`framePushNew`）。これは検査器の記録（`CheckBase.Frame`）で、`Sig` には入らない。RV32 の検査器は能力の集合を持たず、借用は署名に固定されているので、RV32 では「署名の借用、スタックの範囲、大域のどれが callee の範囲を覆うか」を呼び出しの点で確かめれば足りる。
+9. **callee が番地を持ち続けるかは模型では数えられない（逆アセンブル）。** 模型は引数レジスタの値のストアを記録するが、数とポインタを区別しない。7 つの対象の callee（ROM の `wdt_hal_*`、ROM の `systimer_hal_init`、`modem_clock_hal_enable_*`）と、大域の 2 つの callee（`__atomic_fetch_or_8`、`memcpy` の使い方）は、ポインタの引数をメモリに書かない。定理の意味はこれに依らない（「callee が番地を持ち続ける」）。
+
+## 現状
+
+### 呼び出しの規則が今拒否するもの
+
+`RV32/Check.lean` の呼び出し（`Fn.callAfter`）と末尾呼び出し（`Fn.tailOk`）は、次をすべて求める。
+
+- `calleeSigOk g`：callee の借用はすべて大域（`globCap`：番地と長さが数の、ガードのない、フィールドのない範囲）。`take`、`give`、`partial` はない。
+- `f.coverOk g`：callee の大域は、それぞれ呼び出し元の大域に入る（同じか強いモード）。
+- `callInst S g`：callee のパラメータは、`in` 句が `int(y)` と書くレジスタの型から決まる。RV64 の `callInst` はバイトのフィールドからも決める（`Typed.fieldInst`）が、RV32 にはない。
+- `f.fieldless`：呼び出し元の借用にフィールドがない（U18a）。
+- `f.callStackOk S g`：sp が 16 の倍数で、入口の sp を超えず、callee の `stack` が呼び出し元の領域に入る。
+
+呼び出しの後の型（`Fn.afterCall`）は、callee の `out` レジスタと事後条件を足し、保存レジスタとスタックのスロットをそのまま残す。スロットが残るのは、callee が呼び出しの時点の sp より上に触れないからである。
+
+検査器の拒否の文面（測定）：
+
+| 呼び出し元 | 文面 |
+| --- | --- |
+| `esp_gpio_reserve`（大域を `__atomic_fetch_or_8` に） | `[call] a tail call ...: the callee __atomic_fetch_or_8 has a signature a call cannot use: it borrows a range that is not a global variable` |
+| `esp_task_wdt_impl_timer_feed`（フィールドつきの引数を `wdt_hal_*` に） | `[call] the callee's parameter i is not given by an in register as int(i)` |
+| `esp_panic_handler_disable_timg_wdts`（スタックの範囲を `wdt_hal_*` に） | 同上 |
+| `modem_clock_modem_private_fe_configure`（フィールドの指す範囲を末尾呼び出しで） | `[call] a tail call ...: the callee modem_clock_hal_enable_modem_private_fe_clock has a signature a call cannot use` |
+
+模型（`coverage.py`）の 2 つの阻害要因は次のとおりで、検査器の規則とは 1 対 1 でない。
+
+- `CALLEE:cap`：直接の callee が、引数レジスタの入口の値を基底にしてロードかストアをする（アクセスの種類 `arg_const`、`arg_indexed`）。大域だけに触れる callee は数えない（U15b で許した）。
+- `FRAME:addr-escape`：呼び出しか末尾呼び出しの点で、引数レジスタにスタックの番地がある。またはスタックの番地をメモリに書く。callee がそれを使うかは見ない。検査器は、能力のない callee にスタックの番地を渡すことも、スタックの番地を借用に書くことも、今受理する。
+
+### 信頼の根拠が今言うこと
+
+- `Sig.spec`（`RV32/Sem.lean`）：権限は能力ごとに 1 つの範囲（`ro` は読むだけ、`rw` は書ける）とスタック領域。数の範囲の能力（`Cap.constRange`、大域）は `Spec.shared` にも入り、各ステップの後に任意の値になる（U15a）。パラメータを基底にする借用は共有にならない。
+- `Sig.Pre`：能力は有効（範囲が `[0, 2^32]` に入り、フィールドが成り立つ）で、`Separated`（`rw` の範囲はほかと交わらない）、どの能力も自分のスタック領域 `[sp - stack, sp)` と周辺レジスタの窓に交わらない。
+- `VerifiedImg.call`（`RV32/Call.lean`、信頼の根拠の外）：callee の権限が呼び出し元の権限に入れ子（`Perm.Nest`）で、callee の共有のバイトが呼び出し元の共有のバイトに等しいとき、呼び出し元は callee の `Done` と、callee が書けないバイトが変わらないこと（`VerifiedImg.frame`）を知って続く。`call_widen` は、呼び出し元の共有のバイトのうち callee が持たないものを足すが、callee がそれを読まないこと（`hX`：範囲、スタック領域、窓に入らない）を求める。
+- `Perm.Nest` の `wr` は、callee の書ける範囲が呼び出し元の `P.wr` の範囲に入ることを求める。呼び出し元のスタック領域は `P.stk` で、`P.wr` ではない。
+- 環境の仮定（`docs/isa/trust.md` の RV32 の節）：割り込みは現在の sp より下だけに書く。ほかのタスク、割り込み、DMA は、関数のバッファと生きたスタックを関数の実行中に書かない（書くバッファは読みもしない）。FIELD-1 は、フィールドを持つ借用についてこれを名指したもの。
+- `docs/typed/cli.md` は「a callee is not lent a range of the caller's stack (a callee's only capabilities are global variables, unit U15b)」と書く。
+
+### RV64 と AArch64 の前例
+
+- RV64（`Typed/Check.lean`）：検査器の型 `STy` は、持っている能力の集合 `caps`（識別子と出所つき）を持つ。呼び出しでは、callee の `borrow` 句と `take` 句をパラメータの代入で具体化し、それぞれを持っている能力の 1 つから貸す（`lendFrom`：同じか強いモードで、範囲が入る）。callee の句のフィールドは、持っている能力の同じ番地のフィールドで、型が等しいこと（`fieldsLent`）。同じ能力から貸す 2 つの句は、どちらかが `rw` なら交わらない（`lendsApart`）。呼び出しの後、`rw` で貸した範囲に交わるフィールドを消し（`clearLent`）、callee の出口のフィールドを戻す（`restoreBorrow`）。`take` で貸した能力は callee のものになり、呼び出し元の集合から消える（所有の移転）。関数自身の借用からは `take` で貸せない（`callHeldOk`）。
+- RV64 のフレーム：`frame F slots k, … addr [o, o+l), …` は、プロローグ（`addi sp, sp, -F`）が番地を取る範囲ごとに `rw` の能力を作り（`framePushNew`）、エピローグがその能力を全部取り戻すことを求める（`framePopCaps`）。これで callee に貸したフレームの範囲が呼び出しの後に戻ることを確かめる。`Frame` は検査器の記録（`Typed/CheckBase.lean`）で、`Sig` と `Sem` には入らない。
+- AArch64（`A64/Check.lean`）：静的な能力について `Typed.Fn.lends` と `lendsApart` をそのまま使う（`A64/Sound/CallOwn.lean`）。
+- RV32 との違い：RV32 の検査器は持っている能力の集合を持たない。借用は署名に固定で、関数の実行中ずっと同じである（`loadOk`、`storeOk` は署名の借用を見る）。スタックは「入口の sp 足す定数」のスロットで扱う（U8）。したがって RV32 では、識別子の管理なしに「callee の範囲を何が覆うか」を呼び出しの点で確かめれば足りる。所有の移転（`take`、`give`）は能力の集合を要るので、この形には入らない。共有（U15 の (h1)）は RV32 だけの概念で、RV64 に前例はない。
+
+## 実際の呼び出し
+
+### 渡すものの種類（模型）
+
+`CALLEE:cap` を持つファームウェアの関数（206）について、能力のある callee に渡す引数（callee が基底に使う引数レジスタ）の値の種類を数えた。1 つの関数が複数の種類を渡すことがある。
+
+| 渡すもの | 渡す関数 | そのうち callee が書く | 呼び出しの点 |
+| --- | --- | --- | --- |
+| 自分の引数（の借用） | 92 | 47 | 179 |
+| スタックの番地 | 66 | 52 | 133 |
+| 読んだポインタ | 55 | 22 | 122 |
+| 大域の番地 | 37 | 15 | 101 |
+| callee の戻り値 | 23 | 12 | 44 |
+| 不明 | 20 | 9 | 37 |
+
+渡すものが 1 種類だけの関数は、引数 56、スタック 34、読んだポインタ 27、大域 12。`CALLEE:cap` が唯一の阻害要因の 75 関数では、引数だけを渡すものが 36。
+
+`FRAME:addr-escape` を持つ 132 関数のうち、66 はスタックの番地をそれを基底に使う callee に渡し、残りの 66 は使わない callee（ROM の表の項 `__call_*`、レジスタ越しの呼び出し、模型が受理しない callee）に渡す。9 関数はスタックの番地をメモリにも書く。
+
+### 18 関数の分類
+
+模型の +18 を 1 つずつ調べた。「検査器」の欄は測定、それ以外は逆アセンブルか推定である。「能力のない署名」は、callee に `in` 句だけの署名を与えて呼び出し元を調べたもの（呼び出し元のほかの命令が通るかを見る）。「区分」は下の選択肢の記号。
+
+| 関数 | 渡すもの（callee） | 検査器 | ほかに要るもの | 区分 |
+| --- | --- | --- | --- | --- |
+| `systimer_hal_init` | 自分の引数の 4 バイト（`rw`）を ROM の `systimer_hal_init`（`__call_systimer_hal_init` 経由。`*hal = &SYSTIMER` と SYSTIMER への `sw`）に | ROM の ELF を `FILE` に渡すと、callee は `borrow h ↦ bytes[4] rw` で単独に `checked`（`peripheral writes SYSTIMER`）。ファームウェアの ELF では ROM の実装を名指せず、閉じた集合を作れない（要点 6） | CLI で ROM の実装を名指す | L1 |
+| `esp_task_wdt_impl_timer_feed` | 引数 `obj` の 8 バイト（`twdt_ctx_hard_t` の先頭の `wdt_hal_context_t`：`+0` の `inst`、`+4` の `dev`）を ROM の `wdt_hal_write_protect_disable`、`wdt_hal_feed`、`wdt_hal_write_protect_enable` に | 能力のない署名で呼び出し元は `checked`。callee の 3 つはそれぞれ単独に `borrow h ↦ bytes[8] ro {0: int(i), 4: int(d)}`、`1 ≤ i ≤ 2`、`d` が TIMG0 か TIMG1 で `checked`（`peripheral writes TIMG0, TIMG1`） | フィールドからのパラメータ、呼び出し元のフィールドと呼び出し | L2 |
+| `esp_task_wdt_impl_timer_restart` | 同じ範囲を `wdt_hal_enable` にも | 能力のない署名で `checked`。`wdt_hal_enable` は上と同じ署名で単独に `checked` | 同上 | L2 |
+| `esp_task_wdt_impl_timeout_triggered` | 同じ範囲を `wdt_hal_handle_intr` にも | 能力のない署名で `checked`。`wdt_hal_handle_intr` は上と同じ署名で単独に `checked` | 同上 | L2 |
+| `modem_clock_modem_adc_common_fe_configure` | `lw a0, 0(a0)` で読んだ `ctx->hal` の指す 8 バイトを、末尾呼び出しで `modem_clock_hal_enable_modem_common_fe_clock`（フィクスチャ、定数のフィールド 2 つ）に | 能力のない署名で `checked`。フィクスチャの署名では `[call] ... a signature a call cannot use` | 呼び出し元の 2 つ目の借用（基底がフィールドの値）とそのフィールド、末尾呼び出しの `fieldless` | L2 |
+| `modem_clock_modem_private_fe_configure` | 同じ形で `modem_clock_hal_enable_modem_private_fe_clock` に | 同上 | 同上 | L2 |
+| `esp_panic_handler_disable_timg_wdts` | フレームの `sp+0` の 8 バイト（`sw` で `1` と `0x60008000`）と `sp+8`（`2` と `0x60009000`）を、ROM の wdt の 3 関数に `ro` で | 能力のない署名で `checked`。callee は上と同じ署名で `checked` | スタックの範囲を渡す、スロットの型からフィールド | L3 |
+| `esp_gpio_reserve` | 大域 `s_reserved_pin_mask`（8 バイト）を末尾呼び出しで `__atomic_fetch_or_8`（フィクスチャ、`borrow p ↦ bytes[8] rw`）に | 拒否は呼び出しの 1 つだけ。callee とその callee 2 つは `checked` | 大域を渡す | L4 |
+| `esp_mmu_map_init` | 大域 `s_mmu_ctx + 4`（40 バイト、書く）とフレームの 40 バイト（読む）を `memcpy` に。`abort` と `__assert_func` も呼ぶ | 未検査（大域の `.ann` が大きい） | L3、L4、`memcpy` の証明（ループ） | L3+L4（推定） |
+| `mulShiftAll64` | フレームの 8 バイトを 2 回 `__umul128` に `rw` で（積の上位を書く） | `__umul128` は `bytes[8] rw` で `checked`。呼び出し元は能力のない署名でも `+0x124` で `[annotation] s4 cannot be annotated`（2 つの経路で `s4` が `sh` と `0`） | L3 と、join で保存レジスタに型を書く規則 | 他 |
+| `PAU_instance` | 大域 `pau_hal.1`（`dev` のフィールド）を `pau_hal_set_regdma_wait_timeout` に | callee は `{0: int(0x60093000)}` で `+0x28` の `sw` が `[store]`（PAU は `ioDeny`） | 大域のフィールド (d)、PAU を開ける | 他 |
+| `__esp_sys_init_fn_init_disable_rtc_wdt` | フレームの `{inst, &LP_WDT}` を wdt の 3 関数に | callee は `{0: int(0), 4: int(0x600B1C00)}` で `+0xe` の `sw` が `[store]`（LP_WDT は `ioDeny`） | LP_WDT を開ける | 他 |
+| `esp_panic_handler_feed_wdts` | フレームの TIMG0、TIMG1 と、大域 `rtc_wdt_ctx`（RWDT）を wdt の関数に | 未検査 | (d)、LP_WDT | 他（推定） |
+| `reconfigure_ticks` | 大域 `iwdt_context` を wdt の関数に | 未検査 | (d) | 他（推定） |
+| `tick_hook` | `reconfigure_ticks` への末尾呼び出し | 未検査 | (d) | 他（推定） |
+| `esp_timer_impl_early_init` | 大域 `systimer_hal` を systimer の ROM 関数に（callee は `hal->dev` を読む）、フレームの `ops` を `systimer_hal_set_tick_rate_ops` に | 未検査 | (d) | 他（推定） |
+| `check_chip_pointer_default` | `*a0` が 0 なら大域 `esp_flash_default_chip` を読んで `*a0` に書き、それを `esp_flash_chip_driver_initialized` に | 未検査 | 変わるフィールド (a2)、大域から読んだポインタ | 他（逆アセンブル） |
+| `prvCopyDataFromQueue` | `pcReadFrom`（関数が `+12` に書く）の指す範囲を `memcpy` に | 未検査 | (a2) | 他（逆アセンブル） |
+
+まとめ：L1 で 1、L2 で 5、L3 で 1、合わせて 7（`--rom` で 277 から 284）。`--rom` なしでは、ROM の callee を持たない `modem_clock_modem_*_fe_configure` の 2 つだけが増える。L4 を足すと `esp_gpio_reserve`（測定）と `esp_mmu_map_init`（推定）の 2 つ。
+
+`MEM:loaded-ptr-call`（フィールドを持つ関数の呼び出し）だけを除くと +4（`pmu_hp_system_init`、`pmu_lp_system_init`、`spi_flash_hal_configure_host_io_mode`、`spi_flash_hal_gpspi_configure_host_io_mode`。模型）。4 つとも呼ぶのは `abort` か `__assert_func` だけで、検査器の `stopOk` は `fieldless` を見ない。模型は停止の呼び出しにも `fieldless` を当てているので、模型の欠陥と推定する（ソースを読んだ。検査器は走らせていない）。`spi_flash_hal_gpspi_configure_host_io_mode` のフィールドは SPI2 を、`spi_flash_hal_configure_host_io_mode` のフィールドはおそらく MSPI1 を指し（フィクスチャの `spi_flash_hal_check_status.ann` は同じ文脈の `+4` を `0x60003000` とする）、どちらも `ioDeny` の範囲なので、直してもおそらく受理されない（逆アセンブル、推定）。
+
+## 渡すと何が要るか
+
+### 引数の借用を渡す
+
+呼び出し元の借用 `b'`（`[B', B'+L')`）から、callee の借用 `b` を θ で具体化した `[B, B+L)` を貸す。
+
+- 範囲：`B' ≤ B`、`B + L ≤ B' + L'`、`0 ≤ L` が事実から従う。callee が `rw` なら `b'` も `rw`。
+- 分離：callee の `Sig.Pre` の `Separated` のため、貸す範囲のうち `rw` のものは、ほかの貸す範囲（callee の大域を含む）と交わらない。数で決まらないものは事実から示す。
+- 呼び出し元の大域との分離：callee の権限に入るバイトが呼び出し元の共有のバイトなら、`call_widen` の `hX` が成り立たない（callee はそのバイトが変わらないと仮定して読む）。呼び出し元の `rw` の引数の借用は `Separated` で大域と交わらないが、`ro` 同士は交わりうる。貸す範囲が呼び出し元のどの数の範囲とも交わらないことを事実から示す規則が要る。U18 の「フィールドのバイトが数の範囲と交わらないことは検査器が示す」と同じ形である。
+- callee の `Sig.Pre` のほかの条件：範囲が `[0, 2^32]` に入る、callee のスタック領域と交わらない（呼び出し元の借用は呼び出し元のスタック領域と交わらず、callee のスタック領域はその中にある）、窓と交わらない（呼び出し元の `Pre`）。どれも呼び出し元の `Pre` から従う。
+- 合成：callee の `rd` は呼び出し元の `rd ++ wr` に、`wr` は `wr` に入るので、今の `Perm.Nest` と `VerifiedImg.call`（大域があれば `call_widen`）で足りる。
+- 呼び出しの後：呼び出し元の借用は署名に固定なので変わらない。スロットは、callee がスタック領域の sp より上に書けないので残る。
+- 末尾呼び出し：同じ規則で貸せる。ROM の表の項 `__call_X` は実装の署名で集合に入り、実装への末尾呼び出しで同じ借用を 1 対 1 で貸す（`--rom` で必要になる）。
+
+### スタックの範囲を渡す
+
+callee の借用を θ で具体化した範囲が `[sp₀ + c, sp₀ + c + n)`（`sp₀` は入口の sp）なら、呼び出し元のフレームの範囲を貸す。
+
+- 範囲：呼び出しの点の sp を `e` として、`e ≤ sp₀ + c`、`c + n ≤ 0`。つまり、範囲は呼び出し元のスタック領域の、呼び出しの時点の sp 以上にある。callee のスタック領域 `[e - stack_g, e)` とは交わらないので、callee の `Sig.Pre` の「能力が自分のスタック領域に交わらない」が成り立つ。
+- 合成：callee の `wr` が呼び出し元の `P.stk` に入るので、今の `Perm.Nest` は成り立たない。次の変種が要る：callee の範囲は、呼び出し元の `rd ++ wr` に入るか、`P.stk` のうち呼び出しの時点の sp 以上に入る。`Step.nest_up` と `Step.nest_down` の対応は次の理由で保たれる。callee の実行中の sp はつねに `[e - stack_g, e]` にある（callee の `spOk`）。貸したバイト `x ≥ e` は、その範囲のどの sp についても `P.stackAt sp x` を満たすので、callee が `Pg.wr` で許されるアクセスは `P` でも許される。`P.lost sp sp' x` は `¬ P.stackAt sp' x` を要るが `sp' ≤ e ≤ x` なので起きず、`P.gained` も同様に起きない。`Pg` はそのバイトを `stk` に持たないので、`Pg` でも havoc しない。したがって U8-5 と U8-6 の havoc は、callee の実行中に貸したバイトには起きない。
+- 割り込み：貸したバイトは呼び出しの間ずっと現在の sp 以上にある。環境の仮定（割り込みは現在の sp より下だけに書く）で覆われ、新しい仮定は要らない。
+- 呼び出しの後：`ro` で貸した範囲は callee が書けないので、`VerifiedImg.frame` からスロットが残る。`rw` で貸した範囲に交わるスロットは消す。
+- 末尾呼び出し：貸せない。`tailOk` は sp が `sp₀` に戻っていることを求め（`keptOk`）、フレームは callee のスタック領域の外（上）にもなく、呼び出し元の領域は返った後に意味を持たない。
+- 呼び出し元の側に番地を取る範囲を書く構文は要らない。RV32 の検査器は sp を `sp₀ + 定数` で追うので、貸す範囲は呼び出しの点で式から分かる。RV64 の `frame ... addr` はプロローグで能力を作るための構文で、RV32 は能力の集合を持たない。RV32 の `.ann` の読み込み（`rv32/ann.rs`）は `frame` を受け付けない（ソース）。
+
+### フィールドを渡す
+
+callee の借用にフィールド `{o: int(t)}` があると、`Sig.Pre` は入口でその語が `t` であることを求め、FIELD-1 は callee の実行中に他の主体がその範囲を書かないことを仮定する。
+
+- パラメータの決め方：`t` が callee のパラメータ `y` だけなら、`y` を `in` レジスタから決められない。呼び出し元がその番地に持つフィールドの型、またはスロットの型から決める（RV64 の `fieldInst` を語のフィールドに広げたもの。信頼しない手がかりで、`callAfter` が具体化の後に `Pre` を確かめる）。
+- 確かめること：呼び出し元の借用の同じ番地にフィールドがあり、型が等しい（RV64 の `fieldsLent`）。スタックから貸すなら、その番地の 4 バイトのスロットの型が等しい。
+- 呼び出し元のフィールド：引数の借用から貸すなら、呼び出し元は自分の署名にそのフィールドを持つ必要がある。U18a の `fieldless` はフィールドを持つ関数の呼び出しを拒否する。理由は「callee が呼び出し元の借用するメモリに書きうる」（U18 の質問 4）だった。U22 の後、callee が書けるのは、`rw` で貸した範囲、呼び出し元が覆う大域（数の範囲で、フィールドとは交わらないことを検査器が示している）、callee のスタック領域、窓だけである。`rw` で貸す範囲が呼び出し元のフィールドの語に交わらなければ、`VerifiedImg.frame` からフィールドの語は呼び出しの後も同じで、凍ったフィールドの意味（どの点でも同じ値）が保たれる。`fieldless` を「`rw` で貸す範囲はフィールドの語に交わらない」に置き換えられる。
+- FIELD-1 との関係：引数の借用から `ro` で貸した範囲については、callee の FIELD-1 は呼び出し元の FIELD-1 と同じ範囲の同じ期間を言う。スタックから貸した範囲は、割り込みの仮定と「生きたスタックをほかの主体は書かない」で覆われる。
+- `rw` で貸す範囲にフィールドがあるとき：callee の出口のフィールド（`outFields`）が入口と同じなら、呼び出しの後もフィールドが成り立つ。RV32 の `borrowOk` は出口のフィールドを「なし」か「入口と同じ」に限る。対象の 7 関数はどれも `ro` で貸すので、U22 では `rw` で貸す範囲のフィールドを拒否してよい。
+
+### 大域を渡す
+
+呼び出し元の大域（`Cap.constRange`、各ステップの後に任意）を、callee のパラメータを基底にする借用として貸す場合である。
+
+- callee の `Meets` は、その範囲を共有として持たない。callee が範囲を読み、その値が実行中に変わらないことに依って安全なら、実機では偽になる。U15a で「番地を 1 つに固定した借用」を Rust で拒否したのと同じ問題で、`call_widen` の `hX`（呼び出し元が任意にするバイトを callee が読まない）が成り立たない。
+- 抜け道 1（信頼の根拠を変えない）：RV32 の検査器は、フィールドのない借用から読んだ値をつねに任意の語として型付ける（`loadTyOf` に `fieldTy` が `none` を渡す）。したがって「検査器が受理した関数は、フィールドのない借用の範囲を共有に足しても `VerifiedImg` を満たす」という補題（`check` から）は成り立つ見込みが高い。ただし今の合成（`Prog.soundASStop`、`RV32/Sound/Prog.lean`）は callee の `MeetsStop` を使い、`check` の中身を見ない。補題を使うには、閉じた集合の帰納法を強い命題で回す必要がある。`--assume` の callee には `Meets` しかないので、大域を貸せない。
+- 抜け道 2（信頼の根拠を変える）：RV32 の `Sig.spec` の `shared` に、`.ann` で印を付けたパラメータの借用を足す（共有の `Typed.Sig` は変えず、印は RV32 の記録に持つ）。または、フィールドのない借用をすべて共有にする。後者は今のすべての RV32 の定理の文面を変える（安全性は強くなるが、`ro` の範囲について枠の性質が弱くなる）。
+- 対象は `esp_gpio_reserve` と `esp_mmu_map_init` の 2 つ。大域のフィールド (d) と一緒に設計するほうが、大域についての判断を 1 か所にまとめられる。
+
+### callee が番地を持ち続ける
+
+callee が貸された番地を大域や自分の `rw` の借用に書いて返ると、呼び出し元が返った後にほかの主体がその番地に書くことがありうる（FreeRTOS のリストにスタック上の項目をつなぐ、セマフォとスタック上の構造体を別のタスクに渡す）。
+
+- 定理の意味：各関数の定理は「その実行の間のアクセスが権限に入る」で、ポインタの値の行き先は述べない。持ち続けることで定理が偽になることはない。
+- 仮定への影響：呼び出し元の実行中に、ほかの主体が持ち続けられた番地を通して呼び出し元のバッファか生きたスタックに書くと、今の環境の仮定（「ほかのタスク、割り込み、DMA は関数のバッファと生きたスタックを書かない」）が破れる。新しい仮定は要らないが、貸した範囲についてこの仮定がもっともらしいかは、callee が番地を持ち続けるかに依る。
+- 今の状態：スタックの番地を能力のない callee に数として渡すことは今も受理され（測定）、callee が大域の `rw` を持てばそこに書けるので、この問題は U22 の前からある。
+- 確かめ方：閉じた集合の callee は検査器が型を持つので、Rust で「借用のパラメータを含む型の値をメモリに書く」ストアを見つけられる。式は線形なので、`xor` などで隠した値は見えない（発見法で、定理の外）。
+- 対象の callee はどれもポインタの引数をメモリに書かない（逆アセンブル、要点 9）。
+
+### 戻った後に分かること
+
+- `rw` で貸したバイトは任意の値とする（スロットを消す）。callee の事後条件でメモリの値を述べる構文は RV32 にない（出口のフィールドは「なし」か「入口と同じ」）。対象の 7 関数は、戻った後に貸したバイトの値を使わないか（wdt、modem は `ro`）、使っても数として扱う（`mulShiftAll64` の積の上位）。
+- `ro` で貸したバイトは変わらない（`VerifiedImg.frame`）。スロットとフィールドが残る。
+
+### 空虚になる経路
+
+U9 の P1〜P5（[`phase5-widening-design.md`](phase5-widening-design.md)）は callee の契約が空虚になる経路で、U9〜U20 で閉じた。能力を渡すことで新しく生じうるものを挙げる。
+
+- V1（閉じた集合の callee）：呼び出し元は callee の `Pre`（借用の条件を含む）を呼び出しの点で示すので、示せなければ拒否になり、空虚にはならない。callee の `pre_sat` は今のとおり callee ごとに出る。
+- V2（`--assume` の callee）：借用を持つ callee の実際のバイトについて契約を仮定すると、callee が借用の外に触れれば契約はモデルの中で偽になる（P5 と同じ形）。発見法（`rv32::assume::screen`）は定数の番地しか見ないので、パラメータを通したアクセスが範囲に入るかを確かめられない。U22 では `--assume` の callee の借用を今のとおり拒否する。
+- V3（ROM の名前の衝突）：ROM の実装が名指せないので、`--function` で選んだのがファームウェアの関数だと気付かずに集合を組むことはない（`[set] named twice` で止まる。測定）。空虚にはならない。
+
+## 選択肢
+
+### (L1) 引数の借用を渡す（フィールドなし）
+
+- 変えるもの：`calleeSigOk` は、パラメータを基底にする借用（ガードなし、`heap` なし、フィールドなし）を許す。`Fn.lendOk`（新設）は、callee の各借用を θ で具体化し、呼び出し元の借用か大域（今の `coverOk`）が覆うこと、`rw` の範囲同士とほかの範囲が交わらないこと、呼び出し元の数の範囲と交わらないことを事実から確かめる。`callAfter` と `tailOk` がそれを呼ぶ。`afterCall` は変えない。`RV32/Sound/Call.lean` の `callee_cover`、`nest_glob` を、パラメータの借用を含む形に広げる（`Perm.Nest` の `rd`、`wr`、callee の `Sig.Pre`）。Rust の `rv32/check.rs` を同じに直す。CLI に ROM の実装を名指す方法を足す（質問 7）。
+- 信頼の根拠：変えない。`VerifiedImg.call` と `call_widen` をそのまま使う。
+- 仮定：なし（今の環境の仮定のまま）。
+- 増えるもの：`systimer_hal_init`（+1、CLI の変更の後）。ROM の表の項 `__call_*` の末尾呼び出しがすべて通るようになるので、L2、L3 の前提になる。
+- 危うさ：呼び出し元の `ro` の借用と大域が交わる場合（上の「呼び出し元の大域との分離」）。規則で事実を求めて閉じる。
+
+### (L2) フィールドを渡す
+
+- 変えるもの：L1 に加え、`calleeSigOk` はフィールドのある借用（語のフィールド、型はパラメータか数）を許す。`callInst` は `in` レジスタで決まらないパラメータを、呼び出し元がその番地に持つフィールドの型から決める（信頼しない）。`Fn.fieldsLent`（新設）は、callee のフィールドごとに呼び出し元の同じ番地のフィールドがあり型が等しいことを確かめる。`f.fieldless` を、`rw` で貸す範囲が呼び出し元のフィールドの語と交わらないことに置き換える（呼び出しと末尾呼び出し）。`rw` で貸す範囲のうちフィールドを持つものは拒否する。健全性では、callee の `Pre` のフィールドを呼び出し元のフィールドの不変条件から示し、呼び出しの後のフィールドを `VerifiedImg.frame` から示す。
+- 信頼の根拠：変えない。U18 の質問 4 の決定（フィールドを持つ関数は呼び出しをしない）を覆す（質問 2）。
+- 仮定：FIELD-1 のまま。callee の FIELD-1 は、呼び出し元の FIELD-1（引数の借用から貸すとき）か、生きたスタックについての環境の仮定（L3 でスタックから貸すとき）に含まれる。
+- 増えるもの：`esp_task_wdt_impl_timer_feed`、`esp_task_wdt_impl_timer_restart`、`esp_task_wdt_impl_timeout_triggered`、`modem_clock_modem_adc_common_fe_configure`、`modem_clock_modem_private_fe_configure`（+5）。
+- 危うさ：呼び出し元が `rw` で貸した範囲を callee が書き、それが呼び出し元のフィールドの語だった場合。規則（交わらないこと）で閉じる。フィールドの値が周辺レジスタの番地なら、callee の `ioDeny` の検査がそれを見る（PAU と LP_WDT は拒否された。測定）。
+
+### (L3) スタックの範囲を渡す
+
+- 変えるもの：L1 に加え、`Fn.lendOk` は callee の範囲が `[sp₀ + c, sp₀ + c + n)` で、呼び出しの点の sp 以上、`c + n ≤ 0` のものをスタックから貸す（`ro` も `rw` も）。`afterCall` は `rw` で貸した範囲に交わるスロットを消す。L2 があれば、スロットの型から callee のフィールドとパラメータを決める。`tailOk` はスタックから貸すものを拒否する。`RV32/Call.lean` に `Perm.Nest` の変種（callee の範囲が呼び出しの時点の sp 以上の `P.stk` に入ってよい）と、それによる `VerifiedImg.call` と `call_widen` の版を足す（信頼の根拠の外）。`docs/typed/cli.md` の「a callee is not lent a range of the caller's stack」を直す。
+- 信頼の根拠：変えない。
+- 仮定：なし。貸したバイトは呼び出しの間ずっと現在の sp 以上にあり、割り込みの仮定で覆われる。
+- 増えるもの：`esp_panic_handler_disable_timg_wdts`（+1。callee の署名にフィールドがあるので (L2) も要る。(L2) なしでは 0）。`mulShiftAll64` は join の規則も要る。スタックの番地をそれを使う callee に渡す 66 関数（模型）の前提で、停止の経路（`abort` は自分のフレームを `memset`、`itoa`、`strcat` に渡す）の前提でもある。
+- 危うさ：callee が貸された番地を持ち続け、呼び出し元が返った後にほかの主体がそこへ書くこと（上の「callee が番地を持ち続ける」）。定理は偽にならないが、環境の仮定のもっともらしさに関わる（質問 4）。
+
+### (L4) 大域を渡す
+
+- (g0) 拒否を続ける。増分 0。
+- (g1) 検査器が受理した関数について「フィールドのない借用の範囲を共有に足しても `VerifiedImg` を満たす」補題を `check` から証明し、閉じた集合の合成をそれで回す。大域は、閉じた集合の callee のフィールドのない借用にだけ貸せる。信頼の根拠は変えない。健全性の証明の各規則が、追加の共有のバイトの havoc を通す必要があり、作業は大きい。
+- (g2) RV32 の記録に「共有の借用」の印を持ち、`Sig.spec` の `shared` に足す（`RV32/Sem.lean` の変更、信頼の根拠の変更）。`.ann` に RV32 だけの行（例：`shared p`）を足す。印のある借用はフィールドを持てない。
+- (g3) フィールドのない借用をすべて共有にする（`RV32/Sem.lean` の変更）。今の RV32 のすべての定理の文面が変わる。
+- 増えるもの：`esp_gpio_reserve`（測定で拒否は呼び出しの 1 つだけ）、`esp_mmu_map_init`（L3 と `memcpy` の証明も要る。推定）。
+
+### (T) 所有の移転（`take`、`give`）
+
+RV32 の検査器に、持っている能力の集合と識別子を足す（RV64 の `STy.caps`）。`Sig.Post` の Pool の条件は `RV32/Sem.lean` にすでにある。対象の 18 関数に、所有の移転を要るものはない（逆アセンブル）。ヒープ（`heap`、トークン）は今の RV32 の検査器が拒否する。U22 では扱わない。
+
+### (A) `--assume` の callee に借用を許す
+
+V2 の空虚の危うさがある。発見法は定数の番地しか見ない。今の模型では、`--assume` の callee を許しても候補は増えない（`--rom` なしで 267、`--rom` で 277。[`coverage.md`](coverage.md) の「U21 の後」、模型）。対象の 7 関数の callee はどれも閉じた集合で検査できる（測定：ROM の wdt の 3 関数、`modem_clock_hal_enable_*`、`__umul128`、`__atomic_fetch_or_8`）。U22 では許さない。
+
+### 比較
+
+| | 信頼の根拠 | 共有の `Typed` | U18 の決定 | 増分（`--rom`、277 から） | 主な危うさ |
+| --- | --- | --- | --- | --- | --- |
+| (L1) | 変えない | 変えない | そのまま | +1（CLI の変更の後） | `ro` の借用と大域の交わり（規則で閉じる） |
+| (L1)+(L2) | 変えない | 変えない | 質問 4 を覆す | +6 | `rw` の貸しとフィールドの交わり（規則で閉じる） |
+| (L1)+(L2)+(L3) | 変えない | 変えない | 質問 4 を覆す | +7 | 番地を持ち続ける callee（仮定のもっともらしさ） |
+| 上に (L4)(g1) | 変えない | 変えない | 質問 4 を覆す | +9（推定） | 健全性の証明の作業量 |
+| 上に (L4)(g2) | 変える（`Sem`） | 変えない | 質問 4 を覆す | +9（推定） | 印の付け忘れは拒否になるだけ |
+| (T) | 変えない | 変えない | | 0 | |
+
+## 推奨
+
+(L1)、(L2)、(L3) を U22 で入れ、(L4) は大域のフィールド (d) と一緒に後で決める。理由は次のとおり。
+
+- 3 つとも信頼の根拠と共有の `Typed` を変えずに入る。変わるのは検査器、健全性、信頼しない合成の補題、CLI である。
+- 渡す規則だけで受理できる 7 関数のうち 5 つが (L2) に依る。(L2) なしの (L1)+(L3) は +1 にしかならない（`esp_panic_handler_disable_timg_wdts` の callee もフィールドを持つ）。(L2) は U18 の質問 4 を覆すが、そのときの懸念（callee が呼び出し元の借用に書く）は、`rw` で貸す範囲がフィールドに交わらないことを求める規則で閉じる。
+- (L3) の増分は 1 だが、スタックの番地を使う callee に渡す 66 関数と停止の経路の前提で、合成の補題は信頼の根拠の外に置ける。
+- (L4) は U15 の (h1) とぶつかり、(g1) は作業が大きく、(g2) と (g3) は信頼の根拠を変える。増分は 2 で、大域についての判断は (d) と同じ場所でするほうがよい。
+- 番地を持ち続ける callee は、定理を偽にしないが仮定に関わるので、`trust.md` に名前を付けて書き、スタックを貸す callee について Rust の発見法で拒否する（質問 4）。
+
+実際の増分の見込みは、`--rom` で 277 から 284（+7）、`--rom` なしで 267 から 269（+2）である（測定と逆アセンブル。`safe prove` はまだ）。
+
+## 作業単位
+
+各単位は、既存の RV64、AArch64、RV32 のビルドとテストが通り、CI の `core` で `safe prove` が対象を `proved` にした時点で終わる。
+
+### U22a：引数の借用を渡す（L1）と ROM の実装の名指し
+
+- Lean：`calleeSigOk` の拡張、`Fn.lendOk`、`callAfter` と `tailOk`。`RV32/Sound/Call.lean` と `Sound/Tail.lean` の証明。`TypedTests` に手書きの parcel：`ro` を貸す、`rw` を貸す、借用より広い範囲を貸すと拒否、`ro` の借用から `rw` を貸すと拒否、交わる 2 つの `rw` を貸すと拒否、大域と交わりうる `ro` を事実なしに貸すと拒否。
+- Rust：`rv32/check.rs` を同じに直す。CLI で ROM の実装を名指す（質問 7）。拒否の文面に、渡せない理由（覆う借用がない、モードが弱い、交わる）を書く。
+- 対象：ファームウェアの `systimer_hal_init` と ROM の `systimer_hal_init`（と表の項）の閉じた集合を `proved`。
+- 終わりの確認：上の `proved`、今の `proved` の関数がすべて `proved` のまま（`safe_prove_proves_firmware_functions` と CI のテスト）。
+
+### U22b：フィールドを渡す（L2）
+
+- Lean：`callInst` のフィールドからの具体化、`Fn.fieldsLent`、`fieldless` の置き換え。健全性で callee のフィールドの `Pre` と、呼び出しの後のフィールド。`TypedTests`：フィールドを貸す、型の違うフィールドを貸すと拒否、フィールドの語に `rw` を貸すと拒否、フィールドを持つ関数が呼び出しをする。
+- Rust：同じ。
+- 対象：`esp_task_wdt_impl_timer_feed`、`esp_task_wdt_impl_timer_restart`、`esp_task_wdt_impl_timeout_triggered`（ROM の `wdt_hal_*` と表の項と）、`modem_clock_modem_adc_common_fe_configure`、`modem_clock_modem_private_fe_configure`（フィクスチャの `modem_clock_hal_enable_*` と）を `proved`。
+- 終わりの確認：上の 5 関数の `proved`。`PAU_instance` の callee と `__esp_sys_init_fn_init_disable_rtc_wdt` の callee が `ioDeny` で拒否されることを CI のテストに入れる。
+
+### U22c：スタックの範囲を渡す（L3）
+
+- Lean：`RV32/Call.lean` に `Perm.Nest` の変種と `VerifiedImg.call`、`call_widen` の版（信頼の根拠の外）。`Fn.lendOk` のスタックの場合、`afterCall` のスロットの扱い、スロットの型からのフィールド。`TypedTests`：フレームを `ro` と `rw` で貸す、呼び出しの時点の sp より下を貸すと拒否、末尾呼び出しでスタックを貸すと拒否、`rw` で貸したスロットを戻った後に読むと任意の語。
+- Rust：同じ。番地を持ち続ける callee の発見法（質問 4）。
+- 対象：`esp_panic_handler_disable_timg_wdts`（ROM の wdt の 3 関数と）を `proved`。
+- 終わりの確認：上の `proved`。`docs/typed/cli.md` と `trust.md` の文面。
+
+### U22d：模型と文書
+
+- `coverage.py`：渡すものの種類で `CALLEE:cap` を分ける（引数、スタック、大域、読んだポインタ、戻り値、不明）。読んだポインタの指す範囲を渡す呼び出し元にフィールドが要ることを数える。`FRAME:addr-escape` を、スタックの番地をそれを使う callee に渡すときだけにする。停止の呼び出しに `fieldless` を当てない（4 関数、上の段落）。join で保存レジスタが経路ごとに違う関数を新しい阻害要因にする（`mulShiftAll64`）。自己検査に U22a〜c の結果を足す。
+- [`coverage.md`](coverage.md) に「U22 の後」、この文書に各単位の完了と「U22 のまとめ」。
+- 終わりの確認：自己検査が `--rom` の有無とも通り、候補が 277 から 284 になる（模型）。
+
+停止の経路（n4）は U22 の対象にしない。`abort` の `LOOP:kept`、ROM の `strcat` の長さ、`__assert_func` の `FRAME:inconsistent`、`panic_abort` の `unimp` が残る（要点 7）。U22c の後に `coverage.py` で数え直して記録する。
+
+## 人間が決めること
+
+1. U22 の範囲
+   - (a) (L1)、(L2)、(L3)。信頼の根拠と共有の `Typed` は変えない（推奨。+7）
+   - (b) (L1) だけ（+1）
+   - (c) (L1) と (L3)。U18 の決定はそのまま（+1）
+   - (d) (a) に (L4) も
+2. U18 の質問 4（フィールドを持つ関数は呼び出しをしない）
+   - (a) 覆す。`rw` で貸す範囲が呼び出し元のフィールドの語と交わらないときに、フィールドを持つ関数の呼び出しと末尾呼び出しを許す。`rw` で貸す範囲にフィールドがあれば拒否する（推奨）
+   - (b) 覆さない（(L2) の 5 関数は増えない）
+   - 元の決定の行は `AGENTS.md` に残し、経緯を書き足す
+3. 大域を callee の引数の借用に貸すこと
+   - (a) U22 では拒否のまま。大域のフィールド (d) と一緒に後で決める（推奨）
+   - (b) (g1) 受理した関数がフィールドのない借用を共有にしても成り立つ補題で、閉じた集合だけ許す（信頼の根拠は変えない）
+   - (c) (g2) RV32 の記録に共有の借用の印を持ち、`Sig.spec` の `shared` に足す（信頼の根拠の変更）
+   - (d) (g3) フィールドのない借用をすべて共有にする（今の定理の文面がすべて変わる）
+4. callee が貸された番地を持ち続けること
+   - (a) `trust.md` に LEND-1（callee に貸した範囲を、呼び出し元の実行中にほかの主体が書かない。今の環境の仮定を貸した範囲について名指したもの）を書く。Rust の発見法で、借用のパラメータを含む型の値をメモリに書く callee にスタックを貸すことを拒否する（推奨）
+   - (b) LEND-1 を書くだけ
+   - (c) 何もしない（今の仮定に含まれる）
+5. `--assume` の callee の借用
+   - (a) U22 でも拒否のまま（推奨。V2）
+   - (b) 許し、出力と台帳に並べる
+6. `rw` で貸した範囲の、戻った後の値
+   - (a) 任意の値（スロットを消す）（推奨）
+   - (b) callee の出口のフィールドで値を述べる（構文と `borrowOk` の変更が要る）
+7. ROM の実装がファームウェアの関数と同じ名前のとき
+   - (a) `--function rom:NAME` と `--assume rom:NAME=FILE` で ROM の実装を名指す（推奨）
+   - (b) 番地で名指す（`--function @0x4001ff98`）
+   - (c) CLI は変えず、`systimer_hal_init` を対象から外す（U22a の対象がなくなる）
+8. 模型の直し
+   - (a) U22d で行う（停止の呼び出しの `fieldless`、`FRAME:addr-escape` の条件、渡すものの種類、join の保存レジスタ）（推奨）
+   - (b) U22 の前に別の単位で行う
+9. join で保存レジスタに型を書けないこと（`mulShiftAll64`、測定）
+   - (a) U22 では記録だけにし、`LOOP:kept` と同じ族として後で決める（推奨）
+   - (b) U22c に含める
+
+## 分からないこと
+
+- `esp_mmu_map_init`、`esp_panic_handler_feed_wdts`、`reconfigure_ticks`、`esp_timer_impl_early_init`、`check_chip_pointer_default`、`prvCopyDataFromQueue` は検査器で調べていない。区分は逆アセンブルからの推定である。
+- `esp_task_wdt_impl_*` の文脈がどちらのタイマーグループを指すか（TWDT が TIMG0 か）はソースで確かめていない。`.ann` は `d` を TIMG0 か TIMG1 のパラメータにすれば足りる。
+- `memcpy`（ファームウェア）のループに不変条件を書けるかは試していない。
+- (g1) の補題が今の健全性の証明の形で成り立つか（各規則が追加の havoc を通せるか）は確かめていない。
+- 呼び出し元の `ro` の借用が大域と交わる実例があるかは数えていない。規則は交わらないことを事実で求める。
+- `Perm.Nest` の変種の証明は書いていない。上の議論は `Step`、`Perm.lost`、`Perm.gained`、`Perm.spOk` の定義からの推定である。
+- 模型の「渡すものの種類」は、callee が基底に使う引数レジスタを callee の模型から引く。callee が受け取った番地をさらに別の callee に渡す場合（ROM の表の項）は、表の項自身は基底に使わないので数えない。
+
+## 出典
+
+- `AGENTS.md`（判断ポイントの記録：U9、U15、U18、U20、2026-12-08 の「U21 の後に広げる規則」）
+- `lean/NoCompiler/RV32/Check.lean`（`calleeSigOk`、`coverOk`、`callInst`、`fieldless`、`callAfter`、`tailOk`、`stopOk`、`afterCall`）
+- `lean/NoCompiler/RV32/Sem.lean`（`Sig.Pre`、`Sig.spec`、`Cap.constRange`）、`Spec.lean`、`Step.lean`（`Perm`、`Perm.Havoc`、`ioDeny`）
+- `lean/NoCompiler/RV32/Call.lean`（`Perm.Nest`、`VerifiedImg.call`、`call_widen`）、`Frame.lean`（`VerifiedImg.frame`）、`Sound/Call.lean`、`Sound/Prog.lean`（`Prog.soundASStop`）
+- `lean/NoCompiler/Typed/Check.lean`（`lends`、`lendFrom`、`fieldsLent`、`lendsApart`、`clearLent`、`afterBorrow`、`framePushNew`、`framePopCaps`）、`Typed/CheckBase.lean`（`Frame`）、`Typed/Lang.lean`（`Sig`、`Borrow`）、`A64/Check.lean`
+- `crates/nocompiler-typed/src/rv32/check.rs`（`fieldless`）、`rv32/ann.rs`
+- `scripts/rv32/coverage.py`、[`coverage.md`](coverage.md) の「U21 の後」
+- `docs/isa/trust.md`（RV32 の節、環境の仮定、FIELD-1）、`docs/typed/cli.md`
+- [`phase5-widening-design.md`](phase5-widening-design.md)（P1〜P5）、[`u15-globals-design.md`](u15-globals-design.md)、[`u18-loaded-ptr-design.md`](u18-loaded-ptr-design.md)、[`u20-noreturn-design.md`](u20-noreturn-design.md)（(n4)）
+- `tests/rv32/fixtures/esp32c61.elf`、`esp32c61.txt`、`esp32c61_rev100_rom.elf`、フィクスチャの `.ann`（`__atomic_fetch_or_8`、`modem_clock_hal_enable_modem_*_fe_clock`、`__shiftright128`、`__ashldi3`、`__lshrdi3`、`xPortSetInterruptMaskFromISR`、`vPortClearInterruptMaskFromISR`）
