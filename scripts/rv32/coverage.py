@@ -93,7 +93,11 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               CSR instruction that reads its CSR (`LOOP:counter`, unit U19d): the read is an arbitrary
               word after every step (U19a), so a loop that waits for a counter (`ets_delay_us` waits for
               `mcycle`) has no measure. Like the `--assume` screen (U19b), any CSR read in the loop
-              counts, whether a branch looks at it or not
+              counts, whether a branch looks at it or not. A loop that steps a kept register (s0 to s11: every
+              write to it in the natural loop adds to it, `addi s0, s0, 1`) and needs its value from the loop
+              head, in a branch that leaves the loop or as the base of a load or store (`LOOP:kept`, unit U21d):
+              `inv` cannot type a kept register and a register the loop writes is any word at the head, so the
+              counter has no bound and no measure (`[edge] ... i >= 0 does not follow`, `esp_mspi_pin_reserve`)
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
     CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
               variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
@@ -256,6 +260,7 @@ GROUPS = [
     ("loaded pointers, all that remain", ["MEM:loaded-ptr-*"]),
     ("loops that wait for a word read through a loaded pointer", ["LOOP:poll-loaded"]),
     ("loops that walk a list (p = p->next)", ["LOOP:list"]),
+    ("loops that step a kept register (s0-s11 in inv)", ["LOOP:kept"]),
     ("pointers a callee returned (postconditions with capabilities)", ["MEM:returned-ptr"]),
     ("pointers of unknown origin (more inference)", ["MEM:unknown-base"]),
     ("variable or inconsistent sp", ["FRAME:variable", "FRAME:inconsistent"]),
@@ -283,6 +288,7 @@ GREEDY = {
     "pointers a callee returned (postconditions with capabilities)",
     "pointers of unknown origin (more inference)", "variable or inconsistent sp",
     "CSR accesses outside the tables (csrRead, csrWrite)", "profile: fence / ecall / wfi / ebreak / mret",
+    "loops that step a kept register (s0-s11 in inv)",
 }
 ORDER = ["PROFILE", "CSR", "SELECT", "RULE", "GP", "PERIPH", "CTRL", "JUMP", "TAIL", "CALL", "FRAME", "GLOBAL", "MEM", "LOOP",
          "CALLEE"]
@@ -1605,6 +1611,7 @@ def classify(world, u, noreturn_addrs):
                     return through(d.rs1, m, t, chase)
                 return False
         return x in chase
+
     for k, i in enumerate(insns):
         if not live[k] or i.pc in u.back_tails or not (i.kind == "br" or (i.kind == "jal" and i.rd == 0)):
             continue
@@ -1631,6 +1638,60 @@ def classify(world, u, noreturn_addrs):
                          for j in sorted(body) if j >= t):
             r = min(chase)
             u.block("LOOP:list", i.pc, f"a loop from {insns[t].pc:#x} that walks a list (x{r} = *(x{r} + k))")
+    # LOOP:kept (U21d): a loop that writes a kept register (s0 to s11) and needs the value it had at the loop
+    # head: a branch that leaves the loop compares it, or a load or store uses it as its base, directly or
+    # through `addi`, shifts and register operations in the pass. `inv` cannot type a kept register, and the
+    # registers a loop writes are any word at its head (`infer.rs`, `writes`: the natural loop, the points
+    # between the head and its last backward edge that reach a backward edge to the head), so the counter
+    # has no bound and no measure (`[edge]`, `[rank]`: `mmu_hal_paddr_to_vaddr`) and the pointer no range
+    # (`[store]`: `__ultoa_invert`). A loop with a call keeps its counter in one. Only a register the loop steps
+    # counts (`steps`)
+
+    def from_head(x, j, t, kept):
+        """The value of `x` before `j` derives from a register of `kept` as it was at the loop head `t`."""
+        for m in range(j - 1, t - 1, -1):
+            d = insns[m]
+            if d.kind in writes and d.rd == x:
+                if d.kind in ("iop", "sh"):
+                    return from_head(d.rs1, m, t, kept)
+                if d.kind == "rop":
+                    return from_head(d.rs1, m, t, kept) or from_head(d.rs2, m, t, kept)
+                return False
+        return x in kept
+
+    def steps(d, r):
+        """`d` adds to `r` (`addi s0, s0, 1`, `add s3, s3, a5`): a counter or a pointer the loop steps. A kept register
+        the loop recomputes (`srli s2, s2, 4`, `li s0, 0x68` on each pass) is any word at the head too, but no
+        measure or range needs its value there"""
+        return d.rd == r and (d.op == "addi" and d.rs1 == r or d.op in ("add", "sub") and d.rs1 == r
+                              or d.op == "add" and d.rs2 == r)
+    last_of = {}
+    for k, i in enumerate(insns):
+        t = idx.get((i.pc + i.imm) & M32)
+        if (live[k] and i.pc not in u.back_tails and (i.kind == "br" or (i.kind == "jal" and i.rd == 0))
+                and t is not None and t <= k):
+            last_of[t] = max(last_of.get(t, k), k)
+    for t, last in sorted(last_of.items()):
+        body = set()
+        for j in range(last, t - 1, -1):
+            ss = succ_of(j, insns[j], in_state[j]) if live[j] else []
+            if t in ss or any(x > j and x in body for x in ss):
+                body.add(j)
+        written = {insns[j].rd for j in body if insns[j].kind in writes and insns[j].rd in S_REGS}
+        kept = {r for r in written
+                if all(steps(insns[j], r) for j in body if insns[j].kind in writes and insns[j].rd == r)}
+        for j in sorted(body):
+            d = insns[j]
+            if d.kind == "br" and any(x not in body for x in succ_of(j, d, in_state[j])):
+                uses = [x for x in (d.rs1, d.rs2) if from_head(x, j, t, kept)]
+            elif d.kind in ("ld", "st"):
+                uses = [d.rs1] if from_head(d.rs1, j, t, kept) else []
+            else:
+                continue
+            if uses:
+                u.block("LOOP:kept", d.pc, f"a loop from {insns[t].pc:#x} needs x{uses[0]} at its head, a kept "
+                        f"register it writes (no `inv` types it)")
+                break
     # CSR (U19d): a CSR instruction on a live path that the tables do not allow (`csrOk`; the checker refuses
     # only the instructions it reaches since U19a)
     csr_live = [k for k, i in enumerate(insns) if i.kind == "csr" and live[k]]
@@ -2051,6 +2112,12 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     # U21d: waits twice for XTS_STATE, against `li a3, 1` and `li a3, 3` set before each loop head (measured
     # `[rank]` at +0xe and +0x30); it also stores to XTS_RELEASE, a word U21a left in `ioDeny`
     "spi_flash_encryption_hal_done": ("LOOP:poll", "PERIPH:store-deny"),
+    # U21d: the loop counter is s0 (measured `[edge] ... i >= 0 does not follow`); it also stores to
+    # MMU_ITEM_INDEX, a word U21a left in `ioDeny`. (`mmu_hal_vaddr_to_paddr` jumps back to its `abort` call after
+    # writing s0, which a `join` at the call accepts: measured, only its MMU_ITEM_INDEX stores are refused)
+    "mmu_hal_paddr_to_vaddr": ("LOOP:kept", "PERIPH:store-deny"),
+    "esp_mspi_pin_reserve": "LOOP:kept",  # `for (s0 = 0; s0 != 6; s0++)` around two calls (measured `[edge]`)
+    "__ultoa_invert": "LOOP:kept",  # the digit pointer s3 (U17c, measured `[store]`)
     # U19c: its first instruction, `csrw mscratch, t0`, writes a CSR outside csrWrite (measured `[profile]`)
     "rv_core_critical_regs_save": "CSR:mscratch",
 }
