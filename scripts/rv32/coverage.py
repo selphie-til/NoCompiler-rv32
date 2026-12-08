@@ -99,9 +99,15 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               `inv` cannot type a kept register and a register the loop writes is any word at the head, so the
               counter has no bound and no measure (`[edge] ... i >= 0 does not follow`, `esp_mspi_pin_reserve`)
     FRAME     a stack address that escapes, a variable sp adjust, an inconsistent or out-of-frame use of sp
-    CALLEE    (derived) a direct callee that is itself blocked, or that has capabilities other than global
-              variables (reads or writes memory through an argument pointer: the caller would lend a buffer),
-              or a call cycle. A callee with global variables is no blocker (U15b: the caller names them too)
+    CALLEE    (derived) a direct callee that is itself blocked, or a call cycle. A callee with global
+              variables is no blocker (U15b: the caller names them too). A callee that borrows an argument
+              (uses it as the base of a load or a store, itself or through its own callees) is lent what the
+              caller passes there (unit U22, `lend`): the caller's own argument (U22a) or a pointer read from
+              a field of one (U22b) is no blocker, nor is a stack address (U22c, `FRAME`); a global
+              (`CALLEE:cap-global`, L4), a returned pointer (`CALLEE:cap-returned`), a pointer read at a
+              constant address or rooted at no argument (`CALLEE:cap-loaded`) or any other word
+              (`CALLEE:cap-unknown`) is, and so is a callee whose read-write borrow has word fields
+              (`CALLEE:cap-rw-fields`, `lendCap`)
 """
 
 import argparse
@@ -251,8 +257,13 @@ GROUPS = [
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
     ("noreturn callees that are no stop (ROM, esp_restart, panic path, callees that always stop)", ["CALL:noreturn"]),
     ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
-    ("callees with capabilities (passing borrows)", ["CALLEE:cap"]),
-    ("lending borrows to callees: the line above and stack addresses", ["CALLEE:cap", "FRAME:addr-escape"]),
+    ("lending a callee what U22 does not (all CALLEE:cap-*)", ["CALLEE:cap-*"]),
+    ("lending a global to a callee (L4, question 3)", ["CALLEE:cap-global"]),
+    ("lending a pointer a callee returned", ["CALLEE:cap-returned"]),
+    ("lending a pointer read at a constant address or rooted at no argument", ["CALLEE:cap-loaded"]),
+    ("lending a word of unknown origin", ["CALLEE:cap-unknown"]),
+    ("lending a read-write range with word fields", ["CALLEE:cap-rw-fields"]),
+    ("lending to callees, all: the lines above and stack addresses", ["CALLEE:cap-*", "FRAME:addr-escape"]),
     ("loaded pointers read at a constant address (fields of globals, (d))", ["MEM:loaded-ptr-global"]),
     ("loaded pointers through fields the function writes (fields that change, (a2))", ["MEM:loaded-ptr-store"]),
     ("word fields in a function that calls (fieldless, calleeSigOk)", ["MEM:loaded-ptr-call"]),
@@ -280,7 +291,9 @@ GREEDY = {
     "globals, all that remain", "ROM callee contracts",
     "register calls and jump tables", "noreturn callees that are no stop (ROM, esp_restart, panic path, callees that always stop)",
     "stack address escaping (Frame.addr)",
-    "callees with capabilities (passing borrows)",
+    "lending a global to a callee (L4, question 3)", "lending a pointer a callee returned",
+    "lending a pointer read at a constant address or rooted at no argument", "lending a word of unknown origin",
+    "lending a read-write range with word fields",
     "loaded pointers read at a constant address (fields of globals, (d))",
     "loaded pointers through fields the function writes (fields that change, (a2))",
     "word fields in a function that calls (fieldless, calleeSigOk)",
@@ -756,7 +769,6 @@ class Unit:
         self.addr_escape = False
         self.screen = None
         self.callee_units = []  # in-ELF direct callees (units), excluding noreturn ones
-        self.cap_callees = []  # those that touch memory through an argument (`CALLEE:cap`)
         self.nonstack = False  # touches memory other than its own stack and the window words it may
         self.io_reads = []  # the pcs of the `lw` of a window word at a constant address (U14b)
         self.io_bad = False  # an access at a constant address in the window that the model gets stuck at
@@ -764,6 +776,16 @@ class Unit:
         self.field_pcs = []  # the accesses through them (no blocker since U18)
         self.loaded_reads = []  # the pcs of the loads through a loaded pointer (any root)
         self.has_call = False
+        # (U22d) the lending model: the call and tail-call sites to callees of the world (pc, callee, tail), the
+        # argument registers' kinds and sp at each, the arguments it uses as the base of a load or a store (its
+        # own and, after `build`, through callees it passes them to), and whether it may keep a lent address
+        self.sites = []
+        self.site_args = {}
+        self.base_ld, self.base_st = set(), set()
+        self.keep_stores = []
+        self.keeps_own = None
+        self.keeps = None
+        self.cap_blocks = {}  # (U22d) a CALLEE:cap-* or FRAME:addr-escape blocker of a site -> the callees behind it
 
     @property
     def name(self):
@@ -887,7 +909,7 @@ def analyse(world, u, noreturn_addrs):
     end = u.addr + u.size
     in_state = [None] * n
     ev = {"calls": [], "tails": [], "mem": [], "escapes": [], "ctrl": [], "frame": [], "rets": [], "jumpreg": [],
-          "addr_taken": [], "sp_writes": []}
+          "addr_taken": [], "sp_writes": [], "args": {}, "stvals": []}
 
     def target_idx(i):
         t = (i.pc + i.imm) & M32
@@ -1083,13 +1105,17 @@ def analyse(world, u, noreturn_addrs):
             ev["mem"].append((i.pc, i.kind, w, i.imm, i.rs1, b, sp_k))
             if i.kind == "st" and regs[i.rs2][0] in ("SPA", "SPX") and i.rs2 != SP:
                 ev["escapes"].append((i.pc, "stored"))
+            if i.kind == "st":
+                ev["stvals"].append((i.pc, b, regs[i.rs2]))
         if i.kind in ("jal", "jalr") and i.rd == 1:
             t = call_target(st, i)
             ev["calls"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")]))
+            ev["args"][i.pc] = (tuple(regs[r] for r in ARG_REGS), sp_k)
         elif i.kind == "jal" and i.rd == 0:
             t = (i.pc + i.imm) & M32
             if not (u.addr <= t < end and t in idx):
                 ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")], sp_k))
+                ev["args"][i.pc] = (tuple(regs[r] for r in ARG_REGS), sp_k)
         elif i.kind == "jalr" and i.rd == 0:
             if is_ret(i):
                 ev["rets"].append((i.pc, sp_k))
@@ -1101,6 +1127,7 @@ def analyse(world, u, noreturn_addrs):
                         ev["jumpreg"].append(i.pc)
                     else:
                         ev["tails"].append((i.pc, t, [r for r in ARG_REGS if regs[r][0] in ("SPA", "SPX")], sp_k))
+                        ev["args"][i.pc] = (tuple(regs[r] for r in ARG_REGS), sp_k)
                 else:
                     ev["jumpreg"].append(i.pc)
         elif i.kind == "br":
@@ -1233,6 +1260,7 @@ def classify(world, u, noreturn_addrs):
     u.globals, u.glob_indexed, u.glob_bad = set(), [], False
     u.addr_taken = u.addr_escape = False
     u.has_call = False
+    u.sites, u.site_args, u.base_ld, u.base_st, u.keep_stores, u.keeps_own = [], {}, set(), set(), [], None
     # selection
     good = [s for s in u.statuses if s == "ok"]
     if not good:
@@ -1250,6 +1278,7 @@ def classify(world, u, noreturn_addrs):
     if not u.insns:
         return
     ev, in_state, reach = analyse(world, u, noreturn_addrs)
+    u.site_args = ev["args"]
     insns = u.insns
     # the rule table (a `lui` or `auipc` of a peripheral constant is no blocker: the checker types it as a
     # constant, and refuses only an access it cannot place, below)
@@ -1322,6 +1351,7 @@ def classify(world, u, noreturn_addrs):
                     u.block("CALL:noreturn", pc, cu.name)
                 else:
                     u.callee_units.append(cu)
+                    u.sites.append((pc, cu, False))
             elif rng(t, ROM):
                 u.block("CALL:rom", pc, f"{t:#x} {world.rom_name(t)}")
                 entry["kind"] = "rom"
@@ -1349,6 +1379,7 @@ def classify(world, u, noreturn_addrs):
                 u.block("CALL:noreturn", pc, cu.name)
             else:
                 u.callee_units.append(cu)
+                u.sites.append((pc, cu, True))
         elif rng(t, ROM):
             u.block("TAIL:rom", pc, f"{t:#x} {world.rom_name(t)}")
             entry["kind"] = "rom"
@@ -1363,6 +1394,9 @@ def classify(world, u, noreturn_addrs):
         u.addr_escape = True
         u.block("FRAME:addr-escape", pc, "stack address " + how)
     u.addr_taken = bool(ev["addr_taken"])
+    # (U22d) the stores outside its own stack of a pointer it may borrow: `lend` decides whether it keeps one
+    u.keep_stores = [(pc, v) for pc, b, v in ev["stvals"] if b[0] not in ("SPA", "SPX")
+                     and (v[0] in ("ARG", "ARGX") or (v[0] == "LOADED" and isinstance(v[1], tuple)))]
     # frame
     sp_bad = False
     for pc, ok in ev["sp_writes"]:
@@ -1393,9 +1427,11 @@ def classify(world, u, noreturn_addrs):
         if t == "ARG":
             u.mem["arg_const"] += 1
             u.nonstack = True
+            (u.base_ld if kd == "ld" else u.base_st).add(b[1])
         elif t == "ARGX":
             u.mem["arg_indexed"] += 1
             u.nonstack = True
+            (u.base_ld if kd == "ld" else u.base_st).add(b[1])
         elif t == "SPA":
             u.mem["stack_addr"] += 1
             min_c = min(min_c, b[1] + off)
@@ -1912,12 +1948,7 @@ def build(world):
     world.noreturn_addrs = noreturn
     for u in world.units:
         u.noreturn = u.addr in noreturn
-        # a callee that touches memory other than its stack has a signature with capabilities, which the
-        # call rule (`calleeSigOk`) refuses
-        u.cap_callees = [v for v in u.callee_units if any(k.startswith("arg") for k in v.mem)]
-        for v in u.cap_callees:
-            u.block("CALLEE:cap", None)
-            u.reasons["CALLEE:cap"].append((0, v.name))
+    lend(world)
     # (U20c) a function's stops are its own and those of every callee (the record's `stops`)
     for u in world.units:
         u.stops = set(u.own_stops)
@@ -1932,6 +1963,84 @@ def build(world):
     return world
 
 
+def lend(world):
+    """(U22d) What a call lends a callee (U22a-c, `Fn.lendOk`), from the kinds of the argument registers at
+    each call and tail-call site.
+
+    A function borrows the arguments it uses as the base of a load or a store, its own and those it passes
+    to a callee that borrows them (a fixpoint: a ROM jump-table entry `__call_X` borrows what its
+    implementation does); a store through one makes the borrow read-write. At a site, each argument the
+    callee borrows must be a range the caller can lend:
+
+    - its own argument (`ARG`, `ARGX`): one of its argument borrows holds it (L1, U22a), or a pointer it
+      read from a field of one (`LOADED` with an argument root): a borrow whose base is that field (L2,
+      U22b, `modem_clock_modem_*_fe_configure`);
+    - a stack address (`SPA`, `SPX`): `FRAME:addr-escape` decides (L3, U22c);
+    - anything else is refused: a constant address or gp (`CALLEE:cap-global`: a global is no argument
+      borrow, the design's L4, question 3 (a)), a pointer a callee returned (`CALLEE:cap-returned`), one
+      read at a constant address or rooted at no argument (`CALLEE:cap-loaded`), any other word
+      (`CALLEE:cap-unknown`).
+
+    A callee whose borrow of an argument has word fields and is read-write cannot be lent it at all
+    (`lendCap`: a read-write range has no fields): `CALLEE:cap-rw-fields`. Not modelled: whether the
+    lent range lies inside the caller's (`lendsFrom`), misses its globals (`missesGlobs`) and, read-write,
+    its field words (`missesFields`), and whether the caller's field or slot at a callee's field has the
+    same value (`fieldsLent`, `stackFieldsLent`). An upper bound.
+
+    A function keeps a lent address (`Fn::keeps_borrow`, the heuristic of U22c, LEND-1) when it stores,
+    outside its own stack, a pointer it borrows (an argument it uses as a base, or a field pointer it
+    uses as one), or calls a function that does."""
+    changed = True
+    while changed:
+        changed = False
+        for u in world.units:
+            for pc, v, tail in u.sites:
+                kinds = u.site_args[pc][0]
+                for j in v.base_ld | v.base_st:
+                    k = kinds[j]
+                    if k[0] in ("ARG", "ARGX"):
+                        to = u.base_st if j in v.base_st else u.base_ld
+                        if k[1] not in to:
+                            to.add(k[1])
+                            changed = True
+    for u in world.units:
+        bases = u.base_ld | u.base_st
+        u.keeps = next(((u.name, pc) for pc, k in u.keep_stores
+                        if (k[0] in ("ARG", "ARGX") and k[1] in bases) or (k[0] == "LOADED" and k[1] in u.fields)),
+                       None)
+        u.keeps_own = u.keeps
+    changed = True
+    while changed:
+        changed = False
+        for u in world.units:
+            if u.keeps is None:
+                v = next((v for v in u.callee_units if v.keeps), None)
+                if v is not None:
+                    u.keeps = v.keeps
+                    changed = True
+    for u in world.units:
+        u.cap_blocks = {}
+        for pc, v, tail in u.sites:
+            kinds = u.site_args[pc][0]
+            rw_fields = {p[1] for p in v.fields if p[0] == "arg"} & v.base_st
+            for j in sorted(v.base_ld | v.base_st):
+                k = kinds[j]
+                if j in rw_fields:
+                    blk = "CALLEE:cap-rw-fields"
+                elif k[0] in ("ARG", "ARGX", "SPA", "SPX") or (k[0] == "LOADED" and isinstance(k[1], tuple)):
+                    continue
+                elif k[0] in ("CONSTX", "GP", "GPX") or (k[0] == "CONST" and addr_like(k[1])):
+                    blk = "CALLEE:cap-global"
+                elif k[0] == "RET":
+                    blk = "CALLEE:cap-returned"
+                elif k[0] == "LOADED":
+                    blk = "CALLEE:cap-loaded"
+                else:
+                    blk = "CALLEE:cap-unknown"
+                u.block(blk, pc, f"a{j} ({k[0]}) to {v.name}")
+                u.cap_blocks.setdefault(blk, set()).add(v)
+
+
 def closure_without_rom(world):
     """The firmware's units a checker would accept if every ROM function were (U17d): the ROM's units
     count as accepted and lend nothing (`CALLEE:cap` from a ROM callee is dropped). With `--rom`, what
@@ -1939,8 +2048,9 @@ def closure_without_rom(world):
     own_r = {}
     for u in world.units:
         own = set(u.own)
-        if u.cap_callees and all(v.rom for v in u.cap_callees):
-            own.discard("CALLEE:cap")
+        for b, vs in u.cap_blocks.items():
+            if all(v.rom for v in vs):
+                own.discard(b)
         own_r[u] = own
     ok = {u for u in world.units if u.rom}
     changed = True
@@ -1959,14 +2069,13 @@ def rom_roots(world, ok_all, u, memo):
     ROM unit blocked only through its callees gives theirs."""
     out = set()
     for v in u.callee_units:
-        if v.rom and v in u.cap_callees:
-            out.add(("CALLEE:cap", v.name))
+        out |= {(b, v.name) for b, vs in u.cap_blocks.items() if v.rom and v in vs}
         if v in ok_all:
             continue
         if v.rom:
             if v.addr not in memo:
                 memo[v.addr] = set()  # a cycle gives nothing more
-                own = {b for b in v.own if b != "CALLEE:cap"}
+                own = {b for b in v.own if not b.startswith("CALLEE:cap")}
                 memo[v.addr] = {(first_blocker(own, ORDER_HARD), v.name)} if own else \
                     rom_roots(world, ok_all, v, memo)
             out |= memo[v.addr]
@@ -2053,7 +2162,9 @@ FIXTURE_PROVED = ["nc_sum", "nc_qmul", "nc_pixel_index", "vListInitialise", "vLi
                   # U21b: the words U21a opened in CACHE and MSPI0 (XTS_AES)
                   "esp_cache_err_clear_active_err", "panic_clear_active_interrupts",
                   "spi_flash_encryption_hal_enable", "spi_flash_encryption_hal_destroy",
-                  "spi_flash_encryption_hal_enable_pseudo_rounds"]
+                  "spi_flash_encryption_hal_enable_pseudo_rounds",
+                  # U22b: a field of an argument's borrow lent to a callee (L2)
+                  "modem_clock_modem_adc_common_fe_configure", "modem_clock_modem_private_fe_configure"]
 # (U20b, U20c) The functions `safe prove` proves `proved_may_stop` (fixture `.ann`s), name -> (their stops, whether
 # they may return). The model must make them candidates with these stops; a function of FIXTURE_PROVED has none
 FIXTURE_PROVED_STOP = {
@@ -2140,7 +2251,13 @@ FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_r
                       "ets_get_bootloader_offset", "multi_heap_os_funcs_init", "__call_Cache_Get_Line_Size",
                       # U19b: `rdcycle` and the ROM's ets_get_cpu_frequency; U19c: the ROM's mintthresh write
                       "esp_log_early_timestamp", "esp_log_timestamp", "__call_ets_get_cpu_frequency",
-                      "esprv_intc_int_set_threshold"]
+                      "esprv_intc_int_set_threshold",
+                      # U22a: an argument borrow lent to the ROM's systimer_hal_init (L1, `rom:` names the ROM's)
+                      "systimer_hal_init", "rom:systimer_hal_init", "__call_systimer_hal_init",
+                      # U22b: word fields lent to the ROM's wdt_hal_* (L2)
+                      "esp_task_wdt_impl_timer_feed", "esp_task_wdt_impl_timer_restart",
+                      "esp_task_wdt_impl_timeout_triggered", "wdt_hal_write_protect_disable", "wdt_hal_feed",
+                      "wdt_hal_write_protect_enable", "wdt_hal_enable", "wdt_hal_handle_intr"]
 FIXTURE_BLOCKED_ROM = {
     "delay_us": "CALLEE:blocked",  # its ROM callee ets_delay_us reads `mcycle`
     # U19d: `mcycle` is not in csrRead, and the loop waits for the difference of two reads (no measure)
@@ -2193,7 +2310,7 @@ def rom_section(P, world, U, ok_all, ok0, ok_asm, eff, stubs):
         st = "candidate" if imp in ok_all else first_blocker(eff[imp], ORDER_HARD)
         cap = "yes" if any(k.startswith("arg") for k in imp.mem) else ""
         rows.append((imp.name, nsites[imp], len(callers[imp]), st, cap,
-                     ",".join(sorted(b for b in imp.own if b != "CALLEE:cap")) or "-"))
+                     ",".join(sorted(b for b in imp.own if not b.startswith("CALLEE:cap"))) or "-"))
     P("ROM callees (implementations, through their entries; `lends` = touches memory through an argument, "
       "so a caller would lend it a buffer, CALLEE:cap):")
     P(md_table(["callee", "call sites", "callers", "status", "lends", "own blockers"], rows))
@@ -2523,6 +2640,7 @@ def main():
     P("== fixture self-check (the classification against what the checker does with the fixtures) ==")
     # a firmware name before a ROM one
     byname = {nm: u for u in sorted(world.units, key=lambda u: not u.rom) for nm in u.names}
+    byname.update({"rom:" + nm: u for u in world.units if u.rom for nm in u.names})  # U22a: `--function rom:NAME`
     bad = 0
     proved, blocked = FIXTURE_PROVED, FIXTURE_BLOCKED
     if a.rom:
