@@ -1804,6 +1804,47 @@ fn lean_decides_callee_globals() {
         false,
         "Prog.okA code assumed prog = true",
     ));
+    // (unit U22a) a call lends a range of an argument borrow: the firmware's systimer_hal_init
+    // passes its 4 bytes `hal` to the ROM's function of the same name (`rom:`), through the ROM's
+    // jump-table entry; refused: the caller's range read-only, too short, or not known to miss a
+    // global variable of the caller
+    let rom = nocompiler_typed::rv32::rom::Rom::read(
+        common::root()
+            .join("tests/rv32/fixtures/esp32c61_rev100_rom.elf")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let hal = fixture("systimer_hal_init");
+    let lend = |caller: String| -> SetChecked {
+        let callee = fixture("systimer_hal_init.rom");
+        nocompiler_typed::rv32::check_set_rom(
+            &elf,
+            Some(&rom),
+            &[
+                ("systimer_hal_init", caller.as_str()),
+                ("rom:systimer_hal_init", callee.as_str()),
+            ],
+            &[],
+        )
+        .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    let set = lend(hal.clone());
+    assert!(set.members.iter().all(|m| m.outcome.accepted()), "LendOk");
+    mods.push((module(&set, "LendOk"), true, ""));
+    let bw = "borrow h ↦ bytes[4] rw";
+    for (id, caller) in [
+        ("LendReadOnly", mutate(&hal, bw, "borrow h ↦ bytes[4] ro")),
+        ("LendShort", mutate(&hal, bw, "borrow h ↦ bytes[2] rw")),
+        (
+            "LendGlobal",
+            mutate(&hal, bw, &format!("{bw}\n#:   global xTickCount ro")),
+        ),
+    ] {
+        let set = lend(caller);
+        assert!(!set.members[0].outcome.accepted(), "{id}");
+        mods.push((module(&set, id), false, "Prog.ok code prog = true"));
+    }
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );

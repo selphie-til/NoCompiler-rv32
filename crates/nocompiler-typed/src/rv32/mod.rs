@@ -372,11 +372,12 @@ pub fn check_set_rom(
         .iter()
         .zip(&in_rom)
         .map(|((n, text), r)| {
-            parse_ann(elf, rom, *r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))
+            parse_ann(elf, rom, *r, text, bare_name(n))
+                .map_err(|e| (n.to_string(), Failure::Ann(e)))
         })
         .collect::<Result<_, _>>()?;
     // the header the `.ann` of each member is for (a jump-table entry's is its implementation's)
-    let mut sig_names: Vec<String> = mnames.clone();
+    let mut sig_names: Vec<String> = mnames.iter().map(|n| bare_name(n).to_string()).collect();
     // the assumed callees: their bytes, the screen, and the signature of the `.ann`
     let mut acodes: Vec<Code> = Vec::new();
     let mut a_in_rom: Vec<bool> = Vec::new();
@@ -411,8 +412,9 @@ pub fn check_set_rom(
             return Err(resets(n));
         }
         is_stop(n, &c, r)?;
-        let a = parse_ann(elf, rom, r, text, n).map_err(|e| (n.to_string(), Failure::Ann(e)))?;
-        let sig = infer::signature(n, &a).map_err(|rejects| {
+        let a = parse_ann(elf, rom, r, text, bare_name(n))
+            .map_err(|e| (n.to_string(), Failure::Ann(e)))?;
+        let sig = infer::signature(bare_name(n), &a).map_err(|rejects| {
             (
                 n.to_string(),
                 Failure::Record {
@@ -421,6 +423,14 @@ pub fn check_set_rom(
                 },
             )
         })?;
+        // (unit U22a, docs/rv32/u22-callee-cap-design.md question 5) a call lends ranges only to a
+        // callee the set proves: the contract of an assumed callee is about its real bytes, and the
+        // screen sees only constant addresses, not where a lent range's accesses go
+        if !sig.borrow.iter().all(check::is_global) {
+            return Err(refuse(
+                "it borrows a range that is not a global variable; an assumed callee may borrow only global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers): a call lends an argument range only to a callee of the set (unit U22a), whose bytes are checked".into(),
+            ));
+        }
         let found = assume::screen(&c, &sig, &stops)
             .map_err(|m| refuse(format!("{m}. What the screen checks: {}", assume::WHAT)))?;
         let sig_text = a
@@ -470,9 +480,9 @@ pub fn check_set_rom(
                         match im {
                             Some(im) => {
                                 let (sig_name, a) = match im {
-                                    Impl::Member(i) => (mnames[i].clone(), anns[i].clone()),
+                                    Impl::Member(i) => (sig_names[i].clone(), anns[i].clone()),
                                     Impl::Assumed(j) => {
-                                        (assumed[j].0.to_string(), aanns[j].clone())
+                                        (bare_name(assumed[j].0).to_string(), aanns[j].clone())
                                     }
                                 };
                                 if !names.insert(s.name.clone()) {
@@ -491,6 +501,12 @@ pub fn check_set_rom(
                             None => {
                                 let im = fn_at(s.target)
                                     .map_or_else(|| format!("{:#010x}", s.target), String::clone);
+                                // (U22a) a firmware function of the same name is named without the prefix
+                                let im = if nocompiler_rv::rv32_elf::function(elf, &im).is_ok() {
+                                    format!("{ROM_PREFIX}{im}")
+                                } else {
+                                    im
+                                };
                                 Some(format!(
                                     "the call goes to `{}` ({t:#010x}), the ROM's jump-table entry of `{im}` ({:#010x}): add `--function {im} --ann FILE.ann` (the entry then joins the set with that signature) or `--assume {im}=FILE.ann`",
                                     s.name, s.target
@@ -707,11 +723,33 @@ pub fn check_set_rom(
     })
 }
 
+/// (Unit U22a, docs/rv32/u22-callee-cap-design.md question 7 (a)) The prefix of a name that picks
+/// the ROM image's function when the firmware has one of the same name: `--function rom:NAME`,
+/// `--assume rom:NAME=FILE`.
+pub const ROM_PREFIX: &str = "rom:";
+
+/// The name a `.ann` header and its labels use: `name` without [`ROM_PREFIX`].
+pub fn bare_name(name: &str) -> &str {
+    name.strip_prefix(ROM_PREFIX).unwrap_or(name)
+}
+
 /// The bytes of the function `name`, and whether they are the ROM image's: the firmware's
 /// function of that name, or (unit U17a) when the firmware has none in a section, the ROM image's.
 /// The firmware's names for ROM functions are absolute symbols (`NOTYPE`, or `FUNC` such as
-/// `__lshrdi3`) at their jump-table entries, which name no bytes of the firmware.
+/// `__lshrdi3`) at their jump-table entries, which name no bytes of the firmware. (Unit U22a)
+/// `rom:NAME` is the ROM image's `NAME`, whatever the firmware has.
 fn read_function(elf: &[u8], rom: Option<&rom::Rom>, name: &str) -> Result<(Code, bool), String> {
+    if let Some(bare) = name.strip_prefix(ROM_PREFIX) {
+        let Some(r) = rom else {
+            return Err(format!(
+                "`{name}` names the function `{bare}` of the ROM image: give the ROM image, `--rom {}`",
+                rom::FILE
+            ));
+        };
+        return nocompiler_rv::rv32_elf::function(&r.bytes, bare)
+            .map(|c| (c, true))
+            .map_err(|e| format!("in the ROM image {}: {e}", r.path));
+    }
     let app_err = match nocompiler_rv::rv32_elf::function(elf, name) {
         Ok(c) => return Ok((c, false)),
         Err(e) => e,

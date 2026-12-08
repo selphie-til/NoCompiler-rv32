@@ -964,9 +964,49 @@ fn glob_cap(b: &crate::sig::SigCap) -> Result<Glob, String> {
     })
 }
 
+/// The borrow is a global variable ([`glob_cap`]): what an assumed callee may borrow (unit U22a,
+/// design question 5: an assumed callee is lent no range).
+pub fn is_global(b: &crate::sig::SigCap) -> bool {
+    glob_cap(b).is_ok()
+}
+
 /// `globApart`: two global variables of a callee may be lent together: both read-only, or apart.
 fn glob_apart(x: &Glob, y: &Glob) -> bool {
     (!x.rw && !y.rw) || x.end() <= y.base || y.end() <= x.base
+}
+
+/// `lendCap` (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)): a borrow a callee may be lent
+/// from an argument borrow of its caller, an unguarded byte range that is not a constant range (a
+/// global variable is [`glob_cap`]), without fields on entry or exit, not on the heap. The result is
+/// its base, length and whether it is read-write; Err says what it is not.
+fn lend_cap(b: &crate::sig::SigCap) -> Result<(&Lin, &Lin, bool), String> {
+    if b.guard != Formula::True {
+        return Err("it is guarded".into());
+    }
+    if super::witness::const_range(b) {
+        return Err("its base and length are numbers".into());
+    }
+    if b.out_fields.as_ref().is_some_and(|f| !f.is_empty()) {
+        return Err("it has exit fields".into());
+    }
+    let CapKind::Bytes {
+        base,
+        len,
+        mode,
+        heap,
+        fields,
+        u8s,
+    } = &b.kind
+    else {
+        return Err("it is a token".into());
+    };
+    if *heap {
+        return Err("it is on the heap".into());
+    }
+    if !fields.is_empty() || !u8s.is_empty() {
+        return Err("it has fields (a range with fields is not lent, unit U22b)".into());
+    }
+    Ok((base, len, *mode == Mode::Rw))
 }
 
 /// `apart a la b lb` (unit U18a): the `la` bytes from `a` and the `lb` bytes from `b` do not meet,
@@ -1948,29 +1988,23 @@ impl Fn {
     }
 
     /// The shape of a callee's signature that a call can use (`calleeSigOk`). Err says what is
-    /// outside it. (Unit U15b) Its only capabilities are borrowed global variables
-    /// ([`glob_cap`]), every two of which may be lent together (`globSep`).
+    /// outside it. Its only capabilities are borrowed global variables ([`glob_cap`], unit U15b)
+    /// and (unit U22a) ranges a caller may lend ([`lend_cap`]). Whether they may be lent together
+    /// is decided at the call ([`Fn::lend_ok`]).
     fn callee_sig_ok(g: &Sig) -> Result<(), String> {
         if !(g.take.is_empty() && g.give.is_empty()) {
             return Err("it takes or gives a capability, which a call does not support".into());
         }
-        let mut globs = Vec::new();
         for b in &g.borrow {
-            globs.push(glob_cap(b).map_err(|m| {
-                format!(
-                    "it borrows a range that is not a global variable ({m}); a callee may borrow only global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers)"
-                )
-            })?);
-        }
-        for (i, x) in globs.iter().enumerate() {
-            for y in &globs[i + 1..] {
-                if !glob_apart(x, y) {
-                    return Err(format!(
-                        "its global variables {} and {} overlap and one of them is read-write, so they cannot be lent together",
-                        x.show(),
-                        y.show()
-                    ));
-                }
+            if let (Err(gm), Err(lm)) = (glob_cap(b), lend_cap(b)) {
+                let m = if super::witness::const_range(b) {
+                    gm
+                } else {
+                    lm
+                };
+                return Err(format!(
+                    "it borrows a range that is neither a global variable nor a range a caller can lend ({m}); a callee may borrow global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers) and, unit U22a, unguarded ranges without fields that are not on the heap"
+                ));
             }
         }
         if g.partial {
@@ -2020,33 +2054,143 @@ impl Fn {
         Ok(())
     }
 
-    /// (Unit U15b) Each global variable the callee `g` borrows is covered by one this function
-    /// borrows, of the same or a stronger mode (`coverOk`). Err says which is not and why.
-    fn cover_ok(&self, g: &Sig) -> Result<(), String> {
+    /// What a call at a point of type `s` lends the callee `g`, whose parameters `theta`
+    /// instantiates (`lendOk`): each global variable it borrows is covered by one this function
+    /// borrows, of the same or a stronger mode (`coversCap`, unit U15b); (unit U22a) each range it
+    /// may be lent lies, instantiated, inside an argument borrow of this function of the same or a
+    /// stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); and
+    /// its borrows may be lent together (`lendSep`). Err completes "the callee `NAME` ...".
+    fn lend_ok(&self, s: &Ty, theta: &Subst, g: &Sig) -> R<Result<(), String>> {
         let mine: Vec<Glob> = self
             .sig
             .borrow
             .iter()
             .filter_map(|b| glob_cap(b).ok())
             .collect();
+        // the callee's borrows, instantiated: (base, length, read-write, a global variable)
+        let mut lent: Vec<(Lin, Lin, bool, Option<Glob>)> = Vec::new();
         for b in &g.borrow {
-            let Ok(x) = glob_cap(b) else { continue };
-            if mine.iter().any(|y| y.covers(&x)) {
-                continue;
+            if let Ok(x) = glob_cap(b) {
+                lent.push((Lin::konst(x.base), Lin::konst(x.len), x.rw, Some(x)));
+                if mine.iter().any(|y| y.covers(&x)) {
+                    continue;
+                }
+                let why = if mine.iter().any(|y| y.contains(&x)) {
+                    "this function borrows it read-only only; a read-write global variable of the callee needs a read-write one (`global SYM rw`) here".to_string()
+                } else if let Some(y) = mine.iter().find(|y| y.meets(&x)) {
+                    format!(
+                        "this function's global variable {} covers it only in part; one constant-range capability must hold the whole range",
+                        y.show()
+                    )
+                } else {
+                    "this function borrows no global variable that holds it; add `global SYM ro|rw` for it to this function's `.ann` (an argument buffer or the stack cannot cover a callee's global variable)".to_string()
+                };
+                return Ok(Err(format!(
+                    "touches a global variable this function does not lend: it borrows {} and {why}",
+                    x.show()
+                )));
             }
-            let why = if mine.iter().any(|y| y.contains(&x)) {
-                "this function borrows it read-only only; a read-write global variable of the callee needs a read-write one (`global SYM rw`) here".to_string()
-            } else if let Some(y) = mine.iter().find(|y| y.meets(&x)) {
-                format!(
-                    "this function's global variable {} covers it only in part; one constant-range capability must hold the whole range",
-                    y.show()
-                )
-            } else {
-                "this function borrows no global variable that holds it; add `global SYM ro|rw` for it to this function's `.ann` (an argument buffer or the stack cannot cover a callee's global variable)".to_string()
+            let Ok((base, len, rw)) = lend_cap(b) else {
+                return Ok(Err("borrows a range a call cannot lend".into()));
             };
-            return Err(format!("it borrows {} and {why}", x.show()));
+            let (bb, ll) = (Self::subst_lin(base, theta)?, Self::subst_lin(len, theta)?);
+            let what = format!(
+                "is lent bytes [{}, {} + {}) {} at the call",
+                self.show_lin(&bb),
+                self.show_lin(&bb),
+                self.show_lin(&ll),
+                if rw { "rw" } else { "ro" }
+            );
+            // this function's argument borrows that hold the range, and whether one is read-write
+            let mut held = false;
+            let mut held_rw = false;
+            for y in &self.sig.borrow {
+                if super::witness::const_range(y) {
+                    continue;
+                }
+                let CapKind::Bytes {
+                    base: yb,
+                    len: yl,
+                    mode,
+                    ..
+                } = &y.kind
+                else {
+                    continue;
+                };
+                let inside = Formula::le(yb, &bb).is_some_and(|f| self.ent(s, &f))
+                    && Formula::le(&Lin::konst(0), &ll).is_some_and(|f| self.ent(s, &f))
+                    && bb
+                        .add(&ll)
+                        .zip(yb.add(yl))
+                        .and_then(|(e, ye)| Formula::le(&e, &ye))
+                        .is_some_and(|f| self.ent(s, &f));
+                if inside {
+                    held = true;
+                    held_rw |= *mode == Mode::Rw;
+                    if held_rw || !rw {
+                        break;
+                    }
+                }
+            }
+            if !held {
+                return Ok(Err(format!(
+                    "{what}, and no argument borrow of this function is known to hold it (a global variable or the stack is not lent, unit U22a)"
+                )));
+            }
+            if rw && !held_rw {
+                return Ok(Err(format!(
+                    "{what}, and only a read-only borrow of this function holds it; a read-write range of the callee needs a read-write one here"
+                )));
+            }
+            for y in &self.sig.borrow {
+                if !super::witness::const_range(y) {
+                    continue;
+                }
+                let CapKind::Bytes {
+                    base: zb, len: zl, ..
+                } = &y.kind
+                else {
+                    continue;
+                };
+                if !apart(&bb, &ll, zb, zl).is_some_and(|f| self.ent(s, &f)) {
+                    return Ok(Err(format!(
+                        "{what}, which is not known to miss this function's global variable bytes [{}, {} + {}) (the bytes of a global variable may change after every step)",
+                        self.show_lin(zb),
+                        self.show_lin(zb),
+                        self.show_lin(zl)
+                    )));
+                }
+            }
+            lent.push((bb, ll, rw, None));
         }
-        Ok(())
+        for (i, x) in lent.iter().enumerate() {
+            for y in &lent[i + 1..] {
+                if let (Some(gx), Some(gy)) = (&x.3, &y.3) {
+                    if !glob_apart(gx, gy) {
+                        return Ok(Err(format!(
+                            "has a signature a call cannot use: its global variables {} and {} overlap and one of them is read-write, so they cannot be lent together",
+                            gx.show(),
+                            gy.show()
+                        )));
+                    }
+                    continue;
+                }
+                if (!x.2 && !y.2) || apart(&x.0, &x.1, &y.0, &y.1).is_some_and(|f| self.ent(s, &f))
+                {
+                    continue;
+                }
+                return Ok(Err(format!(
+                    "is lent bytes [{}, {} + {}) and [{}, {} + {}), which are not known to be apart, and one of them is read-write, so they cannot be lent together",
+                    self.show_lin(&x.0),
+                    self.show_lin(&x.0),
+                    self.show_lin(&x.1),
+                    self.show_lin(&y.0),
+                    self.show_lin(&y.0),
+                    self.show_lin(&y.1)
+                )));
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// The values of the callee's parameters: the type of the register that its `in` clause
@@ -2157,12 +2301,8 @@ impl Fn {
                 c.name
             ))
         })?;
-        self.cover_ok(g).map_err(|m| {
-            bad(format!(
-                "the callee `{}` touches a global variable this function does not lend: {m}",
-                c.name
-            ))
-        })?;
+        self.lend_ok(s, &theta, g)?
+            .map_err(|m| bad(format!("the callee `{}` {m}", c.name)))?;
         if g.no_return() {
             return Err(bad(format!(
                 "the callee `{}` never returns (its exit constraint is false); a call to it is refused",
@@ -2546,12 +2686,8 @@ impl Fn {
                 c.name
             ))
         })?;
-        self.cover_ok(g).map_err(|m| {
-            bad(format!(
-                "the callee `{}` touches a global variable this function does not lend: {m}",
-                c.name
-            ))
-        })?;
+        self.lend_ok(s, &theta, g)?
+            .map_err(|m| bad(format!("the callee `{}` {m}", c.name)))?;
         if g.no_return() {
             return Err(bad(format!(
                 "the callee `{}` never returns (its exit constraint is false); a tail call to it is refused",

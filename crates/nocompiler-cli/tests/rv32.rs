@@ -3693,6 +3693,117 @@ fn safe_prove_proves_callers_of_rom_functions() {
     }
 }
 
+/// (Unit U22a) A call lends the callee a range of an argument borrow: the firmware's
+/// `systimer_hal_init` passes its `hal` (4 bytes, `rw`) to the ROM's function of the same name, named
+/// `rom:systimer_hal_init` (design question 7 (a)), through the ROM's jump-table entry. Without Lean:
+/// `rom:` without `--rom` (3), and the ROM function assumed instead, which is refused (1: an assumed
+/// callee is lent nothing, design question 5). With Lean: the closed set of three is `proved`.
+#[test]
+fn safe_prove_proves_a_call_that_lends_a_range() {
+    const TEST: &str = "safe_prove_proves_a_call_that_lends_a_range";
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let caller = fixture_ann("systimer_hal_init");
+    let callee = fixture_ann("systimer_hal_init.rom");
+    let run = |args: &[&str]| {
+        let out = nc(args);
+        (
+            out.status.code(),
+            format!("{}{}", stdout(&out), stderr(&out)),
+        )
+    };
+    let (code, all) = run(&[
+        "safe",
+        "check",
+        &elf,
+        "--function",
+        "rom:systimer_hal_init",
+        "--ann",
+        &callee,
+    ]);
+    assert_eq!(code, Some(3), "{all}");
+    assert!(
+        all.contains("`rom:systimer_hal_init` names the function `systimer_hal_init` of the ROM image: give the ROM image, `--rom esp32c61_rev100_rom.elf`"),
+        "{all}"
+    );
+    let assume = format!("rom:systimer_hal_init={callee}");
+    let (code, all) = run(&[
+        "safe",
+        "check",
+        &elf,
+        "--rom",
+        &rom,
+        "--function",
+        "systimer_hal_init",
+        "--ann",
+        &caller,
+        "--assume",
+        &assume,
+    ]);
+    assert_eq!(code, Some(1), "{all}");
+    assert!(
+        all.contains("rom:systimer_hal_init: REJECTED [assume] it borrows a range that is not a global variable"),
+        "{all}"
+    );
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-lend");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--rom",
+        &rom,
+        "--function",
+        "systimer_hal_init",
+        "--ann",
+        &caller,
+        "--function",
+        "rom:systimer_hal_init",
+        "--ann",
+        &callee,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let all = [
+        "systimer_hal_init",
+        "rom:systimer_hal_init",
+        "__call_systimer_hal_init",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), all.len(), "{text}");
+    for (name, line) in all.iter().zip(&lines) {
+        assert!(
+            line.starts_with(&format!(
+                "{name}: proved (closed set of 3: {}",
+                all.join(", ")
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    assert!(lines[2].contains("calls rom:systimer_hal_init;"), "{text}");
+}
+
 /// Firmware functions with CSR instructions (docs/rv32/u19-zicsr-design.md), proved in two Lean
 /// runs, and one caller with its CSR-writing callees assumed. Unit U19b (reads):
 /// `panic_prepare_frame_from_ctx` reads `mstatus`, `mtvec` and `mhartid`; `esp_log_early_timestamp`

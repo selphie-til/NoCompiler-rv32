@@ -1012,15 +1012,19 @@ fn a_call_the_rule_refuses_names_why() {
     let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller.clone()), (CALLEE, pre)]);
     assert_eq!(rule, Rule::Call);
     assert!(msg.contains("entry constraint"), "{msg}");
-    // a callee with a capability that is not a global variable (unit U15b): a buffer over a parameter
+    // a callee lent a range wider than the caller's (unit U22a; until then any buffer over a
+    // parameter was refused, unit U15b): the caller's `p ↦ bytes[12] rw` does not hold 16 bytes
     let cap = mutate(
         &callee,
         "#: fn esp_system_get_time_resolution []\n",
-        "#: fn esp_system_get_time_resolution [q]\n#:   in     a0: int(q)\n#:   borrow q ↦ bytes[4] ro\n",
+        "#: fn esp_system_get_time_resolution [q]\n#:   in     a0: int(q)\n#:   borrow q ↦ bytes[16] ro\n",
     );
     let (_, rule, _, msg) = set_refused(&[("realtime_getres", caller), (CALLEE, cap)]);
     assert_eq!(rule, Rule::Call);
-    assert!(msg.contains("not a global variable"), "{msg}");
+    assert!(
+        msg.contains("no argument borrow of this function is known to hold it"),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -2683,4 +2687,98 @@ fn an_assumed_callee_may_stop() {
     // the audit pins the assumed callee's stops
     let bad = text.replace("[0x40804036#32])]", "[0x40803fc0#32])]");
     assert!(nocompiler_typed::rv32::lean::audit_set(&bad, &stops, &s.assumed).is_err());
+}
+
+// ---- unit U22a: a call lends a callee a range of an argument borrow ----
+
+/// The firmware's systimer_hal_init lends its 4 bytes `hal` to the ROM's function of the same name
+/// (`rom:systimer_hal_init`, through the jump-table entry): accepted, and each refusal of `lendOk`
+/// with its message; the ROM function assumed instead is refused (design question 5).
+#[test]
+fn a_call_lends_a_range_of_an_argument_borrow() {
+    let elf = elf();
+    let hal = ann("systimer_hal_init");
+    let callee = ann("systimer_hal_init.rom");
+    let check = |caller: &str, callee: &str| {
+        with_rom(
+            &elf,
+            &[
+                ("systimer_hal_init", caller),
+                ("rom:systimer_hal_init", callee),
+            ],
+            &[],
+        )
+        .unwrap()
+    };
+    let s = check(&hal, &callee);
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    let names: Vec<&str> = s.members.iter().map(|m| m.record.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "systimer_hal_init",
+            "__call_systimer_hal_init",
+            "rom:systimer_hal_init"
+        ]
+    );
+    let bw = "borrow h ↦ bytes[4] rw";
+    let refused = |caller: String, callee: &str| -> String {
+        let s = check(&caller, callee);
+        let m = s
+            .members
+            .iter()
+            .find(|m| !m.outcome.accepted())
+            .expect("the set was accepted");
+        let r = &m.outcome.rejects[0];
+        assert_eq!(r.rule, Rule::Call, "{}", r.msg);
+        r.msg.clone()
+    };
+    for (caller, callee, want) in [
+        (
+            mutate(&hal, bw, "borrow h ↦ bytes[4] ro"),
+            callee.clone(),
+            "only a read-only borrow of this function holds it",
+        ),
+        (
+            mutate(&hal, bw, "borrow h ↦ bytes[2] rw"),
+            callee.clone(),
+            "no argument borrow of this function is known to hold it",
+        ),
+        (
+            mutate(&hal, bw, &format!("{bw}\n#:   global xTickCount ro")),
+            callee.clone(),
+            "which is not known to miss this function's global variable",
+        ),
+        (
+            hal.clone(),
+            mutate(&callee, bw, "borrow h ↦ bytes[4] rw, h + 2 ↦ bytes[2] ro"),
+            "which are not known to be apart",
+        ),
+    ] {
+        let msg = refused(caller, &callee);
+        assert!(msg.contains(want), "{want}: {msg}");
+    }
+    // the caller says the range misses the global: accepted
+    let apart = mutate(
+        &mutate(&hal, bw, &format!("{bw}\n#:   global xTickCount ro")),
+        "where  4 ∣ h",
+        "where  4 ∣ h ∧ (h + 4 ≤ 1082167332 ∨ 1082167336 ≤ h)",
+    );
+    assert!(
+        check(&apart, &callee)
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    let e = with_rom(
+        &elf,
+        &[("systimer_hal_init", hal.as_str())],
+        &[("rom:systimer_hal_init", callee.as_str())],
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&e, (_, Failure::Assume { msg, .. }) if msg.contains("an assumed callee may borrow only global variables")),
+        "{e:?}"
+    );
 }
