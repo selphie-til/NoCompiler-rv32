@@ -38,8 +38,14 @@ def fld (off : Nat) (e : IExpr) : Field := { off := off, ty := e }
 
 /-! ## The callees -/
 
+/-- `borrow base ↦ bytes[n] ro` with `fields` on entry and on exit, as a signature without `->`
+    writes it (`outFields` the entry fields). -/
+def bwf (base : IExpr) (n : Int) (fields : List Field) : Borrow :=
+  { cap := { kind := .bytes { base := base, len := .lit n, mode := .ro, fields := fields } },
+    outFields := fields }
+
 def peekfSig : Sig :=
-  { params := [0, 1], inRegs := [(a0, p)], borrow := [bw p 4 .ro [fld 0 q]],
+  { params := [0, 1], inRegs := [(a0, p)], borrow := [bwf p 4 [fld 0 q]],
     pre := .and (.dvd 4 p) (.le q (.lit 9)) }
 
 def peekf : Fn := { peek with sig := peekfSig }
@@ -67,12 +73,12 @@ def fsig (bs : List Borrow) (pre : Constr := .and (.dvd 4 p) (.le q (.lit 5))) :
 /-! ## Accepted -/
 
 /-- A field lent read-only: `peekf`'s `v` is the caller's `q`, and `q ≤ 5` gives `v ≤ 9`. -/
-def callerF : Fn := callerWith (fsig [bw p 4 .ro [fld 0 q]]) peekfSig 4
+def callerF : Fn := callerWith (fsig [bwf p 4 [fld 0 q]]) peekfSig 4
 
 theorem prog_field : Prog.ok imgPeek [callerF, peekf] = true := by decide +kernel
 
 theorem callerF_meets (T : TokEnv) :
-    MeetsStop imgPeek callerF.fullDom 0x42000000 T (fsig [bw p 4 .ro [fld 0 q]]) [] :=
+    MeetsStop imgPeek callerF.fullDom 0x42000000 T (fsig [bwf p 4 [fld 0 q]]) [] :=
   Prog.soundStop imgPeek T [callerF, peekf] prog_field callerF (by simp)
 
 /-- info: 'TypedTests.RV32LendField.callerF_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -81,7 +87,7 @@ theorem callerF_meets (T : TokEnv) :
 
 /-- A field lent by a tail call, as a ROM table entry `__call_X` does. -/
 def tsigF : Sig :=
-  { params := [0, 1], inRegs := [(a0, p)], borrow := [bw p 4 .ro [fld 0 q]],
+  { params := [0, 1], inRegs := [(a0, p)], borrow := [bwf p 4 [fld 0 q]],
     pre := .and (.dvd 4 p) (.le q (.lit 5)) }
 
 def tcallerF : Fn :=
@@ -99,7 +105,7 @@ theorem tcallerF_meets (T : TokEnv) :
 #print axioms tcallerF_meets
 
 /-- A callee field of a number: the caller's field `q` is 7 by the entry constraint. -/
-def seven : Sig := calleeSig [bw p 4 .ro [fld 0 (.lit 7)]]
+def seven : Sig := calleeSig [bwf p 4 [fld 0 (.lit 7)]]
 
 example : (callerWith (fsig [bw p 4 .ro [fld 0 q]] (.and (.dvd 4 p) (.eq q (.lit 7)))) seven 4).check
     imgPeek = true := by decide +kernel

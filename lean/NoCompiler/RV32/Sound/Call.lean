@@ -194,7 +194,7 @@ theorem lendCap_spec {b : Typed.Borrow} {x : Typed.BytesCap} (h : lendCap b = so
   case isFalse => cases h
   rename_i hc
   simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hc
-  obtain ⟨⟨hg, hcr⟩, -⟩ := hc
+  obtain ⟨hg, hcr⟩ := hc
   split at h
   case h_2 => cases h
   rename_i y hy
@@ -205,7 +205,7 @@ theorem lendCap_spec {b : Typed.Borrow} {x : Typed.BytesCap} (h : lendCap b = so
   subst h
   simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff, Bool.or_eq_true, beq_iff_eq,
     List.all_eq_true] at hc2
-  exact ⟨hg, hy, hc2.1, hc2.2, hcr⟩
+  exact ⟨hg, hy, hc2.1.1, hc2.2, hcr⟩
 
 /-- A borrow of a callee is an unguarded byte range, not on the heap. -/
 theorem callee_shape {g : Typed.Sig} (hok : CalleeSpec g) {b : Typed.Borrow} (hb : b ∈ g.borrow) :

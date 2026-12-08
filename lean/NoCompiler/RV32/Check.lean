@@ -748,13 +748,15 @@ def globApart (b b' : Borrow) : Bool :=
 
 /-- (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)) A borrow a callee may be lent from an
     argument borrow of its caller: an unguarded byte range that is not a constant range (a global
-    variable is `globCap`), without exit fields, not on the heap, and without fields or (unit U22b,
-    (L2)) read-only with word fields only. The result is its byte range. -/
+    variable is `globCap`), not on the heap, and without fields or (unit U22b, (L2)) read-only with
+    word fields only, whose exit fields are none or the entry ones (as the syntax writes a borrow
+    without `->`). The result is its byte range. -/
 def lendCap (b : Borrow) : Option BytesCap :=
-  if b.cap.guard == .tt && !Cap.constRange b.cap && b.outFields.isEmpty then
+  if b.cap.guard == .tt && !Cap.constRange b.cap then
     match b.cap.kind with
     | .bytes x =>
-      if !x.heap && (x.fields.isEmpty || (x.mode == .ro && x.fields.all fun fl => !fl.byte)) then
+      if !x.heap && (b.outFields.isEmpty || b.outFields == x.fields) &&
+          (x.fields.isEmpty || (x.mode == .ro && x.fields.all fun fl => !fl.byte)) then
         some x
       else none
     | .token _ => none
