@@ -1109,8 +1109,9 @@ fn safe_prove_proves_functions_with_word_fields() {
 /// U18b: what the word fields do not allow, refused by the Rust checker or for want of a witness
 /// before Lean runs: a field that leads into a block no store may write (`[store]`), no field (the
 /// loaded word is unknown, `[load]`), a store into a field's bytes, a field that may be a global's
-/// bytes (`[sig]`), a function with fields that makes a call (`[call]`), and a field that is not
-/// 4-aligned (no witness, `[sig]`). Status 1 for each, and Lean is not needed.
+/// bytes (`[sig]`), and a field that is not 4-aligned (no witness, `[sig]`). Status 1 for each, and
+/// Lean is not needed. (A function with fields that makes a call was `[call]` here until unit U22b,
+/// which allows it; `safe_prove_proves_a_call_that_lends_fields` has the call rules of U22b.)
 #[test]
 fn safe_prove_refuses_word_fields_it_cannot_prove() {
     let elf = fixture_elf();
@@ -1123,7 +1124,7 @@ fn safe_prove_refuses_word_fields_it_cannot_prove() {
     };
     let pmu = "pmu_hal_hp_set_sleep_active_backup_enable";
     let field = "ro {0: int(0x600B0000)}";
-    let cases: [(&str, String, Vec<&str>, &str); 6] = [
+    let cases: [(&str, String, Vec<&str>, &str); 5] = [
         (
             pmu,
             edit(pmu, field, "ro {0: int(0x600B1C00)}"),
@@ -1155,16 +1156,6 @@ fn safe_prove_refuses_word_fields_it_cannot_prove() {
             ),
             vec![],
             "REJECTED [sig] the word field at p + 0 is not known to miss the global variable",
-        ),
-        (
-            "realtime_getres",
-            edit(
-                "realtime_getres",
-                "bytes[12] rw",
-                "bytes[16] rw {12: int(0)}",
-            ),
-            vec!["esp_system_get_time_resolution"],
-            "+0x16 (0x420058b2): [call] this function's signature has word fields, and a function with fields makes no call or tail call",
         ),
         (
             "spi_flash_hal_check_status",
@@ -3802,6 +3793,109 @@ fn safe_prove_proves_a_call_that_lends_a_range() {
         );
     }
     assert!(lines[2].contains("calls rom:systimer_hal_init;"), "{text}");
+}
+
+/// (Unit U22b) A call lends word fields: the task watchdog's `esp_task_wdt_impl_timeout_triggered`
+/// passes its 8 bytes `obj->hal`, read-only with the fields `{0: int(i), 4: int(0x60008000)}`, to
+/// the ROM's watchdog HAL through the jump-table entries (the last by a tail call), and the callees'
+/// `i`, which no register carries, is the caller's field. Without Lean: the caller without the fields
+/// is refused (1: nothing gives the callee's `i`). With Lean: the closed set of seven is `proved`.
+#[test]
+fn safe_prove_proves_a_call_that_lends_fields() {
+    const TEST: &str = "safe_prove_proves_a_call_that_lends_fields";
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let caller = fixture_ann("esp_task_wdt_impl_timeout_triggered");
+    let hal = [
+        "wdt_hal_write_protect_disable",
+        "wdt_hal_handle_intr",
+        "wdt_hal_write_protect_enable",
+    ];
+    let set = |caller: &str| -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            elf.clone(),
+            "--rom".into(),
+            rom.clone(),
+            "--function".into(),
+            "esp_task_wdt_impl_timeout_triggered".into(),
+            "--ann".into(),
+            caller.into(),
+        ];
+        for n in hal {
+            args.extend([
+                "--function".into(),
+                n.into(),
+                "--ann".into(),
+                fixture_ann(n),
+            ]);
+        }
+        args
+    };
+    let dir = Scratch::new("prove-lend-fields");
+    let bare = dir.path("bare.ann");
+    std::fs::write(
+        &bare,
+        std::fs::read_to_string(&caller)
+            .unwrap()
+            .replace("bytes[8] ro {0: int(i), 4: int(0x60008000)}", "bytes[8] ro"),
+    )
+    .unwrap();
+    let mut args = vec!["safe".to_string(), "check".into()];
+    args.extend(set(&bare));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = nc(&args);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("the callee's parameter `i` is not given by an `in` register as `int(i)`, nor by a field of this function"),
+        "{all}"
+    );
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let mut args = vec!["safe".to_string(), "prove".into()];
+    args.extend(set(&caller));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = nc(&args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let all = [
+        "esp_task_wdt_impl_timeout_triggered",
+        "wdt_hal_write_protect_disable",
+        "wdt_hal_handle_intr",
+        "wdt_hal_write_protect_enable",
+        "__call_wdt_hal_write_protect_disable",
+        "__call_wdt_hal_write_protect_enable",
+        "__call_wdt_hal_handle_intr",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), all.len(), "{text}");
+    for (name, line) in all.iter().zip(&lines) {
+        assert!(
+            line.starts_with(&format!("{name}: proved (closed set of 7: ")),
+            "{line}"
+        );
+        assert!(
+            line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
+    assert!(lines[2].contains("peripheral writes TIMG0;"), "{text}");
 }
 
 /// Firmware functions with CSR instructions (docs/rv32/u19-zicsr-design.md), proved in two Lean

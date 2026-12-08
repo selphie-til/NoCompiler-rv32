@@ -1845,6 +1845,49 @@ fn lean_decides_callee_globals() {
         assert!(!set.members[0].outcome.accepted(), "{id}");
         mods.push((module(&set, id), false, "Prog.ok code prog = true"));
     }
+    // (unit U22b) a call lends fields: modem_clock_modem_private_fe_configure tail-calls the HAL
+    // with the context its field points to, read-only with its two fields; refused: the caller's
+    // field another value, the caller without the fields, and a read-write range lent over a
+    // field of the caller (systimer_hal_init's `hal` with a field at + 0)
+    let fe = "modem_clock_modem_private_fe_configure";
+    let fe_hal = "modem_clock_hal_enable_modem_private_fe_clock";
+    let set = set_of(&named(&[fe, fe_hal]), &[]);
+    assert!(
+        set.members.iter().all(|m| m.outcome.accepted()),
+        "LendFieldOk"
+    );
+    mods.push((module(&set, "LendFieldOk"), true, ""));
+    let hctx = "bytes[8] ro {0: int(0x600A9C00), 4: int(0x600AF000)}";
+    for (id, fns) in [
+        (
+            "LendFieldWrong",
+            vec![
+                (
+                    fe,
+                    mutate(&fixture(fe), "4: int(0x600AF000)", "4: int(0x600AF004)"),
+                ),
+                (fe_hal, fixture(fe_hal)),
+            ],
+        ),
+        (
+            "LendFieldNone",
+            vec![
+                (fe, mutate(&fixture(fe), hctx, "bytes[8] ro")),
+                (fe_hal, fixture(fe_hal)),
+            ],
+        ),
+    ] {
+        let set = set_of(&fns, &[]);
+        assert!(!set.members[0].outcome.accepted(), "{id}");
+        mods.push((module(&set, id), false, "Prog.ok code prog = true"));
+    }
+    let set = lend(mutate(&hal, bw, "borrow h ↦ bytes[8] rw {0: int(0)}"));
+    assert!(!set.members[0].outcome.accepted(), "LendFieldRw");
+    mods.push((
+        module(&set, "LendFieldRw"),
+        false,
+        "Prog.ok code prog = true",
+    ));
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );

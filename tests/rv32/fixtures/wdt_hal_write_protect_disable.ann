@@ -1,0 +1,19 @@
+# wdt_hal_write_protect_disable from esp32c61_rev100_rom.elf (0x40020632, 22 bytes, mask ROM): lifts
+# the write protection of a watchdog's registers. Firmware calls it through the ROM's jump-table
+# entry `__call_wdt_hal_write_protect_disable` (0x400003b0).
+#
+#   wdt_hal_write_protect_disable(hal):  if hal->inst == 0: *(dev + 0x18) := 0x50d83aa1; else
+#       *(dev + 0x64) := 0x50d83aa1 (TIMG_WDTWPROTECT, the key); ret
+#
+# a0 is `wdt_hal_context_t *hal` (8 bytes): the word at + 0 is `inst` (0 for the RTC watchdog, 1
+# and 2 for the main-system watchdogs), the one at + 4 the watchdog's registers. The fields restrict
+# the context to a main-system watchdog of TIMG0 (0x60008000, MWDT0, the task watchdog's), so the path of
+# the RTC watchdog (LP_WDT, a block of `ioDeny`) is never taken. The callers lend the 8 bytes with
+# their fields, read-only (unit U22b, esp_task_wdt_impl_*.ann). The theorem assumes that no other
+# task, interrupt handler or DMA transfer writes the context while the function runs (FIELD-1).
+# Safety only.
+#: fn wdt_hal_write_protect_disable [h, i]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[8] ro {0: int(i), 4: int(0x60008000)}
+#:   where  4 ∣ h ∧ 1 ≤ i ∧ i ≤ 2
+#:   stack  0

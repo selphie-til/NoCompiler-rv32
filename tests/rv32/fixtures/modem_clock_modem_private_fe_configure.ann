@@ -1,0 +1,19 @@
+# modem_clock_modem_private_fe_configure from esp32c61.elf (0x408014c0, 6 bytes, IRAM): enables or
+# disables a front-end clock of the modem through the HAL (unit U22b: a range with fields lent to a
+# callee).
+#
+#   modem_clock_modem_private_fe_configure(ctx, enable):  a0 := *(ctx + 0) (`ctx->hal`); tail call
+#       modem_clock_hal_enable_modem_private_fe_clock(a0, enable) (0x40801dd6)
+#
+# a0 is `modem_clock_context_t *ctx`: the word at + 0 is `hal`, a `modem_clock_hal_context_t *` (8
+# bytes), the field of the first borrow. The second borrow is the HAL context it points to, with the
+# fields of modem_clock_hal_enable_modem_private_fe_clock.ann (the bases of MODEM_SYSCON and
+# MODEM_LPCON); the tail call lends it, read-only with its fields (unit U22b). The theorem assumes
+# that no other task, interrupt handler or DMA transfer writes the two contexts while the function
+# runs (FIELD-1). Safety only.
+#: fn modem_clock_modem_private_fe_configure [c, e, h]
+#:   in     a0: int(c), a1: int(e)
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[8] ro {0: int(0x600A9C00), 4: int(0x600AF000)}
+#:   where  4 ∣ c ∧ 4 ∣ h
+#:   stack  0

@@ -2408,19 +2408,14 @@ fn word_fields_refused() {
     let (first, _, msg) = rejected(PMU, &on_glob);
     assert_eq!(first, First::StructOk);
     assert!(msg.contains("constant range"), "{msg}");
-    // a function with fields makes no call
+    // (unit U22b) a function with fields may call a callee it lends nothing (U18b refused it)
     let caller = mutate(
         &ann("realtime_getres"),
         "bytes[12] rw",
         "bytes[16] rw {12: int(0)}",
     );
-    let (name, rule, offset, msg) =
-        set_refused(&[("realtime_getres", caller), (CALLEE, ann(CALLEE))]);
-    assert_eq!(
-        (name.as_str(), rule, offset),
-        ("realtime_getres", Rule::Call, Some(0x16))
-    );
-    assert!(msg.contains("makes no call or tail call"), "{msg}");
+    let s = set_of(&[("realtime_getres", caller), (CALLEE, ann(CALLEE))]).unwrap();
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
 }
 
 /// The width and position of a word field on riscv32: 4 bytes, 4-aligned, inside the range.
@@ -2781,4 +2776,133 @@ fn a_call_lends_a_range_of_an_argument_borrow() {
         matches!(&e, (_, Failure::Assume { msg, .. }) if msg.contains("an assumed callee may borrow only global variables")),
         "{e:?}"
     );
+}
+
+// ---- unit U22b: a call lends a callee word fields ----
+
+/// The ROM's watchdog HAL that the task watchdog's functions call, by name.
+const WDT_HAL: [&str; 5] = [
+    "wdt_hal_write_protect_disable",
+    "wdt_hal_write_protect_enable",
+    "wdt_hal_feed",
+    "wdt_hal_enable",
+    "wdt_hal_handle_intr",
+];
+
+/// esp_task_wdt_impl_timer_feed lends its 8 bytes `obj->hal` with their fields `{0: int(i), 4:
+/// int(0x60008000)}` to three ROM functions through their jump-table entries, whose `i` no register
+/// gives (unit U22b, `fieldInst`): accepted, and each refusal of the rule with its message; a
+/// read-write range lent over a field is refused, beside it accepted; the callees that would write
+/// PAU or LP_WDT through a field are refused by `ioDeny` (docs/rv32/u22-callee-cap-design.md, the
+/// end check of U22b).
+#[test]
+fn a_call_lends_word_fields() {
+    let elf = elf();
+    let feed = ann("esp_task_wdt_impl_timer_feed");
+    let hal: Vec<(&str, String)> = WDT_HAL[..3].iter().map(|n| (*n, ann(n))).collect();
+    let check = |caller: &str, hal: &[(&str, String)]| {
+        let mut fns: Vec<(&str, &str)> = vec![("esp_task_wdt_impl_timer_feed", caller)];
+        fns.extend(hal.iter().map(|(n, a)| (*n, a.as_str())));
+        with_rom(&elf, &fns, &[])
+    };
+    let s = check(&feed, &hal).unwrap();
+    assert!(
+        s.members.iter().all(|m| m.outcome.accepted()),
+        "{:?}",
+        s.members
+            .iter()
+            .map(|m| &m.outcome.rejects)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(s.members.len(), 7);
+    // the set's first refusal: (function, rule, message)
+    let first = |r: Result<SetChecked, SetError>| -> (String, Rule, String) {
+        match r {
+            Ok(s) => {
+                let m = s
+                    .members
+                    .iter()
+                    .find(|m| !m.outcome.accepted())
+                    .expect("the set was accepted");
+                let r = &m.outcome.rejects[0];
+                (m.record.name.clone(), r.rule, r.msg.clone())
+            }
+            Err((name, Failure::Record { rejects, .. })) => {
+                (name, rejects[0].rule, rejects[0].msg.clone())
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    let refused = |r: Result<SetChecked, SetError>| -> String {
+        let (name, rule, msg) = first(r);
+        assert_eq!(name, "esp_task_wdt_impl_timer_feed", "{msg}");
+        assert_eq!(rule, Rule::Call, "{msg}");
+        msg
+    };
+    // the caller has no fields: nothing gives the callee's `i`
+    let bare = mutate(
+        &feed,
+        "bytes[8] ro {0: int(i), 4: int(0x60008000)}",
+        "bytes[8] ro",
+    );
+    let msg = refused(check(&bare, &hal));
+    assert!(msg.contains("nor by a field of this function"), "{msg}");
+    // the callee's field at + 4 is TIMG1's base, the caller's TIMG0's
+    let mut one = hal.clone();
+    one[2].1 = mutate(&one[2].1, "4: int(0x60008000)", "4: int(0x60009000)");
+    let msg = refused(check(&feed, &one));
+    assert!(msg.contains("but this function's field at o + 4"), "{msg}");
+    // a read-write range lent over a field of the caller (systimer_hal_init's `hal`, U22a)
+    let sys = ann("systimer_hal_init");
+    let rom_sys = ann("systimer_hal_init.rom");
+    let lend = |caller: &str| {
+        with_rom(
+            &elf,
+            &[
+                ("systimer_hal_init", caller),
+                ("rom:systimer_hal_init", rom_sys.as_str()),
+            ],
+            &[],
+        )
+    };
+    let bw = "borrow h ↦ bytes[4] rw";
+    let (name, rule, msg) = first(lend(&mutate(
+        &sys,
+        bw,
+        "borrow h ↦ bytes[8] rw {0: int(0)}",
+    )));
+    assert_eq!((name.as_str(), rule), ("systimer_hal_init", Rule::Call));
+    assert!(
+        msg.contains("is not known to miss this function's field word at h + 0"),
+        "{msg}"
+    );
+    let beside = lend(&mutate(&sys, bw, "borrow h ↦ bytes[8] rw {4: int(0)}")).unwrap();
+    assert!(beside.members.iter().all(|m| m.outcome.accepted()));
+    // a range with fields lent read-write: not a range a call can lend
+    let mut rw = hal.clone();
+    rw[2].1 = mutate(&rw[2].1, "bytes[8] ro", "bytes[8] rw");
+    let msg = refused(check(&mutate(&feed, "bytes[8] ro", "bytes[8] rw"), &rw));
+    assert!(msg.contains("is read-write and has fields"), "{msg}");
+    // the callees of PAU_instance and __esp_sys_init_fn_init_disable_rtc_wdt, with the fields their
+    // callers would lend: a store through the field into PAU or LP_WDT (`ioDeny`)
+    let pau = "#: fn pau_hal_set_regdma_wait_timeout [h, a, b]\n#:   in     a0: int(h), a1: int(a), a2: int(b)\n#:   borrow h ↦ bytes[4] ro {0: int(0x60093000)}\n#:   where  4 ∣ h ∧ 0 < a ∧ a < 1024 ∧ 0 < b ∧ b < 128\n#:   stack  0\n";
+    let (_, rs, msg) = rejected("pau_hal_set_regdma_wait_timeout", pau);
+    assert_eq!(rs[0], (Rule::Store, Some(0x28)));
+    assert!(msg.contains("PAU"), "{msg}");
+    let rwdt = mutate(
+        &mutate(
+            &mutate(&ann("wdt_hal_write_protect_disable"), "[h, i]", "[h]"),
+            "{0: int(i), 4: int(0x60008000)}",
+            "{0: int(0), 4: int(0x600B1C00)}",
+        ),
+        "4 ∣ h ∧ 1 ≤ i ∧ i ≤ 2",
+        "4 ∣ h",
+    );
+    let (_, rule, msg) = first(with_rom(
+        &elf,
+        &[("wdt_hal_write_protect_disable", &rwdt)],
+        &[],
+    ));
+    assert_eq!(rule, Rule::Store);
+    assert!(msg.contains("LP_WDT"), "{msg}");
 }

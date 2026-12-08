@@ -7,8 +7,9 @@
 //!   never change, so they are global facts ([`Fn::glob_facts`]) read by every entailment. (Unit
 //!   U18b) A borrowed range may have word fields, the same at every point: the global facts say
 //!   where each lies, a `lw` at one gets the field's type ([`Fn::field_ty`]), no store touches one,
-//!   their bytes miss every constant range ([`Fn::fields_ok`]), and a function with fields makes no
-//!   call or tail call ([`Fn::fieldless`]).
+//!   and their bytes miss every constant range ([`Fn::fields_ok`]). (Unit U22b) A call or tail call
+//!   lends no read-write range that meets a field word ([`Fn::lend_ok`]), so the fields hold after it
+//!   too.
 //! * [`Fn`]: the record. Points are parcel indices, `pc_of k = entry + 2k`; `types` has an entry
 //!   for the first parcel of each instruction and for no other; `loops` are intervals of points
 //!   with a measure.
@@ -891,9 +892,6 @@ pub struct CallNames {
 
 type R<T> = Result<T, Reject>;
 
-/// (Unit U18b) Why a function with fields makes no call or tail call (`fieldless`).
-const FIELDS_CALL: &str = "this function's signature has word fields, and a function with fields makes no call or tail call: the callee may write memory the caller borrows, and a field holds at every point";
-
 /// A borrowed global variable (`globCap`, unit U15b): its byte range `[base, base + len)` and mode.
 #[derive(Clone, Copy, Debug)]
 struct Glob {
@@ -975,19 +973,21 @@ fn glob_apart(x: &Glob, y: &Glob) -> bool {
     (!x.rw && !y.rw) || x.end() <= y.base || y.end() <= x.base
 }
 
+/// A range a callee may be lent ([`lend_cap`]): its base, length, whether it is read-write, and its
+/// word fields (unit U22b).
+type Lent<'a> = (&'a Lin, &'a Lin, bool, &'a BTreeMap<i128, Lin>);
+
 /// `lendCap` (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)): a borrow a callee may be lent
 /// from an argument borrow of its caller, an unguarded byte range that is not a constant range (a
-/// global variable is [`glob_cap`]), without fields on entry or exit, not on the heap. The result is
-/// its base, length and whether it is read-write; Err says what it is not.
-fn lend_cap(b: &crate::sig::SigCap) -> Result<(&Lin, &Lin, bool), String> {
+/// global variable is [`glob_cap`]), not on the heap, without fields or (unit U22b, (L2)) read-only
+/// with word fields only, whose exit fields are none or the entry ones (a borrow without `->`).
+/// Err says what it is not.
+fn lend_cap(b: &crate::sig::SigCap) -> Result<Lent<'_>, String> {
     if b.guard != Formula::True {
         return Err("it is guarded".into());
     }
     if super::witness::const_range(b) {
         return Err("its base and length are numbers".into());
-    }
-    if b.out_fields.as_ref().is_some_and(|f| !f.is_empty()) {
-        return Err("it has exit fields".into());
     }
     let CapKind::Bytes {
         base,
@@ -1003,10 +1003,20 @@ fn lend_cap(b: &crate::sig::SigCap) -> Result<(&Lin, &Lin, bool), String> {
     if *heap {
         return Err("it is on the heap".into());
     }
-    if !fields.is_empty() || !u8s.is_empty() {
-        return Err("it has fields (a range with fields is not lent, unit U22b)".into());
+    let out = b.exit_fields();
+    if !(out.is_empty() || (u8s.is_empty() && &out == fields)) {
+        return Err("its exit fields are not its entry fields".into());
     }
-    Ok((base, len, *mode == Mode::Rw))
+    if !u8s.is_empty() {
+        return Err("it has byte (`u8`) fields".into());
+    }
+    if !fields.is_empty() && *mode == Mode::Rw {
+        return Err(
+            "it is read-write and has fields (a range with fields is lent read-only only, unit U22b)"
+                .into(),
+        );
+    }
+    Ok((base, len, *mode == Mode::Rw, fields))
 }
 
 /// `apart a la b lb` (unit U18a): the `la` bytes from `a` and the `lb` bytes from `b` do not meet,
@@ -1897,15 +1907,6 @@ impl Fn {
         })
     }
 
-    /// (Unit U18b) No borrowed range of the signature has a field (`fieldless`). A function with
-    /// fields makes no call and no tail call: a callee may write memory the caller borrows.
-    pub fn fieldless(&self) -> bool {
-        self.sig.borrow.iter().all(|b| match &b.kind {
-            CapKind::Bytes { fields, .. } => fields.is_empty(),
-            CapKind::Token(_) => true,
-        })
-    }
-
     /// What a rejected access says: why it is not in a borrowed range, and, when the signature has a
     /// stack, why it is not in the stack frame either.
     fn access_msg(&self, heap: Result<(), String>, stack: String) -> String {
@@ -2003,7 +2004,7 @@ impl Fn {
                     lm
                 };
                 return Err(format!(
-                    "it borrows a range that is neither a global variable nor a range a caller can lend ({m}); a callee may borrow global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers) and, unit U22a, unguarded ranges without fields that are not on the heap"
+                    "it borrows a range that is neither a global variable nor a range a caller can lend ({m}); a callee may borrow global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers) and, unit U22a, unguarded ranges that are not on the heap, without fields or (unit U22b) read-only with word fields"
                 ));
             }
         }
@@ -2058,8 +2059,11 @@ impl Fn {
     /// instantiates (`lendOk`): each global variable it borrows is covered by one this function
     /// borrows, of the same or a stronger mode (`coversCap`, unit U15b); (unit U22a) each range it
     /// may be lent lies, instantiated, inside an argument borrow of this function of the same or a
-    /// stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); and
-    /// its borrows may be lent together (`lendSep`). Err completes "the callee `NAME` ...".
+    /// stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`);
+    /// (unit U22b) a range lent read-write misses this function's field words (`missesFields`), and
+    /// each field of a range lent read-only is this function's field at the same address
+    /// (`fieldsLent`); and its borrows may be lent together (`lendSep`). Err completes "the callee
+    /// `NAME` ...".
     fn lend_ok(&self, s: &Ty, theta: &Subst, g: &Sig) -> R<Result<(), String>> {
         let mine: Vec<Glob> = self
             .sig
@@ -2090,7 +2094,7 @@ impl Fn {
                     x.show()
                 )));
             }
-            let Ok((base, len, rw)) = lend_cap(b) else {
+            let Ok((base, len, rw, fields)) = lend_cap(b) else {
                 return Ok(Err("borrows a range a call cannot lend".into()));
             };
             let (bb, ll) = (Self::subst_lin(base, theta)?, Self::subst_lin(len, theta)?);
@@ -2161,6 +2165,14 @@ impl Fn {
                     )));
                 }
             }
+            if rw {
+                if let Err(m) = self.misses_fields(s, &bb, &ll) {
+                    return Ok(Err(format!("{what}, {m}")));
+                }
+            }
+            if let Err(m) = self.fields_lent(s, theta, &bb, len, fields)? {
+                return Ok(Err(format!("{what}, {m}")));
+            }
             lent.push((bb, ll, rw, None));
         }
         for (i, x) in lent.iter().enumerate() {
@@ -2193,9 +2205,123 @@ impl Fn {
         Ok(Ok(()))
     }
 
-    /// The values of the callee's parameters: the type of the register that its `in` clause
-    /// gives as `int(y)` (`callInst`). Err names the parameter that has none.
-    fn call_inst(s: &Ty, g: &Sig) -> Result<Subst, String> {
+    /// (Unit U22b) The range `[b, b + l)` misses the 4 bytes of every word field of this function's
+    /// borrows (`missesFields`): a callee that may write it leaves the fields as they are. Err names
+    /// a field it is not known to miss.
+    fn misses_fields(&self, s: &Ty, b: &Lin, l: &Lin) -> Result<(), String> {
+        for y in &self.sig.borrow {
+            let CapKind::Bytes {
+                base: yb, fields, ..
+            } = &y.kind
+            else {
+                continue;
+            };
+            for off in fields.keys() {
+                let at = yb.add_const(*off);
+                let ok = at
+                    .as_ref()
+                    .and_then(|a| apart(b, l, a, &Lin::konst(4)))
+                    .is_some_and(|f| self.ent(s, &f));
+                if !ok {
+                    return Err(format!(
+                        "which is read-write and is not known to miss this function's field word at {} + {off} (a field holds at every point, so a range lent read-write misses every field, unit U22b)",
+                        self.show_lin(yb)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// (Unit U22b, `fieldsLent`) Each field `{off: int(t)}` of a range lent to the callee, at `b`
+    /// instantiated (`len` not yet), lies inside it, is 4-aligned, and at its address this function
+    /// has a field ([`Fn::field_ty`]) whose type is `t` instantiated, modulo 2^32. Err names the
+    /// field and what failed.
+    fn fields_lent(
+        &self,
+        s: &Ty,
+        theta: &Subst,
+        b: &Lin,
+        len: &Lin,
+        fields: &BTreeMap<i128, Lin>,
+    ) -> R<Result<(), String>> {
+        let ll = Self::subst_lin(len, theta)?;
+        for (off, t) in fields {
+            let inside = Formula::le(&Lin::konst(off + 4), &ll).is_some_and(|f| self.ent(s, &f));
+            if !inside {
+                return Ok(Err(format!(
+                    "and the callee's field at + {off} is not known to lie inside it"
+                )));
+            }
+            let Some(at) = b.add_const(*off) else {
+                return Ok(Err(format!(
+                    "and the address of the callee's field at + {off} overflows"
+                )));
+            };
+            if !self.ent(s, &Formula::Dvd(4, at.clone())) {
+                return Ok(Err(format!(
+                    "and the callee's field at + {off} ({}) is not known to be 4-aligned",
+                    self.show_lin(&at)
+                )));
+            }
+            let want = Self::subst_lin(t, theta)?;
+            match self.field_ty(s, &at) {
+                Some(v) if self.ent_eq(s, &v, &want) => {}
+                Some(v) => {
+                    return Ok(Err(format!(
+                        "and the callee's field at + {off} is {}, but this function's field at {} is {} (mod 2^32)",
+                        self.show_lin(&want),
+                        self.show_lin(&at),
+                        self.show_lin(&v)
+                    )));
+                }
+                None => {
+                    return Ok(Err(format!(
+                        "and the callee's field at + {off} ({}) is at {}, where this function has no field to lend it (a field of a lent range is the caller's field at the same address, unit U22b)",
+                        self.show_lin(&want),
+                        self.show_lin(&at)
+                    )));
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// (Unit U22b, `fieldInst`) The value of the callee's parameter `y` that no `in` register gives:
+    /// this function's field ([`Fn::field_ty`]) at the address of the first field of the callee
+    /// whose type is `int(y)` and where this function has one, the callee's base instantiated by
+    /// `theta0`, the values the `in` registers give. Not trusted: [`Fn::fields_lent`] checks every
+    /// field of the callee.
+    fn field_inst(&self, s: &Ty, g: &Sig, theta0: &Subst, y: Var) -> Option<Lin> {
+        g.borrow.iter().find_map(|b| match &b.kind {
+            CapKind::Bytes {
+                base, fields, u8s, ..
+            } => fields.iter().chain(u8s.iter()).find_map(|(off, t)| {
+                if t.as_var() != Some(y) {
+                    return None;
+                }
+                let at = base.subst_all(theta0)?.add_const(*off)?;
+                self.field_ty(s, &at)
+            }),
+            CapKind::Token(_) => None,
+        })
+    }
+
+    /// The values of the callee's parameters (`callInst`): the type of the register that its `in`
+    /// clause gives as `int(y)`, or (unit U22b) this function's field ([`Fn::field_inst`]). Err
+    /// names the parameter that has none.
+    fn call_inst(&self, s: &Ty, g: &Sig) -> Result<Subst, String> {
+        let by_reg = |y: &Var| {
+            g.ins
+                .iter()
+                .find(|(_, e)| e.as_var() == Some(*y))
+                .map(|(r, _)| (r.0, s.reg(r.0)))
+        };
+        let theta0: Subst = g
+            .params
+            .iter()
+            .filter_map(|y| by_reg(y).and_then(|(_, e)| e).map(|e| (*y, e)))
+            .collect();
         let mut theta = Subst::new();
         for y in &g.params {
             let name = || {
@@ -2204,21 +2330,27 @@ impl Fn {
                     .cloned()
                     .unwrap_or_else(|| format!("v{}", y.0))
             };
-            let Some((r, _)) = g.ins.iter().find(|(_, e)| e.as_var() == Some(*y)) else {
-                return Err(format!(
-                    "the callee's parameter `{}` is not given by an `in` register as `int({})`",
+            if let Some(e) = theta0.get(y) {
+                theta.insert(*y, e.clone());
+                continue;
+            }
+            if let Some(e) = self.field_inst(s, g, &theta0, *y) {
+                theta.insert(*y, e);
+                continue;
+            }
+            return Err(match by_reg(y) {
+                Some((r, _)) => format!(
+                    "{} carries the callee's parameter `{}` and has no type here",
+                    reg_name(r),
+                    name()
+                ),
+                None => format!(
+                    "the callee's parameter `{}` is not given by an `in` register as `int({})`, nor by a field of this function at the address of a field of the callee of type `int({})` (unit U22b)",
+                    name(),
                     name(),
                     name()
-                ));
-            };
-            let Some(e) = s.reg(r.0) else {
-                return Err(format!(
-                    "{} carries the callee's parameter `{}` and has no type here",
-                    reg_name(r.0),
-                    name()
-                ));
-            };
-            theta.insert(*y, e);
+                ),
+            });
         }
         Ok(theta)
     }
@@ -2291,7 +2423,7 @@ impl Fn {
             return Err(bad(self.outside_msg(t)));
         };
         let g = &c.sig;
-        let theta = Self::call_inst(s, g).map_err(bad)?;
+        let theta = self.call_inst(s, g).map_err(bad)?;
         if !side {
             return self.after_call(s, g, &theta);
         }
@@ -2359,9 +2491,6 @@ impl Fn {
             )));
         }
         self.call_stack_ok(s, g).map_err(bad)?;
-        if !self.fieldless() {
-            return Err(bad(FIELDS_CALL.into()));
-        }
         self.after_call(s, g, &theta)
     }
 
@@ -2679,7 +2808,7 @@ impl Fn {
             return Err(bad(self.outside_msg(t)));
         };
         let g = &c.sig;
-        let theta = Self::call_inst(s, g).map_err(bad)?;
+        let theta = self.call_inst(s, g).map_err(bad)?;
         Self::callee_sig_ok(g).map_err(|m| {
             bad(format!(
                 "the callee `{}` has a signature a call cannot use: {m}",
@@ -2760,9 +2889,6 @@ impl Fn {
                 ),
             )
         })?;
-        if !self.fieldless() {
-            return Err(bad(FIELDS_CALL.into()));
-        }
         Ok(())
     }
 
