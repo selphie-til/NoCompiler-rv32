@@ -25,6 +25,8 @@ mod frames;
 mod io;
 #[path = "noreturn/mod.rs"]
 mod noreturn;
+#[path = "partial/mod.rs"]
+mod partial;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -479,7 +481,7 @@ fn the_text_audit_of_a_proof_module() {
         let module =
             |c: &Checked| lean::module(&c.record, &c.code, &c.outcome, Some(&w), "RV32Prove.fn");
         let text = module(&c);
-        assert_eq!(lean::audit(&text, &[]), Ok(()), "{name}");
+        assert_eq!(lean::audit(&text, &[], false), Ok(()), "{name}");
         // the real statements are there
         for t in [
             lean::MEETS_THEOREM,
@@ -492,14 +494,14 @@ fn the_text_audit_of_a_proof_module() {
         // a module without a witness has no `pre_sat`, so it is not one `safe prove` accepts
         let no_witness = lean::module(&c.record, &c.code, &c.outcome, None, "RV32Prove.fn");
         assert!(
-            lean::audit(&no_witness, &[])
+            lean::audit(&no_witness, &[], false)
                 .unwrap_err()
                 .contains("pre_sat"),
             "{name}"
         );
         let bad = |from: &str, to: &str| {
             assert!(text.contains(from), "{from:?}");
-            lean::audit(&text.replacen(from, to, 1), &[]).unwrap_err()
+            lean::audit(&text.replacen(from, to, 1), &[], false).unwrap_err()
         };
         assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
         assert!(bad("fn.check_sound code T chk", "sorry").contains("sorry"));
@@ -554,7 +556,7 @@ fn the_text_audit_of_a_proof_module() {
         let mut c2 = accepted(name);
         c2.record.name = "x -/ axiom bad : False /- y".into();
         let t2 = module(&c2);
-        assert_eq!(lean::audit(&t2, &[]), Ok(()), "{name}: {t2}");
+        assert_eq!(lean::audit(&t2, &[], false), Ok(()), "{name}: {t2}");
         assert!(!t2.contains("axiom bad"));
     }
 }
@@ -803,7 +805,10 @@ fn the_text_audit_of_a_set_module() {
         })
         .collect();
     let text = lean::set_module(&parts, &[], &s.image, "RV32Prove.set");
-    assert_eq!(lean::audit_set(&text, &[vec![], vec![]], &[]), Ok(()));
+    assert_eq!(
+        lean::audit_set(&text, &[vec![], vec![]], &[false; 2], &[]),
+        Ok(())
+    );
     // the module says which function calls which, through the table
     assert!(
         text.contains("callees := [(0x408002c4#32, sig_1, [(0x408002c4#32, 6)])]"),
@@ -811,7 +816,13 @@ fn the_text_audit_of_a_set_module() {
     );
     let bad = |from: &str, to: &str| {
         assert!(text.contains(from), "{from:?}");
-        lean::audit_set(&text.replacen(from, to, 1), &[vec![], vec![]], &[]).unwrap_err()
+        lean::audit_set(
+            &text.replacen(from, to, 1),
+            &[vec![], vec![]],
+            &[false; 2],
+            &[],
+        )
+        .unwrap_err()
     };
     assert!(bad("decide +kernel", "native_decide").contains("native_decide"));
     // the segments' disjointness, the checker and the loaded image are each needed
@@ -843,7 +854,7 @@ fn the_text_audit_of_a_set_module() {
         .contains("other theorems")
     );
     // one function's theorems are not another's: a module of two audited as one of three
-    assert!(lean::audit_set(&text, &[vec![], vec![], vec![]], &[]).is_err());
+    assert!(lean::audit_set(&text, &[vec![], vec![], vec![]], &[false; 3], &[]).is_err());
 }
 
 /// `realtime_getres` with the IRAM function it calls assumed (U9c), not in the set.
@@ -898,13 +909,22 @@ fn the_text_audit_pins_the_assumption() {
         witness: &w,
     }];
     let text = lean::set_module(&parts, &s.assumed, &s.image, "RV32Prove.set");
-    assert_eq!(lean::audit_set(&text, &[vec![]], &s.assumed), Ok(()));
+    assert_eq!(
+        lean::audit_set(&text, &[vec![]], &[false; 1], &s.assumed),
+        Ok(())
+    );
     assert_eq!(text.matches(lean::ASSUME_HYP).count(), 3, "{text}");
     // the same text is not a module of a closed set, and a closed set's is not this
-    assert!(lean::audit_set(&text, &[vec![]], &[]).is_err());
+    assert!(lean::audit_set(&text, &[vec![]], &[false; 1], &[]).is_err());
     let bad = |from: &str, to: &str| {
         assert!(text.contains(from), "{from:?}");
-        lean::audit_set(&text.replacen(from, to, 1), &[vec![]], &s.assumed).unwrap_err()
+        lean::audit_set(
+            &text.replacen(from, to, 1),
+            &[vec![]],
+            &[false; 1],
+            &s.assumed,
+        )
+        .unwrap_err()
     };
     // the hypothesis dropped from a theorem, or weakened
     assert!(bad(lean::ASSUME_HYP, "").contains("meets_0"));
@@ -2678,12 +2698,25 @@ fn an_assumed_callee_may_stop() {
     assert!(text.contains("× List NoCompiler.RV32.Word) :=\n  [(0x40800d6a#32, asig_0, [(0x40800d6a#32, 44)], [0x40804036#32])]"), "{text}");
     let stops = vec![vec![ASSERT.0]];
     assert_eq!(
-        nocompiler_typed::rv32::lean::audit_set(&text, &stops, &s.assumed),
+        nocompiler_typed::rv32::lean::audit_set(
+            &text,
+            &stops,
+            &vec![false; stops.len()],
+            &s.assumed
+        ),
         Ok(())
     );
     // the audit pins the assumed callee's stops
     let bad = text.replace("[0x40804036#32])]", "[0x40803fc0#32])]");
-    assert!(nocompiler_typed::rv32::lean::audit_set(&bad, &stops, &s.assumed).is_err());
+    assert!(
+        nocompiler_typed::rv32::lean::audit_set(
+            &bad,
+            &stops,
+            &vec![false; stops.len()],
+            &s.assumed
+        )
+        .is_err()
+    );
 }
 
 // ---- unit U22a: a call lends a callee a range of an argument borrow ----
@@ -2992,4 +3025,177 @@ fn a_call_lends_word_fields() {
     ));
     assert_eq!(rule, Rule::Store);
     assert!(msg.contains("LP_WDT"), "{msg}");
+}
+
+// ---- loops that may not end (unit U23b) ----
+
+fn partial_fn(name: &str, is_partial: bool, extra: &str) -> Result<Checked, Failure> {
+    check_code(
+        partial::code(name).unwrap(),
+        name,
+        &partial::ann(name, is_partial, extra),
+    )
+}
+
+/// A `partial` function's loop head needs no `decreases`; the record carries the placeholder
+/// measure 0 and marks the head, and the loop's heads are what the output lists.
+#[test]
+fn a_partial_function_needs_no_measure() {
+    let c = partial_fn("wait", true, "").unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    assert!(c.record.sig.partial);
+    assert_eq!(c.record.spins(), vec![(0, partial::BASE)]);
+    assert_eq!(
+        nocompiler_typed::rv32::cli::loops_text(&c.record),
+        format!("loops wait+0x0@{:#010x}", partial::BASE)
+    );
+    // without `partial` the `inv` needs `decreases`, and the message says how else
+    match partial_fn("wait", false, "") {
+        Err(Failure::Record { rejects, .. }) => {
+            assert_eq!(rejects[0].rule, Rule::Annotation, "{rejects:?}");
+            assert!(rejects[0].msg.contains("`partial`"), "{}", rejects[0].msg);
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // with `decreases 0` and without `partial`, the edge does not lower the measure
+    let text = mutate(
+        &partial::ann("wait", false, ""),
+        "#: inv [] a0: int(p)",
+        "#: inv [] a0: int(p) decreases 0",
+    );
+    let c = check_code(partial::code("wait").unwrap(), "wait", &text).unwrap();
+    assert_eq!(
+        c.outcome.first,
+        Some(First::Instr(0)),
+        "{:?}",
+        c.outcome.rejects
+    );
+    assert_eq!(c.outcome.rejects[0].rule, Rule::Rank);
+    // the same with `partial`: the measure is not asked for, and the head is no spin
+    let text = mutate(&text, "#: fn wait", "#: partial fn wait");
+    let c = check_code(partial::code("wait").unwrap(), "wait", &text).unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    assert!(c.record.spins().is_empty());
+}
+
+/// (Design question 5 (v1)) A `partial` function with a live point from which no return is
+/// reachable is refused, unless its signature says `ensures false`; the Lean checker would accept
+/// the record (`First::NoExit` is no conjunct of `Fn.check`).
+#[test]
+fn a_partial_function_needs_an_exit_from_every_live_point() {
+    let c = partial_fn("stuck", true, "").unwrap();
+    assert_eq!(
+        c.outcome.first,
+        Some(First::NoExit),
+        "{:?}",
+        c.outcome.rejects
+    );
+    assert_eq!(
+        c.outcome
+            .rejects
+            .iter()
+            .map(|r| (r.rule, r.offset))
+            .collect::<Vec<_>>(),
+        vec![(Rule::Ret, Some(2))]
+    );
+    assert!(c.outcome.rejects[0].msg.contains("`ensures false`"));
+    // where the loop is the only live path and the signature says `ensures false`: accepted
+    let c = partial_fn("stuck", true, "#:   where  p = 1\n#:   ensures false\n").unwrap();
+    assert!(c.outcome.accepted(), "{:?}", c.outcome.rejects);
+    // `ensures false` with the return still live: the return cannot meet it
+    let c = partial_fn("stuck", true, "#:   ensures false\n").unwrap();
+    assert_eq!(
+        c.outcome.first,
+        Some(First::Instr(2)),
+        "{:?}",
+        c.outcome.rejects
+    );
+    // the waiting loop has an exit: accepted without `ensures false`
+    assert!(partial_fn("wait", true, "").unwrap().outcome.accepted());
+}
+
+/// A `partial` callee is refused at the call, and a `partial` assumed callee before that (callees
+/// are total in unit U23b).
+#[test]
+fn a_callee_is_not_partial() {
+    let mut a = ann("vPortEnterCritical");
+    a = mutate(
+        &a,
+        "#: fn vPortEnterCritical",
+        "#: partial fn vPortEnterCritical",
+    );
+    let fns = vec![
+        ("esp_crosscore_int_send", ann("esp_crosscore_int_send")),
+        ("vPortEnterCritical", a.clone()),
+        ("vPortExitCritical", ann("vPortExitCritical")),
+        (
+            "vPortClearInterruptMaskFromISR",
+            ann("vPortClearInterruptMaskFromISR"),
+        ),
+    ];
+    let (name, rule, _, msg) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule),
+        ("esp_crosscore_int_send", Rule::Call),
+        "{msg}"
+    );
+    assert!(msg.contains("`partial`"), "{msg}");
+    let refs: Vec<(&str, &str)> = fns[..1].iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let assumed = [
+        ("vPortEnterCritical", a.as_str()),
+        ("vPortExitCritical", fns[2].1.as_str()),
+    ];
+    match nocompiler_typed::rv32::check_set_assuming(&elf(), &refs, &assumed) {
+        Err((n, Failure::Assume { msg, .. })) => {
+            assert_eq!(n, "vPortEnterCritical");
+            assert!(msg.contains("`partial`"), "{msg}");
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// The text audit of a `partial` function's module: `MeetsP` with `def stops`, and `isPartial :=
+/// true` in `def sig`. The same module read as a total function's, or a total function's read as a
+/// `partial` one's, is refused, and so is a `partial` module whose `meets` says `Meets`.
+#[test]
+fn the_text_audit_of_a_partial_module() {
+    use nocompiler_typed::rv32::{lean, witness};
+    let c = partial_fn("wait", true, "").unwrap();
+    let w = witness::find(&c.record, &c.code).unwrap();
+    let text = lean::module(&c.record, &c.code, &c.outcome, Some(&w), "RV32Prove.fn");
+    assert_eq!(lean::audit(&text, &[], true), Ok(()));
+    for t in [lean::MEETS_P_THEOREM, lean::PROVED_P_THEOREM] {
+        assert!(text.contains(t), "{t}");
+    }
+    assert!(text.contains("def stops : List NoCompiler.RV32.Word := []"));
+    // read as a total function's
+    assert!(lean::audit(&text, &[], false).is_err());
+    // `isPartial := false` in `def sig` with the partial statements
+    let flipped = text.replacen("isPartial := true }", "isPartial := false }", 1);
+    assert_ne!(flipped, text);
+    assert!(
+        lean::audit(&flipped, &[], true)
+            .unwrap_err()
+            .contains("isPartial := true")
+    );
+    // a weaker or another statement than `MeetsP`
+    let meets = text.replacen(
+        "fn.check_soundP code T chk rfl",
+        "fn.check_sound code T chk",
+        1,
+    );
+    assert_ne!(meets, text);
+    assert!(lean::audit(&meets, &[], true).is_err());
+    // a total function's module read as a partial one's
+    let total = accepted("nc_sum");
+    let w = witness::find(&total.record, &total.code).unwrap();
+    let text = lean::module(
+        &total.record,
+        &total.code,
+        &total.outcome,
+        Some(&w),
+        "RV32Prove.fn",
+    );
+    assert!(lean::audit(&text, &[], true).is_err());
+    assert_eq!(lean::audit(&text, &[], false), Ok(()));
 }

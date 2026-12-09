@@ -1099,7 +1099,10 @@ fn lean_decides_a_closed_set() {
             .collect()
     };
     let ok = lean::set_module(&parts(), &[], &set.image, "SetOk");
-    assert_eq!(lean::audit_set(&ok, &[vec![], vec![]], &[]), Ok(()));
+    assert_eq!(
+        lean::audit_set(&ok, &[vec![], vec![]], &[false; 2], &[]),
+        Ok(())
+    );
     // 1. a misaligned sp in the first function's witness
     let sp = format!("sp := 0x{:08x}#32", ws[0].sp);
     assert!(ok.contains(&sp));
@@ -1131,7 +1134,10 @@ fn lean_decides_a_closed_set() {
         witness: &aw,
     }];
     let assuming = lean::set_module(&aparts, &aset.assumed, &aset.image, "SetAssuming");
-    assert_eq!(lean::audit_set(&assuming, &[vec![]], &aset.assumed), Ok(()));
+    assert_eq!(
+        lean::audit_set(&assuming, &[vec![]], &[false; 1], &aset.assumed),
+        Ok(())
+    );
     // 5. the assumed region is not the callee's
     let wrong_assumed = assuming
         .replacen("[(0x408002c4#32, 6)]", "[(0x408002c4#32, 4)]", 1)
@@ -1169,12 +1175,12 @@ fn lean_decides_a_closed_set() {
     let stops = lean::set_module(&sparts, &[], &sset.image, "SetStops");
     let sstops: Vec<Vec<u32>> = sset.members.iter().map(|m| m.record.stop_addrs()).collect();
     assert_eq!(sstops, vec![vec![0x4080_4036], vec![]]);
-    assert_eq!(lean::audit_set(&stops, &sstops, &[]), Ok(()));
+    assert_eq!(lean::audit_set(&stops, &sstops, &[false; 2], &[]), Ok(()));
     assert!(stops.contains("Prog.soundStop code T prog chk fn_0"));
     assert!(stops.contains("Prog.sound code T prog chk fn_1"));
     // the audit wants exactly the record's stops
-    assert!(lean::audit_set(&stops, &[vec![0x4080_3fc0], vec![]], &[]).is_err());
-    assert!(lean::audit_set(&stops, &[vec![], vec![]], &[]).is_err());
+    assert!(lean::audit_set(&stops, &[vec![0x4080_3fc0], vec![]], &[false; 2], &[]).is_err());
+    assert!(lean::audit_set(&stops, &[vec![], vec![]], &[false; 2], &[]).is_err());
     // 8. the stop list names `abort`, which the caller does not call: `Fn.check` refuses
     let wrong_stop = stops
         .replacen(
@@ -1215,7 +1221,10 @@ fn lean_decides_a_closed_set() {
     let inherit = lean::set_module(&cparts, &[], &cset.image, "SetInherit");
     let cstops: Vec<Vec<u32>> = cset.members.iter().map(|m| m.record.stop_addrs()).collect();
     assert_eq!(cstops, vec![vec![0x4080_4036], vec![0x4080_4036], vec![]]);
-    assert_eq!(lean::audit_set(&inherit, &cstops, &[]), Ok(()));
+    assert_eq!(
+        lean::audit_set(&inherit, &cstops, &vec![false; cstops.len()], &[]),
+        Ok(())
+    );
     // 10. the caller's list without the callee's stop: `Prog.ok` refuses
     let missing = inherit
         .replacen(
@@ -1243,7 +1252,12 @@ fn lean_decides_a_closed_set() {
     }];
     let assume_stop = lean::set_module(&xparts, &xset.assumed, &xset.image, "SetAssumeStop");
     assert_eq!(
-        lean::audit_set(&assume_stop, &[vec![0x4080_4036]], &xset.assumed),
+        lean::audit_set(
+            &assume_stop,
+            &[vec![0x4080_4036]],
+            &[false; 1],
+            &xset.assumed
+        ),
         Ok(())
     );
     assert!(assume_stop.contains(lean::ASSUME_STOP_HYP));

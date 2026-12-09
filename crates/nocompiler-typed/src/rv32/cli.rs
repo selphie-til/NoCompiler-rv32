@@ -19,7 +19,9 @@
 //! global variable `; global reads xTickCount` and `; global writes ...` before them
 //! ([`globals_note`], unit U15d): reports, not verdicts. (Unit U20b) A function that calls or jumps
 //! to a stop (`abort`, `__assert_func`) on a live path gets `; stops NAME@ADDR, ...`
-//! ([`stops_note`]): its theorem is `MeetsStop` with them.
+//! ([`stops_note`]): its theorem is `MeetsStop` with them. (Unit U23b) A `partial` function gets
+//! `; loops NAME+OFF@ADDR, ...` ([`loops_note`]): the heads of its loops without `decreases`; its
+//! theorem is `MeetsP` (no termination).
 //!
 //! Exit status 0 when accepted, 1 when rejected, 3 on invalid input (an unreadable file, no such
 //! function, a `.ann` that does not parse or cannot make a record), 2 on usage.
@@ -243,6 +245,33 @@ pub fn stops_text(stops: &[(u32, String)]) -> String {
     )
 }
 
+/// (Unit U23b) `loops NAME+OFF@ADDR, ...` for a `partial` function: the heads of its loops without
+/// `decreases` (an untrusted record; the theorem does not say that only these may spin), or `loops
+/// none` when every loop of it has a measure.
+pub fn loops_text(f: &check::Fn) -> String {
+    let spins = f.spins();
+    if spins.is_empty() {
+        return "loops none".into();
+    }
+    format!(
+        "loops {}",
+        spins
+            .iter()
+            .map(|(off, a)| format!("{}+{off:#x}@{a:#010x}", f.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `; loops ...` for a `partial` function (unit U23b), or nothing.
+pub fn loops_note(f: &check::Fn) -> String {
+    if f.sig.partial {
+        format!("; {}", loops_text(f))
+    } else {
+        String::new()
+    }
+}
+
 /// `; stops NAME@ADDR, ...` for a function with stops (unit U20b), or nothing.
 pub fn stops_note(stops: &[(u32, String)]) -> String {
     if stops.is_empty() {
@@ -279,8 +308,9 @@ pub fn run(req: &Request) -> ExitCode {
         };
         if m.outcome.accepted() {
             println!(
-                "{name}: checked ({} queries, {micros} µs{}{}{}{}{})",
+                "{name}: checked ({} queries, {micros} µs{}{}{}{}{}{})",
                 m.record.queries.get(),
+                loops_note(&m.record),
                 stops_note(&m.record.stops),
                 assumes_note(&set.assumed),
                 rom_note(&set),

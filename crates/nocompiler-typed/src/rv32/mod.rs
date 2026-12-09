@@ -423,6 +423,13 @@ pub fn check_set_rom(
                 },
             )
         })?;
+        // (unit U23b) callees are total: an assumed callee whose contract would say nothing of a
+        // return is unit U23c's
+        if sig.partial {
+            return Err(refuse(
+                "its signature is `partial`; a callee, proved or assumed, is not `partial` (a callee that may not return is not supported yet)".into(),
+            ));
+        }
         // (unit U22a, docs/rv32/u22-callee-cap-design.md question 5) a call lends ranges only to a
         // callee the set proves: the contract of an assumed callee is about its real bytes, and the
         // screen sees only constant addresses, not where a lent range's accesses go

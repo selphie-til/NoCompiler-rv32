@@ -316,6 +316,10 @@ pub enum First {
     /// say `ensures false`. Rust alone refuses this: `Fn.check` accepts it, and the theorem would
     /// say nothing of a return.
     NoReturn,
+    /// (Unit U23b, design question 5 (v1)) A `partial` function with a live point from which no
+    /// return, tail call or stop is reachable, and the signature does not say `ensures false`. Rust
+    /// alone refuses this: `Fn.check` accepts it, and `MeetsP` would say nothing of a return.
+    NoExit,
 }
 
 /// The result of [`Fn::check`].
@@ -460,6 +464,9 @@ pub struct Loop {
     pub last: usize,
     pub vars: Vec<Var>,
     pub meas: Lin,
+    /// (Unit U23b) The head's `inv` has no `decreases` (a `partial` function only): `meas` is the
+    /// placeholder 0, which no edge checks. Rust-side only; the Lean `Loop` has no such field.
+    pub spin: bool,
 }
 
 fn in_loop(l: &Loop, k: usize) -> bool {
@@ -1504,6 +1511,10 @@ impl Fn {
                         2 * kp
                     ),
                 ));
+            }
+            // (U23b) a `partial` function's loops need no measure (`edgeOk0`)
+            if self.sig.partial {
+                return Ok(());
             }
             let nonneg = Formula::Ge(l.meas.clone());
             if !self.ent(s, &nonneg) {
@@ -3384,9 +3395,6 @@ impl Fn {
         if !s.take.is_empty() || !s.give.is_empty() {
             return Err("take and give are outside the profile".into());
         }
-        if s.partial {
-            return Err("`partial` is outside the profile".into());
-        }
         if s.frame.is_some() {
             return Err("a `frame` clause is outside the profile".into());
         }
@@ -3610,7 +3618,89 @@ impl Fn {
             out.first = Some(First::NoReturn);
             out.rejects.push(r);
         }
+        if out.first.is_none()
+            && let Err(r) = self.exits_ok(code)
+        {
+            out.first = Some(First::NoExit);
+            out.rejects.push(r);
+        }
         out
+    }
+
+    /// The loops whose head has no `decreases` (unit U23b): `(offset, address)` of each head.
+    pub fn spins(&self) -> Vec<(u32, u32)> {
+        self.loops
+            .iter()
+            .filter(|l| l.spin)
+            .map(|l| (2 * l.head as u32, self.pc_of(l.head)))
+            .collect()
+    }
+
+    /// (Unit U23b, design question 5 (v1)) A `partial` function is accepted only if from every live
+    /// point of the record some exit is reachable along the record's live edges: a `ret`, a tail
+    /// call or a stop. A waiting loop has an exit branch and passes; a loop that cannot leave
+    /// (`j .` after a branch) does not, unless the signature says `ensures false`. `MeetsP` holds of
+    /// a function that never returns whatever its exit says; this keeps the result from being
+    /// vacuous on a path the record shows. It is a heuristic, outside the theorem: a path may exist
+    /// that no run takes.
+    fn exits_ok(&self, code: &Code) -> Result<(), Reject> {
+        if !self.sig.partial || self.sig.no_return() {
+            return Ok(());
+        }
+        let live = |s: &Ty| !s.is_bottom() && !self.dead(s);
+        // the live points, each with its successors along live edges and whether it exits
+        let mut succ: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut exits: BTreeSet<usize> = BTreeSet::new();
+        for (k, s) in &self.types {
+            if !live(s) {
+                continue;
+            }
+            let Some(d) = fetch(code, *k) else { continue };
+            let e = effect(&d.instr);
+            if matches!(e, Effect::Ret)
+                || self.stop_at(*k, s, &d.instr).is_some()
+                || self.tail_shaped(*k, &d.instr)
+            {
+                exits.insert(*k);
+                continue;
+            }
+            let next = k + usize::from(d.len) / 2;
+            let to: Vec<usize> = if matches!(e, Effect::Call) {
+                vec![next]
+            } else {
+                self.succs(*k, s, &d, false)
+                    .map(|v| {
+                        v.into_iter()
+                            .filter(|(_, t)| live(t))
+                            .map(|(kp, _)| kp)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            succ.insert(*k, to);
+        }
+        // the points from which an exit is reachable, by going backward from the exits
+        let mut reach = exits.clone();
+        loop {
+            let before = reach.len();
+            for (k, to) in &succ {
+                if !reach.contains(k) && to.iter().any(|kp| reach.contains(kp)) {
+                    reach.insert(*k);
+                }
+            }
+            if reach.len() == before {
+                break;
+            }
+        }
+        let stuck = succ.keys().find(|k| !reach.contains(k));
+        match stuck {
+            None => Ok(()),
+            Some(k) => Err(Reject::at(
+                Rule::Ret,
+                *k,
+                "no return, tail call or stop is reachable from this point along the record's live edges: a `partial` function that may never return must say so with `ensures false` (its theorem would say nothing of a return)",
+            )),
+        }
     }
 
     /// (Unit U20b, design question 7 (a)) A function with stops whose record has no live return

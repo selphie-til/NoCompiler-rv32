@@ -22,7 +22,8 @@
 //!   gets [`Ty::bottom`] from it, as from a dead edge.
 //!
 //! A loop is a head with an `inv` and a backward edge to it; its `last` is the source of its last
-//! backward edge, its `vars` the bracketed variables, its measure the `decreases` expression.
+//! backward edge, its `vars` the bracketed variables, its measure the `decreases` expression
+//! (unit U23b: in a `partial` function an `inv` may have none, and the measure is the placeholder 0).
 //! Whether the loop is correct is `Fn::check`'s business, not this module's: a record that the
 //! rules then refuse (a load outside its range, a measure that does not decrease) is still made,
 //! so that the checker can say why.
@@ -488,19 +489,26 @@ fn build_tails(
         if !r.is_loop {
             continue;
         }
-        let Some(meas) = r.decreases.clone() else {
-            errs.push(ann_err_at(
-                r.line,
-                *k,
-                "a loop head needs `decreases EXPR` (a measure that every backward edge to it lowers)",
-            ));
-            continue;
+        // (U23b) in a `partial` function a loop head may have no measure: the placeholder 0, which
+        // no edge checks (`edgeOk0`)
+        let (meas, spin) = match r.decreases.clone() {
+            Some(m) => (m, false),
+            None if sig.partial => (Lin::konst(0), true),
+            None => {
+                errs.push(ann_err_at(
+                    r.line,
+                    *k,
+                    "a loop head needs `decreases EXPR` (a measure that every backward edge to it lowers), or the function must be `partial` (`#: partial fn ...`: its theorem then does not say that it returns)",
+                ));
+                continue;
+            }
         };
         loops.push(Loop {
             head: *k,
             last: *last,
             vars: r.brackets.iter().map(|(_, v)| *v).collect(),
             meas,
+            spin,
         });
     }
     if !errs.is_empty() {

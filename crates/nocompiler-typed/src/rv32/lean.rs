@@ -5,6 +5,11 @@
 //! states `MeetsStop` with them instead of `Meets`; the audit pins the list. A function without
 //! stops gets the module it got before, byte for byte.
 //!
+//! (Unit U23b) A `partial` function (`Sig::partial`; `isPartial := true` in its `Sig`) always gets
+//! `def stops` (`[]` when it has none) and states `MeetsP` with them (`Fn.check_soundP`,
+//! `Prog.soundP`): no termination. The audit pins `MeetsP` for it and `Meets` or `MeetsStop` for
+//! every other function.
+//!
 //! This is the record `check.rs` decided, written as Lean source (`phase4-design.md`, "U5 が出力する
 //! 記録の形"). Lean's own `Fn.check` is run on it by `decide +kernel`. For an accepted function
 //! the module also states `Meets` and applies `Fn.check_sound`; for a rejected one it states
@@ -46,31 +51,62 @@ pub const PROVED_THEOREM: &str = "theorem proved (T : NoCompiler.RV32.TokEnv) :\
 /// (`def stops`, which the audit pins), by `Fn.check_sound_stop` from `chk`.
 pub const MEETS_STOP_THEOREM: &str = "theorem meets (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.MeetsStop code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig stops :=\n  fn.check_sound_stop code T chk rfl";
 
+/// (Unit U23b) `meets` for a `partial` function: it meets its signature without termination or
+/// reaches one of `stops` (`def stops`, `[]` when it has none), by `Fn.check_soundP` from `chk`.
+pub const MEETS_P_THEOREM: &str = "theorem meets (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.MeetsP code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig stops :=\n  fn.check_soundP code T chk rfl";
+
+/// (Unit U23b) `proved` for a `partial` function.
+pub const PROVED_P_THEOREM: &str = "theorem proved (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.MeetsP code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig stops ∧\n      ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n        NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n          (NoCompiler.RV32.Sig.spec fn.sig T).pre a s ∧\n          NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s) :=\n  ⟨meets T, pre_sat T⟩";
+
+/// What a function's theorem states: `Meets`, (unit U20b) `MeetsStop` with its stops, or (unit
+/// U23b) `MeetsP` with its stops, for a `partial` function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Meets,
+    Stop,
+    Partial,
+}
+
+impl Claim {
+    /// The claim of a function with `stops` whose signature is `partial` or not.
+    pub fn of(stops: &[u32], partial: bool) -> Self {
+        if partial {
+            Claim::Partial
+        } else if stops.is_empty() {
+            Claim::Meets
+        } else {
+            Claim::Stop
+        }
+    }
+
+    /// The claim of the record `f`.
+    pub fn of_fn(f: &Fn) -> Self {
+        Claim::of(&f.stop_addrs(), f.sig.partial)
+    }
+
+    /// The module defines the stops the theorem names.
+    fn has_stops(self) -> bool {
+        self != Claim::Meets
+    }
+}
+
 /// (Unit U20b) `proved` for a function with stops.
 pub const PROVED_STOP_THEOREM: &str = "theorem proved (T : NoCompiler.RV32.TokEnv) :\n    NoCompiler.RV32.MeetsStop code [(fn.entry, 2 * fn.size)] fn.entry T fn.sig stops ∧\n      ∃ (a : NoCompiler.Typed.Val × NoCompiler.RV32.TokFp) (s : NoCompiler.RV32.State),\n        NoCompiler.RV32.Entry [(fn.entry, 2 * fn.size)] fn.entry s ∧\n          (NoCompiler.RV32.Sig.spec fn.sig T).pre a s ∧\n          NoCompiler.RV32.Protected code ((NoCompiler.RV32.Sig.spec fn.sig T).perm a s) :=\n  ⟨meets T, pre_sat T⟩";
 
 /// The theorems of an accepted module with a witness, in the order the module states them; with
-/// stops, `meets` and `proved` state `MeetsStop` (unit U20b).
-fn theorems(stops: bool) -> [(&'static str, &'static str); 4] {
+/// stops, `meets` and `proved` state `MeetsStop` (unit U20b), and for a `partial` function `MeetsP`
+/// (unit U23b).
+fn theorems(claim: Claim) -> [(&'static str, &'static str); 4] {
+    let (meets, proved) = match claim {
+        Claim::Meets => (MEETS_THEOREM, PROVED_THEOREM),
+        Claim::Stop => (MEETS_STOP_THEOREM, PROVED_STOP_THEOREM),
+        Claim::Partial => (MEETS_P_THEOREM, PROVED_P_THEOREM),
+    };
     [
         ("chk", CHK_THEOREM),
-        (
-            "meets",
-            if stops {
-                MEETS_STOP_THEOREM
-            } else {
-                MEETS_THEOREM
-            },
-        ),
+        ("meets", meets),
         ("pre_sat", PRE_SAT_THEOREM),
-        (
-            "proved",
-            if stops {
-                PROVED_STOP_THEOREM
-            } else {
-                PROVED_THEOREM
-            },
-        ),
+        ("proved", proved),
     ]
 }
 
@@ -87,6 +123,23 @@ pub fn stops_def(suffix: &str, stops: &[u32]) -> String {
         "def stops{suffix} : List NoCompiler.RV32.Word := {}",
         stops_list(stops)
     )
+}
+
+/// (Unit U23b) The line `def NAME` (`head`, as `def sig :` or `def sig_i :`) ends with
+/// `isPartial := PARTIAL }`: the claim the audit pins is the one the kernel checks.
+fn audit_partial(text: &str, head: &str, partial: bool) -> Result<(), String> {
+    let mut lines = text.lines().filter(|l| l.starts_with(head));
+    match (lines.next(), lines.next()) {
+        (Some(l), None) if l.ends_with(&format!("isPartial := {partial} }}")) => Ok(()),
+        (Some(_), None) => Err(format!(
+            "the generated module's `{}` does not say `isPartial := {partial}`",
+            head.trim_end_matches(" :")
+        )),
+        _ => Err(format!(
+            "the generated module lacks `{}`, or defines it more than once",
+            head.trim_end_matches(" :")
+        )),
+    }
 }
 
 /// (Unit U20b) The `def stops` lines of a module: each of `defs` exactly once, and no other.
@@ -145,18 +198,23 @@ fn has_word(text: &str, word: &str) -> bool {
 /// state satisfies the precondition, by `Fn.pre_sat` from a witness the kernel checks; `proved`:
 /// both). A module without `pre_sat` is not `proved`. (Unit U20b) With `stops` (the record's, by
 /// address), `meets` and `proved` state `MeetsStop` with `def stops`, which must be exactly that
-/// list; without, no `def stops` is there.
-pub fn audit(text: &str, stops: &[u32]) -> Result<(), String> {
+/// list; without, no `def stops` is there. (Unit U23b) For a `partial` function (`partial`: the
+/// record's signature is), `def stops` is there even when empty, the signature says
+/// `isPartial := true`, and `meets` and `proved` state `MeetsP`; for any other function the
+/// signature says `isPartial := false`.
+pub fn audit(text: &str, stops: &[u32], partial: bool) -> Result<(), String> {
     if let Some(w) = BANNED.iter().find(|w| has_word(text, w)) {
         return Err(format!("the generated module contains `{w}`"));
     }
-    let defs: Vec<String> = if stops.is_empty() {
-        Vec::new()
-    } else {
+    let claim = Claim::of(stops, partial);
+    let defs: Vec<String> = if claim.has_stops() {
         vec![stops_def("", stops)]
+    } else {
+        Vec::new()
     };
     audit_stops(text, &defs)?;
-    let theorems = theorems(!stops.is_empty());
+    audit_partial(text, "def sig :", partial)?;
+    let theorems = theorems(claim);
     for (what, theorem) in theorems {
         if text.matches(theorem).count() != 1 {
             return Err(format!("the generated module lacks its `{what}` theorem"));
@@ -371,10 +429,11 @@ pub fn module(
     module: &str,
 ) -> String {
     let mut s = String::new();
-    let (sound, meets) = if f.stops.is_empty() {
-        ("Fn.check_sound", "Meets")
-    } else {
-        ("Fn.check_sound_stop", "MeetsStop")
+    let claim = Claim::of_fn(f);
+    let (sound, meets) = match claim {
+        Claim::Meets => ("Fn.check_sound", "Meets"),
+        Claim::Stop => ("Fn.check_sound_stop", "MeetsStop"),
+        Claim::Partial => ("Fn.check_soundP", "MeetsP"),
     };
     let _ = writeln!(
         s,
@@ -404,16 +463,20 @@ pub fn module(
     }
     let _ = writeln!(s, "]\n");
     let stops = f.stop_addrs();
-    let has_stops = !stops.is_empty();
+    let has_stops = claim.has_stops();
     if has_stops {
         let _ = writeln!(
             s,
             "/-- The stops the function calls or jumps to (functions that never return to their caller: {}). -/\n{}\n",
-            f.stops
-                .iter()
-                .map(|(_, n)| comment_safe(n))
-                .collect::<Vec<_>>()
-                .join(", "),
+            if f.stops.is_empty() {
+                "none".to_string()
+            } else {
+                f.stops
+                    .iter()
+                    .map(|(_, n)| comment_safe(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
             stops_def("", &stops)
         );
     }
@@ -428,11 +491,15 @@ pub fn module(
         tails(f),
         if has_stops { ", stops := stops" } else { "" }
     );
-    let [_, (_, meets), _, (_, proved)] = theorems(has_stops);
-    let meets_doc = if has_stops {
-        "/-- The function meets its signature or reaches one of its stops, for every meaning of tokens. -/"
-    } else {
-        "/-- The function meets its signature, for every meaning of tokens. -/"
+    let [_, (_, meets), _, (_, proved)] = theorems(claim);
+    let meets_doc = match claim {
+        Claim::Meets => "/-- The function meets its signature, for every meaning of tokens. -/",
+        Claim::Stop => {
+            "/-- The function meets its signature or reaches one of its stops, for every meaning of tokens. -/"
+        }
+        Claim::Partial => {
+            "/-- The function meets its signature without termination (every prefix of every run is safe, and a run that leaves returns as the signature says) or reaches one of its stops, for every meaning of tokens. -/"
+        }
     };
     match outcome.first {
         None => {
@@ -456,13 +523,19 @@ pub fn module(
                 "/-- The Lean checker accepts the record. Rust refuses the function (unit U20b): every path\n    the facts allow ends at a stop, and the signature does not say `ensures false`. -/\n{CHK_THEOREM}"
             );
         }
+        Some(First::NoExit) => {
+            let _ = writeln!(
+                s,
+                "/-- The Lean checker accepts the record. Rust refuses the function (unit U23b): it is\n    `partial`, some live point reaches no return, tail call or stop, and the signature does not say\n    `ensures false`. -/\n{CHK_THEOREM}"
+            );
+        }
         Some(first) => {
             let _ = writeln!(
                 s,
                 "theorem chk : fn.check code = false := by decide +kernel\n"
             );
             match first {
-                First::NoReturn => {}
+                First::NoReturn | First::NoExit => {}
                 First::StructOk => {
                     let _ = writeln!(s, "example : fn.structOk = false := by decide +kernel");
                 }
@@ -629,12 +702,19 @@ pub fn assumed_def(assumed: &[Assumed]) -> String {
     )
 }
 
-/// `Meets` of the function `i`, or (unit U20b) `MeetsStop` with `stops_i` when it has stops.
-fn meets_stmt(i: usize, stops: bool) -> String {
-    if stops {
-        format!("NoCompiler.RV32.MeetsStop code fn_{i}.fullDom fn_{i}.entry T fn_{i}.sig stops_{i}")
-    } else {
-        format!("NoCompiler.RV32.Meets code fn_{i}.fullDom fn_{i}.entry T fn_{i}.sig")
+/// `Meets` of the function `i`, or (unit U20b) `MeetsStop` with `stops_i` when it has stops, or
+/// (unit U23b) `MeetsP` with `stops_i` when it is `partial`.
+fn meets_stmt(i: usize, claim: Claim) -> String {
+    match claim {
+        Claim::Meets => {
+            format!("NoCompiler.RV32.Meets code fn_{i}.fullDom fn_{i}.entry T fn_{i}.sig")
+        }
+        Claim::Stop => format!(
+            "NoCompiler.RV32.MeetsStop code fn_{i}.fullDom fn_{i}.entry T fn_{i}.sig stops_{i}"
+        ),
+        Claim::Partial => format!(
+            "NoCompiler.RV32.MeetsP code fn_{i}.fullDom fn_{i}.entry T fn_{i}.sig stops_{i}"
+        ),
     }
 }
 
@@ -644,29 +724,34 @@ fn pre_sat_stmt(i: usize) -> String {
     )
 }
 
-fn proved_stmt(i: usize, stops: bool) -> String {
+fn proved_stmt(i: usize, claim: Claim) -> String {
     format!(
         "{} ∧\n      ({}) ∧\n      ∃ m, code.Loaded m",
-        meets_stmt(i, stops),
+        meets_stmt(i, claim),
         pre_sat_stmt(i)
     )
 }
 
 /// The function `i` meets its signature on its full region, from `chk` by `Prog.sound`; (unit
-/// U20b) with stops, it meets its signature or reaches one of `stops_i`, by `Prog.soundStop`.
-pub fn set_meets_theorem(i: usize, assuming: Assuming, stops: bool) -> String {
-    let suffix = if stops { "Stop" } else { "" };
+/// U20b) with stops, it meets its signature or reaches one of `stops_i`, by `Prog.soundStop`;
+/// (unit U23b) `partial`, without termination, by `Prog.soundP`.
+pub fn set_meets_theorem(i: usize, assuming: Assuming, claim: Claim) -> String {
+    let suffix = match claim {
+        Claim::Meets => "",
+        Claim::Stop => "Stop",
+        Claim::Partial => "P",
+    };
     if assuming.any() {
         return format!(
             "theorem meets_{i} (T : NoCompiler.RV32.TokEnv)\n    {} :\n    {} :=\n  NoCompiler.RV32.Prog.sound{}{suffix} code T assumed hA prog chk fn_{i} (by simp [prog])",
             assuming.hyp(),
-            meets_stmt(i, stops),
+            meets_stmt(i, claim),
             assuming.infix()
         );
     }
     format!(
         "theorem meets_{i} (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  NoCompiler.RV32.Prog.sound{suffix} code T prog chk fn_{i} (by simp [prog])",
-        meets_stmt(i, stops)
+        meets_stmt(i, claim)
     )
 }
 
@@ -689,26 +774,26 @@ pub fn set_pre_sat_theorem(i: usize, assuming: Assuming) -> String {
 
 /// What `proved` is for the function `i`: the three together, so that the axioms Lean reports
 /// cover all.
-pub fn set_proved_theorem(i: usize, assuming: Assuming, stops: bool) -> String {
+pub fn set_proved_theorem(i: usize, assuming: Assuming, claim: Claim) -> String {
     if assuming.any() {
         return format!(
             "theorem proved_{i} (T : NoCompiler.RV32.TokEnv)\n    {} :\n    {} :=\n  ⟨meets_{i} T hA, pre_sat_{i} T, loaded⟩",
             assuming.hyp(),
-            proved_stmt(i, stops)
+            proved_stmt(i, claim)
         );
     }
     format!(
         "theorem proved_{i} (T : NoCompiler.RV32.TokEnv) :\n    {} :=\n  ⟨meets_{i} T, pre_sat_{i} T, loaded⟩",
-        proved_stmt(i, stops)
+        proved_stmt(i, claim)
     )
 }
 
-/// The one theorem `safe prove` audits for a set: every function's `proved_i` (`stops[i]`: the
-/// function `i` has stops).
-pub fn set_proved_all_theorem(stops: &[bool], assuming: Assuming) -> String {
-    let n = stops.len();
+/// The one theorem `safe prove` audits for a set: every function's `proved_i` (`claims[i]`: what
+/// the function `i` states).
+pub fn set_proved_all_theorem(claims: &[Claim], assuming: Assuming) -> String {
+    let n = claims.len();
     let stmts: Vec<String> = (0..n)
-        .map(|i| format!("({})", proved_stmt(i, stops[i])))
+        .map(|i| format!("({})", proved_stmt(i, claims[i])))
         .collect();
     let app = if assuming.any() { " hA" } else { "" };
     let mut proof = format!("proved_{} T{app}", n - 1);
@@ -726,23 +811,23 @@ pub fn set_proved_all_theorem(stops: &[bool], assuming: Assuming) -> String {
     )
 }
 
-/// The theorems of a set module, in the order the module states them (`stops[i]`: the function `i`
-/// has stops).
-fn set_theorems(stops: &[bool], assuming: Assuming) -> Vec<(String, String)> {
+/// The theorems of a set module, in the order the module states them (`claims[i]`: what the
+/// function `i` states).
+fn set_theorems(claims: &[Claim], assuming: Assuming) -> Vec<(String, String)> {
     let chk = set_chk(assuming);
     let mut v = vec![
         ("disjoint".to_string(), DISJOINT_THEOREM.to_string()),
         ("chk".to_string(), chk.to_string()),
         ("loaded".to_string(), LOADED_THEOREM.to_string()),
     ];
-    for (i, st) in stops.iter().enumerate() {
-        v.push((format!("meets_{i}"), set_meets_theorem(i, assuming, *st)));
+    for (i, c) in claims.iter().enumerate() {
+        v.push((format!("meets_{i}"), set_meets_theorem(i, assuming, *c)));
         v.push((format!("pre_sat_{i}"), set_pre_sat_theorem(i, assuming)));
-        v.push((format!("proved_{i}"), set_proved_theorem(i, assuming, *st)));
+        v.push((format!("proved_{i}"), set_proved_theorem(i, assuming, *c)));
     }
     v.push((
         "proved".to_string(),
-        set_proved_all_theorem(stops, assuming),
+        set_proved_all_theorem(claims, assuming),
     ));
     v
 }
@@ -759,23 +844,41 @@ fn set_chk(assuming: Assuming) -> &'static str {
 /// [`audit`] for the module of a closed set: nothing banned, and exactly the theorems
 /// [`set_module`] writes (the same ones for each function, indexed), each once. `stops[i]` are the
 /// stops of the function `i` (unit U20b): `def stops_i` must be exactly that list when it is not
-/// empty, and `meets_i` and `proved_i` state `MeetsStop` with it.
-pub fn audit_set(text: &str, stops: &[Vec<u32>], assumed: &[Assumed]) -> Result<(), String> {
+/// empty, and `meets_i` and `proved_i` state `MeetsStop` with it. (Unit U23b) `partial[i]`: the
+/// function `i` is `partial` (its record's signature is); then `def stops_i` is there even when
+/// empty, `sig_i` says `isPartial := true`, and `meets_i` and `proved_i` state `MeetsP`.
+pub fn audit_set(
+    text: &str,
+    stops: &[Vec<u32>],
+    partial: &[bool],
+    assumed: &[Assumed],
+) -> Result<(), String> {
     if stops.is_empty() {
         return Err("a set module has at least one function".into());
+    }
+    if partial.len() != stops.len() {
+        return Err("the audit needs whether each function is `partial`".into());
     }
     if let Some(w) = BANNED.iter().find(|w| has_word(text, w)) {
         return Err(format!("the generated module contains `{w}`"));
     }
+    let claims: Vec<Claim> = stops
+        .iter()
+        .zip(partial)
+        .map(|(st, p)| Claim::of(st, *p))
+        .collect();
     let defs: Vec<String> = stops
         .iter()
+        .zip(&claims)
         .enumerate()
-        .filter(|(_, st)| !st.is_empty())
-        .map(|(i, st)| stops_def(&format!("_{i}"), st))
+        .filter(|(_, (_, c))| c.has_stops())
+        .map(|(i, (st, _))| stops_def(&format!("_{i}"), st))
         .collect();
     audit_stops(text, &defs)?;
-    let has: Vec<bool> = stops.iter().map(|st| !st.is_empty()).collect();
-    let theorems = set_theorems(&has, Assuming::of(assumed));
+    for (i, p) in partial.iter().enumerate() {
+        audit_partial(text, &format!("def sig_{i} :"), *p)?;
+    }
+    let theorems = set_theorems(&claims, Assuming::of(assumed));
     if !assumed.is_empty() {
         // the list of assumed callees and their signatures are what the hypothesis is about
         let defs = std::iter::once(("the `assumed` list".to_string(), assumed_def(assumed))).chain(
@@ -833,7 +936,8 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
     let n = members.len();
     let mode = Assuming::of(assumed);
     let assuming = mode.any();
-    let has: Vec<bool> = members.iter().map(|m| !m.f.stops.is_empty()).collect();
+    let claims: Vec<Claim> = members.iter().map(|m| Claim::of_fn(m.f)).collect();
+    let has: Vec<bool> = claims.iter().map(|c| c.has_stops()).collect();
     let mut s = String::new();
     let names: Vec<String> = members.iter().map(|m| comment_safe(&m.f.name)).collect();
     let ok = format!("Prog.ok{}", mode.infix());
@@ -934,11 +1038,15 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
                 s,
                 "/-- The stops `{}` calls or jumps to (functions that never return to their caller: {}). -/\n{}\n",
                 names[i],
-                f.stops
-                    .iter()
-                    .map(|(_, n)| comment_safe(n))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                if f.stops.is_empty() {
+                    "none".to_string()
+                } else {
+                    f.stops
+                        .iter()
+                        .map(|(_, n)| comment_safe(n))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
                 stops_def(&format!("_{i}"), &f.stop_addrs())
             );
         }
@@ -980,21 +1088,22 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
             s,
             "/-- `{}` meets its signature{} on its full region, for every meaning of tokens. -/\n{}\n\n/-- The witness: a valuation of the parameters, an sp and an ra. -/\n{}\n\n/-- `meets_{i}` is not vacuous: some entry state satisfies the precondition. -/\n{}\n\n/-- All three. -/\n{}\n",
             names[i],
-            if has[i] {
-                " or reaches one of its stops"
-            } else {
-                ""
+            match claims[i] {
+                Claim::Meets => "",
+                Claim::Stop => " or reaches one of its stops",
+                Claim::Partial =>
+                    " without termination (every prefix of every run is safe) or reaches one of its stops",
             },
-            set_meets_theorem(i, mode, has[i]),
+            set_meets_theorem(i, mode, claims[i]),
             wit_n(m.witness, i),
             set_pre_sat_theorem(i, mode),
-            set_proved_theorem(i, mode, has[i])
+            set_proved_theorem(i, mode, claims[i])
         );
     }
     let _ = writeln!(
         s,
         "/-- Every function of the set. -/\n{}\n",
-        set_proved_all_theorem(&has, mode)
+        set_proved_all_theorem(&claims, mode)
     );
     let _ = writeln!(s, "#print axioms proved\nend {module}");
     s

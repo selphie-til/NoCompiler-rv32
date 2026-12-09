@@ -71,6 +71,16 @@
 //! `proved_may_stop` and its row and ledger entry list `stops` (name, address). The other functions
 //! of the set are `proved` as before. With assumed callees the result stays `proved_assuming`, and
 //! the line and the row list the stops too.
+//!
+//! (Unit U23b) A function whose signature is `partial` states `MeetsP ... stops` (it meets its
+//! signature without termination, or reaches one of its stops: every prefix of every run is safe,
+//! and a run that returns does so as the signature says), and its result is `proved_may_loop
+//! (loops NAME+OFF@ADDR, ...; ...)`, exit 0: the `loops` are the heads of its loops without
+//! `decreases` (the record's, not trusted). Its row's `result` is `proved_may_loop` and its row and
+//! ledger entry list `loops` (function, offset, address), and `stops` when it has them. The order of
+//! the words is `proved_assuming` > `proved_may_loop` > `proved_may_stop` > `proved`: with assumed
+//! callees the result stays `proved_assuming`, and the line and the row list the loops too.
+//! `proved` and `proved_may_stop` still mean that every run returns (or stops).
 //! Exit 0 proved, 1 not proved, 2 usage, 3 invalid input.
 
 use super::{Args, Opts, ident, rel, run_job};
@@ -148,6 +158,9 @@ struct Entry<'a> {
     globals: nocompiler_typed::rv32::check::Globals,
     /// (Unit U20b) The stops its theorem names (address, name).
     stops: Vec<(u32, String)>,
+    /// (Unit U23b) `Some` for a `partial` function: the heads of its loops without `decreases`
+    /// (offset, address), and the line's text for them.
+    loops: Option<(Vec<(u32, u32)>, String)>,
 }
 
 fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
@@ -180,6 +193,11 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
             io: m.io_blocks(),
             globals: m.globals(),
             stops: m.record.stops.clone(),
+            loops: m
+                .record
+                .sig
+                .partial
+                .then(|| (m.record.spins(), cli::loops_text(&m.record))),
         })
         .collect();
     let n = set.members.len();
@@ -254,14 +272,15 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                 witnesses[0].as_ref().ok(),
                 &format!("RV32Prove.{id}"),
             );
-            let audit = lean::audit(&text, &m.record.stop_addrs());
+            let audit = lean::audit(&text, &m.record.stop_addrs(), m.record.sig.partial);
             (id, text, audit)
         } else {
             let id = format!("set_{first}");
             let text =
                 lean::set_module(&parts, &set.assumed, &set.image, &format!("RV32Prove.{id}"));
             let stops: Vec<Vec<u32>> = set.members.iter().map(|m| m.record.stop_addrs()).collect();
-            let audit = lean::audit_set(&text, &stops, &set.assumed);
+            let partial: Vec<bool> = set.members.iter().map(|m| m.record.sig.partial).collect();
+            let audit = lean::audit_set(&text, &stops, &partial, &set.assumed);
             (id, text, audit)
         };
         let theorem = format!("RV32Prove.{id}.proved");
@@ -320,6 +339,26 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     row.insert("result".into(), json!("proved_may_stop"));
                 }
             }
+            if let Some((spins, _)) = &e.loops {
+                row.insert(
+                    "loops".into(),
+                    Value::Array(
+                        spins
+                            .iter()
+                            .map(|(off, a)| {
+                                json!({
+                                    "function": e.name,
+                                    "offset": format!("{off:#x}"),
+                                    "address": format!("{a:#010x}"),
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+                if proved && !assuming {
+                    row.insert("result".into(), json!("proved_may_loop"));
+                }
+            }
             rows.push(("checked", row));
         }
         if proved {
@@ -349,11 +388,19 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                 axioms.join(", ")
             };
             for e in &entries {
-                let word = if !assuming && !e.stops.is_empty() {
+                let word = if assuming {
+                    word
+                } else if e.loops.is_some() {
+                    "proved_may_loop"
+                } else if !e.stops.is_empty() {
                     "proved_may_stop"
                 } else {
                     word
                 };
+                let loops = e
+                    .loops
+                    .as_ref()
+                    .map_or(String::new(), |(_, text)| format!("{text}; "));
                 let stops = if e.stops.is_empty() {
                     String::new()
                 } else {
@@ -383,7 +430,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                     .strip_prefix("; ")
                     .map_or(String::new(), |t| format!("{t}; "));
                 println!(
-                    "{}: {word} ({stops}{assumes}{closed}{notes}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
+                    "{}: {word} ({loops}{stops}{assumes}{closed}{notes}theorem {theorem}; axioms {axioms}; {secs:.1} s{peak})",
                     e.name
                 );
             }
@@ -495,12 +542,17 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
         let result = row.get("result").and_then(Value::as_str);
         let assuming = result == Some("proved_assuming");
         let may_stop = row.get("stops").is_some();
+        // (U23b) a `partial` function: its theorem is `MeetsP`
+        let may_loop = row.get("loops").is_some();
         // (U20c) an assumed callee that may stop makes the hypothesis `MeetsStop`
         let assumes_stop = row
             .get("assumes")
             .and_then(Value::as_array)
             .is_some_and(|v| v.iter().any(|a| a.get("stops").is_some()));
-        let proved = result == Some("proved") || result == Some("proved_may_stop") || assuming;
+        let proved = result == Some("proved")
+            || result == Some("proved_may_stop")
+            || result == Some("proved_may_loop")
+            || assuming;
         let name = row.get("function").cloned().unwrap_or(Value::Null);
         let mut e = Map::new();
         e.insert("name".into(), name);
@@ -508,6 +560,8 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
             "status".into(),
             json!(if assuming {
                 "proved_assuming"
+            } else if proved && may_loop {
+                "proved_may_loop"
             } else if proved && may_stop {
                 "proved_may_stop"
             } else if proved {
@@ -523,7 +577,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
             }
         }
         e.insert("kernel".into(), Value::Object(kernel));
-        for key in ["globals", "peripherals", "stops"] {
+        for key in ["globals", "peripherals", "stops", "loops"] {
             if let Some(v) = row.get(key) {
                 e.insert(key.into(), v.clone());
             }
@@ -547,7 +601,9 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
                         } else {
                             ""
                         },
-                        if may_stop {
+                        if may_loop {
+                            "Meets code fn.fullDom fn.entry T fn.sig, or for a function with stops MeetsStop code fn.fullDom fn.entry T fn.sig stops, or for a `partial` function MeetsP code fn.fullDom fn.entry T fn.sig stops (this one: without termination, every prefix of every run is safe and a run that returns does so as its signature says, or it reaches one of `stops`, if any)"
+                        } else if may_stop {
                             "Meets code fn.fullDom fn.entry T fn.sig, or for a function with stops MeetsStop code fn.fullDom fn.entry T fn.sig stops (this one: it meets its signature or reaches one of `stops`)"
                         } else {
                             "Meets code fn.fullDom fn.entry T fn.sig"
@@ -566,7 +622,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature); proved_may_stop: as proved, but the function's theorem is MeetsStop with its `stops` (name, address: the firmware's abort and __assert_func it calls or jumps to on a path the facts allow): every run returns as its signature says or reaches the entry of one of them, which never returns to the caller on the chip (docs/isa/trust.md, ABORT-1); proved still means that every run returns; a caller's stops include its callees' (unit U20c), and an assumed callee's `stops` (in `callees_assumed`, the ones the screen found) make the hypothesis MeetsStop with them",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature); proved_may_stop: as proved, but the function's theorem is MeetsStop with its `stops` (name, address: the firmware's abort and __assert_func it calls or jumps to on a path the facts allow): every run returns as its signature says or reaches the entry of one of them, which never returns to the caller on the chip (docs/isa/trust.md, ABORT-1); proved still means that every run returns; a caller's stops include its callees' (unit U20c), and an assumed callee's `stops` (in `callees_assumed`, the ones the screen found) make the hypothesis MeetsStop with them; proved_may_loop: the function's signature is `partial`, and its theorem is MeetsP with its stops (an empty list when it has none): every prefix of every run is safe (inside the function's permissions, never stuck, sp kept), and a run that leaves the function has returned as its signature says or reached one of its stops; it does not say that the function returns: a run may go on for ever (docs/isa/trust.md, Results that may not terminate); `loops` lists the heads of its loops without `decreases` (function, offset, address), taken from the untrusted record (the theorem does not say that only those may spin); proved and proved_may_stop still mean that every run returns or stops; with assumed callees the result is proved_assuming and `loops` is listed too",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;
