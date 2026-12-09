@@ -2369,6 +2369,13 @@ FIXTURE_PROVED_LOOP_ROM = {
     "rtc_clk_fast_src_set": ((), ("__call_ets_delay_us",), ("abort",)),
     "rtc_clk_cpu_set_to_default_config": ((), ("rtc_clk_cpu_freq_to_xtal",), ("abort", "__assert_func")),
     "rtc_clk_cpu_freq_set_xtal": ((), ("rtc_clk_cpu_set_to_default_config",), ("abort", "__assert_func")),
+    # U23d: the ROM's leaves that the model newly counts, each waiting for a peripheral bit (`tests/rv32/fixtures/`)
+    "phy_pwdet_wait_idle": ((0x4000462C,), (), ()),
+    "phy_wait_freq_set_busy": ((0x40002C90,), (), ()),
+    "usb_serial_device_rx_one_char_block": ((0x400250B0,), (), ()),
+    "ets_efuse_read": ((0x4001F126, 0x4001F12E), (), ()),
+    "ets_sha_enable": ((0x4002616E,), (), ()),
+    "uart_hal_init_reset": ((0x40038A00, 0x40038A34), (), ()),
 }
 # (U23c) Assumed with a `partial` signature only: the screen refuses its loop's CSR read for a total one (U19b) and
 # accepts it for a `partial` one (`rtc_dig_clk8m_enable --assume ets_delay_us=...`, measured `proved_assuming`)

@@ -1,0 +1,16 @@
+# uart_hal_init_reset from esp32c61_rev100_rom.elf (0x400389d8, 102 bytes, mask ROM): for UART n = 0 (PCR + 0x0) or
+# n = 1 (PCR + 0xC) enables the clock, pulses the reset bit and waits until bit 2 is set; other n return at once.
+# The loop reads a peripheral word that the model lets hold any value after every step: nothing says it ends, so
+# the function is `partial` and its `inv` has no `decreases` (unit U23d). The theorem is `MeetsP`. Safety only.
+#: partial fn uart_hal_init_reset [n]
+#:   in     a0: int(n)
+#:   stack  0
+
+[at .Luart_hal_init_reset_28]
+#: inv [] a5: int(0x60096000)
+
+[at .Luart_hal_init_reset_5c]
+#: inv [] a4: int(0x60096000)
+
+[at .Luart_hal_init_reset_64]
+#: join []
