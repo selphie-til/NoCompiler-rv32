@@ -526,13 +526,15 @@ macOS arm64、`safe prove --mem 4G --timeout 600`、1 つずつ順に（`/usr/bi
 
 | 集合 | 結果 | 時間 | 最大 RSS |
 | --- | --- | --- | --- |
-| `spi_flash_hal_poll_cmd_done`（葉） | `proved_may_loop`（`loops +0x2@0x408024d4`） | 12.4 秒（初回。キャッシュが冷えていた） | 1.46 GB |
+| `spi_flash_hal_poll_cmd_done`（葉） | `proved_may_loop`（`loops +0x2@0x408024d4`） | 12.4 秒（再実行で 11.7 秒。下） | 1.46 GB |
 | `spi_flash_hal_gpspi_poll_cmd_done`（葉） | `proved_may_loop`（`loops +0x2@0x40801fa2`） | 1.7 秒 | 1.48 GB |
 | `rtc_clk_cpu_freq_to_xtal` + ROM の `ets_update_cpu_frequency`（`--rom`、3 関数） | `proved_may_loop`（`loops +0x58@0x40800d56`、`stops abort`）。ほかの 2 つは `proved` | 7.6 秒 | 2.97 GB |
 | `rtc_clk_cpu_freq_to_rc_fast` + 同上（3 関数） | `proved_may_loop`（`loops +0x4a@0x40803586`）。ほかの 2 つは `proved` | 7.0 秒 | 2.66 GB |
 | `vPortYield` の 7 関数 | `vPortYield` が `proved_may_loop`（`loops +0x26@0x4080482e`、`stops __assert_func`）。`vPortYieldFromISR`、`vPortEnterCritical`、`vPortClearInterruptMaskFromISR` は `proved`、`esp_crosscore_int_send_yield`、`esp_crosscore_int_send`、`vPortExitCritical` は `proved_may_stop`（前と同じ） | 10.5 秒 | 3.07 GB |
 
-5 関数とも公理は `propext`、`Classical.choice`、`Quot.sound`。CLI のテスト `safe_prove_proves_functions_that_may_loop` は 7 関数の集合と、4 つの対象と ROM の callee を合わせた 6 関数の集合（2 回の Lean）を証明し、行、`--out` の行、台帳を確かめる（87 秒、最大 RSS 2.89 GB）。
+5 関数とも公理は `propext`、`Classical.choice`、`Quot.sound`。`partial` の関数が total の callee を仮定する経路も、`rtc_clk_cpu_freq_to_rc_fast` に `--assume ets_update_cpu_frequency=...`（`--rom`）を付けて確かめた。モジュールは `Prog.soundAP` で `MeetsP` を述べ、結果は `proved_assuming (loops rtc_clk_cpu_freq_to_rc_fast+0x4a@0x40803586; assumes ...)`（5.8 秒、最大 RSS 2.68 GB）。CLI のテスト `safe_prove_proves_functions_that_may_loop` は 7 関数の集合、4 つの対象と ROM の callee を合わせた 6 関数の集合、この仮定の場合（3 回の Lean）を証明し、行、`--out` の行、台帳を確かめる（51 秒）。
+
+`spi_flash_hal_poll_cmd_done` だけは、実時間 12.4 秒と 11.7 秒に対して user 0.7 秒、sys 1.2〜1.3 秒で、待ち時間の原因は分からない（同じ形の `spi_flash_hal_gpspi_poll_cmd_done` は 1.7 秒）。測ったときのスワップの使用は 3.26 GB / 4 GB と 3.47 GB / 5 GB だった。
 
 ### 確かめたこと
 
@@ -558,7 +560,8 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 ### 分からないこと、確かめていないこと
 
 - (v1) の発見法は、記録が示す道があるかだけを見る。値の上で通らない道（変わらないレジスタを待つループ）は除かない（`trust.md` に書いた）。
-- `spi_flash_hal_poll_cmd_done` の 12.4 秒は初回の値で、2 回目以降は測っていない。
+- `spi_flash_hal_poll_cmd_done` の実時間が CPU 時間より 10 秒ほど長い理由（上）。
+- 仮定の callee を持つ集合のモジュールの冒頭の注釈は、`partial` の関数があっても「`Prog.soundA` turns the accepted set into `Meets`」のまま（定理の文面と監査は `MeetsP` と `Prog.soundAP`）。注釈は監査の対象外で、total の関数のモジュールの文面を変えないために直していない。
 
 ## 出典
 

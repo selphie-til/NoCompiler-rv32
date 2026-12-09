@@ -4409,8 +4409,9 @@ type Member = (
 /// `proved_may_loop` with the heads of those loops, and the status is 0. `vPortYield` waits for its
 /// own cross-core interrupt in the closed set of 7, whose other functions stay `proved` or
 /// `proved_may_stop`; the two SPI waits and the two clock switches (with the ROM's
-/// `ets_update_cpu_frequency`, `--rom`) are one closed set. Without `partial` the loop head needs
-/// `decreases`. Two Lean runs. Needs Lean.
+/// `ets_update_cpu_frequency`, `--rom`) are one closed set, and one of them is proved again with the
+/// ROM callee assumed (`proved_assuming` with its loop). Without `partial` the loop head needs
+/// `decreases`. Three Lean runs. Needs Lean.
 #[test]
 fn safe_prove_proves_functions_that_may_loop() {
     const TEST: &str = "safe_prove_proves_functions_that_may_loop";
@@ -4553,6 +4554,51 @@ fn safe_prove_proves_functions_that_may_loop() {
             "{led}"
         );
     }
+    // a `partial` function with its ROM callee assumed: `Prog.soundAP`, the word stays
+    // `proved_assuming`, and the line and the row still list the loop
+    let rc = fixture_ann("rtc_clk_cpu_freq_to_rc_fast");
+    let assume = format!(
+        "ets_update_cpu_frequency={}",
+        fixture_ann("ets_update_cpu_frequency")
+    );
+    let rows = dir.path("assume.jsonl");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--rom",
+        &rom,
+        "--function",
+        "rtc_clk_cpu_freq_to_rc_fast",
+        "--ann",
+        &rc,
+        "--assume",
+        &assume,
+        "--out",
+        &rows,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let line = text.lines().next().unwrap();
+    assert!(
+        line.starts_with("rtc_clk_cpu_freq_to_rc_fast: proved_assuming (loops rtc_clk_cpu_freq_to_rc_fast+0x4a@0x40803586; assumes ets_update_cpu_frequency@0x4001bf8c: ")
+            && line.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+    let r: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r["result"], "proved_assuming", "{r}");
+    assert_eq!(
+        r["loops"],
+        serde_json::json!([{ "function": "rtc_clk_cpu_freq_to_rc_fast", "offset": "0x4a", "address": "0x40803586" }]),
+        "{r}"
+    );
     // without `partial`, the loop head needs `decreases`
     let bare = dir.path("bare.ann");
     std::fs::write(
