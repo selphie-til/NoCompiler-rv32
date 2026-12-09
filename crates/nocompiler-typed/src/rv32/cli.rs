@@ -246,21 +246,20 @@ pub fn stops_text(stops: &[(u32, String)]) -> String {
 }
 
 /// (Unit U23b) `loops NAME+OFF@ADDR, ...` for a `partial` function: the heads of its loops without
-/// `decreases` (an untrusted record; the theorem does not say that only these may spin), or `loops
-/// none` when every loop of it has a measure.
+/// `decreases` (an untrusted record; the theorem does not say that only these may spin), then
+/// (unit U23c) `via CALLEE` for each `partial` callee it calls or tail-calls, or `loops none` when
+/// it has neither.
 pub fn loops_text(f: &check::Fn) -> String {
-    let spins = f.spins();
-    if spins.is_empty() {
+    let items: Vec<String> = f
+        .spins()
+        .iter()
+        .map(|(off, a)| format!("{}+{off:#x}@{a:#010x}", f.name))
+        .chain(f.partial_callees().iter().map(|n| format!("via {n}")))
+        .collect();
+    if items.is_empty() {
         return "loops none".into();
     }
-    format!(
-        "loops {}",
-        spins
-            .iter()
-            .map(|(off, a)| format!("{}+{off:#x}@{a:#010x}", f.name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
+    format!("loops {}", items.join(", "))
 }
 
 /// `; loops ...` for a `partial` function (unit U23b), or nothing.

@@ -39,7 +39,9 @@
 //!    and since unit U15a of a global variable, is an arbitrary word in the model, so a loop that
 //!    waits for a status bit or a flag may never end, and the contract, which says the callee
 //!    returns, could not hold. A value read once before a loop is not looked at. (unit U19b) The
-//!    same holds of a CSR read: no CSR instruction that reads its CSR is inside a loop;
+//!    same holds of a CSR read: no CSR instruction that reads its CSR is inside a loop. (Unit U23c)
+//!    Not for a `partial` signature: its hypothesis `MeetsP` does not say that the callee returns,
+//!    so a waiting loop does not make it false (item 4 still asks for a way out of every loop);
 //! 7. (unit U15d) no instruction reachable from the entry writes gp (`Effect::writes_gp`). This is
 //!    the checker's rule `[gp]` applied to the callee's bytes: ESP-IDF's interrupt entry does not
 //!    set gp and its handlers address global variables from it. A callee that writes gp and puts it
@@ -69,7 +71,7 @@ use nocompiler_rv::rv32::Instr;
 use nocompiler_rv::rv32_elf::Code;
 
 /// What the screen checks, for the message of a refusal and the documentation.
-pub const WHAT: &str = "every parcel decodes, and every CSR instruction reads only a CSR of csrRead and writes only mintthresh; no call, tail call or jump through a register (only `ret`, and a call or jump to a stop, abort or __assert_func of the image, which ends the path); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` or a stop is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) and no CSR read is inside a loop; no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
+pub const WHAT: &str = "every parcel decodes, and every CSR instruction reads only a CSR of csrRead and writes only mintthresh; no call, tail call or jump through a register (only `ret`, and a call or jump to a stop, abort or __assert_func of the image, which ends the path); every branch and jump lands inside the symbol and control cannot run off its end; a `ret` is reachable and from every reachable instruction a `ret` or a stop is reachable; every load or store at a constant address in the peripheral window 0x60000000..0x600cffff is a 4-aligned `lw`, or a 4-aligned `sw` outside the blocks of ioDeny; no load at a constant address (the window or a global variable) and no CSR read is inside a loop, unless the signature is `partial` (its hypothesis does not say that the callee returns); no instruction writes gp; every other load or store at a constant address (gp is the constant of `in gp`; without it a gp-relative access is refused) is aligned and lies inside the signature's global variables (constant-range borrows), read-write ones for a store. It is a heuristic over the disassembly, not a proof";
 
 /// The region the assumed contract is about: the symbol's own bytes.
 pub fn dom(code: &Code) -> Dom {
@@ -308,8 +310,13 @@ pub fn screen(
         }
     }
     // a loop is a backward branch or jump (every other edge goes forward) from `n` to `t`; a read
-    // between the two is taken to be in the loop
-    for (n, ss) in succs.iter().enumerate().filter(|(n, _)| reach[*n]) {
+    // between the two is taken to be in the loop. (U23c) A `partial` contract does not say that the
+    // callee returns, so a loop that waits on a read does not make it false
+    for (n, ss) in succs
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| reach[*n] && !sig.partial)
+    {
         for &t in ss.iter().filter(|t| **t <= n) {
             if let Some(m) = (t..=n)
                 .find(|m| matches!(insns[*m].1.instr, Instr::Csr(op, rd, _, _) if op.reads(rd)))
@@ -589,6 +596,29 @@ mod tests {
         // the same loop on a register that is not a known constant reads no window the screen sees
         let ram = [LI_A0_1, C_LW_A4, BEQZ_A4_BACK, RET];
         assert_eq!(screen_bare(&code(&ram)), Ok(()));
+    }
+
+    #[test]
+    fn a_partial_signature_lets_a_loop_wait_on_the_window_or_a_csr() {
+        // (unit U23c) the polling loop of `a_loop_that_reads_the_window_is_refused`, with a `partial`
+        // signature: its hypothesis `MeetsP` does not say that the callee returns
+        let partial = |body: &str| {
+            let text = format!("#: partial fn f []\n{body}#:   stack 0\n");
+            let a = super::super::ann::parse(&text, "f").unwrap();
+            super::super::infer::signature("f", &a).unwrap()
+        };
+        let poll = [&LUI_PCR[..], &[C_LW_A4, BEQZ_A4_BACK, RET]].concat();
+        assert_eq!(screen_sig(&code(&poll), &partial("")), Ok(()));
+        // ets_delay_us's wait: csrr a4, mcycle; L: csrr a5, mcycle; sub a5, a5, a4; bltu a5, a0, L;
+        // ret. Refused with a total signature, passed with a `partial` one
+        let delay = [0x2773, 0xb000, 0x27f3, 0xb000, 0x8f99, 0xede3, 0xfea7, RET];
+        let e = screen_bare(&code(&delay)).unwrap_err();
+        assert!(e.contains("reads a CSR inside the loop"), "{e}");
+        assert_eq!(screen_sig(&code(&delay), &partial("")), Ok(()));
+        // item 4 still holds: `j .` after the read has no way out, `partial` or not
+        let stuck = [&LUI_PCR[..], &[C_LW_A4, J_SELF]].concat();
+        let e = screen_sig(&code(&stuck), &partial("")).unwrap_err();
+        assert!(e.contains("no return path"), "{e}");
     }
 
     // vTaskSuspendAll: lui a4, 0x40809; c.lw a5, 0(a4); c.addi a5, 1; c.sw a5, 0(a4); ret

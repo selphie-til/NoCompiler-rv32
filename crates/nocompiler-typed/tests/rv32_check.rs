@@ -3114,44 +3114,139 @@ fn a_partial_function_needs_an_exit_from_every_live_point() {
     assert!(partial_fn("wait", true, "").unwrap().outcome.accepted());
 }
 
-/// A `partial` callee is refused at the call, and a `partial` assumed callee before that (callees
-/// are total in unit U23b).
+/// (Unit U23c) A `partial` callee needs a `partial` caller: a total caller is refused at the call
+/// (closed set or assumed callee), and a `partial` caller is accepted with the callee listed in its
+/// `partial_callees`.
 #[test]
-fn a_callee_is_not_partial() {
-    let mut a = ann("vPortEnterCritical");
-    a = mutate(
-        &a,
+fn a_partial_callee_needs_a_partial_caller() {
+    let callee = mutate(
+        &ann("vPortEnterCritical"),
         "#: fn vPortEnterCritical",
         "#: partial fn vPortEnterCritical",
     );
-    let fns = vec![
-        ("esp_crosscore_int_send", ann("esp_crosscore_int_send")),
-        ("vPortEnterCritical", a.clone()),
+    let total = ann("esp_crosscore_int_send");
+    let caller = mutate(
+        &total,
+        "#: fn esp_crosscore_int_send",
+        "#: partial fn esp_crosscore_int_send",
+    );
+    let rest = [
         ("vPortExitCritical", ann("vPortExitCritical")),
         (
             "vPortClearInterruptMaskFromISR",
             ann("vPortClearInterruptMaskFromISR"),
         ),
     ];
-    let (name, rule, _, msg) = set_refused(&fns);
+    let set = |first: &str| {
+        let mut fns = vec![
+            ("esp_crosscore_int_send", first.to_string()),
+            ("vPortEnterCritical", callee.clone()),
+        ];
+        fns.extend(rest.iter().cloned());
+        fns
+    };
+    let (name, rule, _, msg) = set_refused(&set(&total));
     assert_eq!(
         (name.as_str(), rule),
         ("esp_crosscore_int_send", Rule::Call),
         "{msg}"
     );
-    assert!(msg.contains("`partial`"), "{msg}");
-    let refs: Vec<(&str, &str)> = fns[..1].iter().map(|(n, t)| (*n, t.as_str())).collect();
-    let assumed = [
-        ("vPortEnterCritical", a.as_str()),
-        ("vPortExitCritical", fns[2].1.as_str()),
-    ];
-    match nocompiler_typed::rv32::check_set_assuming(&elf(), &refs, &assumed) {
-        Err((n, Failure::Assume { msg, .. })) => {
-            assert_eq!(n, "vPortEnterCritical");
-            assert!(msg.contains("`partial`"), "{msg}");
+    assert!(
+        msg.contains("`vPortEnterCritical` is `partial`") && msg.contains("must be `partial` too"),
+        "{msg}"
+    );
+    let s = set_of(&set(&caller)).unwrap();
+    assert!(s.members.iter().all(|m| m.outcome.accepted()));
+    assert_eq!(
+        s.members[0].record.partial_callees(),
+        vec!["vPortEnterCritical"]
+    );
+    // the callee assumed: refused at the call from a total caller, accepted from a `partial` one
+    let assumed = [("vPortEnterCritical", callee.as_str())];
+    for (text, ok) in [(&total, false), (&caller, true)] {
+        let s = nocompiler_typed::rv32::check_set_assuming(
+            &elf(),
+            &[
+                ("esp_crosscore_int_send", text.as_str()),
+                (rest[0].0, rest[0].1.as_str()),
+                (rest[1].0, rest[1].1.as_str()),
+            ],
+            &assumed,
+        )
+        .unwrap();
+        let m = &s.members[0];
+        assert_eq!(m.outcome.accepted(), ok, "{:?}", m.outcome.rejects);
+        if !ok {
+            assert_eq!(m.outcome.rejects[0].rule, Rule::Call);
+            assert!(m.outcome.rejects[0].msg.contains("`partial`"));
         }
-        other => panic!("{:?}", other.map(|_| ())),
     }
+}
+
+/// (Unit U23c) The text audit of a set module whose assumed callee is `partial`: the hypothesis says
+/// `MeetsP` for a `partial` callee and `MeetsStop` for the others, the theorems come from
+/// `Prog.soundALP`, and the module with the U20c hypothesis instead is refused.
+#[test]
+fn the_text_audit_of_a_module_with_a_partial_assumed_callee() {
+    use nocompiler_typed::rv32::{lean, witness};
+    let callee = mutate(
+        &ann("vPortEnterCritical"),
+        "#: fn vPortEnterCritical",
+        "#: partial fn vPortEnterCritical",
+    );
+    let caller = mutate(
+        &ann("esp_crosscore_int_send"),
+        "#: fn esp_crosscore_int_send",
+        "#: partial fn esp_crosscore_int_send",
+    );
+    let exit = ann("vPortExitCritical");
+    let clear = ann("vPortClearInterruptMaskFromISR");
+    let s = nocompiler_typed::rv32::check_set_assuming(
+        &elf(),
+        &[
+            ("esp_crosscore_int_send", caller.as_str()),
+            ("vPortExitCritical", exit.as_str()),
+            ("vPortClearInterruptMaskFromISR", clear.as_str()),
+        ],
+        &[("vPortEnterCritical", callee.as_str())],
+    )
+    .unwrap();
+    assert!(
+        s.members.iter().all(|m| m.outcome.accepted()),
+        "{:?}",
+        s.members
+            .iter()
+            .map(|m| &m.outcome.rejects)
+            .collect::<Vec<_>>()
+    );
+    let ws: Vec<witness::Witness> = s
+        .members
+        .iter()
+        .map(|m| witness::find_in(&m.record, &s.image).unwrap())
+        .collect();
+    let parts: Vec<lean::Member> = s
+        .members
+        .iter()
+        .zip(&ws)
+        .map(|(m, w)| lean::Member {
+            f: &m.record,
+            witness: w,
+        })
+        .collect();
+    let text = lean::set_module(&parts, &s.assumed, &s.image, "SetAssumeLoop");
+    let stops: Vec<Vec<u32>> = s.members.iter().map(|m| m.record.stop_addrs()).collect();
+    let partial: Vec<bool> = s.members.iter().map(|m| m.record.sig.partial).collect();
+    assert_eq!(partial, vec![true, false, false]);
+    assert_eq!(lean::audit_set(&text, &stops, &partial, &s.assumed), Ok(()));
+    assert!(text.contains(lean::ASSUME_LOOP_HYP));
+    assert!(text.contains("NoCompiler.RV32.Prog.soundALP code T assumed hA prog chk fn_0"));
+    assert!(text.contains("NoCompiler.RV32.Prog.okAS code assumed prog = true"));
+    // the U20c hypothesis (`MeetsStop` for every assumed callee) and its theorem
+    let stop = text
+        .replace(lean::ASSUME_LOOP_HYP, lean::ASSUME_STOP_HYP)
+        .replace("Prog.soundALP", "Prog.soundASP");
+    assert_ne!(stop, text);
+    assert!(lean::audit_set(&stop, &stops, &partial, &s.assumed).is_err());
 }
 
 /// The text audit of a `partial` function's module: `MeetsP` with `def stops`, and `isPartial :=

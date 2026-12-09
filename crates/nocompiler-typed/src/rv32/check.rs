@@ -2023,9 +2023,6 @@ impl Fn {
                 ));
             }
         }
-        if g.partial {
-            return Err("it is `partial`".into());
-        }
         let mut scope: std::collections::BTreeSet<Var> = g.params.iter().copied().collect();
         let in_params = |vs: &std::collections::BTreeSet<Var>| vs.iter().all(|v| scope.contains(v));
         for (r, e) in &g.ins {
@@ -2637,6 +2634,7 @@ impl Fn {
                 c.name
             )));
         }
+        self.partial_callee_ok(c).map_err(bad)?;
         self.callee_stops_ok(c).map_err(bad)?;
         if t % 2 != 0 {
             return Err(bad(format!("the call target {t:#010x} is odd")));
@@ -3019,6 +3017,7 @@ impl Fn {
                 c.name
             )));
         }
+        self.partial_callee_ok(c).map_err(bad)?;
         self.callee_stops_ok(c).map_err(bad)?;
         if t % 2 != 0 {
             return Err(bad(format!("the target {t:#010x} is odd")));
@@ -3086,6 +3085,29 @@ impl Fn {
             )
         })?;
         Ok(())
+    }
+
+    /// (Unit U23c, design question 3 (o1)) A `partial` callee only for a `partial` caller
+    /// (`Prog.okAS` decides it on the table): a total caller's theorem uses its callees' `MeetsStop`,
+    /// a `partial` caller's only their `MeetsP`.
+    fn partial_callee_ok(&self, c: &Callee) -> Result<(), String> {
+        if c.sig.partial && !self.sig.partial {
+            return Err(format!(
+                "the callee `{}` is `partial` (its theorem does not say that it returns), so this function must be `partial` too (`#: partial fn ...`): a theorem that says it returns cannot rest on a callee that may not",
+                c.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// (Unit U23c) The `partial` callees of the table (callees that may not return), by name: a
+    /// `partial` caller's run may go on for ever inside one of them.
+    pub fn partial_callees(&self) -> Vec<&str> {
+        self.callees
+            .iter()
+            .filter(|c| c.sig.partial)
+            .map(|c| c.name.as_str())
+            .collect()
     }
 
     /// (Unit U20c, `Prog.okAS`) A callee's stops are among this function's, and none is in its full

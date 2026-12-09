@@ -80,7 +80,10 @@
 //! ledger entry list `loops` (function, offset, address), and `stops` when it has them. The order of
 //! the words is `proved_assuming` > `proved_may_loop` > `proved_may_stop` > `proved`: with assumed
 //! callees the result stays `proved_assuming`, and the line and the row list the loops too.
-//! `proved` and `proved_may_stop` still mean that every run returns (or stops).
+//! `proved` and `proved_may_stop` still mean that every run returns (or stops). (Unit U23c) A
+//! `partial` function may call or tail-call `partial` callees: the line's `loops` then lists `via
+//! CALLEE` for each, and its row and ledger entry `partial_callees`. An assumed callee may be
+//! `partial`: the hypothesis is then its `MeetsP`.
 //! Exit 0 proved, 1 not proved, 2 usage, 3 invalid input.
 
 use super::{Args, Opts, ident, rel, run_job};
@@ -161,6 +164,8 @@ struct Entry<'a> {
     /// (Unit U23b) `Some` for a `partial` function: the heads of its loops without `decreases`
     /// (offset, address), and the line's text for them.
     loops: Option<(Vec<(u32, u32)>, String)>,
+    /// (Unit U23c) The `partial` callees it calls or tail-calls.
+    partial_callees: Vec<String>,
 }
 
 fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
@@ -198,6 +203,12 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                 .sig
                 .partial
                 .then(|| (m.record.spins(), cli::loops_text(&m.record))),
+            partial_callees: m
+                .record
+                .partial_callees()
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
         })
         .collect();
     let n = set.members.len();
@@ -355,6 +366,9 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                             .collect(),
                     ),
                 );
+                if !e.partial_callees.is_empty() {
+                    row.insert("partial_callees".into(), json!(e.partial_callees));
+                }
                 if proved && !assuming {
                     row.insert("result".into(), json!("proved_may_loop"));
                 }
@@ -577,7 +591,13 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
             }
         }
         e.insert("kernel".into(), Value::Object(kernel));
-        for key in ["globals", "peripherals", "stops", "loops"] {
+        for key in [
+            "globals",
+            "peripherals",
+            "stops",
+            "loops",
+            "partial_callees",
+        ] {
             if let Some(v) = row.get(key) {
                 e.insert(key.into(), v.clone());
             }
@@ -622,7 +642,7 @@ fn write_ledger(path: &str, rows: &[(&'static str, Map<String, Value>)]) -> Resu
     let file = rows.first().and_then(|(_, r)| r.get("file")).cloned();
     let led = json!({
         "checker": "nocompiler safe prove",
-        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature); proved_may_stop: as proved, but the function's theorem is MeetsStop with its `stops` (name, address: the firmware's abort and __assert_func it calls or jumps to on a path the facts allow): every run returns as its signature says or reaches the entry of one of them, which never returns to the caller on the chip (docs/isa/trust.md, ABORT-1); proved still means that every run returns; a caller's stops include its callees' (unit U20c), and an assumed callee's `stops` (in `callees_assumed`, the ones the screen found) make the hypothesis MeetsStop with them; proved_may_loop: the function's signature is `partial`, and its theorem is MeetsP with its stops (an empty list when it has none): every prefix of every run is safe (inside the function's permissions, never stuck, sp kept), and a run that leaves the function has returned as its signature says or reached one of its stops; it does not say that the function returns: a run may go on for ever (docs/isa/trust.md, Results that may not terminate); `loops` lists the heads of its loops without `decreases` (function, offset, address), taken from the untrusted record (the theorem does not say that only those may spin); proved and proved_may_stop still mean that every run returns or stops; with assumed callees the result is proved_assuming and `loops` is listed too",
+        "meaning": "proved: Prog.sound with a kernel proof of Prog.ok on the functions' bytes (standard axioms only), stating Meets for every token meaning and for every function of the closed set, together with a kernel proof that the image's segments are disjoint and that some entry state satisfies each precondition (so Meets is not vacuous); no callee is assumed: each is proved in the same run; proved_assuming: the same theorem under a hypothesis (hA) that each assumed callee (`callees_assumed`: name, address, signature), run on its own bytes in the image, meets its signature, which nothing checks (a callee that accesses a peripheral register in a way the model has no step for, such as a store into a block of ioDeny, touches memory its signature does not name, such as a global variable it has no `global` line for, never returns or breaks its signature makes the hypothesis false and the result vacuous; the Rust screen refuses the visible cases only); rom: when the image holds bytes of the ESP32-C61 mask ROM image (`--rom`; its file, name and sha256), the theorem is about those bytes and the result rests on the chip's mask ROM holding them (docs/isa/trust.md, ROM-1); checked: the Rust checker alone (trusted); rejected: the Rust checker rejects it, or no entry state satisfies the precondition; peripherals: the blocks of the peripheral window (by the names of ESP-IDF reg_base.h) that the Rust checker sees each function read and write, a report that no theorem states; globals: the global variables (the symbols of the `global` lines, or the numbers of a borrow whose base and length are numbers) that the Rust checker sees each function's own loads and stores read and write, a report that no theorem states (the theorem bounds the ranges a function may touch, by its signature); proved_may_stop: as proved, but the function's theorem is MeetsStop with its `stops` (name, address: the firmware's abort and __assert_func it calls or jumps to on a path the facts allow): every run returns as its signature says or reaches the entry of one of them, which never returns to the caller on the chip (docs/isa/trust.md, ABORT-1); proved still means that every run returns; a caller's stops include its callees' (unit U20c), and an assumed callee's `stops` (in `callees_assumed`, the ones the screen found) make the hypothesis MeetsStop with them; proved_may_loop: the function's signature is `partial`, and its theorem is MeetsP with its stops (an empty list when it has none): every prefix of every run is safe (inside the function's permissions, never stuck, sp kept), and a run that leaves the function has returned as its signature says or reached one of its stops; it does not say that the function returns: a run may go on for ever (docs/isa/trust.md, Results that may not terminate); `loops` lists the heads of its loops without `decreases` (function, offset, address), taken from the untrusted record (the theorem does not say that only those may spin); proved and proved_may_stop still mean that every run returns or stops; with assumed callees the result is proved_assuming and `loops` is listed too; partial_callees: the callees of a proved_may_loop function that are `partial` themselves (unit U23c), each listed in the line's `loops` as `via` it (the row's and the entry's `loops` list only the function's own heads); an assumed callee whose signature is `partial` makes the hypothesis MeetsP for it",
         "files": [{ "file": file, "target": "riscv32", "functions": funcs }],
     });
     let text = serde_json::to_string_pretty(&led).map_err(|e| e.to_string())?;

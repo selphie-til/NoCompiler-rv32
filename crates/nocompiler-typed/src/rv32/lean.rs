@@ -611,25 +611,34 @@ pub const ASSUME_HYP: &str = "(hA : ∀ p ∈ assumed, NoCompiler.RV32.Meets cod
 pub const ASSUME_STOP_HYP: &str =
     "(hA : ∀ p ∈ assumed, NoCompiler.RV32.MeetsStop code p.2.2.1 p.1 T p.2.1 p.2.2.2)";
 
+/// (Unit U23c) The same when an assumed callee is `partial`: every assumed callee, run on its own
+/// bytes in `code`, meets its signature without termination or reaches one of its stops when it is
+/// `partial` (`MeetsP`), and meets it or reaches one of its stops when it is not (`MeetsStop`).
+pub const ASSUME_LOOP_HYP: &str = "(hA : ∀ p ∈ assumed, if p.2.1.isPartial then NoCompiler.RV32.MeetsP code p.2.2.1 p.1 T p.2.1 p.2.2.2 else NoCompiler.RV32.MeetsStop code p.2.2.1 p.1 T p.2.1 p.2.2.2)";
+
 /// (Unit U20c) The `chk` of a set with an assumed callee that may stop (`Prog.okAS`): the caller's
 /// stops hold the assumed callee's.
 pub const SET_CHK_ASSUMING_STOP_THEOREM: &str =
     "theorem chk : NoCompiler.RV32.Prog.okAS code assumed prog = true := by decide +kernel";
 
 /// How a set module assumes callees: none, each with `Meets` (unit U9c), or (unit U20c) each with
-/// `MeetsStop` and its stops, when one of them may stop. A set whose assumed callees have no stops
-/// gets the module it got before U20c.
+/// `MeetsStop` and its stops, when one of them may stop, or (unit U23c) `MeetsP` for a `partial`
+/// one and `MeetsStop` for the others, with their stops, when one of them is `partial`. A set
+/// whose assumed callees have no stops and none `partial` gets the module it got before U20c.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Assuming {
     No,
     Meets,
     Stops,
+    Loops,
 }
 
 impl Assuming {
     pub fn of(assumed: &[Assumed]) -> Self {
         if assumed.is_empty() {
             Assuming::No
+        } else if assumed.iter().any(|a| a.sig.partial) {
+            Assuming::Loops
         } else if assumed.iter().all(|a| a.stops.is_empty()) {
             Assuming::Meets
         } else {
@@ -643,21 +652,37 @@ impl Assuming {
 
     /// The hypothesis on the assumed callees.
     fn hyp(self) -> &'static str {
-        if self == Assuming::Stops {
-            ASSUME_STOP_HYP
-        } else {
-            ASSUME_HYP
+        match self {
+            Assuming::Stops => ASSUME_STOP_HYP,
+            Assuming::Loops => ASSUME_LOOP_HYP,
+            _ => ASSUME_HYP,
         }
     }
 
     /// The `Prog` theorems' infix: `A` (`Prog.okA`, `Prog.soundA`) or `AS` (`Prog.okAS`,
-    /// `Prog.soundAS`).
+    /// `Prog.soundAS`); (unit U23c) the set with a `partial` assumed callee is decided by
+    /// `Prog.okAS` too ([`Assuming::sound_infix`] differs).
     fn infix(self) -> &'static str {
         match self {
             Assuming::No => "",
             Assuming::Meets => "A",
-            Assuming::Stops => "AS",
+            Assuming::Stops | Assuming::Loops => "AS",
         }
+    }
+
+    /// The infix of the `Prog.sound` theorems: [`Assuming::infix`], but (unit U23c) `AL`
+    /// (`Prog.soundAL`, `soundALStop`, `soundALP`) when an assumed callee is `partial`.
+    fn sound_infix(self) -> &'static str {
+        if self == Assuming::Loops {
+            "AL"
+        } else {
+            self.infix()
+        }
+    }
+
+    /// The `assumed` list holds each callee's stops (units U20c, U23c).
+    fn with_stops(self) -> bool {
+        matches!(self, Assuming::Stops | Assuming::Loops)
     }
 }
 
@@ -673,7 +698,7 @@ pub fn asig_def(k: usize, a: &Assumed) -> String {
 /// when one of them may stop, its stops too. The output lists the same ones, and the audit pins
 /// this text.
 pub fn assumed_def(assumed: &[Assumed]) -> String {
-    let stops = Assuming::of(assumed) == Assuming::Stops;
+    let stops = Assuming::of(assumed).with_stops();
     let items: Vec<String> = assumed
         .iter()
         .enumerate()
@@ -746,7 +771,7 @@ pub fn set_meets_theorem(i: usize, assuming: Assuming, claim: Claim) -> String {
             "theorem meets_{i} (T : NoCompiler.RV32.TokEnv)\n    {} :\n    {} :=\n  NoCompiler.RV32.Prog.sound{}{suffix} code T assumed hA prog chk fn_{i} (by simp [prog])",
             assuming.hyp(),
             meets_stmt(i, claim),
-            assuming.infix()
+            assuming.sound_infix()
         );
     }
     format!(
@@ -837,7 +862,7 @@ fn set_chk(assuming: Assuming) -> &'static str {
     match assuming {
         Assuming::No => SET_CHK_THEOREM,
         Assuming::Meets => SET_CHK_ASSUMING_THEOREM,
-        Assuming::Stops => SET_CHK_ASSUMING_STOP_THEOREM,
+        Assuming::Stops | Assuming::Loops => SET_CHK_ASSUMING_STOP_THEOREM,
     }
 }
 
@@ -941,7 +966,7 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
     let mut s = String::new();
     let names: Vec<String> = members.iter().map(|m| comment_safe(&m.f.name)).collect();
     let ok = format!("Prog.ok{}", mode.infix());
-    let sound = format!("Prog.sound{}", mode.infix());
+    let sound = format!("Prog.sound{}", mode.sound_infix());
     let _ = writeln!(
         s,
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n\n/-\nGenerated by `nocompiler safe check|prove --target riscv32` (crates/nocompiler-typed/src/rv32/lean.rs).\n{}.\nThe records are decided again by the Lean checker (`{}`), the image's segments are disjoint,\nand `{}` turns the accepted set into `Meets` for each function{}.\nNothing here is trusted: the kernel checks every line.\n-/\nnamespace {module}\n",
@@ -960,7 +985,9 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
         },
         ok,
         sound,
-        if mode == Assuming::Stops {
+        if mode == Assuming::Loops {
+            ", if every assumed callee meets its signature (without termination if it is `partial`) or reaches one of its stops on its own bytes (a hypothesis of the theorems, which nothing here proves)"
+        } else if mode == Assuming::Stops {
             ", if every assumed callee meets its signature or reaches one of its stops on its own bytes (a hypothesis of the theorems, which nothing here proves)"
         } else if assuming {
             ", if every assumed callee meets its signature on its own bytes (a hypothesis of the theorems, which nothing here proves)"
@@ -988,10 +1015,12 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
         let _ = writeln!(
             s,
             "/-- The callees whose contract is assumed: the theorems below hold if each, run on its own bytes in `code`, meets its signature{}. Nothing here proves that. -/\n{}\n",
-            if mode == Assuming::Stops {
-                " or reaches one of its stops (the last item: the stops its screen found)"
-            } else {
-                ""
+            match mode {
+                Assuming::Stops =>
+                    " or reaches one of its stops (the last item: the stops its screen found)",
+                Assuming::Loops =>
+                    " (without termination if it is `partial`) or reaches one of its stops (the last item: the stops its screen found)",
+                _ => "",
             },
             assumed_def(assumed)
         );
