@@ -1,0 +1,31 @@
+# vPortYield from esp32c61.elf (0x40804808, 60 bytes, IRAM): the FreeRTOS port's yield. Inside an
+# interrupt handler it only asks for a switch (`vPortYieldFromISR`); otherwise it raises the
+# cross-core interrupt on its own core and waits until the interrupt has been taken.
+#
+#   vPortYield():  if port_uxInterruptNesting != 0 goto vPortYieldFromISR;   -- `j`, a tail call
+#       esp_crosscore_int_send_yield(0);
+#       L: if port_xSchedulerRunning = 0 or port_uxCriticalNesting != 0 goto out;
+#          if *(uint32 *)0x600c5090 != 0 goto L;           -- INTPRI CPU_INTR_FROM_CPU_0
+#       out: ret
+#
+# The loop leaves only when the interrupt handler (`esp_crosscore_isr`) clears the INTPRI word, or a
+# global variable changes; none of them has a measure, so the function is `partial` and its `inv` has
+# no `decreases` (unit U23b). The theorem is `MeetsP` with the stop `__assert_func`, which
+# `esp_crosscore_int_send_yield` may reach through `vPortExitCritical` (unit U20c); it does not say
+# that the function returns. Proved in the closed set of 7 with `vPortYieldFromISR`,
+# `esp_crosscore_int_send_yield`, `esp_crosscore_int_send`, `vPortEnterCritical`,
+# `vPortExitCritical` and `vPortClearInterruptMaskFromISR`. Safety only.
+#: partial fn vPortYield []
+#:   global port_uxInterruptNesting ro
+#:   global port_xSchedulerRunning rw
+#:   global xPortSwitchFlag rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global reason rw
+#:   stack  64
+
+[at .LvPortYield_26]
+#: inv [] a5: int(0x600C5090)
+
+[at .LvPortYield_36]
+#: join

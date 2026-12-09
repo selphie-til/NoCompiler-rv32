@@ -4395,3 +4395,193 @@ fn safe_prove_composes_callees_that_may_stop() {
         "{f}"
     );
 }
+
+/// A member of a set in `safe_prove_proves_functions_that_may_loop`: its name, the line's head after
+/// the name, and the (offset, address) of its row's loop if it has one.
+type Member = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+/// U23b: functions that may not terminate (docs/rv32/u23-may-loop-design.md). A `partial` function's
+/// loop heads need no `decreases`; its theorem is `MeetsP` (no termination), the line says
+/// `proved_may_loop` with the heads of those loops, and the status is 0. `vPortYield` waits for its
+/// own cross-core interrupt in the closed set of 7, whose other functions stay `proved` or
+/// `proved_may_stop`; the two SPI waits and the two clock switches (with the ROM's
+/// `ets_update_cpu_frequency`, `--rom`) are one closed set. Without `partial` the loop head needs
+/// `decreases`. Two Lean runs. Needs Lean.
+#[test]
+fn safe_prove_proves_functions_that_may_loop() {
+    const TEST: &str = "safe_prove_proves_functions_that_may_loop";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-loops");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    // (function, the line's head after the name, the loops of its row)
+    let yield_set: [Member; 7] = [
+        (
+            "vPortYield",
+            "proved_may_loop (loops vPortYield+0x26@0x4080482e; stops __assert_func@0x40804036; ",
+            Some(("0x26", "0x4080482e")),
+        ),
+        ("vPortYieldFromISR", "proved (", None),
+        ("esp_crosscore_int_send_yield", "proved_may_stop (", None),
+        ("esp_crosscore_int_send", "proved_may_stop (", None),
+        ("vPortEnterCritical", "proved (", None),
+        ("vPortExitCritical", "proved_may_stop (", None),
+        ("vPortClearInterruptMaskFromISR", "proved (", None),
+    ];
+    let wait_set: [Member; 6] = [
+        (
+            "spi_flash_hal_poll_cmd_done",
+            "proved_may_loop (loops spi_flash_hal_poll_cmd_done+0x2@0x408024d4; closed set of 6: ",
+            Some(("0x2", "0x408024d4")),
+        ),
+        (
+            "spi_flash_hal_gpspi_poll_cmd_done",
+            "proved_may_loop (loops spi_flash_hal_gpspi_poll_cmd_done+0x2@0x40801fa2; closed set of 6: ",
+            Some(("0x2", "0x40801fa2")),
+        ),
+        (
+            "rtc_clk_cpu_freq_to_xtal",
+            "proved_may_loop (loops rtc_clk_cpu_freq_to_xtal+0x58@0x40800d56; stops abort@0x40803fc0; closed set of 6: ",
+            Some(("0x58", "0x40800d56")),
+        ),
+        (
+            "rtc_clk_cpu_freq_to_rc_fast",
+            "proved_may_loop (loops rtc_clk_cpu_freq_to_rc_fast+0x4a@0x40803586; closed set of 6: ",
+            Some(("0x4a", "0x40803586")),
+        ),
+        (
+            "ets_update_cpu_frequency",
+            "proved (closed set of 6: ",
+            None,
+        ),
+        (
+            "__call_ets_update_cpu_frequency",
+            "proved (closed set of 6: ",
+            None,
+        ),
+    ];
+    let runs: [(&[Member], bool, &str); 2] = [
+        (&yield_set, false, "vPortYield"),
+        (&wait_set, true, "spi_flash_hal_poll_cmd_done"),
+    ];
+    for (set, with_rom, first) in runs {
+        let given: Vec<&str> = set
+            .iter()
+            .map(|(n, _, _)| *n)
+            .filter(|n| !n.starts_with("__call_"))
+            .collect();
+        let anns: Vec<String> = given.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str];
+        if with_rom {
+            args.extend(["--rom", &rom]);
+        }
+        for (n, a) in given.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let ledger = dir.path(&format!("{first}.ledger.json"));
+        let rows = dir.path(&format!("{first}.jsonl"));
+        args.extend(["--ledger", &ledger, "--out", &rows]);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), set.len(), "{text}");
+        let rs: Vec<serde_json::Value> = std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let fs = led["files"][0]["functions"].as_array().unwrap();
+        assert_eq!((rs.len(), fs.len()), (set.len(), set.len()));
+        for ((((n, head, loops), line), r), f) in set.iter().zip(&lines).zip(&rs).zip(fs) {
+            assert!(line.starts_with(&format!("{n}: {head}")), "{line}");
+            assert!(
+                line.contains(&format!(
+                    "theorem RV32Prove.set_{first}.proved; axioms propext, Classical.choice, Quot.sound; "
+                )),
+                "{line}"
+            );
+            assert_eq!(f["name"], *n);
+            let status = head.split(' ').next().unwrap();
+            assert_eq!(r["result"], status, "{r}");
+            assert_eq!(f["status"], status, "{f}");
+            match loops {
+                Some((off, addr)) => {
+                    let want =
+                        serde_json::json!([{ "function": n, "offset": off, "address": addr }]);
+                    assert_eq!(r["loops"], want, "{r}");
+                    assert_eq!(f["loops"], want, "{f}");
+                }
+                None => {
+                    assert!(r.get("loops").is_none(), "{r}");
+                    assert!(f.get("loops").is_none(), "{f}");
+                }
+            }
+            // a `partial` function may stop too: its row lists the stops beside the loops
+            assert_eq!(
+                r.get("stops").is_some(),
+                line.contains("; stops ") || line.contains("(stops ")
+            );
+        }
+        assert!(
+            led["meaning"].as_str().unwrap().contains(
+                "proved_may_loop: the function's signature is `partial`, and its theorem is MeetsP"
+            ),
+            "{led}"
+        );
+    }
+    // without `partial`, the loop head needs `decreases`
+    let bare = dir.path("bare.ann");
+    std::fs::write(
+        &bare,
+        std::fs::read_to_string(fixture_ann("spi_flash_hal_poll_cmd_done"))
+            .unwrap()
+            .replacen("#: partial fn ", "#: fn ", 1),
+    )
+    .unwrap();
+    for cmd in ["check", "prove"] {
+        let out = nc(&[
+            "safe",
+            cmd,
+            &elf,
+            "--function",
+            "spi_flash_hal_poll_cmd_done",
+            "--ann",
+            &bare,
+        ]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(out.status.code(), Some(0), "{cmd}: {all}");
+        assert!(
+            all.contains("a loop head needs `decreases EXPR`")
+                && all.contains("or the function must be `partial`"),
+            "{cmd}: {all}"
+        );
+        assert!(
+            !all.contains(": proved") && !all.contains(": checked"),
+            "{cmd}: {all}"
+        );
+    }
+}
