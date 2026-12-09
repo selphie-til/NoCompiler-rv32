@@ -437,6 +437,62 @@ Rust が `coverage.py` と同じ発見法でループの形を確かめ、それ
 - 再帰（`CALL:recursive`）は部分正当性なら段数の帰納法で扱える見込みだが、設計していない。模型では今 0、貪欲な順序の上で +5。
 - `rtc_clk_cpu_freq_to_rc_fast`、`rtc_clk_cpu_set_to_default_config`、`rtc_clk_cpu_freq_set_xtal`、`mcycle` の 7 関数は検査器で調べていない。区分は模型と逆アセンブルからの推定である。
 
+## U23a の完了
+
+2026-12-09。人間の決定（`AGENTS.md` の 2026-12-09「U23 の方式」の行。質問 1〜12 はすべて推奨の答え）に従い、U23a（信頼の根拠に定義と補題を足す。検査器は変えない）を実装した。コミットは `lean(rv32/U23a)`（定義と補題）と `docs(rv32/U23a)`（`trust.md` とこの記録）。設計案は U23a で Rust に何も置かないので、`rust(rv32/U23a)` のコミットはない（`git diff ea92b921 -- crates scripts` は空）。RV64、AArch64、共有の `lean/NoCompiler/Typed/`、`Step`、`Machine`、`Adequacy`、`Stop` は変えていない。`Exec`、`VerifiedImg`、`VerifiedImgStop`、`Meets`、`MeetsStop` の定義と、生成するモジュールの文面、`lean::audit` が固定する文面も変えていない。CI は走らせていない（push していない）。
+
+### 信頼の根拠に足したもの
+
+`lean/NoCompiler/RV32/Spec.lean`：
+
+- `abbrev ExecP (c : Code) (P : Perm) (D : Dom) (Q : State → Prop) : State → Prop := Core.ExecP (Step c P) (InD D) Q`（`Exec` の後）。
+- `def VerifiedImgP (c : Code) (D : Dom) (entry : Word) (sp : Spec α) (stops : List Word) : Prop := ∀ a s, Entry D entry s → sp.pre a s → ExecP c (sp.perm a s) D (sp.DoneOrStop stops a s) s`（`VerifiedImgStop` の後）。
+- 冒頭の注釈に U23a の段落を足した。「a run either returns or never leaves `D`; the latter is excluded by `Reach`」は `VerifiedImg` について今も正しいので残し、`VerifiedImgP` は後者を除かないこと、どの入口からも `D` を出ない関数は事後条件によらず満たすことを書いた。
+
+`lean/NoCompiler/RV32/Sem.lean`：
+
+- `def MeetsP (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig) (stops : List Word) : Prop := VerifiedImgP c D entry (Sig.spec σ T) stops`（`MeetsStop` の後）。
+
+形は設計案（質問 1 の (m1)）のとおりである。
+
+### 補題（信頼の根拠ではない）
+
+新しいファイル `lean/NoCompiler/RV32/Partial.lean`（`RV32.Sound.Nest` を import する。`Perm.NestAt` と `Reach.bindAt` がそこにあり、`Call`、`Stop`、`Frame`、`Adequacy` も届く）。`lean/NoCompiler.lean` に `import NoCompiler.RV32.Partial` を足した。補題は `Core.ReachP (Step c P) (InD D)` の上で述べ、略記 `ReachP` をこのファイルに置いた（信頼の根拠には置かない）。
+
+- 終わる結果から：`VerifiedImgStop.toP`（`Core.ReachP.of_reach`）、`VerifiedImg.toP`（任意の停止の列）、`MeetsStop.toP`、`Meets.toP`（任意の列）。
+- 停止の列の単調性：`VerifiedImgP.mono`、`MeetsP.mono`。
+- 記憶の枠：`ReachP.inv`、`ReachP.frame`、`VerifiedImgP.frame`（各 `n` について、途中が止まった状態で、権限が書かせないバイトは入口のまま）。
+- 機械：`ExecP.hw_run`、`hw_safe`、`hw_final`、`hwio_run`、`hwio_safe`、`hwio_final`、`hwenv_run`、`hwenv_safe`、`hwenv_final` と、`VerifiedImgP.hw`、`hwio`、`hwenv`。`VerifiedImgStop.hw` などの 3 つの連言のうち初めの 2 つ（`D` の中の有限の実行は進めて、その歩みは権限の中。`D` を出た状態は `DoneOrStop`）で、終了の連言はない。証明は RV64 の `ExecP.hw_run`（`Typed/SemPartial.lean`）と同じく、`h (n + 1)` の `done` を `D.mem` で除き、`toStep` で歩みを得る形である。
+- 呼び出し：`ReachP.bindNest`（`Reach.bind` の版）、`ReachP.bindNestAt`（`Reach.bindAt` の版）、`ReachP.widen`（`Reach.widen` の版）、`VerifiedImgP.call_widen`（`VerifiedImgStop.call_widen` の版）、`VerifiedImgP.call_widenAt`（`VerifiedImgStop.call_widenAt` の版）。続きの仮定は `Core.ReachP.bind` と同じ `∀ m ≤ n` の形（弱い仮定）にした。U23b の `Core.ReachP.cycle` による証明が、そのまま使える見込みである（未確認）。
+
+公理（`#print axioms`、作業用のファイル）：`call_widen` と `call_widenAt` は `[propext, Classical.choice, Quot.sound]`（`ReachP.widen` の `classical` から）、ほかは `[propext, Quot.sound]`。
+
+### 確かめたこと
+
+macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた。
+
+- `(cd lean && lake build)`：696 jobs で成功。`lake env lean NoCompiler/RV32/Partial.lean` は警告なし（`Call.lean` から写した `if_pos`/`if_neg` は、非推奨の警告を避けて `ite_eq_left`/`ite_eq_right` にした）。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功。できたバイナリは変更の前（`ea92b921`）のものと `cmp` で同じ。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`（CI と同じ 4 つの環境変数と `NOCOMPILER_REQUIRE_RV32_ORACLES=1`）：16 スイートで 190 件成功、1 件 ignored、失敗 0。成功のうち一部は、オラクル（`ld.lld`、`qemu-riscv64`、Sail）が手元にないため何も測らずに通った（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=2`：45 件成功、失敗 0（221.6 秒）。今の `proved`、`proved_assuming`、`proved_may_stop` はすべてそのままである。別に `safe prove` で `realtime_getres` と `esp_system_get_time_resolution` の閉じた集合を走らせ、新しいライブラリの上でカーネルが検査して `proved`（2.4 秒）だった。
+- 生成するモジュールの文面：U22 の作業用の掃引（`u22b/sweep.txt` の 200 の集合）で、`safe check --export-lean` の出力を変更の前（`ea92b921` のバイナリ）と後で `diff -r` し、同じだった。197 の集合がモジュールを書き、残りの 3 つは前と同じ（`__udivdi3` と `__umoddi3` は単独では `REJECTED`、`nc_sum_contradiction` は ELF に同じ名前のシンボルがない）。Rust を変えていないので、同じであることは期待どおりである。今のモジュールが新しいライブラリでカーネルの検査を通ることは、上の CLI のテストが確かめた。
+- `cargo fmt --all --check` と `cargo clippy --release --workspace --all-targets -- -D warnings`：成功。
+- `check-decode.py`：走らせていない。デコーダと CSR の表を変えていない（`mcycle` は U23c）。
+
+### `trust.md`
+
+- RV32 の表の「Result definitions」と「The meaning of a signature」の行に `ExecP`、`VerifiedImgP`、`MeetsP` を足し、証明済みの適合性の一覧に `VerifiedImgP.hw`、`hwio`、`hwenv`（終了の主張なし）を足した。
+- 新しい節「Results that may not terminate (unit U23a, decided 2026-12-09)」を「Stops」の後、環境の仮定の一覧の前に置いた。定義、述べないこと（終了、終わらないのが記録のループだけであること、どの入口からも戻らない関数では事後条件が空虚になること。(v1) の発見法は U23b の Rust で定理の外）、補題、まだどの結果も `MeetsP` を述べないこと、仮定を書いた。
+- 仮定：関数が走るあいだ成り立つ仮定（割り込み、`rw` の借用の排他性、FIELD-1、LEND-1、IO-1、IO-2）は、終わらない実行では限りなく成り立つ必要がある。IO-3 と IO-4 は、`VerifiedImgP.hw*` が有限の機械の実行だけを述べ、終了の連言を持たないことから、チップのリセットや CPU の停止、戻らないハンドラ、ウォッチドッグで途中で切れた実行は、切れるまでの部分が `HwIoRun`（`HwEnvRun`）として定理に覆われる、と書いた。したがって部分正当性の結果は IO-4 と、IO-3 のうちリセットと停止の部分を要らない。これはモデルとチップの対応についての読みで（IO-3 そのものと同じ種類）、`HwStep` はリセットも割り込みも持たないので定理ではない、とも書いた。眠らせて再開する書き込みについては IO-3 が今も要る（実行は切れず、再開の後の歩みは、眠りがレジスタと関数の持つメモリを機械の 1 歩と同じく保つときだけ覆われる）。環境の仮定の一覧の IO の行と、新しい 1 行でこの節を指した。
+
+### 設計案からの違い
+
+- `mcycle`（質問 8 の (c1)）は、設計案の作業単位のとおり U23c に残した。U23a ではデコーダと CSR の表を変えていない。
+- 設計案は `VerifiedImg.call_widen` と `VerifiedImgStop.call_widen` の版を別に挙げるが、1 つの `VerifiedImgP.call_widen`（停止の列つき）にした。停止のない callee は `stops := []`、終わる callee は `VerifiedImg.toP` か `VerifiedImgStop.toP` を通して使う。`Reach.bind` の版は `ReachP.bindNest`、`Reach.bindAt` の版は `ReachP.bindNestAt` と名付けた（`Core.ReachP.bind` と紛れないため）。
+- 略記 `ReachP` は信頼の根拠（`Spec.lean`）ではなく `Partial.lean` に置いた。
+- `TypedTests` は設計案の U23a にないので足していない（`TypedTests/RV32Partial.lean` は U23b）。U20a は手書きの例を足したが、U23a の定義を使う結果がまだないので、`MeetsP` を手で証明した例はない。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U14、U15、U19、U20、2026-12-09 の「U22 の後に広げる規則」）
