@@ -1,0 +1,12 @@
+# rtc_clk_cpu_freq_set_xtal from esp32c61.elf (0x40803a74, 16 bytes, IRAM): switches the CPU to the
+# crystal and powers the PLL down.
+#
+#   rtc_clk_cpu_freq_set_xtal():  rtc_clk_cpu_set_to_default_config();  rtc_clk_bbpll_disable()  -- `j`
+#
+# Its callee `rtc_clk_cpu_set_to_default_config` is `partial` (unit U23c), so this function is
+# `partial`; the tail call goes to a total callee. The theorem is `MeetsP` with the callees' stops.
+# Its stack is its frame (16) and the callee's (48). Safety only.
+#: partial fn rtc_clk_cpu_freq_set_xtal []
+#:   global s_ticks_per_us rw
+#:   global s_cur_pll_freq rw
+#:   stack  64

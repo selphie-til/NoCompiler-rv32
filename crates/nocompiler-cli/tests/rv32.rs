@@ -4631,3 +4631,280 @@ fn safe_prove_proves_functions_that_may_loop() {
         );
     }
 }
+
+/// A member of a U23c closed set: the name, the line's head after the name, the (offset, address)
+/// of its row's own loop if it has one, and its `partial_callees`.
+type PartialMember = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+    &'static [&'static str],
+);
+
+/// U23c: `partial` callees (docs/rv32/u23-may-loop-design.md, "U23c の完了"). A `partial` function
+/// may call or tail-call a `partial` callee: the ROM's `ets_delay_us` (it waits on `mcycle`) with its
+/// four firmware callers, and `rtc_clk_cpu_freq_set_xtal`, whose callee
+/// `rtc_clk_cpu_set_to_default_config` calls the `partial` `rtc_clk_cpu_freq_to_xtal`. Each caller is
+/// `proved_may_loop` with `loops via CALLEE` in its line and `partial_callees` in its row and
+/// ledger entry; the total functions of the set keep their word. `rtc_dig_clk8m_enable` is proved
+/// again with `ets_delay_us` assumed (`MeetsP` in the hypothesis). A total caller of a `partial`
+/// callee is refused. Three Lean runs. Needs Lean.
+#[test]
+fn safe_prove_proves_callers_of_partial_callees() {
+    const TEST: &str = "safe_prove_proves_callers_of_partial_callees";
+    let Some(lake) = common::lake_or_skip(TEST) else {
+        return;
+    };
+    let dir = Scratch::new("prove-partial-callees");
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            TEST,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    const DELAY: &[&str] = &["__call_ets_delay_us"];
+    let delay_set: [PartialMember; 6] = [
+        (
+            "rtc_dig_clk8m_enable",
+            "proved_may_loop (loops via __call_ets_delay_us; closed set of 6: ",
+            None,
+            DELAY,
+        ),
+        (
+            "rtc_dig_clk8m_disable",
+            "proved_may_loop (loops via __call_ets_delay_us; closed set of 6: ",
+            None,
+            DELAY,
+        ),
+        (
+            "rtc_clk_8m_enable",
+            "proved_may_loop (loops via __call_ets_delay_us; closed set of 6: ",
+            None,
+            DELAY,
+        ),
+        (
+            "rtc_clk_fast_src_set",
+            "proved_may_loop (loops via __call_ets_delay_us; stops abort@0x40803fc0; closed set of 6: ",
+            None,
+            DELAY,
+        ),
+        (
+            "ets_delay_us",
+            "proved_may_loop (loops ets_delay_us+0x10@0x4001bf80; closed set of 6: ",
+            Some(("0x10", "0x4001bf80")),
+            &[],
+        ),
+        (
+            "__call_ets_delay_us",
+            "proved_may_loop (loops via ets_delay_us; closed set of 6: ",
+            None,
+            &["ets_delay_us"],
+        ),
+    ];
+    let xtal_set: [PartialMember; 7] = [
+        (
+            "rtc_clk_cpu_freq_set_xtal",
+            "proved_may_loop (loops via rtc_clk_cpu_set_to_default_config; stops abort@0x40803fc0, __assert_func@0x40804036; closed set of 7: ",
+            None,
+            &["rtc_clk_cpu_set_to_default_config"],
+        ),
+        (
+            "rtc_clk_cpu_set_to_default_config",
+            "proved_may_loop (loops via rtc_clk_cpu_freq_to_xtal; stops abort@0x40803fc0, __assert_func@0x40804036; closed set of 7: ",
+            None,
+            &["rtc_clk_cpu_freq_to_xtal"],
+        ),
+        (
+            "rtc_clk_bbpll_disable",
+            "proved (closed set of 7: ",
+            None,
+            &[],
+        ),
+        (
+            "rtc_clk_xtal_freq_get",
+            "proved_may_stop (stops __assert_func@0x40804036; closed set of 7: ",
+            None,
+            &[],
+        ),
+        (
+            "rtc_clk_cpu_freq_to_xtal",
+            "proved_may_loop (loops rtc_clk_cpu_freq_to_xtal+0x58@0x40800d56; stops abort@0x40803fc0; closed set of 7: ",
+            Some(("0x58", "0x40800d56")),
+            &[],
+        ),
+        (
+            "ets_update_cpu_frequency",
+            "proved (closed set of 7: ",
+            None,
+            &[],
+        ),
+        (
+            "__call_ets_update_cpu_frequency",
+            "proved (closed set of 7: ",
+            None,
+            &[],
+        ),
+    ];
+    let runs: [(&[PartialMember], &str); 2] = [
+        (&delay_set, "rtc_dig_clk8m_enable"),
+        (&xtal_set, "rtc_clk_cpu_freq_set_xtal"),
+    ];
+    for (set, first) in runs {
+        let given: Vec<&str> = set
+            .iter()
+            .map(|(n, _, _, _)| *n)
+            .filter(|n| !n.starts_with("__call_"))
+            .collect();
+        let anns: Vec<String> = given.iter().map(|n| fixture_ann(n)).collect();
+        let mut args = vec!["safe", "prove", &elf as &str, "--rom", &rom];
+        for (n, a) in given.iter().zip(&anns) {
+            args.extend(["--function", n, "--ann", a]);
+        }
+        let ledger = dir.path(&format!("{first}.ledger.json"));
+        let rows = dir.path(&format!("{first}.jsonl"));
+        args.extend(["--ledger", &ledger, "--out", &rows]);
+        let out = nc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), set.len(), "{text}");
+        let rs: Vec<serde_json::Value> = std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let led: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let fs = led["files"][0]["functions"].as_array().unwrap();
+        assert_eq!((rs.len(), fs.len()), (set.len(), set.len()));
+        for ((((n, head, loops, via), line), r), f) in set.iter().zip(&lines).zip(&rs).zip(fs) {
+            assert!(line.starts_with(&format!("{n}: {head}")), "{line}");
+            assert!(
+                line.contains(&format!(
+                    "theorem RV32Prove.set_{first}.proved; axioms propext, Classical.choice, Quot.sound; "
+                )),
+                "{line}"
+            );
+            assert_eq!(f["name"], *n);
+            let status = head.split(' ').next().unwrap();
+            assert_eq!(r["result"], status, "{r}");
+            assert_eq!(f["status"], status, "{f}");
+            if status == "proved_may_loop" {
+                let want: serde_json::Value = match loops {
+                    Some((off, addr)) => {
+                        serde_json::json!([{ "function": n, "offset": off, "address": addr }])
+                    }
+                    None => serde_json::json!([]),
+                };
+                assert_eq!(r["loops"], want, "{r}");
+                assert_eq!(f["loops"], want, "{f}");
+            } else {
+                assert!(r.get("loops").is_none(), "{r}");
+            }
+            if via.is_empty() {
+                assert!(r.get("partial_callees").is_none(), "{r}");
+                assert!(f.get("partial_callees").is_none(), "{f}");
+            } else {
+                assert_eq!(r["partial_callees"], serde_json::json!(via), "{r}");
+                assert_eq!(f["partial_callees"], serde_json::json!(via), "{f}");
+            }
+        }
+        assert!(
+            led["meaning"]
+                .as_str()
+                .unwrap()
+                .contains("partial_callees: the callees of a proved_may_loop function that are `partial` themselves"),
+            "{led}"
+        );
+    }
+    // `ets_delay_us` assumed: the hypothesis is its `MeetsP`, the word is `proved_assuming`, and the
+    // line and the row still name the `partial` callee
+    let dig = fixture_ann("rtc_dig_clk8m_enable");
+    let assume = format!("ets_delay_us={}", fixture_ann("ets_delay_us"));
+    let rows = dir.path("assume.jsonl");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--rom",
+        &rom,
+        "--function",
+        "rtc_dig_clk8m_enable",
+        "--ann",
+        &dig,
+        "--assume",
+        &assume,
+        "--out",
+        &rows,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let line = text.lines().next().unwrap();
+    assert!(
+        line.starts_with("rtc_dig_clk8m_enable: proved_assuming (loops via __call_ets_delay_us; assumes ets_delay_us@0x4001bf70: partial fn ets_delay_us [u] ")
+            && line.contains("axioms propext, Classical.choice, Quot.sound; "),
+        "{text}"
+    );
+    let r: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r["result"], "proved_assuming", "{r}");
+    assert_eq!(r["loops"], serde_json::json!([]), "{r}");
+    assert_eq!(
+        r["partial_callees"],
+        serde_json::json!(["__call_ets_delay_us"]),
+        "{r}"
+    );
+    // a total caller of the `partial` callee, in the set or assumed, is refused
+    let total = dir.path("total.ann");
+    std::fs::write(
+        &total,
+        std::fs::read_to_string(&dig)
+            .unwrap()
+            .replacen("#: partial fn ", "#: fn ", 1),
+    )
+    .unwrap();
+    let delay = fixture_ann("ets_delay_us");
+    let with_set: [&str; 4] = ["--function", "ets_delay_us", "--ann", &delay];
+    let with_assume: [&str; 2] = ["--assume", &assume];
+    for extra in [&with_set[..], &with_assume[..]] {
+        let mut args = vec![
+            "safe",
+            "check",
+            &elf as &str,
+            "--rom",
+            &rom,
+            "--function",
+            "rtc_dig_clk8m_enable",
+            "--ann",
+            &total,
+        ];
+        args.extend(extra);
+        let out = nc(&args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        assert!(
+            all.contains(
+                "rtc_dig_clk8m_enable: REJECTED rtc_dig_clk8m_enable+0x18 (0x40803b28): [call]"
+            ) && all.contains("the callee `__call_ets_delay_us` is `partial`")
+                && all.contains("so this function must be `partial` too"),
+            "{all}"
+        );
+    }
+}
