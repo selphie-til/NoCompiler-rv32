@@ -493,6 +493,73 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 - 略記 `ReachP` は信頼の根拠（`Spec.lean`）ではなく `Partial.lean` に置いた。
 - `TypedTests` は設計案の U23a にないので足していない（`TypedTests/RV32Partial.lean` は U23b）。U20a は手書きの例を足したが、U23a の定義を使う結果がまだないので、`MeetsP` を手で証明した例はない。
 
+## U23b の完了
+
+2026-12-09。人間の決定（`AGENTS.md` の 2026-12-09「U23 の方式」の行）に従い、U23b（`partial` の関数と total の callee）を実装した。コミットは `lean(rv32/U23b)`（`65f74814`、検査器の規則、健全性、`TypedTests/RV32Partial.lean`）、`rust(rv32/U23b)` の 2 つ（`da6448bd` が検査器・モジュール・監査・CLI、`757ae154` が 5 関数の `.ann` と CLI のテスト）と、この `docs(rv32/U23b)`。共有の `lean/NoCompiler/Typed/`、RV32 の `Isa`、`Machine`、`Step`、`Spec`、`Sem`、`Adequacy`、`Stop`、`Partial` は変えていない（信頼の根拠は U23a のまま）。CI は走らせていない（push していない）。
+
+### Lean の規則と健全性
+
+- `RV32/Check.lean`：`sigOk` は `partial` を受け入れる。`edgeOk0` の後ろ向きの辺（ループの頭への辺）は、ループの構造（`inLoop`）を今までどおり求め、測度の 2 つの条件を `f.sig.isPartial || ...` にした。`Prog.okAS` は callee の表の各署名に `!isPartial` を求める（U23b では callee は total。`calleeSigOk` も `partial` を拒否したまま）。
+- `Sound/Basic.lean`：`edgeOk_sound` の最後の連言を `isPartial = false →（測度が 0 以上で下がる）` にした。
+- `Sound/Main.lean`：
+  - `point_step`：1 点の 1 歩目の形（`D` を出て `DoneOrStop`、または次の点の `At` と、`isPartial = false` のときだけ `RankLt`）。今の `point_sound` は `(hp : f.sig.isPartial = false)` を取り、これから導く。
+  - `Reach.first`、`cycle_of_reach`（`Core.ReachP.cycle` を 1 歩目の分解から使う形）、`Fn.pcOf_inj`、共有の前置き `Fn.check_start`。
+  - `Fn.check_soundP_in`、`Fn.check_soundP`：受理された関数は `MeetsP c f.dom f.entry T f.sig f.stops` を満たす。`partial` かどうかを前提に取らない（受理されたすべての関数について成り立つ）。
+  - 終了を述べる定理（`Fn.check_sound`、`check_sound_in`、`check_sound_stop`、`check_sound_stop_in`）は `(hp : f.sig.isPartial = false := by rfl)` を既定の引数として足した。生成するモジュールの文面は変わらない。
+- `Sound/Prog.lean`：`Prog.okAS_all`（帰納法で、各関数の `check`、呼び出しの表、`isPartial = false` なら `MeetsStop`）、`Prog.soundASP`、`Prog.soundAP`、`Prog.soundP`、`Prog.hA_nil`。今の `Prog.sound*` は同じ既定の引数を持つ。
+- 設計案は「点の補題の部分正当性版」を AArch64 のように複製する（`pointP_sound`、質問 11 の (q1)）としていたが、複製ではなく 1 歩目の形の補題 `point_step` を 1 つ置き、total と部分正当性の両方をそこから導いた。証明の重複を避けるためで、主張は同じである。
+- 公理：`Fn.check_soundP` と `Prog.soundP` を使う例は `[propext, Classical.choice, Quot.sound]`（`TypedTests/RV32Partial.lean` の `#guard_msgs`）。
+
+`TypedTests/RV32Partial.lean`：手書きの待つループ（`c.beqz a0, 0; ret`、`partial`、測度なし）が `check = true` で `MeetsP` を満たす。`nc_sum` を `partial`（測度 0）にした記録も `MeetsP`、`Prog.soundP` で集合としても。負例（`check = false`）：同じ記録で `partial` でないもの、ループの宣言がないもの、ループの外からの後ろ向きの辺（`last` を短くした `nc_sum`）、能力なしにストアするループ。
+
+### Rust
+
+- `check.rs`：`partial` の署名を受け入れ、`partial` の関数の後ろ向きの辺では測度を確かめない。(v1) の発見法 `exits_ok`：`partial` で `ensures false` でない関数で、到達可能で死んでいない各点から、記録の生きた辺（呼び出しは次の命令へ）をたどって `ret`、末尾呼び出し、停止のどれかに着けなければ `First::NoExit`、`[ret]` で拒否する。Lean の `Fn.check` の連言ではなく、定理の外である。
+- `infer.rs`：`decreases` のない `inv` は `partial` の関数でだけ許し、測度を 0 として `Loop.spin` に印を付ける（Rust の側だけ。Lean の `Loop` にはない）。`partial` でない関数では「`decreases EXPR` が要る、または関数を `partial` にする」と拒否する。
+- `lean.rs`：`Claim`（`Meets`、`Stop`、`Partial`）でモジュールを書き分ける。`partial` の関数の `meets` と `proved` は `MeetsP ... stops`（停止がなくても `def stops` を置く）。`audit` と `audit_set` は各関数が `partial` かを受け取り、`def sig` の行の末尾 `isPartial := {flag} }` と `MeetsP` の文面を固定する。
+- `mod.rs`：`partial` の署名の `--assume` の callee を拒否する。
+- `kernel/rv32.rs`、`cli.rs`：`proved_may_loop`（終了コード 0）。優先は `proved_assuming` > `proved_may_loop` > `proved_may_stop` > `proved`。行の括弧の初めに `loops NAME+0xOFF@0xADDR`（停止の前）、`--out` の行と台帳に `loops`（`function`、`offset`、`address`）。`safe check` も `loops ...` を出す。`partial` の関数が total の callee を仮定するときは `proved_assuming` のままで、ループを並べる（`Prog.soundAP`）。
+
+### 対象の結果
+
+macOS arm64、`safe prove --mem 4G --timeout 600`、1 つずつ順に（`/usr/bin/time -l`、時間は実時間）。
+
+| 集合 | 結果 | 時間 | 最大 RSS |
+| --- | --- | --- | --- |
+| `spi_flash_hal_poll_cmd_done`（葉） | `proved_may_loop`（`loops +0x2@0x408024d4`） | 12.4 秒（初回。キャッシュが冷えていた） | 1.46 GB |
+| `spi_flash_hal_gpspi_poll_cmd_done`（葉） | `proved_may_loop`（`loops +0x2@0x40801fa2`） | 1.7 秒 | 1.48 GB |
+| `rtc_clk_cpu_freq_to_xtal` + ROM の `ets_update_cpu_frequency`（`--rom`、3 関数） | `proved_may_loop`（`loops +0x58@0x40800d56`、`stops abort`）。ほかの 2 つは `proved` | 7.6 秒 | 2.97 GB |
+| `rtc_clk_cpu_freq_to_rc_fast` + 同上（3 関数） | `proved_may_loop`（`loops +0x4a@0x40803586`）。ほかの 2 つは `proved` | 7.0 秒 | 2.66 GB |
+| `vPortYield` の 7 関数 | `vPortYield` が `proved_may_loop`（`loops +0x26@0x4080482e`、`stops __assert_func`）。`vPortYieldFromISR`、`vPortEnterCritical`、`vPortClearInterruptMaskFromISR` は `proved`、`esp_crosscore_int_send_yield`、`esp_crosscore_int_send`、`vPortExitCritical` は `proved_may_stop`（前と同じ） | 10.5 秒 | 3.07 GB |
+
+5 関数とも公理は `propext`、`Classical.choice`、`Quot.sound`。CLI のテスト `safe_prove_proves_functions_that_may_loop` は 7 関数の集合と、4 つの対象と ROM の callee を合わせた 6 関数の集合（2 回の Lean）を証明し、行、`--out` の行、台帳を確かめる（87 秒、最大 RSS 2.89 GB）。
+
+### 確かめたこと
+
+macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた。
+
+- `(cd lean && lake build)`：696 jobs で成功（108 秒、最大 RSS 1.96 GB）。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel`（CI と同じ 4 つの環境変数と `NOCOMPILER_REQUIRE_RV32_ORACLES=1`）：失敗 0（202 秒、最大 RSS 2.02 GB）。`rv32_check` は 95 件（U23b の 4 件を含む。最後に足した監査のテストは単独で再実行した）、`rv32_lean` は 6 件。成功のうち一部は、オラクル（`ld.lld`、`qemu-riscv64`、Sail）が手元にないため何も測らずに通った（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=2`：46 件成功、失敗 0（301 秒、最大 RSS 3.42 GB）。今の `proved`、`proved_assuming`、`proved_may_stop` はそのまま。
+- 生成するモジュールの文面：U22 の作業用の掃引（`u22b/sweep.txt` の集合）で、`safe check --export-lean` の出力を `4e557eaf` のバイナリと新しいバイナリで `diff -r` し、同じだった（197 の集合がモジュールを書く）。掃引に `partial` の関数はないので、total の関数のモジュールが変わらないことの確認である。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：成功。
+- `scripts/rv32/coverage.py --no-build`：自己検査は `--rom` の有無とも ok。模型は変えていない（直しは U23d）。
+- `check-decode.py`：走らせていない。デコーダと CSR の表を変えていない。
+
+### 設計案からの違い
+
+- 点の補題を複製せず、1 歩目の形の `point_step` から total と部分正当性の両方を導いた（上）。
+- `Prog.okAS` に「callee の署名は `partial` でない」の連言を足した。total の呼び出し元は callee の `MeetsStop` を使うので、表の callee が `partial` だと total の合成が成り立たないため。部分正当性の callee は U23c。
+- `partial` の関数が total の callee を `--assume` で仮定する場合も扱った（`Prog.soundAP`、結果は `proved_assuming` でループを並べる）。設計案は U23c に `--assume` を置くが、それは `partial` の callee の仮定のことと読んだ。`partial` の仮定の callee は Rust で拒否する。
+- Rust の結果の種類は 1 つの `Claim` で書き分けた。
+
+### 分からないこと、確かめていないこと
+
+- (v1) の発見法は、記録が示す道があるかだけを見る。値の上で通らない道（変わらないレジスタを待つループ）は除かない（`trust.md` に書いた）。
+- `spi_flash_hal_poll_cmd_done` の 12.4 秒は初回の値で、2 回目以降は測っていない。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U14、U15、U19、U20、2026-12-09 の「U22 の後に広げる規則」）
