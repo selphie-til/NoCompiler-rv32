@@ -22,7 +22,7 @@ NoCompiler はコンパイル後の機械語を対象にする検証ツールで
 M5Stack Core Matrix の ESP32-C61（RISC-V 32 ビット、FPU なし、シングルコア）向けに、ESP-IDF の `riscv32-esp-elf` でコンパイルした関数を検査・証明できるようにする。
 
 - 対象：`--target riscv32` での ELF32 読み込み、型検査器によるメモリ安全性検査と Lean の健全性証明、Phase 6 の実証手順の文書化。
-- 命令：RV32IMC と Zicsr。C は可変長フェッチとしてモデル化する。Zicsr は U19 から、読み出しは `csrRead` の 6 個、書き込みは `mintthresh` だけを許す（それ以外の CSR は拒否）。A、Zifencei、`fence`、`ecall`、`ebreak`、`mret`、`wfi` は未対応として拒否する。Zb、Zcb、Zcmp、Zcmt は第一期の対象外で、ビルド側は `CONFIG_COMPILER_ENABLE_RISCV_ZCMP=n` を前提にする。
+- 命令：RV32IMC と Zicsr。C は可変長フェッチとしてモデル化する。Zicsr は U19 から、読み出しは `csrRead` の 7 個（U23c で `mcycle` を追加）、書き込みは `mintthresh` だけを許す（それ以外の CSR は拒否）。A、Zifencei、`fence`、`ecall`、`ebreak`、`mret`、`wfi` は未対応として拒否する。Zb、Zcb、Zcmp、Zcmt は第一期の対象外で、ビルド側は `CONFIG_COMPILER_ENABLE_RISCV_ZCMP=n` を前提にする。
 - ABI：ILP32 の整数とポインタ。レジスタ対で渡る 64 ビット値の専用対応、浮動小数点、可変長引数は対象外。
 - 構成：RV64 に触れない RV32 サブツリー。
 - 証明の対象：ESP-IDF のファームウェア ELF から切り出した関数のバイト列。
