@@ -786,6 +786,7 @@ class Unit:
         self.addr_taken = False
         self.addr_escape = False
         self.screen = None
+        self.screen_partial = None  # (U23d) the screen of a `partial` signature (U23c: loops may read)
         self.callee_units = []  # in-ELF direct callees (units), excluding noreturn ones
         self.nonstack = False  # touches memory other than its own stack and the window words it may
         self.io_reads = []  # the pcs of the `lw` of a window word at a constant address (U14b)
@@ -1871,6 +1872,7 @@ def classify(world, u, noreturn_addrs):
     # constant address in a loop (U14d), no write to gp, no access at a constant address outside the
     # window that a global variable of the signature cannot hold (U15d)
     u.screen = screen_ok(u, ev, world.stop_addrs)
+    u.screen_partial = u.screen or screen_ok(u, ev, world.stop_addrs, partial=True)
 
 
 def screen_stop_calls(insns, stop_addrs):
@@ -1889,7 +1891,8 @@ def screen_stop_calls(insns, stop_addrs):
     return out
 
 
-def screen_ok(u, ev, stop_addrs):
+def screen_ok(u, ev, stop_addrs, partial=False):
+    """`rv32::assume::screen`. For a `partial` signature (U23c) a loop may read a constant address or a CSR."""
     if u.xs or not u.insns:
         return False
     # U19b, U19c: every CSR instruction, reached or not, is one the checker has a rule for
@@ -1958,6 +1961,8 @@ def screen_ok(u, ev, stop_addrs):
             st.extend(pred[k])
     if not (any(seen[r] for r in rets) and all(back[k] for k in range(n) if seen[k])):
         return False
+    if partial:
+        return True
     # U14d, U15d: no load at a constant address (a window word or a global) inside a loop (between a
     # backward edge and its target)
     reads = [idx[pc] for pc in u.const_reads if pc in idx]
@@ -2005,9 +2010,12 @@ def closure(world, removed, extra=None):
 def closure_assuming(world, removed=()):
     """The same, where a callee may also be assumed (`--assume`): it passes the screen and
     touches no memory but its stack, the window words the model has a step for (U14d) and global
-    variables its signature names (U15d)."""
+    variables its signature names (U15d). An assumed callee may be `partial` (U23c): its loops may read a
+    constant address or a CSR (`screen_partial`), and its callers are `partial` (U23d).
+
+    Returns the accepted units and those of them that are `partial` only through a `partial` assumed callee."""
     ok, _, own_r = closure(world, removed)
-    ok2 = set(ok)
+    ok2, loop2 = set(ok), set()
     changed = True
     while changed:
         changed = False
@@ -2016,11 +2024,20 @@ def closure_assuming(world, removed=()):
                 continue
 
             def c(v):
-                return v in ok2 or (v.screen and not v.nonstack)
+                return v in ok2 or (v.screen_partial and not v.nonstack)
             if all(c(v) for v in u.callee_units):
                 ok2.add(u)
                 changed = True
-    return ok2
+                if not u.partial and any(v in loop2 or (v not in ok2 and not v.screen) for v in u.callee_units):
+                    loop2.add(u)
+    changed = True
+    while changed:
+        changed = False
+        for u in ok2 - ok - loop2:
+            if not u.partial and any(v in loop2 for v in u.callee_units):
+                loop2.add(u)
+                changed = True
+    return ok2, loop2
 
 
 # ---------------------------------------------------------------- driver
@@ -2342,6 +2359,9 @@ FIXTURE_PROVED_LOOP_ROM = {
     "rtc_clk_cpu_set_to_default_config": ((), ("rtc_clk_cpu_freq_to_xtal",), ("abort", "__assert_func")),
     "rtc_clk_cpu_freq_set_xtal": ((), ("rtc_clk_cpu_set_to_default_config",), ("abort", "__assert_func")),
 }
+# (U23c) Assumed with a `partial` signature only: the screen refuses its loop's CSR read for a total one (U19b) and
+# accepts it for a `partial` one (`rtc_dig_clk8m_enable --assume ets_delay_us=...`, measured `proved_assuming`)
+FIXTURE_SCREEN_PARTIAL_ROM = ["ets_delay_us"]
 # (U23c) `safe check` says `checked` with these loops (scratch `.ann`s, not committed) and Lean does not finish in
 # 600 s (`NOT PROVED (timeout)`): no fixture, no proof. Stops: the model's
 FIXTURE_CHECKED_LOOP_ROM = {
@@ -2555,7 +2575,8 @@ def main():
     ok_nofield = app(closure(world, [], {u: {"MEM:loaded-ptr-field"} for u in world.units if u.field_pcs})[0])
     ok0 = app(ok_all)
     ok_task = app(closure(world, ["RULE:*"])[0])
-    ok_asm = app(closure_assuming(world))
+    ok_asm, loop_asm = closure_assuming(world)
+    ok_asm, loop_asm = app(ok_asm), app(loop_asm)
     eff = {u: (set(u.own) | why0.get(u, set())) for u in world.units}
     status = {}
     for u in world.units:
@@ -2611,7 +2632,9 @@ def main():
     P("== status (units = distinct entry addresses) ==")
     P(f"candidate now (closed call sets, every rule the checker has): {len(ok0)}")
     P(f"candidate if the rule table had every instruction (ignoring RULE:*): {len(ok_task)}")
-    P(f"candidate now, also allowing --assume callees (screen-passing leaves): {len(ok_asm)}")
+    P(f"candidate now, also allowing --assume callees (screen-passing leaves): {len(ok_asm)}; of them `partial` only "
+      f"through a `partial` assumed callee (U23c): {len(loop_asm)}"
+      + (" (" + ", ".join(sorted(u.name for u in loop_asm)) + ")" if loop_asm else ""))
     P(f"candidate without word fields (before U18, every access through a loaded pointer blocks): {len(ok_nofield)}; "
       f"functions with an access the fields accept: {sum(1 for u in U if u.field_pcs)}")
     P("candidates through word fields: " + ", ".join(sorted(u.name for u in ok0 - ok_nofield)))
@@ -2869,6 +2892,12 @@ def main():
                                "not partial" if u and got is None else
                                f"loops, partial callees {got} and stops {stops}, not {(heads, via, names)}" if u
                                else "missing"))
+        for nm in FIXTURE_SCREEN_PARTIAL_ROM if a.rom else []:
+            u = byname.get(nm)
+            good = bool(u and u.screen_partial and not u.screen)
+            bad += not good
+            P(f"{nm}: " + ("passes the --assume screen as `partial` only" if good else
+                           f"screen {u.screen}, partial {u.screen_partial}" if u else "missing"))
         for nm, b in blocked.items():
             u = byname.get(nm)
             bs = (b,) if isinstance(b, str) else b
@@ -2913,7 +2942,7 @@ def main():
                 "first_hard": first_blocker(eff[u], ORDER_HARD) if eff[u] else None,
                 "frame": u.frame_shape, "frame_bytes": u.frame_size, "loops": u.loops, "back_tails": len(u.back_tails),
                 "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
-                "screen": u.screen, "candidate_assuming": u in ok_asm,
+                "screen": u.screen, "screen_partial": u.screen_partial, "candidate_assuming": u in ok_asm,
                 "stops": sorted(world.stop_addrs[t] for t in u.stops), "may_return": getattr(u, "may_return", None),
                 "partial": u.partial, "loops": [[h, sorted(fs)] for h, fs in sorted(u.own_loops.items())],
                 "partial_callees": u.partial_callees(),
