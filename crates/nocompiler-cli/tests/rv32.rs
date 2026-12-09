@@ -4647,8 +4647,9 @@ type PartialMember = (
 /// `rtc_clk_cpu_set_to_default_config` calls the `partial` `rtc_clk_cpu_freq_to_xtal`. Each caller is
 /// `proved_may_loop` with `loops via CALLEE` in its line and `partial_callees` in its row and
 /// ledger entry; the total functions of the set keep their word. `rtc_dig_clk8m_enable` is proved
-/// again with `ets_delay_us` assumed (`MeetsP` in the hypothesis). A total caller of a `partial`
-/// callee is refused. Three Lean runs. Needs Lean.
+/// again with `ets_delay_us` assumed (`MeetsP` in the hypothesis), and a set with a `partial` caller,
+/// a total one and one that may stop is proved with a `partial` assumed callee. A total caller of a
+/// `partial` callee is refused. Four Lean runs. Needs Lean.
 #[test]
 fn safe_prove_proves_callers_of_partial_callees() {
     const TEST: &str = "safe_prove_proves_callers_of_partial_callees";
@@ -4871,6 +4872,62 @@ fn safe_prove_proves_callers_of_partial_callees() {
         serde_json::json!(["__call_ets_delay_us"]),
         "{r}"
     );
+    // a `partial` assumed callee in a set whose other members are total: `hA` says `MeetsP` for it,
+    // and the three theorems `Prog.soundALP`, `soundALStop` and `soundAL` are each used once
+    let partial_copy = |name: &str| {
+        let path = dir.path(&format!("{name}.partial.ann"));
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(fixture_ann(name))
+                .unwrap()
+                .replacen(
+                    &format!("#: fn {name} "),
+                    &format!("#: partial fn {name} "),
+                    1,
+                ),
+        )
+        .unwrap();
+        path
+    };
+    let send = partial_copy("esp_crosscore_int_send");
+    let enter = format!("vPortEnterCritical={}", partial_copy("vPortEnterCritical"));
+    let exit = fixture_ann("vPortExitCritical");
+    let clear = fixture_ann("vPortClearInterruptMaskFromISR");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &elf,
+        "--function",
+        "esp_crosscore_int_send",
+        "--ann",
+        &send,
+        "--function",
+        "vPortExitCritical",
+        "--ann",
+        &exit,
+        "--function",
+        "vPortClearInterruptMaskFromISR",
+        "--ann",
+        &clear,
+        "--assume",
+        &enter,
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    let heads = [
+        "esp_crosscore_int_send: proved_assuming (loops via vPortEnterCritical; stops __assert_func@0x40804036; assumes vPortEnterCritical@0x408047a2: partial fn vPortEnterCritical [] ",
+        "vPortExitCritical: proved_assuming (stops __assert_func@0x40804036; assumes vPortEnterCritical@0x408047a2: partial fn ",
+        "vPortClearInterruptMaskFromISR: proved_assuming (assumes vPortEnterCritical@0x408047a2: partial fn ",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), heads.len(), "{text}");
+    for (line, head) in lines.iter().zip(heads) {
+        assert!(
+            line.starts_with(head)
+                && line.contains("axioms propext, Classical.choice, Quot.sound; "),
+            "{line}"
+        );
+    }
     // a total caller of the `partial` callee, in the set or assumed, is refused
     let total = dir.path("total.ann");
     std::fs::write(
