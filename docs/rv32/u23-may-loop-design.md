@@ -563,6 +563,83 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 - `spi_flash_hal_poll_cmd_done` の実時間が CPU 時間より 10 秒ほど長い理由（上）。
 - 仮定の callee を持つ集合のモジュールの冒頭の注釈は、`partial` の関数があっても「`Prog.soundA` turns the accepted set into `Meets`」のまま（定理の文面と監査は `MeetsP` と `Prog.soundAP`）。注釈は監査の対象外で、total の関数のモジュールの文面を変えないために直していない。
 
+## U23c の完了
+
+2026-12-09。人間の決定（`AGENTS.md` の 2026-12-09「U23 の方式」の行。質問 8 は (c1)）に従い、U23c（部分正当性の callee、`partial` の署名の `--assume`、`mcycle`）を実装した。コミットは `lean(rv32/U23c)` の 2 つ（`eeaa9e72` が `csrRead` の `mcycle`、`28c9db37` が合成の規則と健全性）、`rust(rv32/U23c)` の 2 つ（`116852d2` が検査器・モジュール・発見法・報告、`39d068e4` が `.ann` と CLI のテスト）と、この `docs(rv32/U23c)`。信頼の根拠の変更は `RV32/Step.lean` の `csrRead` に `0xB00` を足した 1 語だけである。共有の `lean/NoCompiler/Typed/`、RV32 の `Isa`、`Machine`、`Spec`、`Sem`、`Adequacy`、`Stop` は変えていない。CI は走らせていない（push していない）。
+
+### 信頼の根拠
+
+- `RV32/Step.lean`：`csrRead` を `[0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1, 0xB00]` にした（TRM のレジスタ 2.37）。Rust の `CSR_READ` も同じ。`trust.md` の CSR の表と CSR-2（`mcycle` の読み出しにも副作用はない。モデルでは各ステップの後に任意の値なので、`mcycle` を待つループは `partial` の関数でだけ受理する）を直した。
+
+### Lean の規則と健全性
+
+- `RV32/Partial.lean`（補題のファイル。信頼の根拠ではない）：`Runs c P D R`（`Reach` から `R` が出ること、`R` が事後条件について単調なこと）と、その 2 つの例 `Runs.reach`（`Reach`）、`Runs.prefixes`（`fun Q s => ∀ n, ReachP c P D Q n s`）。callee の結果から呼び出しの続きを作る形 `CalleeRuns R P Dg entry sp stops` と、`VerifiedImgStop.callRuns`、`VerifiedImgP.callRuns`（U23a の `call_widen`、`call_widenAt` から）。
+- `Sound/Call.lean`、`Sound/Tail.lean`：`call_sound`、`tail_sound` を `Runs` を満たす任意の `R` について 1 度だけ述べ、callee の表の仮定を `CalleeRuns R ...` にした。結論は 1 歩目の形（`D` の中で進める、次の状態はすべて `R`）。
+- `Sound/Main.lean`：`point_step` は `R` と `CalleeRuns` を受け取る。`point_sound`（total）は `Runs.reach` と `VerifiedImgStop.callRuns` で、`Fn.check_soundP_in` は `Core.ReachP.cycle`、`Runs.prefixes`、`VerifiedImgP.callRuns` で、callee の `MeetsP` から証明する。U23b の `cycle_of_reach` と `Fn.pcOf_inj` は要らなくなったので消した。
+- `Check.lean`：`calleeSigOk` は `partial` を拒否しない。`Prog.okAS` の表の条件を「呼び出し元が `partial` か、callee が `partial` でない」（`f.sig.isPartial || !p.2.1.isPartial`）にした。U23b の条件を緩めただけなので、今のモジュールはそのまま検査を通る。
+- `Sound/Prog.lean`：`Prog.okAS_all` の仮定を「total の仮定の callee は `MeetsStop`、すべての仮定の callee は `MeetsP`」にし、各関数の `MeetsP` も出す。`Prog.hA_stop`、`Prog.hA_loop`（`if isPartial then MeetsP else MeetsStop` の形から連言へ）、`Prog.soundALP`、`Prog.soundALStop`、`Prog.soundAL`。今の `Prog.sound*` の文面は変えていない。
+- 設計案（質問 11 の (q1)）は `ReachP` 版の写しを書くとしていたが、`Runs` で 1 つにまとめた。写しを避けるためで、定理の文面は同じである。
+- `TypedTests/RV32PartialCall.lean`：`flash_init_state` の記録（`chip` を呼び、`mspi_timing_flash_tuning` を末尾呼び出しする）で、callee を `partial` にした閉じた集合が `Prog.ok` と `Prog.soundP`（`fsP_meetsP`）。total の呼び出し元は `check = true` でも `Prog.ok = false`（`partial` の callee が 1 つあれば拒否）。`mspi_timing_flash_tuning` を `partial` の署名で仮定した `Prog.soundALP`（`fsA_meetsP`）と、同じ集合の total の関数の `Prog.soundAL`（`chipA_meets`）。total の呼び出し元は仮定の `partial` の callee を使えない（`Prog.okAS = false`）。公理は `[propext, Classical.choice, Quot.sound]`（`#guard_msgs`）。
+
+### Rust
+
+- `check.rs`：`callee_sig_ok` は `partial` を拒否しない。`Fn::partial_callee_ok` が、total の関数から `partial` の callee への呼び出しと末尾呼び出しを `[call]` で拒否する（「the callee `X` is `partial` ... so this function must be `partial` too」）。`Fn::partial_callees` が表の `partial` の callee を並べる。
+- `lean.rs`：仮定の callee に `partial` があれば `Assuming::Loops`。`hA` は `ASSUME_LOOP_HYP`（`∀ p ∈ assumed, if p.2.1.isPartial then MeetsP ... else MeetsStop ...`）、定理は `Prog.soundAL`、`soundALStop`、`soundALP`、`chk` は `Prog.okAS`。新しい述語は作らず、モジュールに文面で書き、監査（`audit_set`）が固定する。`partial` の仮定の callee がない集合のモジュールは前と同じ。
+- `mod.rs`：`partial` の仮定の callee を拒否しない。`assume.rs`：`partial` の署名に限り、ループの中の定数の番地のロードと CSR の読み出しを拒否しない。到達可能な各命令から `ret` に着けること（項目 4）はそのまま求める。
+- `cli.rs`、`kernel/rv32.rs`：`loops` は自分のループの頭の後に、`partial` の callee ごとに `via NAME` を並べる。`--out` の行と台帳は `partial_callees`（名前）を持つ。ROM の表の項（`__call_ets_delay_us`）は実装の署名を `partial` も含めて引き継ぐので、表を通して `partial` の ROM 関数を呼ぶ関数も `partial` になる。
+
+### 対象の結果
+
+macOS arm64、`safe prove --rom ... --mem 4G --timeout 600`、1 つずつ順に（`/usr/bin/time -l`、時間は実時間）。どの `proved_may_loop` も公理は `propext`、`Classical.choice`、`Quot.sound`。
+
+| 集合 | 結果 | 時間 | 最大 RSS |
+| --- | --- | --- | --- |
+| ROM の `ets_delay_us`（葉、`stub` なし） | `proved_may_loop`（`loops ets_delay_us+0x10@0x4001bf80`） | 10.0 秒 | 1.46 GB |
+| `rtc_dig_clk8m_enable` + `ets_delay_us`（3 関数、表の項を含む） | 3 つとも `proved_may_loop`（`loops via __call_ets_delay_us`、表の項は `via ets_delay_us`） | 2.3 秒（初回 12.8 秒） | 1.63 GB |
+| `rtc_dig_clk8m_disable` + 同上 | 同上 | 2.4 秒 | 1.65 GB |
+| `rtc_clk_8m_enable` + 同上 | 同上 | 2.8 秒 | 1.77 GB |
+| `rtc_clk_fast_src_set` + 同上 | 同上（`stops abort` も） | 3.2 秒 | 1.81 GB |
+| `rtc_clk_cpu_set_to_default_config` + `rtc_clk_xtal_freq_get`、`rtc_clk_cpu_freq_to_xtal`、`ets_update_cpu_frequency`（5 関数） | `proved_may_loop`（`loops via rtc_clk_cpu_freq_to_xtal`、`stops abort, __assert_func`）。`rtc_clk_xtal_freq_get` は `proved_may_stop`、ROM の 2 つは `proved` | 17.7 秒 | 2.27 GB |
+| `rtc_clk_cpu_freq_set_xtal` + `rtc_clk_cpu_set_to_default_config`、`rtc_clk_bbpll_disable` と上の 3 つ（7 関数） | `rtc_clk_cpu_freq_set_xtal` と `rtc_clk_cpu_set_to_default_config` が `proved_may_loop`、`rtc_clk_bbpll_disable` は `proved` | 34.2 秒 | 2.20 GB |
+| `rtc_dig_clk8m_enable`、`--assume ets_delay_us=...` | `proved_assuming (loops via __call_ets_delay_us; assumes ets_delay_us@0x4001bf70: partial fn ...)`。モジュールは `Prog.soundALP` | 13.0 秒（初回 1.9 秒） | 1.57 GB |
+| `pvt_func_enable` + `efuse_hal_blk_version` + `ets_delay_us` | Rust は `checked`（4449 問い合わせ）。Lean は時間切れ（`NOT PROVED (timeout)`、600 秒）。`ets_delay_us` を仮定して `--timeout 2400 --mem 5G` でも時間切れ | — | — |
+| `pvt_auto_dbias_init` + 同上 | Rust は `checked`（12167 問い合わせ）。Lean は 600 秒で時間切れ | — | — |
+| `rtc_clk_cpu_freq_to_pll_160_mhz` の 10 関数（上の 2 つ、`charge_pump_init`、`charge_pump_enable` を含む） | Rust は `checked`（自分の待つループと `via pvt_func_enable`、`via pvt_auto_dbias_init`）。Lean は 600 秒で時間切れ | — | — |
+
+時間切れの 3 つの最大 RSS は `nocompiler` のプロセスの値（57 MB）しか取れていない（Lean の子プロセスは時間切れで止められるため）。原因は調べていない。質問 10 の `pmu_lp_system_init` と同じく、大きい 1 関数の `Fn.check` のカーネル検査の時間と推定する（`pvt_func_enable` は 272 バイト、`pvt_auto_dbias_init` は 454 バイト）。この 3 つの `.ann` はコミットしていない（`checked` までの `.ann` をテスト用のファイルに置かない前例に従った）。同じ実時間の中の CPU 時間が短い実行（`ets_delay_us` の葉の 10.0 秒に user 0.8 秒、仮定の 13.0 秒に user 1.0 秒）は、U23b の `spi_flash_hal_poll_cmd_done` と同じく理由が分からない。
+
+目標の 9 関数（`ets_delay_us` と 8 つのファームウェアの関数）のうち、`proved_may_loop` になったのは `ets_delay_us`、`rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set`、`rtc_clk_cpu_set_to_default_config`、`rtc_clk_cpu_freq_set_xtal` の 7 つ（ほかに `rtc_clk_bbpll_disable` が `proved`）。`pvt_func_enable`、`pvt_auto_dbias_init`、`rtc_clk_cpu_freq_to_pll_160_mhz` は時間切れ。
+
+CLI のテスト `safe_prove_proves_callers_of_partial_callees` は、`ets_delay_us` の 4 つの呼び出し元を合わせた 6 関数の集合と、`rtc_clk_cpu_freq_set_xtal` の 7 関数の集合を証明し、行、`--out` の行、台帳（`loops`、`partial_callees`）を確かめ、`ets_delay_us` を仮定した場合と、total の呼び出し元の拒否（閉じた集合と仮定）を確かめる（3 回の Lean、40.8 秒、最大 RSS 2.97 GB）。
+
+### 確かめたこと
+
+macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた。
+
+- `(cd lean && lake build)`：698 jobs で成功（`lean(rv32/U23c)` の後のビルドが残っていて、最後の実行は 0.4 秒）。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- `scripts/rv32/check-decode.py`：成功（手元の llvm-mc 23。SYSTEM の 163840 語で差 0、Zicsr の形 122880）。CI の LLVM 18 では走らせていない。
+- `cargo build --locked --release -p nocompiler-cli`：成功。
+- `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`（CI と同じ 4 つの環境変数と `NOCOMPILER_REQUIRE_RV32_ORACLES=1`）：失敗 0（215 秒、最大 RSS 1.98 GB）。`rv32_check` は 96 件（U23c の 2 件を含む。U23b の「callee は `partial` でない」のテストは「`partial` の callee には `partial` の呼び出し元が要る」に書き換えた）、`rv32_lean` は 6 件（`lean_csr_tables_are_the_rust_tables` を含む）。成功のうち一部は、オラクル（`ld.lld`、`qemu-riscv64`、Sail）が手元にないため何も測らずに通った（未実行）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=2`：47 件成功、失敗 0（356 秒、最大 RSS 3.09 GB）。
+- `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：成功。
+- `scripts/rv32/coverage.py --no-build`：自己検査は `--rom` の有無とも ok。
+- 生成するモジュールの文面：`u22b/sweep.txt` の集合に U23b の 5 つの集合（`partial` の関数を含む）を足した 205 の集合で、`safe check --export-lean` の出力と `safe check` の行を、`84cda094` のバイナリとテスト用の環境変数なしで作った新しいバイナリで `diff -r` し、同じだった（202 の集合がモジュールを書く）。仮定の callee を持つ 4 つの集合（`realtime_getres`（`Meets`）、`esp_clk_xtal_freq`（`MeetsStop`）、`rtc_clk_cpu_freq_to_rc_fast`（`partial` の関数と total の仮定）、`get_act_hp_dbias`）も同じだった。
+
+### 設計案からの違い
+
+- `call_sound`、`tail_sound`、点の補題の `ReachP` 版を写さず、`Runs` と `CalleeRuns` で total と部分正当性を 1 つの証明にした（上）。
+- 仮定の callee の `hA` は、新しい名前の述語を作らず、`if p.2.1.isPartial then MeetsP ... else MeetsStop ...` を文面のまま書いた（信頼の根拠に定義を足さないため）。定理の名前は設計案の `Prog.soundASP` ではなく `Prog.soundAL`、`soundALStop`、`soundALP`。
+- `loops` の `via` は、設計案の `may loop via NAME` ではなく `via NAME` とした（`loops` の中に並べるので `may loop` は重なる）。
+- 目標のうち 3 関数は Lean の時間切れで `proved_may_loop` にならなかった（上）。
+
+### 分からないこと、確かめていないこと
+
+- 時間切れの 3 関数の原因（上）。質問 10 の (p1)、(p2) は試していない。
+- 時間切れのときの Lean の最大 RSS。
+- `AGENTS.md` の「Zicsr は U19 から、読み出しは `csrRead` の 6 個」は、U23c で 7 個になった。`AGENTS.md` は直していない（人間が直す）。
+- `coverage.py` の模型の直し（`partial` の callee の広がり、`--assume` の発見法の写し）は U23d。U23c で変えたのは、`--rom` の自己検査が合うように `ets_delay_us` の阻害要因を `LOOP:counter` にしたことだけである。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U14、U15、U19、U20、2026-12-09 の「U22 の後に広げる規則」）
