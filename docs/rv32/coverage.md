@@ -37,7 +37,7 @@ python3 -I scripts/rv32/coverage.py --show NAME ...                      # 1 関
 | `JUMP` | `ret` でないレジスタ越しの `jalr x0`（ジャンプ表か、レジスタの末尾呼び出し） |
 | `CTRL` | シンボルの外への分岐、末尾から外へ落ちる制御 |
 | `FRAME` | スタックの番地が呼び出しに渡る・ストアされる（`addr-escape`）、sp を `addi sp, sp, imm` 以外で書く（`variable`）、sp が入口からの既知のオフセットでない、呼び出し元のフレームや現在の sp より下へのアクセス（`inconsistent`） |
-| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない。生きた後ろ向きの辺（U16 の戻り処理への辺を除く）とその行き先の間に、CSR を読む命令があるもの（`LOOP:counter`、U19d）。CSR は各ステップの後に任意なので、カウンタを待つループ（`ets_delay_us` の `mcycle`）は測度を持たない。`--assume` の発見法（U19b）と同じく、分岐がその値を見るかは問わない。U21d から、`LOOP:poll` の分岐で比べる相手が分岐の点で定数なら（ループの頭より前の `li a3, 1`）読み出しを求めない。保存レジスタ（s0〜s11）を進め（本体の中のそのレジスタへの書き込みがすべて自分に足すもの、`addi s0, s0, 1`）、ループの頭での値を、ループを出る分岐で比べるか、ロードとストアの基底に使うもの（`LOOP:kept`、U21d）。`inv` は保存レジスタに型を書かせず、ループが書くレジスタは頭で任意の語になるので、数には上限も測度もない |
+| `LOOP` | 呼び出しのないループで、すべての分岐が同じ周回で定数の番地（窓か大域）から読んだ語を、定数とのマスクとシフトを通して比べるもの（`LOOP:poll`、U17d）。状態のビットか旗を待つループで、読んだ語は毎回任意なので測度がない（チェッカーの `[rank]`）。同じ待ちを、ループが書かない読み出したポインタを通して読む語で行うもの（`LOOP:poll-loaded`、U18d）。ループが運ぶポインタをそれ自身を通して読み（`p = p->next`）、そのポインタかそれを通して読んだ語で分岐するもの（`LOOP:list`、U18d）。長さはメモリの性質で、点の変数の測度では書けない。生きた後ろ向きの辺（U16 の戻り処理への辺を除く）とその行き先の間に、CSR を読む命令があるもの（`LOOP:counter`、U19d）。CSR は各ステップの後に任意なので、カウンタを待つループ（`ets_delay_us` の `mcycle`）は測度を持たない。`--assume` の発見法（U19b）と同じく、分岐がその値を見るかは問わない。U21d から、`LOOP:poll` の分岐で比べる相手が分岐の点で定数なら（ループの頭より前の `li a3, 1`）読み出しを求めない。保存レジスタ（s0〜s11）を進め（本体の中のそのレジスタへの書き込みがすべて自分に足すもの、`addi s0, s0, 1`）、ループの頭での値を、ループを出る分岐で比べるか、ロードとストアの基底に使うもの（`LOOP:kept`、U21d）。`inv` は保存レジスタに型を書かせず、ループが書くレジスタは頭で任意の語になるので、数には上限も測度もない。U23d から、`LOOP:kept` 以外の 4 つ（`LOOP:poll`、`LOOP:poll-loaded`、`LOOP:list`、`LOOP:counter`）は阻害要因ではなくループの頭ごとの印で、印を持つ関数とその呼び出し元は部分正当性の結果（`proved_may_loop`）になる（「U23 の後」） |
 | `CALLEE`（導出） | 直接の callee が受理されない（`blocked`）、callee が引数のポインタを通して読み書きする（`cap`。`calleeSigOk` は能力のある署名を拒否する） |
 
 「候補」は、阻害要因が空で、直接の callee がすべて（再帰的に）候補で、callee に能力が要らない関数である。末尾呼び出し先と呼び出し先は同じ扱いで、閉じた集合に入れる。`--assume` で仮定する callee を許した場合の数も別に出す（下記）。
@@ -1013,7 +1013,117 @@ U21 の後と比べると、callee に能力を渡す規則は 12（18）から 
 
 したがって、分類していない 369 の大部分は、少数の共通の callee（リスト、`vPortYield` の待ち、ROM のレジスタ退避の共通処理、`ets_delay_us`）で止まっている。`RULE:jal-link` と `LOOP:list`、`LOOP:poll` は模型が理由を名指せる阻害要因だが、貪欲な順序の族に入れていない（規則として扱う方法を決めていない）。次の段階でこの 369 を分類するときは、関数ごとより先に、これらの着く先を 1 つずつ分類すると数が大きく動く。貪欲な順序の族に加えて `LOOP:list` を取り除くと 493、`LOOP:poll` と `LOOP:poll-loaded` も取り除くと 536、`LOOP:counter` と `RULE:jal-link` も取り除くと 649 になる（模型、上限）。
 
-ループの族を部分正当性の結果で扱う設計案は [`u23-may-loop-design.md`](u23-may-loop-design.md) にある。今の状態から 4 つのループの族を取り除くと 288 から 295、`mcycle` の読み出しも許すと 302 になり、増える関数はすべて部分正当性の結果になる（模型）。
+ループの族を部分正当性の結果で扱う設計案は [`u23-may-loop-design.md`](u23-may-loop-design.md) にある（実装の後の数は「U23 の後」）。今の状態から 4 つのループの族を取り除くと 288 から 295、`mcycle` の読み出しも許すと 302 になり、増える関数はすべて部分正当性の結果になる（模型）。
+
+## U23 の後
+
+2026-12-09。U23a〜c（終わらないかもしれない関数の結果、[`u23-may-loop-design.md`](u23-may-loop-design.md)）に合わせて、模型を 3 か所直した（設計の U23d、`scripts(rv32/U23d)` の 3 コミット）。検査器と Lean は変えていない。数は下の順に積み上げたものである。
+
+- 修正 1（ループの印と `partial` の広がり）：`LOOP:poll`、`LOOP:poll-loaded`、`LOOP:list`、`LOOP:counter` を阻害要因から外し、ループの頭の番地ごとの印（`Unit.own_loops`）にした。`partial` の関数は `decreases` のない `inv` でこれらのループを持てる（U23b）。`LOOP:counter` の `mcycle` の待ちは、U23c で `mcycle` が `csrRead` に入ったので印だけが残っていた。印を持つ関数と、`partial` の callee（末尾呼び出しを含む）を持つ関数を `partial`（`proved_may_loop`）とし、U20 の停止の列と同じく不動点で呼び出し元へ広げる。callee へは広げない。`proved_may_stop` の数は `partial` でない関数だけを数える（状態の優先順位は `proved_may_loop` が先）。順位の表から 4 つのループの行と「`mcycle` の待ち」の行を除き、`RULE:jal-link` の行を足した（貪欲な順序の族には入れない。設計の質問 9）。
+- 修正 2（`partial` の署名の `--assume` の発見法）：仮定する callee の署名が `partial` なら、発見法はループの中の定数の番地のロードと CSR の読み出しを拒否しない（U23c、`screen_partial`）。ほかの項目（到達可能な各命令から `ret` に着くことなど）はそのまま求め、その callee の呼び出し元は `partial` になる。
+- 修正 3（(v1) の発見法）：`partial` の関数は、生きた各点から `ret`、末尾呼び出し、停止のどれかに着けることを求められる（U23b の `exits_ok`、`ensures false` の署名は除く）。模型は着けない最初の点（`no_exit`）を記録し、`partial` の候補のうちそれを持つものを並べる。
+
+| 項目 | U23 の前（U22d の模型） | 修正 1 の後 | 修正 2 の後 | 修正 3 の後 |
+| --- | --- | --- | --- | --- |
+| 受理されうる関数（`--rom`） | 288 | 302 | 302 | 302 |
+| 受理されうる関数（`--rom` なし） | 273 | 276 | 276 | 276 |
+| そのうち `partial`（`--rom`、`--rom` なし） | — | 14、3 | 14、3 | 14、3 |
+| `--assume` の callee も許したとき（`--rom`、`--rom` なし） | 288、273 | 302、276 | 302、276 | 302、276 |
+| そのうち `partial` の仮定の callee を通して `partial` | — | — | 0、0 | 0、0 |
+| ROM の関数のうち候補 | 318 | 325 | 325 | 325 |
+| `partial` の候補で (v1) に当たるもの | — | — | — | 0 |
+| 自己検査 | 通る | 通る | 通る | 通る（`--rom` の有無とも） |
+
+`--rules lenient` は 275 から 288（`--rom`）、260 から 262（`--rom` なし）、`--n1-branches eq` は 286 から 300、271 から 274 になった。自己検査の食い違いは、`--rules lenient` で 12 から 13（`vPortYield` が、前から食い違う `esp_crosscore_int_send_yield` を通して候補にならない）、`--n1-branches eq` で 11 と 12 のまま。
+
+修正 2 で増える関数はない。`partial` の発見法だけを通す単位（`--rom` で 25）は、すでに候補か、発見法が拒否するメモリ（読み出したポインタなど、`nonstack`）に触れる。修正 3 の `no_exit` は、ファームウェアの 47 関数に見つかる（うち 17 は戻らない関数）が、候補は 1 つもない。
+
+`partial` の印を `LOOP:kept` にも広げる案（保存レジスタの数を出口の分岐で比べるだけのループを印にし、基底に使うものだけを阻害要因に残す。設計の質問 4 の (s1)）も数えた。候補は増えず（302 のまま）、貪欲な順序の上限も 557 のままで、`LOOP:kept` を持つ関数が 55 から 22 になるだけだった。U21d で測った 2 つの例は、どちらも測度のほかの理由で拒否される（`mmu_hal_paddr_to_vaddr` は入れ子でも離れてもいない 2 つのループの頭で `[struct]` か `[rank]`、`esp_mspi_pin_reserve` は数を callee の入口の条件 `0 ≤ x ≤ 5` に渡すので `[call]`）。印にしてよいことを検査器で確かめられないので、入れていない（`mmu_hal_paddr_to_vaddr` は、`partial` の `.ann` で `safe check` して確かめた。測定）。
+
+### 増えた関数と、検査器での確かめ
+
+U22d の模型と修正 1 の後の `--json` を比べた（測定）。`--rom` で増えたのは 14、減ったものはない。`--rom` なしでは 3 増え、減ったものはない。今まで total だった 288（273）のうち `partial` になった関数はない（設計の要点 5）。
+
+| 関数 | 印（ループの頭）、`partial` の callee | 結果 |
+| --- | --- | --- |
+| `spi_flash_hal_poll_cmd_done`、`spi_flash_hal_gpspi_poll_cmd_done` | `LOOP:poll-loaded`（`0x408024d4`、`0x40801fa2`） | `proved_may_loop`（U23b。`--rom` なしでも増える） |
+| `vPortYield` | `LOOP:poll`（`0x4080482e`） | `proved_may_loop`（U23b、7 関数の閉じた集合。`--rom` なしでも増える） |
+| `rtc_clk_cpu_freq_to_xtal`、`rtc_clk_cpu_freq_to_rc_fast` | `LOOP:poll`（`0x40800d56`、`0x40803586`） | `proved_may_loop`（U23b、ROM の `ets_update_cpu_frequency` と） |
+| `rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set` | `via __call_ets_delay_us` | `proved_may_loop`（U23c、ROM の `ets_delay_us`（`LOOP:counter`、`0x4001bf80`）と表の項と） |
+| `rtc_clk_cpu_set_to_default_config` | `via rtc_clk_cpu_freq_to_xtal` | `proved_may_loop`（U23c） |
+| `rtc_clk_cpu_freq_set_xtal` | `via rtc_clk_cpu_set_to_default_config` | `proved_may_loop`（U23c） |
+| `pvt_func_enable`、`pvt_auto_dbias_init` | `via __call_ets_delay_us` | `checked`。Lean のカーネル検査が 600 秒で終わらない（U23c） |
+| `rtc_clk_cpu_freq_to_pll_160_mhz` | `LOOP:poll`（`0x4080363a`）、`via pvt_auto_dbias_init`、`via pvt_func_enable` | `checked`。同じく時間切れ（U23c） |
+
+模型が新しく数え、だれも確かめていない候補はない。14 のうち 11 が `proved_may_loop`、3 が `checked` で時間切れである。設計の見込み（288 から 302、`partial` が 14。`--rom` なしで 273 から 276）と同じである。ROM の関数で増えた 7 は `ets_delay_us`、`ets_efuse_read`、`ets_sha_enable`、`phy_pwdet_wait_idle`、`phy_wait_freq_set_busy`、`uart_hal_init_reset`、`usb_serial_device_rx_one_char_block` で、確かめたのは `ets_delay_us` だけである。
+
+模型の停止の列は、測った停止の列と同じか、その一部である。`rtc_clk_cpu_freq_to_xtal` と `rtc_clk_fast_src_set` は、引数の分岐の先の `abort` を模型が死んだ点（n1、U11）と見るので停止を持たないが、フィクスチャの `.ann` はその分岐を前提で除かないので `stops abort` になる。自己検査は、ループの頭と `partial` の callee が測ったとおりで、模型の停止が測った停止に含まれることを確かめる。
+
+自己検査に次を足した。`proved_may_loop` の表（`--rom` なしで U23b の 3 関数、`--rom` で U23b の残りと U23c の 9 関数。ループの頭、`partial` の callee、停止）。`checked` で Lean が時間切れになる 3 関数の表（`--rom`）。`partial` の発見法だけを通る ROM の `ets_delay_us`。`FIXTURE_PROVED` と `FIXTURE_PROVED_STOP` の関数が `partial` でないこと。拒否の表は、`spi_flash_hal_poll_cmd_done` などを `proved_may_loop` の表へ移し、`find_desc_for_int.constprop.0` を `MEM:loaded-ptr-global`、`spi_flash_encryption_hal_done` を `PERIPH:store-deny`、`delay_us`（`--rom`）を `SELECT:duplicate-name` に替えた（どれも印になったループのほかに持っていた理由）。`--json` は `partial`、`loops`、`partial_callees`、`no_exit`、`screen_partial` を出す。
+
+### 次に 1 つ足すと増える数（U23 の後、`--rom`、302 から）
+
+| 規則 | 増分 | 唯一の阻害要因 | いずれか |
+| --- | --- | --- | --- |
+| レジスタ越しの呼び出し、ジャンプ表 | 26 | 25 | 86 |
+| 周辺レジスタ（全部）、`ioDeny` へのストア | 13、13 | 16、16 | 30、22 |
+| callee に貸す規則の残り（`CALLEE:cap-*` 全部。スタックの番地も含めると） | 9（9） | 70（98） | 175（226） |
+| 読み出したポインタの残り（`MEM:loaded-ptr-*` 全部） | 9 | 12 | 61 |
+| 出所不明のポインタの推論 | 9 | 11 | 40 |
+| 大域を callee に貸す（L4） | 7 | 41 | 114 |
+| 大域のフィールド（(d)） | 7 | 8 | 48 |
+| 停止でない終わらない callee、大域の残り | 4 ずつ | 10、3 | 26、12 |
+| 呼び出しが返したポインタ、CSR と `fence` と SYSTEM の残り | 3 ずつ | 11、12 | 47、21 |
+| 保存レジスタ（`inv` と `join`）、読んだポインタを callee に貸す | 2 ずつ | 8、5 | 58、42 |
+| ROM のレジスタ退避の共通処理（`RULE:jal-link`） | 0 | 0 | 0（ファームウェア） |
+
+U22 の後と比べると、周辺レジスタが 8 から 13、読み出したポインタの残りが 6 から 9、大域のフィールドが 4 から 7、出所不明のポインタが 8 から 9 になった。増えた分はどれも `partial` の関数で、待つループのほかに周辺レジスタか読み出したポインタを持っていた関数である（周辺レジスタでは `cache_hal_freeze`、`cache_hal_unfreeze`、`esp_cache_freeze_ext_mem_cache`、`esp_cache_unfreeze_ext_mem_cache`、`spi_flash_encryption_hal_done`、大域のフィールドでは `find_desc_for_int.constprop.0`、`find_entry_and_check_all_reset`、`find_entry_from_task_handle_and_check_all_reset`。測定）。`mcycle` の待ちと `LOOP:poll` の行はなくなった。
+
+`--rom` なし（276 から）では、ROM の callee の契約が 56（U22 の後は 50）、レジスタ越しの呼び出し 26、周辺レジスタ 9、読み出したポインタの残り 8 と続く。
+
+### 貪欲な順序（U23 の後、`--rom`）
+
+| 足すもの | 増える数 | 累計 |
+| --- | --- | --- |
+| レジスタ越しの呼び出し、ジャンプ表 | 26 | 328 |
+| 大域を callee に貸す（L4） | 16 | 344 |
+| 出所不明のポインタの推論 | 16 | 360 |
+| スタックの番地の残り | 32 | 392 |
+| 周辺レジスタ（全部） | 22 | 414 |
+| 大域のフィールド（(d)） | 14 | 428 |
+| 保存レジスタを進めるループ（`LOOP:kept`） | 8 | 436 |
+| 出所不明の語を callee に貸す | 14 | 450 |
+| 読んだポインタを callee に貸す | 12 | 462 |
+| 根が引数でない読み出したポインタ | 11 | 473 |
+| 呼び出しが返したポインタ | 11 | 484 |
+| 停止でない終わらない callee | 15 | 499 |
+| 大域の残り | 9 | 508 |
+| 変わるフィールド（(a2)） | 7 | 515 |
+| フィールドを持つ `rw` の範囲を callee に貸す | 24 | 539 |
+| 戻り値を callee に貸す | 5 | 544 |
+| 合流点の保存レジスタ（`JOIN:kept`） | 4 | 548 |
+| `fence`、`ecall`、`wfi`、`ebreak`、`mret` | 3 | 551 |
+| 表の外の CSR | 4 | 555 |
+| sp の可変な更新 | 2 | 557 |
+
+累計は 482 から 557（65%）になった。設計の見込み（482 に 4 つのループの族を足して 557）と同じである。557 のうち `partial` は 75、total（`proved`、`proved_may_stop`）は 482 で、total の数は U22 の後の上限と同じである。`--rom` なしの累計は 568 から 652 で、そのうち `partial` が 84、total が 568 である。
+
+貪欲な順序の族に `RULE:jal-link` を足すと 649（`partial` 121、total 528）、さらに自分を呼ぶ再帰（`CALL:recursive`）も足すと 654 になる（設計の表と同じ）。`RULE:jal-link` 単独では増えない（302 のまま）。
+
+### 既知の規則の族の外で止まる関数（`--rom`、294）
+
+貪欲な順序の族をすべて取り除いても候補にならないファームウェアの関数は 369 から 294 になった（`--rom` なしでは 283 から 199）。数え方は U22 の後と同じで、`scripts/rv32/coverage.py` をモジュールとして読み込む作業用のスクリプトで出した（コミットしていない）。
+
+| 理由 | 関数 |
+| --- | --- |
+| 自分の阻害要因はすべて既知の規則で、callee の連鎖が止まる（`CALLEE:blocked`） | 278 |
+| 選べないシンボル（大きさ 0 が 3、名前の重複が 2） | 5 |
+| 復号できない語（`PROFILE:illegal`） | 3 |
+| シンボルの外への分岐、gp を書く、再帰、行き先の分からない呼び出し | 2 ずつ |
+
+278 の着く先（1 関数が複数に着く）は、ROM の `RULE:jal-link` が 276、`PROFILE:illegal` が 13、再帰が 8、行き先の分からない呼び出しが 1 である。ループの族はなくなった。多くの関数が着く ROM の関数は、`multi_heap_malloc_impl`（181）、`multi_heap_aligned_alloc_impl_offs`（180）、`multi_heap_free_impl`（57）、`ets_vprintf`（47）、`esprv_intc_int_disable`（42）、`esprv_intc_int_enable`（41）、`Cache_Invalidate_Addr`（15）、`Cache_Enable_Cache`（13）で、どれも `RULE:jal-link` を持つ。
+
+`RULE:jal-link` も取り除いた 649 の外には 202 が残り、そのうち 164 は 14 関数の呼び出しの循環に着く。`esp_log`、`esp_log_impl_lock`、`esp_log_impl_lock_timeout`、`esp_log_is_tag_loggable`、`esp_log_level_get_timeout`、`log_level_get`、`xQueueCreateMutex`、`xQueueGenericCreate`、`pvPortMalloc`、`heap_caps_malloc`、`heap_caps_malloc_base`、`heap_caps_aligned_alloc_base`、`esp_heap_adjust_alignment_to_hw`、`esp_cache_get_alignment` が互いを呼ぶ（ログの錠を作る経路がヒープを呼び、ヒープの失敗の経路がログを呼ぶ）。循環の関数は自分の阻害要因を持たない。検査器は互いを呼ぶ関数の集合を `REJECTED [set]` で拒否し、模型も循環を受理しない（最小不動点）。`--rom` なしの 199 のうち 164 も同じ循環に着く。U22 の後の記述（「根のない関数は 0」）は `--rom` で `RULE:jal-link` を残したときの数で、`RULE:jal-link` を取り除くと循環が次の壁として現れる。残りの 38 は、自分の阻害要因が族の外にある 16 関数（上の表の 2 行目から 4 行目）と、それに着く関数である。着く先は `PROFILE:illegal`（13。そのうち 11 は、`unimp` を持つ `mmu_hal_map_region` を通る）、自分を呼ぶ再帰（8、`regdma_link_recursive_impl` と ROM の `qsort`）、行き先の分からない呼び出し（1）である。
 
 ## 規則を 1 つ足すと何が増えるか
 
