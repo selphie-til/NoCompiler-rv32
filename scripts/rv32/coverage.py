@@ -779,6 +779,7 @@ class Unit:
         self.stops = set()  # (U20c) the own stops and every callee's (`with_callee_stops`)
         self.own_loops = {}  # (U23d) loop head pc -> the MAY_LOOP families of the loops there (no blocker)
         self.partial = False  # (U23d) an own loop without a measure or a `partial` callee (`proved_may_loop`)
+        self.no_exit = None  # (U23d) a live point from which no `ret`, tail call or stop is reachable ((v1))
         self.loops = False
         self.back_tails = []  # backward edges into a shared tail (U16, no blocker): their pcs
         self.frame_shape = "none"
@@ -1696,6 +1697,16 @@ def classify(world, u, noreturn_addrs):
         if live[j]:
             for x in succ_of(j, insns[j], in_state[j]):
                 preds[x].append(j)
+    # (U23d) the (v1) screen of a `partial` function (`exits_ok`, U23b): from every live point a `ret`, a tail call
+    # or a stop is reachable, unless the signature says `ensures false`. `no_exit` is the first point without one
+    ends = {pc for pc, *_ in ev["tails"]} | {pc for pcs in u.own_stops.values() for pc in pcs}
+    reach_end, todo = set(), [k for k, i in enumerate(insns) if live[k] and (is_ret(i) or i.pc in ends)]
+    while todo:
+        x = todo.pop()
+        if x not in reach_end:
+            reach_end.add(x)
+            todo += [p for p in preds[x] if insns[p].pc not in ends]
+    u.no_exit = next((insns[k].pc for k in range(len(insns)) if live[k] and k not in reach_end), None)
 
     def chases(j):
         d = insns[j]
@@ -2666,6 +2677,8 @@ def main():
                                   for u in may_loop if u.own_loops))
     P("  through partial callees only: " + ", ".join(f"{u.name} (via {', '.join(u.partial_callees())})"
                                                      for u in may_loop if not u.own_loops))
+    P("  with a live point that reaches no return, tail call or stop (the (v1) screen refuses it without `ensures "
+      "false`): " + (", ".join(f"{u.name} at {u.no_exit:#x}" for u in may_loop if u.no_exit is not None) or "none"))
     P("")
     # profile
     prof = Counter()
@@ -2945,6 +2958,7 @@ def main():
                 "screen": u.screen, "screen_partial": u.screen_partial, "candidate_assuming": u in ok_asm,
                 "stops": sorted(world.stop_addrs[t] for t in u.stops), "may_return": getattr(u, "may_return", None),
                 "partial": u.partial, "loops": [[h, sorted(fs)] for h, fs in sorted(u.own_loops.items())],
+                "no_exit": u.no_exit,
                 "partial_callees": u.partial_callees(),
                 "reasons": {b: [[pc, text] for pc, text in r] for b, r in sorted(u.reasons.items()) if r},
             })
