@@ -1055,7 +1055,7 @@ U22d の模型と修正 1 の後の `--json` を比べた（測定）。`--rom` 
 | `pvt_func_enable`、`pvt_auto_dbias_init` | `via __call_ets_delay_us` | `checked`。Lean のカーネル検査が 600 秒で終わらない（U23c） |
 | `rtc_clk_cpu_freq_to_pll_160_mhz` | `LOOP:poll`（`0x4080363a`）、`via pvt_auto_dbias_init`、`via pvt_func_enable` | `checked`。同じく時間切れ（U23c） |
 
-模型が新しく数え、だれも確かめていない候補はない。14 のうち 11 が `proved_may_loop`、3 が `checked` で時間切れである。設計の見込み（288 から 302、`partial` が 14。`--rom` なしで 273 から 276）と同じである。ROM の関数で増えた 7 は `ets_delay_us`、`ets_efuse_read`、`ets_sha_enable`、`phy_pwdet_wait_idle`、`phy_wait_freq_set_busy`、`uart_hal_init_reset`、`usb_serial_device_rx_one_char_block` で、確かめたのは `ets_delay_us` だけである。
+模型が新しく数え、だれも確かめていない候補はない。14 のうち 11 が `proved_may_loop`、3 が `checked` で時間切れである。設計の見込み（288 から 302、`partial` が 14。`--rom` なしで 273 から 276）と同じである。ROM の関数で増えた 7 は `ets_delay_us`、`ets_efuse_read`、`ets_sha_enable`、`phy_pwdet_wait_idle`、`phy_wait_freq_set_busy`、`uart_hal_init_reset`、`usb_serial_device_rx_one_char_block` である。`ets_delay_us` のほかの 6 も、U23d で `.ann`（`tests/rv32/fixtures/`）を書いて `safe prove --rom` で `proved_may_loop` にした。どれも周辺レジスタのビットを待つ葉で、Lean の検査は 1.7〜8.8 秒だった。自己検査の `FIXTURE_PROVED_LOOP_ROM` に足した。
 
 模型の停止の列は、測った停止の列と同じか、その一部である。`rtc_clk_cpu_freq_to_xtal` と `rtc_clk_fast_src_set` は、引数の分岐の先の `abort` を模型が死んだ点（n1、U11）と見るので停止を持たないが、フィクスチャの `.ann` はその分岐を前提で除かないので `stops abort` になる。自己検査は、ループの頭と `partial` の callee が測ったとおりで、模型の停止が測った停止に含まれることを確かめる。
 
