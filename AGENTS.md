@@ -41,7 +41,7 @@ ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハード�
 | `lean/NoCompiler/Typed/` | 型言語、型の意味、Presburger 判定、Lean 検査器と健全性（`Sound/`） |
 | `lean/NoCompiler/Rel/` | 関係検査器（等価性）。RV64 の本体と、`Gen/` のアーキテクチャ共通部分 |
 | `lean/NoCompiler/A64/` | AArch64 の並行サブツリー（`Machine`、`Sem`、`Check`、`Sound/`、`Rel/`、`Ext/`） |
-| `lean/NoCompiler/RV32/` | ESP32-C61 向け RV32IMC（`Isa`、`Compressed`、`Machine`、`Step`、`Spec`、`Adequacy`、テスト用の `Run`）と、型検査器（`Sem`、`Check`）と健全性（`Sound/`、`Fn.check_sound`）。RV64 の定義を import しない |
+| `lean/NoCompiler/RV32/` | ESP32-C61 向け RV32IMC（`Isa`、`Compressed`、`Machine`、`Step`、`Spec`、`Adequacy`、停止の `Stop`、テスト用の `Run`）と、型検査器（`Sem`、`Check`）と健全性（`Sound/`、`Fn.check_sound`）、終わらなくてもよい結果の補題（`Partial`、U23a）。RV64 の定義を import しない |
 | `lean/Arm64/` | 外部から取り込んだ AArch64 意味論（変更しない） |
 | `lean/TypedTests/`、`lean/RelTests/` | カーネル検査されるテスト |
 | `crates/nocompiler-typed` | 型検査器（Rust）。`src/target.rs` が対象 ISA の分岐、`src/a64/` が AArch64、`src/isa.rs` が RISC-V、`src/rv32/` が RV32（`.ann` の読み込み、検査器、Lean 記録の書き出し） |
