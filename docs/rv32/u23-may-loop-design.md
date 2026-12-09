@@ -640,6 +640,111 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 - `AGENTS.md` の「Zicsr は U19 から、読み出しは `csrRead` の 6 個」は、U23c で 7 個になった。`AGENTS.md` は直していない（人間が直す）。
 - `coverage.py` の模型の直し（`partial` の callee の広がり、`--assume` の発見法の写し）は U23d。U23c で変えたのは、`--rom` の自己検査が合うように `ets_delay_us` の阻害要因を `LOOP:counter` にしたことだけである。
 
+## U23d の完了
+
+2026-12-09。設計の U23d（模型と文書）を行った。コミットは `scripts(rv32/U23d)` の 3 つ（`8a6a0b14` がループの印と `partial` の広がり、`12962ae8` が `partial` の署名の `--assume` の発見法、`ef3d8b43` が (v1) の発見法）、`docs(rv32/U23d)` の 2 つ（`69b3cafd` が [`coverage.md`](coverage.md) の「U23 の後」、この記録）。Lean、Rust、検査器の規則は変えていない。CI は走らせていない（push していない）。
+
+### 模型
+
+数と内訳は [`coverage.md`](coverage.md) の「U23 の後」にある。要点だけ書く。
+
+- 4 つのループの族（`LOOP:poll`、`LOOP:poll-loaded`、`LOOP:list`、`LOOP:counter`）は阻害要因ではなく、ループの頭ごとの印になった。印を持つ関数と `partial` の callee を持つ関数は `partial` で、呼び出し元へ不動点で広がる。
+- 候補は `--rom` で 288 から 302、`--rom` なしで 273 から 276。そのうち `partial` は 14 と 3。今まで total だった候補で `partial` になったものはない。設計の終わりの確認（「候補が 288 から 302、そのうち部分正当性が 14」）と同じである。
+- `partial` の署名の `--assume` の発見法（修正 2）と (v1) の発見法（修正 3）は、数を変えない。
+- 自己検査（`--rom` の有無とも通る）に、U23b と U23c の `proved_may_loop` の集合（ループの頭、`partial` の callee、停止）、`checked` で Lean が時間切れになる 3 関数、`partial` の発見法だけを通る ROM の `ets_delay_us`、`proved` と `proved_may_stop` の関数が `partial` でないことを足した。
+
+### 文書
+
+- [`docs/typed/cli.md`](../typed/cli.md) の RV32 の `partial` は U23b と U23c で書いてあった。[`docs/typed/syntax.md`](../typed/syntax.md) の `partial` は共有の構文の記述で、RV32 に固有の記述は要らなかった。どちらも変えていない。
+
+### 確かめたこと
+
+macOS arm64（Rust 1.100.1、Lean 4.35.0）で、1 つずつ順に走らせた。
+
+- `python3 -I scripts/rv32/coverage.py --no-build`、`--rom tests/rv32/fixtures/esp32c61_rev100_rom.elf`：自己検査が通る。`--rules lenient`、`--n1-branches eq` の数と食い違いは [`coverage.md`](coverage.md) に書いた。
+- `cargo build --locked --release -p nocompiler-cli`：変更なしで成功（ビルドはすでに `57430c2e` の後のもの）。`safe check` と `--export-lean` はこのバイナリで走らせた。
+- `grep -rnwE "sorry|admit|axiom|native_decide" lean scripts/rv32 --include='*.lean' --exclude-dir=.lake | wc -l`：4 のまま。
+- `cargo test`、`lake build` は走らせていない（Rust と Lean を変えていない）。
+
+### 設計案からの違い
+
+- `LOOP:kept` を印に分ける案（出口の分岐で比べるだけの数を印にする）を数えたが入れなかった。候補は増えず、U21d で測った例は測度のほかの理由で拒否される（[`coverage.md`](coverage.md) の「U23 の後」）。設計の質問 4 の (s1) は検査器の規則としてはそのままで、模型の分類だけの話である。
+- 模型の停止の列は、測った停止の列の一部であればよいとした（引数の分岐の先の `abort` を、模型は死んだ点と見る）。
+
+### 分からないこと、確かめていないこと
+
+- ROM の関数で新しく候補になった 7 のうち、確かめたのは `ets_delay_us` だけである。
+- 修正 2 の発見法の写しが Rust の `rv32::assume::screen` と同じかは、`ets_delay_us` の 1 例でしか確かめていない。
+
+## U23 のまとめ
+
+U23a〜d で、RV32 の `safe` は「終わらないかもしれない関数」を部分正当性の結果として証明できるようになった。定理は `MeetsP`（`ExecP` による `VerifiedImgP`、停止の列つき）で、どの実行のどの途中までも安全で、戻るなら契約を満たし、停止の番地に着くこともあると述べる。終わることは述べない。今の `proved` と `proved_may_stop` の定理の文面と意味は変わっていない。
+
+| 単位 | 内容 | 信頼の根拠の変更 |
+| --- | --- | --- |
+| U23a | `ExecP`、`VerifiedImgP`、`MeetsP` と補題（`RV32/Partial.lean`）、`trust.md` の節 | 定義を足した（`Spec.lean`、`Sem.lean`） |
+| U23b | `partial` の関数のループは測度を要らない（`edgeOk0`）、`Fn.check_soundP`、`proved_may_loop`、(v1) の発見法 | なし |
+| U23c | `partial` の callee と `partial` の仮定の callee（`Runs`、`CalleeRuns`、`Prog.soundAL*`）、`csrRead` の `mcycle` | `csrRead` に `0xB00` |
+| U23d | 模型（ループの印、`partial` の広がり、`--assume` と (v1) の発見法の写し）と文書 | なし |
+
+### 証明した関数
+
+`proved_may_loop`（どれも公理は `propext`、`Classical.choice`、`Quot.sound`）。ファームウェアの 11 関数と ROM の 1 関数（と表の項 `__call_ets_delay_us`）である。
+
+| 単位 | 関数 | ループ |
+| --- | --- | --- |
+| U23b | `spi_flash_hal_poll_cmd_done`、`spi_flash_hal_gpspi_poll_cmd_done` | 自分の待つループ（フィールドを通して SPI の語を読む） |
+| U23b | `rtc_clk_cpu_freq_to_xtal`、`rtc_clk_cpu_freq_to_rc_fast`（`--rom`） | 自分の待つループ（PCR のビット） |
+| U23b | `vPortYield`（7 関数の閉じた集合） | 自分の待つループ（INTPRI + 0x90、IO-4） |
+| U23c | ROM の `ets_delay_us`（`--rom`） | `mcycle` の待ち |
+| U23c | `rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set` | `via __call_ets_delay_us` |
+| U23c | `rtc_clk_cpu_set_to_default_config`、`rtc_clk_cpu_freq_set_xtal` | `via rtc_clk_cpu_freq_to_xtal`、`via rtc_clk_cpu_set_to_default_config` |
+
+候補（模型）は `--rom` で 288 から 302、`--rom` なしで 273 から 276。増えた 14（3）のうち、11（3）が `proved_may_loop`、3 が `checked` で Lean の時間切れである。
+
+### Lean のカーネルで時間切れになる集合
+
+Rust の検査器は受理し、`safe prove --timeout 600` が終わらない集合を並べる（次の判断の入力。設計の推奨では、(p1) は U23 の後の別の単位として人間の判断を仰ぐ）。大きさは模型の数え方（復号した命令の数）で、関数の数は閉じた集合の全部（ROM の関数と表の項を含む）。
+
+| 集合（単位） | 関数 | 命令 | 最大の関数 | 結果 |
+| --- | --- | --- | --- | --- |
+| `pvt_func_enable`（U23c） | 4 | 126 | `pvt_func_enable` 105 | 600 秒で時間切れ。`ets_delay_us` を仮定して 2400 秒、5G でも時間切れ |
+| `pvt_auto_dbias_init`（U23c） | 4 | 194 | `pvt_auto_dbias_init` 173 | 600 秒で時間切れ |
+| `rtc_clk_cpu_freq_to_pll_160_mhz`（U23c） | 10 | 421 | 上の 2 つを含む | 600 秒で時間切れ |
+| `pmu_lp_system_init`（U22d） | 1 | 118 | 同じ | 600 秒で時間切れ |
+| `esp_task_wdt_impl_timer_feed`、TIMG1 をパラメータにした `.ann`（U22b） | 7 | 50 | `esp_task_wdt_impl_timer_feed` 20 | 600 秒で時間切れ。TIMG0 に固定して `proved` |
+| （参考）`pmu_hp_system_init`（U22d） | 1 | 256 | 同じ | `checked`。`safe prove` を走らせていない |
+
+### `chk` を関数ごとに分けること（質問 10 の (p1)）は効くか
+
+測定は 1 つ（約 15 分のカーネルの時間）。`pvt_func_enable` の集合を `safe check --export-lean` で書き出し、作業用の写しの `chk`（`Prog.ok code prog` の 1 回の判定）を関数ごとの `theorem chk_i : fn_i.check code = true := by decide +kernel` に置き換え、小さい 3 つを先に、`pvt_func_enable` を最後に置いた（`lake env lean -M 5120`、`set_option profiler true`）。生成器は変えていない。
+
+| 作業用のモジュール | 結果 |
+| --- | --- |
+| `chk_3`（`ets_delay_us`）、`chk_2`（`__call_ets_delay_us`）、`chk_1`（`efuse_hal_blk_version`）だけ | 0.28 秒、0.33 秒、1.17 秒（型検査の時間）。全体で実時間 6.4 秒、最大常駐 1.0GB |
+| 上の 3 つの後に `chk_0`（`pvt_func_enable`） | 900 秒で打ち切り（`gtimeout`）。その間にスワップの使用が 2.7GB から 7.0GB に増えた |
+
+小さい 3 つが 7 秒で終わるので、900 秒のほとんどは `pvt_func_enable` 1 関数の `Fn.check` の判定である。したがって、関数ごとに分けても `pvt_func_enable` の集合は終わらない。`pvt_auto_dbias_init` の集合と `rtc_clk_cpu_freq_to_pll_160_mhz` の集合も、1 関数の判定が大きい同じ形と推定する（`pvt_auto_dbias_init` は 173 命令。測っていない）。`pmu_lp_system_init` は 1 関数なので、関数ごとに分けても形が変わらない（測っていない）。
+
+(p1) が効いた測定は、どれもパラメータの番地を含む集合か、集合が大きいものである。U22b の TIMG1 の集合では `fn_i.check` が 1 つずつ各 10 秒前後で、2 つの定理に分けて 22 秒、`Prog.ok code [fn_2, fn_4]` の 1 回の判定は 60〜100 秒で終わらなかった（[`u22-callee-cap-design.md`](u22-callee-cap-design.md)）。設計の 11 関数の集合は 33.5 秒から 13.2 秒になった（メモリ不足の状態での 1 回ずつの測定）。
+
+時間切れの集合は 2 つの種類に分かれる。
+
+- 1 関数の判定が大きいもの（`pvt_func_enable`、`pvt_auto_dbias_init`、それらを含む `rtc_clk_cpu_freq_to_pll_160_mhz`、`pmu_lp_system_init`）：(p1) では直らない。点ごとに分ける (p2) か、`Fn.check` の判定そのものを速くする手立てが要る。(p2) は試していない。
+- 判定が重なると線形より速く遅くなるもの（U22b の TIMG1）：(p1) で直る見込みがある（1 つずつなら各 10 秒前後、2 つの定理で 22 秒）。生成器を変えて集合全体を測ってはいない。U22c では `.ann` の書き方を変えて、1 回の判定のまま終わる形も見つかっている。
+
+### 次の段階への数（模型）
+
+- 次に 1 つ足すと増える数（302 から）：レジスタ越しの呼び出し 26、周辺レジスタ 13、callee に貸す規則の残り 9、読み出したポインタの残り 9、出所不明のポインタ 9、大域を貸す（L4）7、大域のフィールド 7。`RULE:jal-link` は単独では 0。
+- 貪欲な順序の上限は 482 から 557（`partial` 75、total 482）。`RULE:jal-link` を足すと 649（`partial` 121）、自分を呼ぶ再帰も足すと 654。`--rom` なしでは 568 から 652。
+- 既知の規則の族の外で止まる関数は 369 から 294。ほとんどが ROM の `RULE:jal-link`（`multi_heap_*_impl`、`ets_vprintf`、`esprv_intc_int_*`）に着く。`RULE:jal-link` も足した 649 の外の 202 のうち 164 は、ログとヒープの 14 関数の呼び出しの循環（`esp_log` ↔ `esp_log_impl_lock` ↔ `xQueueCreateMutex` ↔ `pvPortMalloc` ↔ `heap_caps_*`）に着く。検査器は互いを呼ぶ集合を拒否する（`[set]`）。
+
+### 分からないこと
+
+- 900 秒で打ち切った実行の CPU 時間は取れていない（`/usr/bin/time` は `gtimeout` の子孫の時間を数えなかった。U23b、U23c の短い CPU 時間の報告と同じ現象と推定）。スワップの使用が 7.0GB に増えたので、ページングが時間の一部を占める。
+- `pvt_func_enable` の `Fn.check` のどの部分が重いかは調べていない。
+- 循環に着く 164 関数を受理する方法（互いを呼ぶ集合の健全性。設計の「分からないこと」の再帰の項）は設計していない。
+
 ## 出典
 
 - `AGENTS.md`（判断ポイントの記録：U14、U15、U19、U20、2026-12-09 の「U22 の後に広げる規則」）
