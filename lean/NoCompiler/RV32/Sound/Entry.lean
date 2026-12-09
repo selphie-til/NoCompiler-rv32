@@ -41,7 +41,7 @@ theorem sigOk_spec {f : Fn} (h : f.sigOk = true) :
   unfold Fn.sigOk at h
   simp only [Bool.and_eq_true, List.isEmpty_iff, Bool.not_eq_true', List.all_eq_true,
     List.contains_iff_mem, Bool.or_eq_true, decide_eq_true_eq, and_assoc] at h
-  obtain ⟨hb, ht, hg, -, hi, hpre, ho, hpost, -, hov⟩ := h
+  obtain ⟨hb, ht, hg, hi, hpre, ho, hpost, -, hov⟩ := h
   exact ⟨hb, ht, hg, hi, hpre, ho, hpost, fun y hy => by simpa using hov y hy⟩
 
 theorem structOk_spec {f : Fn} (h : f.structOk = true) :

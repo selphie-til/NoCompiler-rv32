@@ -328,7 +328,8 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (∀ k₀, k = some k₀ → ∀ K ∈ f.spans, K.Inside k₀ → K.Inside k' →
       (k₀ < k' ∨ K.head ≠ k') → K.meas (IExpr.upd ι θ) = K.meas ι) ∧
     (∀ k₀, k = some k₀ → k' ≤ k₀ → f.entersTail k₀ k' = true ∨ ∃ K ∈ f.spans,
-      K.head = k' ∧ K.Inside k₀ ∧ 0 ≤ K.meas ι ∧ K.meas (IExpr.upd ι θ) < K.meas ι) := by
+      K.head = k' ∧ K.Inside k₀ ∧
+        (f.sig.isPartial = false → 0 ≤ K.meas ι ∧ K.meas (IExpr.upd ι θ) < K.meas ι)) := by
   unfold Fn.edgeOk at he
   simp only [Bool.or_eq_true] at he
   rcases he with he | he
@@ -373,15 +374,18 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     · rename_i L k₁ hL hk₁
       cases hk₁
       simp only [Bool.and_eq_true] at hback
-      obtain ⟨⟨hin, h0⟩, hlt⟩ := hback
+      simp only [Bool.or_eq_true, Bool.and_eq_true] at hback
+      obtain ⟨hin, hm⟩ := hback
       obtain ⟨hLm, hLh⟩ := loopAt_some hL
+      simp only [inLoop, Bool.and_eq_true, decide_eq_true_eq] at hin
+      refine ⟨⟨L.head, L.last, L.meas.eval⟩, List.mem_map.2 ⟨L, hLm, rfl⟩, hLh, hin, fun hp => ?_⟩
+      rcases hm with hm | ⟨h0, hlt⟩
+      · rw [hp] at hm; cases hm
       have h0' := h.ent h0
       have hlt' := h.ent hlt
       simp only [Constr.holds, Constr.eval, Constr.lt, decide_eq_true_eq, IExpr.eval_lit,
         IExpr.eval_add, IExpr.eval_subst] at h0' hlt'
-      simp only [inLoop, Bool.and_eq_true, decide_eq_true_eq] at hin
-      exact ⟨⟨L.head, L.last, L.meas.eval⟩, List.mem_map.2 ⟨L, hLm, rfl⟩,
-        hLh, hin, h0', by simp only; omega⟩
+      exact ⟨h0', by simp only; omega⟩
     · cases hback
 
 theorem edge_sound {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat}

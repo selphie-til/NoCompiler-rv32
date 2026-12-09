@@ -116,6 +116,13 @@ the theorem is `MeetsStop` with the function's stops (`Fn.check_sound_stop`). A 
 stops states `Meets` as before. (Unit U20c) A callee may have stops too: they are among its caller's
 (`Prog.okAS`), and a call or tail call to it ends either as before or at one of the caller's stops.
 
+Partial functions (unit U23b, docs/rv32/u23-may-loop-design.md): a function whose signature is
+`partial` (`Typed.Sig.isPartial`) needs no measure on a backward edge to a loop head (`edgeOk0`); the
+loop structure is required as before. Its theorem is `MeetsP` (no termination,
+`Fn.check_soundP`); the others state `Meets` or `MeetsStop` as before (`Fn.check_sound_stop_in`
+takes `isPartial = false`). Callees are total: a callee's signature is not `partial`
+(`calleeSigOk`, and `Prog.okAS` for every callee of the table).
+
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
 namespace NoCompiler.RV32
@@ -543,7 +550,7 @@ def tailsClosed (k k' : Nat) : Bool := f.tails.all fun T => !T.contains k || T.c
     variable and, along an edge inside a loop (other than a backward one to its head), no variable
     of its measure, leaving no tail (U16); a backward edge (to an earlier or the same point) enters
     a tail (U16), or goes to the head of a loop holding its source and lowers the loop's
-    non-negative measure. -/
+    non-negative measure; (unit U23b) in a `partial` function the measure is not asked for. -/
 def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
   let back := match k with | some k => decide (k' ≤ k) | none => false
   decide (k' < f.size) &&
@@ -557,8 +564,8 @@ def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
   (if back then
     (match k with | some k => f.entersTail k k' | none => false) ||
     match f.loopAt k', k with
-    | some L, some k => inLoop L k && f.ent S (.le (.lit 0) L.meas) &&
-        f.ent S (.lt (L.meas.subst θ) L.meas)
+    | some L, some k => inLoop L k && (f.sig.isPartial || f.ent S (.le (.lit 0) L.meas) &&
+        f.ent S (.lt (L.meas.subst θ) L.meas))
     | _, _ => false
    else true)
 
@@ -1172,10 +1179,10 @@ def fieldsOk : Bool :=
     | .token _ => true
 
 /-- The signature stays inside this profile: only byte ranges borrowed, nothing taken or given,
-    not `partial`, and every variable in scope. -/
+    and every variable in scope. (Unit U23b) It may be `partial`. -/
 def sigOk : Bool :=
   let σ := f.sig
-  σ.borrow.all (borrowOk σ) && σ.take.isEmpty && σ.give.isEmpty && !σ.isPartial &&
+  σ.borrow.all (borrowOk σ) && σ.take.isEmpty && σ.give.isEmpty &&
   (σ.inRegs.all fun p => p.2.vars.all σ.params.contains) &&
   σ.pre.vars.all σ.params.contains &&
   (σ.outRegs.all fun p => p.2.vars.all (fun y => σ.params.contains y || σ.outVars.contains y)) &&
@@ -1228,18 +1235,19 @@ end Fn
     entries `A` (same entry, signature and region), whose contract is not decided here:
     `Prog.soundASStop` states it as a hypothesis. A callee's stops (a function's `Fn.stops`, an
     assumed entry's list) are among the caller's, so a caller of a callee that may stop may stop
-    too. Each function then meets its signature or reaches one of its stops, on its full region
+    too. (Unit U23b) No callee in a table is `partial`. Each function then meets its signature or
+    reaches one of its stops, on its full region, a `partial` one without termination
     (RV32/Sound/Prog.lean). The assumed callees' bytes are segments of `c`, and nothing is checked
     of them. -/
 def Prog.okAS (c : Code) (A : List (Word × Typed.Sig × Dom × List Word)) : List Fn → Bool
   | [] => true
   | f :: fs =>
     f.check c && f.stops.all (fun t => !f.fullDom.mem t) &&
-    (f.callees.all fun p =>
-      (fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 &&
+    (f.callees.all fun p => !p.2.1.isPartial &&
+      ((fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 &&
         f'.stops.all f.stops.contains) ||
       (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2.1 == p.2.2 &&
-        a.2.2.2.all f.stops.contains)) &&
+        a.2.2.2.all f.stops.contains))) &&
     Prog.okAS c A fs
 
 /-- A closed set: `Prog.okAS` with nothing assumed. Each function meets its signature on its full
