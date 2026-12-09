@@ -6,8 +6,10 @@ been accepted, so each function meets its signature on its full region, with no 
 With assumed callees (U9c), their contract is a hypothesis. (Units U20b, U20c) A function may have
 stops; a callee's are among its caller's, so a callee that may stop is composed as one that
 returns or leaves the caller's region at one of the caller's stops (`Prog.soundASStop`). (Unit U23b)
-A `partial` function meets its signature without termination (`Prog.soundASP`); the callees are
-not `partial` (`Prog.okAS`), and the theorems that state termination take `isPartial = false`.
+A `partial` function meets its signature without termination (`Prog.soundASP`), and the theorems
+that state termination take `isPartial = false`. (Unit U23c) A callee may be `partial` if its caller
+is (`Prog.okAS`): a `partial` caller uses only its callees' `MeetsP`. An assumed callee may be
+`partial` too; its hypothesis is then `MeetsP` (`Prog.soundALP`, `Prog.soundALStop`, `Prog.soundAL`).
 -/
 namespace NoCompiler.RV32
 
@@ -18,17 +20,22 @@ theorem Dom.mem_flatMap_of {l : List (Word × Typed.Sig × Dom)} {e : Word × Ty
   exact List.any_eq_true.2 ⟨r, List.mem_flatMap.2 ⟨e, he, hr⟩, hx⟩
 
 
-/-- What `Prog.okAS` gives each function of the list (units U9c, U20b, U20c, U23b): it is accepted
-    on the image; every callee of its table is verified on a region inside its full region, and
-    each of the callee's stops is one of its own and outside its full region; and, if it is not
-    `partial`, it meets its signature or reaches one of its stops on its full region. -/
+/-- What `Prog.okAS` gives each function of the list (units U9c, U20b, U20c, U23b, U23c), when every
+    assumed callee meets its signature without termination, and or reaches one of its stops when it
+    is not `partial`: the function is accepted on the image; every callee of its table is verified
+    on a region inside its full region in the same two ways, and each of the callee's stops is one of
+    its own and outside its full region; the function meets its signature without termination or
+    reaches one of its stops, on its full region; and, if it is not `partial`, it meets it or reaches
+    one of its stops. -/
 theorem Prog.okAS_all (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom × List Word))
-    (hA : ∀ p ∈ A, MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) :
+    (hA : ∀ p ∈ A, (p.2.1.isPartial = false → MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) ∧
+      MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2) :
     ∀ (fs : List Fn), Prog.okAS c A fs = true → ∀ f ∈ fs, f.check c = true ∧
       (∀ t g Dg, f.callees.lookup t = some (g, Dg) →
-        (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ f.fullDom.mem x) ∧
-          Dg.sub f.fullDom) ∧
-      (f.sig.isPartial = false → MeetsStop c f.fullDom f.entry T f.sig f.stops)
+        (∃ Sg, ((g.isPartial = false → MeetsStop c Dg t T g Sg) ∧ MeetsP c Dg t T g Sg) ∧
+          ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ f.fullDom.mem x) ∧ Dg.sub f.fullDom) ∧
+      (f.sig.isPartial = false → MeetsStop c f.fullDom f.entry T f.sig f.stops) ∧
+      MeetsP c f.fullDom f.entry T f.sig f.stops
   | [], _, f, hf => absurd hf List.not_mem_nil
   | g :: fs, h, f, hf => by
     simp only [Prog.okAS, Bool.and_eq_true, Bool.or_eq_true, List.all_eq_true, List.any_eq_true,
@@ -39,24 +46,53 @@ theorem Prog.okAS_all (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Do
     · have hap' : ∀ x ∈ f.stops, ¬ f.fullDom.mem x := fun x hx => by
         have := hap x hx; simpa using this
       have hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
-          (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ f.fullDom.mem x) ∧
-            Dg.sub f.fullDom := by
+          (∃ Sg, ((g.isPartial = false → MeetsStop c Dg t T g Sg) ∧ MeetsP c Dg t T g Sg) ∧
+            ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ f.fullDom.mem x) ∧ Dg.sub f.fullDom := by
         intro t g' Dg hl
         have hm := Typed.lookup_mem hl
         have hdom : Dom.sub Dg f.fullDom := fun x hx =>
           Dom.mem_append.2 (.inr (Dom.mem_flatMap_of hm hx))
         refine ⟨?_, hdom⟩
-        obtain ⟨hnp, hcl⟩ := hcl _ hm
+        obtain ⟨-, hcl⟩ := hcl _ hm
         rcases hcl with ⟨f', hf', ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩⟩ | ⟨a, ha, ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩⟩
-        · have := (ih f' hf').2.2 (by rw [h2]; exact hnp)
-          rw [h1, h2, h3] at this
-          exact ⟨f'.stops, this, fun x hx => ⟨h4 x hx, hap' x (h4 x hx)⟩⟩
-        · have := hA a ha
-          rw [h1, h2, h3] at this
-          exact ⟨a.2.2.2, this, fun x hx => ⟨h4 x hx, hap' x (h4 x hx)⟩⟩
-      exact ⟨hchk, hcalls, fun hp => f.check_sound_stop_in c T f.dom_sub_fullDom
-        (fun _ _ hfull hd => hfull hd) hcalls hchk hp⟩
+        · obtain ⟨-, -, hs', hp'⟩ := ih f' hf'
+          rw [h1, h2, h3] at hs' hp'
+          exact ⟨f'.stops, ⟨hs', hp'⟩, fun x hx => ⟨h4 x hx, hap' x (h4 x hx)⟩⟩
+        · obtain ⟨hs', hp'⟩ := hA a ha
+          rw [h1, h2, h3] at hs' hp'
+          exact ⟨a.2.2.2, ⟨hs', hp'⟩, fun x hx => ⟨h4 x hx, hap' x (h4 x hx)⟩⟩
+      refine ⟨hchk, hcalls, fun hp => f.check_sound_stop_in c T f.dom_sub_fullDom
+        (fun _ _ hfull hd => hfull hd) (fun t g' Dg hl => ?_) hchk hp,
+        f.check_soundP_in c T f.dom_sub_fullDom (fun _ _ hfull hd => hfull hd)
+          (fun t g' Dg hl => let ⟨⟨Sg, hm, hSg⟩, hsub⟩ := hcalls t g' Dg hl
+            ⟨⟨Sg, hm.2, hSg⟩, hsub⟩) hchk⟩
+      -- a callee of a function that is not `partial` is not `partial` (`Prog.okAS`)
+      obtain ⟨⟨Sg, hm, hSg⟩, hsub⟩ := hcalls t g' Dg hl
+      have hnp := (hcl _ (Typed.lookup_mem hl)).1
+      rw [hp] at hnp
+      exact ⟨⟨Sg, hm.1 (by simpa using hnp), hSg⟩, hsub⟩
     · exact ih f hf
+
+/-- Assumed callees that meet their signatures or reach one of their stops do so without
+    termination too. -/
+theorem Prog.hA_stop (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom × List Word))
+    (hA : ∀ p ∈ A, MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) :
+    ∀ p ∈ A, (p.2.1.isPartial = false → MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) ∧
+      MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2 := fun p hp => ⟨fun _ => hA p hp, (hA p hp).toP⟩
+
+/-- (unit U23c) The hypothesis on assumed callees that may be `partial`: `MeetsP` for a `partial`
+    one, `MeetsStop` for the others. -/
+theorem Prog.hA_loop (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom × List Word))
+    (hA : ∀ p ∈ A, if p.2.1.isPartial then MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2
+      else MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) :
+    ∀ p ∈ A, (p.2.1.isPartial = false → MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) ∧
+      MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2 := fun p hp => by
+  have h := hA p hp
+  cases hq : p.2.1.isPartial
+  · simp only [hq, Bool.false_eq_true, ↓reduceIte] at h
+    exact ⟨fun _ => h, h.toP⟩
+  · simp only [hq, ↓reduceIte] at h
+    exact ⟨fun h' => absurd h' (by decide), h⟩
 
 /-- **Soundness of a set with assumed callees that may stop** (units U9c, U20b, U20c). If
     `Prog.okAS` accepts a list of functions, then, provided every assumed callee meets its
@@ -70,7 +106,7 @@ theorem Prog.soundASStop (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig ×
     (hA : ∀ p ∈ A, MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) (fs : List Fn)
     (h : Prog.okAS c A fs = true) (f : Fn) (hf : f ∈ fs) (hp : f.sig.isPartial = false := by rfl) :
     MeetsStop c f.fullDom f.entry T f.sig f.stops :=
-  (Prog.okAS_all c T A hA fs h f hf).2.2 hp
+  (Prog.okAS_all c T A (Prog.hA_stop c T A hA) fs h f hf).2.2.1 hp
 
 /-- **Soundness of a set with assumed callees, without termination** (unit U23b): as
     `Prog.soundASStop`, each function of the list, `partial` or not, meets its signature without
@@ -79,8 +115,39 @@ theorem Prog.soundASP (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Do
     (hA : ∀ p ∈ A, MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) (fs : List Fn)
     (h : Prog.okAS c A fs = true) (f : Fn) (hf : f ∈ fs) :
     MeetsP c f.fullDom f.entry T f.sig f.stops :=
-  let ⟨hchk, hcalls, _⟩ := Prog.okAS_all c T A hA fs h f hf
-  f.check_soundP_in c T f.dom_sub_fullDom (fun _ _ hfull hd => hfull hd) hcalls hchk
+  (Prog.okAS_all c T A (Prog.hA_stop c T A hA) fs h f hf).2.2.2
+
+/-- **Soundness of a set with assumed callees that may be `partial`, without termination** (unit
+    U23c): as `Prog.soundASP`, provided every assumed callee meets its signature without termination
+    or reaches one of its stops if it is `partial`, and meets it or reaches one of its stops if it is
+    not (the hypothesis `hA`, about the callee's actual bytes in `c`; the checker does not decide it),
+    each function of the list meets its signature without termination or reaches one of its stops. -/
+theorem Prog.soundALP (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom × List Word))
+    (hA : ∀ p ∈ A, if p.2.1.isPartial then MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2
+      else MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) (fs : List Fn)
+    (h : Prog.okAS c A fs = true) (f : Fn) (hf : f ∈ fs) :
+    MeetsP c f.fullDom f.entry T f.sig f.stops :=
+  (Prog.okAS_all c T A (Prog.hA_loop c T A hA) fs h f hf).2.2.2
+
+/-- (unit U23c) As `Prog.soundALP`, a function of the list that is not `partial` meets its signature
+    or reaches one of its stops: `Prog.okAS` gives it no `partial` callee. -/
+theorem Prog.soundALStop (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom × List Word))
+    (hA : ∀ p ∈ A, if p.2.1.isPartial then MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2
+      else MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) (fs : List Fn)
+    (h : Prog.okAS c A fs = true) (f : Fn) (hf : f ∈ fs) (hp : f.sig.isPartial = false := by rfl) :
+    MeetsStop c f.fullDom f.entry T f.sig f.stops :=
+  (Prog.okAS_all c T A (Prog.hA_loop c T A hA) fs h f hf).2.2.1 hp
+
+/-- (unit U23c) As `Prog.soundALStop`, a function of the list that has no stops meets its
+    signature. -/
+theorem Prog.soundAL (c : Code) (T : TokEnv) (A : List (Word × Typed.Sig × Dom × List Word))
+    (hA : ∀ p ∈ A, if p.2.1.isPartial then MeetsP c p.2.2.1 p.1 T p.2.1 p.2.2.2
+      else MeetsStop c p.2.2.1 p.1 T p.2.1 p.2.2.2) (fs : List Fn)
+    (h : Prog.okAS c A fs = true) (f : Fn) (hf : f ∈ fs) (hns : f.stops = [] := by rfl)
+    (hp : f.sig.isPartial = false := by rfl) : Meets c f.fullDom f.entry T f.sig := by
+  have hm := Prog.soundALStop c T A hA fs h f hf hp
+  rw [hns] at hm
+  exact MeetsStop.nil_iff.mp hm
 
 /-- **Soundness of a set with assumed callees that may stop, for a function without stops** (unit
     U20c): as `Prog.soundASStop`, a function of the list that has no stops meets its signature. -/

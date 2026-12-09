@@ -18,6 +18,10 @@ over `Step` (the abbreviation `ReachP` below).
 * Calls (`ReachP.bindNest`, `ReachP.bindNestAt`, `ReachP.widen`, `VerifiedImgP.call_widen`,
   `VerifiedImgP.call_widenAt`): the call rules of RV32/Call.lean, RV32/Stop.lean and RV32/Sound/Nest.lean
   for every prefix. A callee that terminates gives its `VerifiedImgP` by `toP`.
+* (Unit U23c) The checker's call and tail call rules are proved once for a caller's run that ends
+  (`Reach`) and for one that need not (every prefix, `ReachP`): `Runs` says how a run is stated,
+  `CalleeRuns` what a call needs of its callee. A callee that terminates gives it for `Reach`
+  (`VerifiedImgStop.callRuns`), one that need not for every prefix (`VerifiedImgP.callRuns`).
 
 Not part of the trusted base: the definitions a reader checks are in RV32/Spec.lean and RV32/Sem.lean;
 everything here is proved from them.
@@ -394,5 +398,50 @@ theorem VerifiedImgP.call_widenAt {α : Type} {c : Code} {Dg D : Dom} {entry : W
   rcases Perm.widen_shMem.1 hx with h | h
   · exact hN.sh x h
   · exact h
+
+/-! ## A caller's run across a call (unit U23c) -/
+
+/-- (unit U23c) How the checker's soundness states that a run goes on from a state to where `Q`
+    holds: `Reach` (the run ends there, `Runs.reach`) or, for every `n`, `ReachP` (every prefix,
+    `Runs.prefixes`). The call and tail call rules (RV32/Sound/Call.lean, RV32/Sound/Tail.lean) are
+    proved for any such `R`. -/
+structure Runs (c : Code) (P : Perm) (D : Dom) (R : (State → Prop) → State → Prop) : Prop where
+  ofReach : ∀ {Q : State → Prop} {s : State}, Reach c P D Q s → R Q s
+  mono : ∀ {Q Q' : State → Prop} {s : State}, (∀ s, Q s → Q' s) → R Q s → R Q' s
+
+theorem Runs.reach (c : Code) (P : Perm) (D : Dom) : Runs c P D (Reach c P D) :=
+  ⟨id, fun hq h => Core.Reach.mono hq h⟩
+
+theorem Runs.prefixes (c : Code) (P : Perm) (D : Dom) :
+    Runs c P D (fun Q s => ∀ n, ReachP c P D Q n s) :=
+  ⟨fun h => Core.ReachP.of_reach h, fun hq h n => Core.ReachP.mono hq (h n)⟩
+
+/-- (unit U23c) What a call or a tail call needs of the callee it enters at `entry`, verified on `Dg`
+    with the spec `sp` and the stops `stops`, for a caller with the permission `P` whose run is
+    stated by `R`: from an entry state with the precondition, whose permission nests in `P` (lent
+    stack bytes, `Perm.NestAt`) and adds no byte the callee may read, the caller's run goes on as
+    from every state the callee can end in (as `VerifiedImgStop.call_widenAt` gives it). -/
+def CalleeRuns {α : Type} (R : (State → Prop) → State → Prop) (P : Perm) (Dg : Dom) (entry : Word)
+    (sp : Spec α) (stops : List Word) : Prop :=
+  ∀ (a : α) (s : State) (Q : State → Prop), Entry Dg entry s → sp.pre a s →
+    sp.stack ≤ (s.reg Reg.sp).toNat → (sp.perm a s).NestAt P →
+    (∀ x, (sp.perm a s).New P.sh x → (¬ ∃ r ∈ (sp.perm a s).rd ++ (sp.perm a s).wr, r.mem x) ∧
+      ¬ (sp.perm a s).stk.mem x ∧ ¬ ioMem x) →
+    (∀ s', (∃ u, (sp.perm a s).Agree P.sh u s' ∧ sp.DoneOrStop stops a s u ∧
+      ∀ x, ¬ (sp.perm a s).writable x → u.mem x = s.mem x) → R Q s') → R Q s
+
+/-- (unit U23c) A callee that returns or stops, on a region inside `D`, lets a caller's run end. -/
+theorem VerifiedImgStop.callRuns {α : Type} {c : Code} {Dg D : Dom} {entry : Word} {sp : Spec α}
+    {stops : List Word} {P : Perm} (hg : VerifiedImgStop c Dg entry sp stops) (hD : Dg.sub D) :
+    CalleeRuns (Reach c P D) P Dg entry sp stops :=
+  fun a _ _ he hpre hn hN hX k => hg.call_widenAt a he hpre hn hD hN hX k
+
+/-- (unit U23c) A callee that need not terminate, on a region inside `D`, lets every prefix of a
+    caller's run go on. -/
+theorem VerifiedImgP.callRuns {α : Type} {c : Code} {Dg D : Dom} {entry : Word} {sp : Spec α}
+    {stops : List Word} {P : Perm} (hg : VerifiedImgP c Dg entry sp stops) (hD : Dg.sub D) :
+    CalleeRuns (fun Q s => ∀ n, ReachP c P D Q n s) P Dg entry sp stops :=
+  fun a _ _ he hpre hn hN hX k n =>
+    hg.call_widenAt a he hpre hn hD hN hX n (fun m _ s' h => k s' h m)
 
 end NoCompiler.RV32

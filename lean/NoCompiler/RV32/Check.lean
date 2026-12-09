@@ -120,8 +120,9 @@ Partial functions (unit U23b, docs/rv32/u23-may-loop-design.md): a function whos
 `partial` (`Typed.Sig.isPartial`) needs no measure on a backward edge to a loop head (`edgeOk0`); the
 loop structure is required as before. Its theorem is `MeetsP` (no termination,
 `Fn.check_soundP`); the others state `Meets` or `MeetsStop` as before (`Fn.check_sound_stop_in`
-takes `isPartial = false`). Callees are total: a callee's signature is not `partial`
-(`calleeSigOk`, and `Prog.okAS` for every callee of the table).
+takes `isPartial = false`). (Unit U23c) A callee may be `partial` only if its caller is
+(`Prog.okAS`, for every callee of the table, proved in the set or assumed): a total caller's theorem
+uses its callees' `MeetsStop`, a `partial` caller's only their `MeetsP`.
 
 Not trusted: nothing here is read to believe a result; the soundness theorem is.
 -/
@@ -784,13 +785,13 @@ def coversCap (b' b : Borrow) : Bool :=
   | _, _ => false
 
 /-- The shape of a callee's signature that a call can use: its only capabilities are borrowed global
-    variables (`globCap`, unit U15b) and (unit U22a) ranges a caller may lend (`lendCap`), not
-    partial, `in` registers other than ra (which the call overwrites) over its parameters, and every
+    variables (`globCap`, unit U15b) and (unit U22a) ranges a caller may lend (`lendCap`), `in`
+    registers other than ra (which the call overwrites) over its parameters, and every
     variable of the entry and exit constraints and of the `out` registers in scope. Whether the
     borrows may be lent together is decided at the call (`Fn.lendOk`). -/
 def calleeSigOk (g : Sig) : Bool :=
   g.borrow.all (fun b => (globCap b).isSome || (lendCap b).isSome) &&
-  g.take.isEmpty && g.give.isEmpty && !g.isPartial &&
+  g.take.isEmpty && g.give.isEmpty &&
   (g.inRegs.all fun p => p.1 != Reg.ra && p.2.vars.all g.params.contains) &&
   g.pre.vars.all g.params.contains &&
   (g.outRegs.all fun p => p.2.vars.all fun y => g.params.contains y || g.outVars.contains y) &&
@@ -1235,15 +1236,15 @@ end Fn
     entries `A` (same entry, signature and region), whose contract is not decided here:
     `Prog.soundASStop` states it as a hypothesis. A callee's stops (a function's `Fn.stops`, an
     assumed entry's list) are among the caller's, so a caller of a callee that may stop may stop
-    too. (Unit U23b) No callee in a table is `partial`. Each function then meets its signature or
-    reaches one of its stops, on its full region, a `partial` one without termination
-    (RV32/Sound/Prog.lean). The assumed callees' bytes are segments of `c`, and nothing is checked
+    too. (Units U23b, U23c) A callee in a table is `partial` only if the function is. Each function
+    then meets its signature or reaches one of its stops, on its full region, a `partial` one without
+    termination (RV32/Sound/Prog.lean). The assumed callees' bytes are segments of `c`, and nothing is checked
     of them. -/
 def Prog.okAS (c : Code) (A : List (Word × Typed.Sig × Dom × List Word)) : List Fn → Bool
   | [] => true
   | f :: fs =>
     f.check c && f.stops.all (fun t => !f.fullDom.mem t) &&
-    (f.callees.all fun p => !p.2.1.isPartial &&
+    (f.callees.all fun p => (f.sig.isPartial || !p.2.1.isPartial) &&
       ((fs.any fun f' => f'.entry == p.1 && f'.sig == p.2.1 && f'.fullDom == p.2.2 &&
         f'.stops.all f.stops.contains) ||
       (A.any fun a => a.1 == p.1 && a.2.1 == p.2.1 && a.2.2.1 == p.2.2 &&

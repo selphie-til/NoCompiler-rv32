@@ -20,8 +20,13 @@ function's and outside `D` (`hcalls`): a call or tail call then leaves `D` at a 
 
 (Unit U23b) A `partial` function needs no measure on a backward edge to a loop head, so its points
 need not lower the rank. Each point steps first (`point_step`), and from every successor the run
-reaches the return, a stop or another point; `Core.ReachP.cycle` (`cycle_of_reach`) gives every
-prefix (`MeetsP`, `Fn.check_soundP_in`). The total theorems take `isPartial = false`.
+reaches the return, a stop or another point; `Core.ReachP.cycle` gives every prefix (`MeetsP`,
+`Fn.check_soundP_in`). The total theorems take `isPartial = false`.
+
+(Unit U23c) A callee may itself need not terminate. `point_step` states the run from each successor
+by any `R` (`Runs`, RV32/Partial.lean): `Reach` for the total theorems, whose callees terminate, and
+every prefix for `Fn.check_soundP_in`, whose callees meet their signatures without termination
+(`MeetsP`, through `VerifiedImgP.callRuns`).
 -/
 namespace NoCompiler.RV32
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
@@ -156,44 +161,26 @@ theorem Reach.first {c : Code} {P : Perm} {D : Dom} {Q : State → Prop} {s : St
   | done h => exact absurd h hq
   | step hd hex hk => exact ⟨hd, hex, hk⟩
 
-/-- (unit U23b) `Core.ReachP.cycle` with a terminating run from every successor. -/
-theorem cycle_of_reach {c : Code} {P : Perm} {D : Dom} {Q : State → Prop} (G : State → Prop)
-    (h : ∀ s, G s → InD D s ∧ (∃ s', Step c P s s') ∧
-      ∀ s', Step c P s s' → Reach c P D (fun u => Q u ∨ G u) s') :
-    ∀ n s, G s → Core.ReachP (Step c P) (InD D) Q n s :=
-  Core.ReachP.cycle G fun s hs =>
-    let ⟨hd, hex, hk⟩ := h s hs
-    ⟨hd, hex, fun s' h' m => Core.ReachP.of_reach (hk s' h') m⟩
-
-/-- Distinct points have distinct addresses. -/
-theorem Fn.pcOf_inj {f : Fn} (hsz : 2 * f.size < 2 ^ 32) {k k' : Nat} (hk : k < f.size)
-    (hk' : k' < f.size) (h : f.pcOf k = f.pcOf k') : k = k' := by
-  unfold Fn.pcOf at h
-  have e : BitVec.ofNat 32 (2 * k) = BitVec.ofNat 32 (2 * k') := by
-    have := congrArg (· - f.entry) h
-    simpa using this
-  have := congrArg BitVec.toNat e
-  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
-    Nat.mod_eq_of_lt (by omega)] at this
-  omega
-
 /-- One point, first step (unit U23b): its instruction steps, and from every successor the run
     reaches the return, a stop (U20b), or a point, which has fewer parcels left unless the
     function is `partial`. A call runs the callee (`hcalls`: verified, with its region inside `D`,
     and each of its stops one of this function's and outside `D`, U20c); a tail call runs it and
-    returns. -/
+    returns. (Unit U23c) The run from a successor is stated by `R` (`Runs`), and the callees by
+    what they let a run stated by `R` do (`CalleeRuns`). -/
 theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     (hck : ∀ k < f.size, f.instr c k = true) {T : TokEnv} {ιp : Val} {F : TokFp}
     (hDf : f.dom.sub D) (hstopD : ∀ t ∈ f.stops, ¬ f.fullDom.mem t → ¬ D.mem t)
+    {s0 : State} {R : (State → Prop) → State → Prop}
+    (hR : Runs c ((Sig.spec f.sig T).perm (ιp, F) s0) D R)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
-      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
-    {s0 : State} (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
+      (∃ Sg, CalleeRuns R ((Sig.spec f.sig T).perm (ιp, F) s0) Dg t (Sig.spec g T) Sg ∧
+        ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
+    (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
     (hfc : f.FieldsClear (f.entryVal ιp s0) s0 ((Sig.spec f.sig T).perm (ιp, F) s0))
     (a : Nat × Val) (s : State) (hat : At f (f.entryVal ιp s0) a s) :
     InD D s ∧ (∃ s', Step c ((Sig.spec f.sig T).perm (ιp, F) s0) s s') ∧
       ∀ s', Step c ((Sig.spec f.sig T).perm (ιp, F) s0) s s' →
-        Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
-          (fun s' => (¬ InD D s' ∧ (Sig.spec f.sig T).DoneOrStop f.stops (ιp, F) s0 s') ∨
+        R (fun s' => (¬ InD D s' ∧ (Sig.spec f.sig T).DoneOrStop f.stops (ιp, F) s0 s') ∨
             ∃ a', At f (f.entryVal ιp s0) a' s' ∧
               (f.sig.isPartial = false → Core.RankLt (f.rk a') (f.rk a))) s' := by
   obtain ⟨k, ι⟩ := a
@@ -227,9 +214,8 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         rw [h.prot x (spVar_protected hx)]
         have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
         simpa using this
-      obtain ⟨-, hex, hk⟩ := Reach.first (tail_sound hst he hpre hsp hspv hpf hgv hfc h hpc hf' hd
-        hcalls htl) (fun hq => hq.1 hd)
-      exact ⟨hd, hex, fun s' h' => Core.Reach.mono (fun _ hq => .inl hq) (hk s' h')⟩
+      obtain ⟨-, hex, hk⟩ := tail_sound hst he hpre hsp hspv hpf hgv hfc h hpc hf' hd hR hcalls htl
+      exact ⟨hd, hex, fun s' h' => hR.mono (fun _ hq => .inl hq) (hk s' h')⟩
     -- a stop (U20b): the run leaves the region at the stop's entry
     cases hso : f.stopOk k S d.instr
     case true =>
@@ -239,7 +225,7 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         simpa using this
       obtain ⟨-, hex, hk⟩ := Reach.first (stop_sound hpre hsp hspv h hpc hf' hd hstopD hso)
         (fun hq => hq.1 hd)
-      exact ⟨hd, hex, fun s' h' => Core.Reach.mono (fun _ hq => .inl hq) (hk s' h')⟩
+      exact ⟨hd, hex, fun s' h' => hR.ofReach (Core.Reach.mono (fun _ hq => .inl hq) (hk s' h'))⟩
     rw [htl, hso, Bool.or_false, Bool.or_false] at hi0
     unfold Fn.ruleAt at hi0
     split at hi0
@@ -258,7 +244,7 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
           (by rw [State.reg_setPc, hsp0]; omega)
       refine ⟨hd, ⟨_, .exec hf' (by rw [hi]; trivial) hx hspok (Perm.Havoc.refl _ _ _)⟩, ?_⟩
       intro s' hst'
-      refine .done ?_
+      refine hR.ofReach (.done ?_)
       obtain ⟨s1, hx1, -, hh⟩ := Step.inv hf' hst'
       rw [hx] at hx1; cases hx1
       -- the return leaves sp alone, so only the bytes of the peripheral window and of the shared
@@ -293,21 +279,13 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         by_cases hcl : d.instr.effect = Effect.call
         · obtain ⟨S', hca, rfl⟩ := succs_call hcl hsu
           have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
-          have hr := call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1 hpre.2.2.2.2.2.2.2
+          obtain ⟨-, hex, hk2⟩ := call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1
+              hpre.2.2.2.2.2.2.2
               (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) hs (callerPerm_of_pre hs hpre) hι
               hspv
               hpf hgv hev hsz hk hfc h hpc hf' hlen hk'
-              hDf hcalls hcl hca
-          -- the call does not start where it lands: the next instruction is at another address
-          have hq : ¬ (Lands f (f.entryVal ιp s0) ι s [(k + d.len / 2, S')] ∨
-              (¬ InD D s ∧ s.pc ∈ f.stops)) := by
-            rintro (⟨p, hp, hpc', -⟩ | ⟨hn', -⟩)
-            · rw [List.mem_singleton.1 hp] at hpc'
-              have := Fn.pcOf_inj hsz hk hk' (hpc.symm.trans hpc')
-              rcases hlen with hl | hl <;> rw [hl] at this <;> omega
-            · exact hn' hd
-          obtain ⟨-, hex, hk2⟩ := Reach.first hr hq
-          exact ⟨hd, hex, fun s' h' => Core.Reach.mono
+              hDf hR hcalls hcl hca
+          exact ⟨hd, hex, fun s' h' => hR.mono
             (fun s2 hl => hl.elim (fun hl => .inr (land_sound hst hk hgv hi0 hl))
               (fun hs2 => .inl ⟨hs2.1, .inr hs2.2⟩)) (hk2 s' h')⟩
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
@@ -318,7 +296,7 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         intro s' hst'
         obtain ⟨s2, hx2, -, hh⟩ := Step.inv hf' hst'
         rw [hex] at hx2; cases hx2
-        exact .done (.inr (land_sound hst hk hgv hi0 (hlands s' hh)))
+        exact hR.ofReach (.done (.inr (land_sound hst hk hgv hi0 (hlands s' hh))))
 
 /-- One point: its instruction steps to the return, to a stop (U20b), or to a point with fewer
     parcels left. A call runs the callee (`hcalls`: verified, with its region inside `D`, and each
@@ -336,7 +314,9 @@ theorem point_sound {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
       (fun s' => (¬ InD D s' ∧ (Sig.spec f.sig T).DoneOrStop f.stops (ιp, F) s0 s') ∨
         ∃ a', At f (f.entryVal ιp s0) a' s' ∧ Core.RankLt (f.rk a') (f.rk a)) s := by
-  obtain ⟨hd, hex, hk⟩ := point_step hst hck hDf hstopD hcalls he hpre hfc a s hat
+  obtain ⟨hd, hex, hk⟩ := point_step hst hck hDf hstopD (Runs.reach c _ D)
+    (fun t g Dg hl => let ⟨⟨Sg, hm, hSg⟩, hsub⟩ := hcalls t g Dg hl
+      ⟨⟨Sg, VerifiedImgStop.callRuns hm hsub, hSg⟩, hsub⟩) he hpre hfc a s hat
   exact .step hd hex fun s' h' => Core.Reach.mono
     (fun _ hq => hq.imp id fun ⟨a', h1, h2⟩ => ⟨a', h1, h2 hp⟩) (hk s' h')
 
@@ -383,19 +363,23 @@ theorem Fn.check_sound_stop_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf :
     the same regions and callees as `Fn.check_sound_stop_in`, meets its signature without
     termination (`MeetsP` with its stops): every prefix of every run is safe, and a run that leaves
     `D` has returned as the signature says or reached one of its stops. This holds whether or not
-    the function is `partial`; only a `partial` one may have loops without a measure. -/
+    the function is `partial`; only a `partial` one may have loops without a measure. (Unit U23c)
+    Each callee need meet its signature only without termination (`MeetsP`), so a callee may be
+    `partial` too. -/
 theorem Fn.check_soundP_in (f : Fn) (c : Code) (T : TokEnv) {D : Dom} (hDf : f.dom.sub D)
     (hstopD : ∀ t ∈ f.stops, ¬ f.fullDom.mem t → ¬ D.mem t)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
-      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
+      (∃ Sg, MeetsP c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     (h : f.check c = true) : MeetsP c D f.entry T f.sig f.stops := by
   intro ⟨ιp, F⟩ s0 he hpre n
   obtain ⟨hst, hinstr, hfc, a, hat⟩ := f.check_start h he hpre
-  exact cycle_of_reach (fun s => ∃ a, At f (f.entryVal ιp s0) a s)
+  exact Core.ReachP.cycle (fun s => ∃ a, At f (f.entryVal ιp s0) a s)
     (fun s ⟨a, ha⟩ =>
-      let ⟨hd, hex, hk⟩ := point_step hst hinstr hDf hstopD hcalls he hpre hfc a s ha
-      ⟨hd, hex, fun s' h' => Core.Reach.mono
-        (fun _ hq => hq.imp id fun ⟨a', h1, _⟩ => ⟨a', h1⟩) (hk s' h')⟩) n s0 ⟨a, hat⟩
+      let ⟨hd, hex, hk⟩ := point_step hst hinstr hDf hstopD (Runs.prefixes c _ D)
+        (fun t g Dg hl => let ⟨⟨Sg, hm, hSg⟩, hsub⟩ := hcalls t g Dg hl
+          ⟨⟨Sg, VerifiedImgP.callRuns hm hsub, hSg⟩, hsub⟩) he hpre hfc a s ha
+      ⟨hd, hex, fun s' h' m => Core.ReachP.mono
+        (fun _ hq => hq.imp id fun ⟨a', h1, _⟩ => ⟨a', h1⟩) (hk s' h' m)⟩) n s0 ⟨a, hat⟩
 
 /-- **Soundness of the RV32 checker**: an accepted function without stops meets its signature, for
     every meaning of tokens, on the code image it was checked against, inside any region `D` that

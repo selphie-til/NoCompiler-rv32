@@ -82,7 +82,9 @@ theorem tail_exec {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {k : Nat}
 /-- **A tail call.** From a state the point's type describes, the jump `tailOk` accepts enters a
     callee of the table, which is verified and whose stack the caller's holds; every way the callee
     returns is a way this function returns (`Spec.Done`), outside its region. (Unit U20c) Every way
-    the callee reaches one of its stops is a way this function reaches one of its own, outside `D`. -/
+    the callee reaches one of its stops is a way this function reaches one of its own, outside `D`.
+    (Unit U23c) The jump steps, and from the callee's entry the run, stated by `R` (`Runs`), goes on
+    as the callee allows (`CalleeRuns`). -/
 theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : TokFp} {S : Ty}
     {s s0 : State} {ι : Val} {k : Nat} {d : Decoded}
     (hst : f.structOk = true) (he : Entry D f.entry s0) (hpre : Sig.Pre f.sig T ιp F s0)
@@ -91,12 +93,15 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (hfc : f.FieldsClear (f.entryVal ιp s0) s0 ((Sig.spec f.sig T).perm (ιp, F) s0))
     (h : Holds f (f.entryVal ιp s0) S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
-    (hd : InD D s)
+    (hd : InD D s) {R : (State → Prop) → State → Prop}
+    (hR : Runs c ((Sig.spec f.sig T).perm (ιp, F) s0) D R)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
-      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
+      (∃ Sg, CalleeRuns R ((Sig.spec f.sig T).perm (ιp, F) s0) Dg t (Sig.spec g T) Sg ∧
+        ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     (htl : f.tailOk k S d.instr = true) :
-    Reach c ((Sig.spec f.sig T).perm (ιp, F) s0) D
-      (fun s2 => ¬ InD D s2 ∧ (Sig.spec f.sig T).DoneOrStop f.stops (ιp, F) s0 s2) s := by
+    InD D s ∧ (∃ s', Step c ((Sig.spec f.sig T).perm (ιp, F) s0) s s') ∧
+      ∀ s', Step c ((Sig.spec f.sig T).perm (ιp, F) s0) s s' →
+        R (fun s2 => ¬ InD D s2 ∧ (Sig.spec f.sig T).DoneOrStop f.stops (ιp, F) s0 s2) s' := by
   have hshape := tail_shape htl
   have hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat := hpre.2.2.2.2.2.1
   unfold Fn.tailOk at htl
@@ -117,7 +122,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at htl
   obtain ⟨⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hgs⟩, hinr⟩, hgpre⟩, hkept⟩, hexit⟩ := htl
   have hok := calleeSigOk_spec hsig
-  obtain ⟨⟨Sg, hmeets, hSg⟩, hsub⟩ := hcalls t g Dg hL
+  obtain ⟨⟨Sg, hrun, hSg⟩, hsub⟩ := hcalls t g Dg hL
   have hk0 := kept_eq hst h hkept
   have hra : s.reg Reg.ra = s0.reg Reg.ra := hk0 _ (List.mem_cons_self ..)
   have hsp0 : s.reg Reg.sp = s0.reg Reg.sp := hk0 _ (by decide)
@@ -126,7 +131,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     rcases hshape with ⟨off, hi⟩ | ⟨rs1, off, hi⟩ <;> rw [hi] <;> trivial
   have hspok : ((Sig.spec f.sig T).perm (ιp, F) s0).spOk ((s.setPc t).reg Reg.sp) :=
     spOk_same rfl hstkle h hsp hspv rfl
-  refine .step hd ⟨s.setPc t, .exec hf hin1 hex hspok (Perm.Havoc.refl _ _ _)⟩ (fun s' hst' => ?_)
+  refine ⟨hd, ⟨s.setPc t, .exec hf hin1 hex hspok (Perm.Havoc.refl _ _ _)⟩, fun s' hst' => ?_⟩
   obtain ⟨s1', hx1, -, hh⟩ := Step.inv hf hst'
   rw [hex] at hx1; cases hx1
   -- the callee is entered from `s'`: the jump's result, but for the bytes of the peripheral window
@@ -178,8 +183,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     (fun b hb x hk => C.callee_fields h hfm1 (fun p hp => absurd hp (by
       rw [← slots_nil h hsp hspv hsp0]; exact List.not_mem_nil)) hb hk)
   have hkf := C.fields_kept hpar0 hN rfl hfc
-  refine VerifiedImgStop.call_widenAt hmeets (ιc, F) hentry hgpre hn hsub hN hX
-    (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
+  refine hrun (ιc, F) s' _ hentry hgpre hn hN hX (fun s2 ⟨u, hagu, hds, hm⟩ => hR.ofReach (.done ?_))
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hdone | hds
   case inr =>

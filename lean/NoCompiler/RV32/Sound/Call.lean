@@ -1,6 +1,7 @@
 import NoCompiler.RV32.Sound.Rules
 import NoCompiler.RV32.Sound.Stack
 import NoCompiler.RV32.Sound.Nest
+import NoCompiler.RV32.Partial
 
 /-
 Calls (unit U9b): what the rule of `Fn.callAfter` gives the proof. The callee's signature has the
@@ -113,7 +114,7 @@ theorem calleeSigOk_spec {g : Typed.Sig} (h : calleeSigOk g = true) : CalleeSpec
   unfold calleeSigOk at h
   simp only [Bool.and_eq_true, List.isEmpty_iff, Bool.not_eq_true', List.all_eq_true,
     List.contains_iff_mem, Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, and_assoc] at h
-  obtain ⟨hb, ht, hg, -, hin, hpre, hout, hpost, hnd, -, hap⟩ := h
+  obtain ⟨hb, ht, hg, hin, hpre, hout, hpost, hnd, -, hap⟩ := h
   refine ⟨fun b hm => (hb b hm).imp Option.isSome_iff_exists.1 Option.isSome_iff_exists.1, ht, hg,
     fun p hp => (hin p hp).1, fun p hp y hy => (hin p hp).2 y hy, hpre,
     fun p hp y hy => hout p hp y hy, fun y hy => hpost y hy, hnd, fun y hy => ?_⟩
@@ -1293,7 +1294,9 @@ theorem nest_call {P : Perm} {s0 s1 : State} {sf gs : Nat} (hP : P.stk = Spec.st
     enters a callee of the table, which is verified and whose region and stack the caller's hold
     (`Perm.Nest`), and when the callee returns the state is at the next instruction, described by
     the type after the call. (Unit U20c) The callee may also reach one of its stops, each of which
-    is one of this function's and outside `D`: the run then leaves `D` at a stop of this function. -/
+    is one of this function's and outside `D`: the run then leaves `D` at a stop of this function.
+    (Unit U23c) The call steps, and from the callee's entry the run, stated by `R` (`Runs`: it ends,
+    or every prefix), goes on as the callee allows (`CalleeRuns`). -/
 theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 : Val} {S S' : Ty}
     {s s0 : State} {ι : Val} {P : Perm} {k : Nat} {d : Decoded}
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
@@ -1308,11 +1311,12 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size) (hfc : f.FieldsClear ι0 s0 P)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
     (hlen : d.len = 2 ∨ d.len = 4) (hk' : k + d.len / 2 < f.size) (hDf : f.dom.sub D)
+    {R : (State → Prop) → State → Prop} (hR : Runs c P D R)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
-      (∃ Sg, MeetsStop c Dg t T g Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
+      (∃ Sg, CalleeRuns R P Dg t (Sig.spec g T) Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
     (hc : d.instr.effect = Effect.call) (hs : f.callAfter k S d.instr = some S') :
-    Reach c P D (fun s2 => Lands f ι0 ι s2 [(k + d.len / 2, S')] ∨
-      (¬ InD D s2 ∧ s2.pc ∈ f.stops)) s := by
+    InD D s ∧ (∃ s', Step c P s s') ∧ ∀ s', Step c P s s' →
+      R (fun s2 => Lands f ι0 ι s2 [(k + d.len / 2, S')] ∨ (¬ InD D s2 ∧ s2.pc ∈ f.stops)) s' := by
   unfold Fn.callAfter at hs
   rcases hT : f.callTarget k S d.instr with _ | t
   · rw [hT] at hs; cases hs
@@ -1335,7 +1339,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
   have hok := calleeSigOk_spec hsig
   obtain ⟨hθ1, hθ2⟩ := Fn.callInst_spec hs hpf hI
-  obtain ⟨⟨Sg, hmeets, hSg⟩, hsub⟩ := hcalls t g Dg hL
+  obtain ⟨⟨Sg, hrun, hSg⟩, -⟩ := hcalls t g Dg hL
   have hex := call_exec (len := d.len) h hpc hc hT ht
   obtain ⟨s1, hs1⟩ : ∃ s1, s1 = (s.setReg Reg.ra (s.pc + BitVec.ofNat 32 d.len)).setPc t := ⟨_, rfl⟩
   rw [← hs1] at hex
@@ -1353,8 +1357,8 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     rcases effect_call hc with ⟨off, hi⟩ | ⟨rs1, off, hi⟩ <;> rw [hi] <;> trivial
   have hdom : (f.dom).mem (f.pcOf (k + d.len / 2)) := Fn.pcOf_mem hsz hk'
   have hnd : ¬ Dg.mem (f.pcOf (k + d.len / 2)) := Dom.apart_spec hap _ hdom
-  refine .step (hDf _ (by rw [hpc]; exact Fn.pcOf_mem hsz hk)) ⟨s1, .exec hf hin1 hex hspok
-    (Perm.Havoc.refl _ _ _)⟩ (fun s1' hst' => ?_)
+  refine ⟨hDf _ (by rw [hpc]; exact Fn.pcOf_mem hsz hk), ⟨s1, .exec hf hin1 hex hspok
+    (Perm.Havoc.refl _ _ _)⟩, fun s1' hst' => ?_⟩
   obtain ⟨s1'', hx1, -, hh⟩ := Step.inv hf hst'
   rw [hex] at hx1; cases hx1
   -- the callee is entered from `s1'`: the call's result, but for the bytes of the peripheral window
@@ -1430,8 +1434,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     hstkio hstksh hshio (nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2))
     hinreg hprec hn (fun b hb x hk => C.callee_fields h hfm1 hslw hb hk)
   have hkept := C.fields_kept hpar0 hN hstkP hfc
-  refine VerifiedImgStop.call_widenAt hmeets (ιc, F) hentry hgpre hn hsub hN hX
-    (fun s2 ⟨u, hagu, hds, hm⟩ => .done ?_)
+  refine hrun (ιc, F) s1' _ hentry hgpre hn hN hX (fun s2 ⟨u, hagu, hds, hm⟩ => hR.ofReach (.done ?_))
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hd | hds
   case inr =>
