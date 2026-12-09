@@ -42,6 +42,15 @@ is said of the state at a stop, nor of what runs from there. `VerifiedImg`, `Spe
 result stated with them are unchanged; with no stops the two say the same (`VerifiedImgStop.nil_iff`,
 RV32/Stop.lean).
 
+(Unit U23a) `VerifiedImgP c D entry spec stops` is `VerifiedImgStop` without termination: from every
+entry state with the precondition, every prefix of every execution is safe as above (inside `D`, never
+stuck there, inside the permission, within the sp bounds), and where an execution leaves `D` it has
+returned as `Done` says or reached one of `stops`. Unlike `Exec` it does not exclude a run that never
+leaves `D` (the case `Reach` excludes above): `Core.ExecP` quantifies over prefixes of every length,
+and a run may stay in `D` for ever. A function that never leaves `D` from any entry meets it whatever its postcondition.
+`VerifiedImg`, `VerifiedImgStop` and every result stated with them are unchanged; each gives
+`VerifiedImgP` (`VerifiedImg.toP`, `VerifiedImgStop.toP`, RV32/Partial.lean).
+
 Not stated here: the frame of the memory (the bytes the permission does not let the run write
 are unchanged), and the machine-level theorems (`HwStep`, `Code.Loaded`, `Protected`); those
 come with the adequacy file.
@@ -82,6 +91,12 @@ abbrev Reach (c : Code) (P : Perm) (D : Dom) (Q : State → Prop) : State → Pr
 /-- Run inside `D` until the first state outside it; `Q` holds there. -/
 abbrev Exec (c : Code) (P : Perm) (D : Dom) (Q : State → Prop) : State → Prop :=
   Core.Exec (Step c P) (InD D) Q
+
+/-- (unit U23a) `Exec` without termination: every prefix of every run from `s` stays inside `D`
+    and is never stuck there, and where a run leaves `D`, `Q` holds. A run may stay in `D` for
+    ever. -/
+abbrev ExecP (c : Code) (P : Perm) (D : Dom) (Q : State → Prop) : State → Prop :=
+  Core.ExecP (Step c P) (InD D) Q
 
 /-! ## Specifications -/
 
@@ -165,5 +180,12 @@ def VerifiedImg {α : Type} (c : Code) (D : Dom) (entry : Word) (sp : Spec α) :
 def VerifiedImgStop {α : Type} (c : Code) (D : Dom) (entry : Word) (sp : Spec α)
     (stops : List Word) : Prop :=
   ∀ a s, Entry D entry s → sp.pre a s → Exec c (sp.perm a s) D (sp.DoneOrStop stops a s) s
+
+/-- (unit U23a) `VerifiedImgStop` without termination: from every entry state satisfying the
+    precondition, every prefix of every run stays safe, and where a run leaves `D` it ends as
+    `Done` says or at the entry of one of `stops`. A run may go on for ever. -/
+def VerifiedImgP {α : Type} (c : Code) (D : Dom) (entry : Word) (sp : Spec α)
+    (stops : List Word) : Prop :=
+  ∀ a s, Entry D entry s → sp.pre a s → ExecP c (sp.perm a s) D (sp.DoneOrStop stops a s) s
 
 end NoCompiler.RV32

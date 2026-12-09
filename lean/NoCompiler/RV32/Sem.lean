@@ -193,4 +193,12 @@ def MeetsStop (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig)
     (stops : List Word) : Prop :=
   VerifiedImgStop c D entry (Sig.spec σ T) stops
 
+/-- (unit U23a) ⟦σ⟧ without termination: as `MeetsStop`, but a run need not end: every prefix of
+    every run is safe, and a run that leaves the code returns as `Meets` says or is at the entry of
+    one of `stops`. `Meets` and `MeetsStop` each give it (`Meets.toP`, `MeetsStop.toP`,
+    RV32/Partial.lean). -/
+def MeetsP (c : Code) (D : Dom) (entry : Word) (T : TokEnv) (σ : Typed.Sig)
+    (stops : List Word) : Prop :=
+  VerifiedImgP c D entry (Sig.spec σ T) stops
+
 end NoCompiler.RV32

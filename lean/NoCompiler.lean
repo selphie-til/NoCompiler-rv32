@@ -108,3 +108,4 @@ import NoCompiler.RV32.Sound.Nest
 import NoCompiler.RV32.Sound.Call
 import NoCompiler.RV32.Sound.Main
 import NoCompiler.RV32.Sound.Prog
+import NoCompiler.RV32.Partial
