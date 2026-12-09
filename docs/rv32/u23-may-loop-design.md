@@ -610,7 +610,7 @@ macOS arm64、`safe prove --rom ... --mem 4G --timeout 600`、1 つずつ順に�
 
 目標の 9 関数（`ets_delay_us` と 8 つのファームウェアの関数）のうち、`proved_may_loop` になったのは `ets_delay_us`、`rtc_dig_clk8m_enable`、`rtc_dig_clk8m_disable`、`rtc_clk_8m_enable`、`rtc_clk_fast_src_set`、`rtc_clk_cpu_set_to_default_config`、`rtc_clk_cpu_freq_set_xtal` の 7 つ（ほかに `rtc_clk_bbpll_disable` が `proved`）。`pvt_func_enable`、`pvt_auto_dbias_init`、`rtc_clk_cpu_freq_to_pll_160_mhz` は時間切れ。
 
-CLI のテスト `safe_prove_proves_callers_of_partial_callees` は、`ets_delay_us` の 4 つの呼び出し元を合わせた 6 関数の集合と、`rtc_clk_cpu_freq_set_xtal` の 7 関数の集合を証明し、行、`--out` の行、台帳（`loops`、`partial_callees`）を確かめ、`ets_delay_us` を仮定した場合と、total の呼び出し元の拒否（閉じた集合と仮定）を確かめる（3 回の Lean、40.8 秒、最大 RSS 2.97 GB）。
+CLI のテスト `safe_prove_proves_callers_of_partial_callees` は、`ets_delay_us` の 4 つの呼び出し元を合わせた 6 関数の集合と、`rtc_clk_cpu_freq_set_xtal` の 7 関数の集合を証明し、行、`--out` の行、台帳（`loops`、`partial_callees`）を確かめ、`ets_delay_us` を仮定した場合、`partial` の仮定の callee（`partial` にした `vPortEnterCritical`）を持ち、`partial`（`esp_crosscore_int_send` を `partial` にしたもの）、停止しうるもの（`vPortExitCritical`）、total（`vPortClearInterruptMaskFromISR`）の 3 つからなる集合（`Prog.soundALP`、`soundALStop`、`soundAL` を 1 度ずつ使い、3 つとも `proved_assuming`。単独で 16.8 秒、最大 RSS 2.64 GB）と、total の呼び出し元の拒否（閉じた集合と仮定）を確かめる（4 回の Lean、43.3 秒、最大 RSS 2.64 GB）。
 
 ### 確かめたこと
 
@@ -621,7 +621,7 @@ macOS arm64（Lean 4.35.0、Rust 1.100.1）で、1 つずつ順に走らせた�
 - `scripts/rv32/check-decode.py`：成功（手元の llvm-mc 23。SYSTEM の 163840 語で差 0、Zicsr の形 122880）。CI の LLVM 18 では走らせていない。
 - `cargo build --locked --release -p nocompiler-cli`：成功。
 - `cargo test --locked --release -p nocompiler-typed -p nocompiler-rel --no-fail-fast`（CI と同じ 4 つの環境変数と `NOCOMPILER_REQUIRE_RV32_ORACLES=1`）：失敗 0（215 秒、最大 RSS 1.98 GB）。`rv32_check` は 96 件（U23c の 2 件を含む。U23b の「callee は `partial` でない」のテストは「`partial` の callee には `partial` の呼び出し元が要る」に書き換えた）、`rv32_lean` は 6 件（`lean_csr_tables_are_the_rust_tables` を含む）。成功のうち一部は、オラクル（`ld.lld`、`qemu-riscv64`、Sail）が手元にないため何も測らずに通った（未実行）。
-- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=2`：47 件成功、失敗 0（356 秒、最大 RSS 3.09 GB）。
+- `NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=2`：47 件成功、失敗 0（356 秒、最大 RSS 3.09 GB）。その後に U23c のテストへ混ぜた集合の Lean の実行を足し、そのテストだけを再実行して成功（43.3 秒）。
 - `cargo fmt --all --check`、`cargo clippy --release --workspace --all-targets -- -D warnings`：成功。
 - `scripts/rv32/coverage.py --no-build`：自己検査は `--rom` の有無とも ok。
 - 生成するモジュールの文面：`u22b/sweep.txt` の集合に U23b の 5 つの集合（`partial` の関数を含む）を足した 205 の集合で、`safe check --export-lean` の出力と `safe check` の行を、`84cda094` のバイナリとテスト用の環境変数なしで作った新しいバイナリで `diff -r` し、同じだった（202 の集合がモジュールを書く）。仮定の callee を持つ 4 つの集合（`realtime_getres`（`Meets`）、`esp_clk_xtal_freq`（`MeetsStop`）、`rtc_clk_cpu_freq_to_rc_fast`（`partial` の関数と total の仮定）、`get_act_hp_dbias`）も同じだった。
