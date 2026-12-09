@@ -850,8 +850,8 @@ structure State where
     some ((s'.setReg rd old).setPc next)
 
 -- RV32/Step.lean
-def csrRead : List (BitVec 12) := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1]
-  -- cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus
+def csrRead : List (BitVec 12) := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1, 0xB00]
+  -- cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus, mcycle (unit U23c)
 def csrWrite : List (BitVec 12) := [0x347]                          -- mintthresh
 
   | .csr op rd src c, _ =>                                          -- a case of InstrOk
@@ -889,8 +889,11 @@ read, each implemented and readable on the ESP32-C61 (ESP32-C61 TRM v1.0, sha256
 `98bea704a3913c6bc47519a9fa5ad65ec6026fdccdd19943733bca761e96fec4`, section 2.5.1 "Register
 Summary": `cycle` 0xC00 read-only, the shadow of `mcycle`; `mhartid` 0xF14 read-only; `mstatus`
 0x300; `mtvec` 0x305; `mintthresh` 0x347 and `mintstatus` 0xFB1, the CLIC CSRs, register 2.17 and
-2.18), and leaves out `mnxti` (0x345), whose read claims an interrupt, and `mscratchcsw` and
-`mscratchcswl` (0x348, 0x349). `csrWrite` holds only `mintthresh`, the CLIC interrupt threshold,
+2.18), and since unit U23c `mcycle` 0xB00, "the lower 32 bits of the machine mode cycle counter"
+(register 2.37), which counts clock cycles (privileged ISA manual, same tag,
+`src/priv/machine.adoc`, norm:mcycle_op) and which the ROM's `ets_delay_us` reads twice to wait
+(docs/rv32/u23-may-loop-design.md, question 8 (c1)). It leaves out `mnxti` (0x345), whose read
+claims an interrupt, and `mscratchcsw` and `mscratchcswl` (0x348, 0x349). `csrWrite` holds only `mintthresh`, the CLIC interrupt threshold,
 which ESP-IDF v6.1.1 raises to `0x7f` (`CLIC_INT_THRESH(RVHAL_EXCM_LEVEL - 1)`,
 `components/riscv/include/riscv/csr_clic.h`) for a critical section and writes back afterwards
 (`vPortEnterCritical`, `vPortClearInterruptMaskFromISR`); any value may be written, a raise or a
@@ -928,7 +931,11 @@ Assumptions about the hardware and the build (question 5 (a)), none of them part
   CSR access traps. That the fixture's build has no ESP-TEE is inferred from
   `examples/rv32/esp-idf/sdkconfig.defaults`, which has no ESP-TEE item; nothing checks it.
 - CSR-2: reading a CSR of `csrRead` has no side effect. It is assumed, not read from the TRM;
-  `mnxti`, whose read claims an interrupt, is kept out of the table for this reason.
+  `mnxti`, whose read claims an interrupt, is kept out of the table for this reason. (Unit U23c)
+  It covers `mcycle` too: a read of the counter does not change it or anything else. Since every
+  CSR may hold any value after every step, the model does not say that `mcycle` counts, so a loop
+  that waits on it (`ets_delay_us`) has no measure and is accepted only in a `partial` function,
+  whose theorem does not say that it returns ("Results that may not terminate" below).
 - CSR-3: lowering `mintthresh` lets in only the interrupts of lines that ESP-IDF enabled after
   installing their handlers, so a lowered threshold does not lead into a handler that does not
   return (the default one panics). The interrupt assumptions above then cover the handlers that

@@ -538,8 +538,8 @@ impl Effect {
 }
 
 /// The CSRs an instruction may read (`csrRead` of `RV32/Step.lean`, unit U19a): `cycle`,
-/// `mhartid`, `mstatus`, `mtvec`, `mintthresh`, `mintstatus`.
-pub const CSR_READ: [u32; 6] = [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1];
+/// `mhartid`, `mstatus`, `mtvec`, `mintthresh`, `mintstatus`, and (unit U23c) `mcycle`.
+pub const CSR_READ: [u32; 7] = [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1, 0xB00];
 
 /// The CSRs an instruction may write (`csrWrite`, unit U19a): `mintthresh`.
 pub const CSR_WRITE: [u32; 1] = [0x347];
@@ -558,7 +558,7 @@ pub fn csr_refusal(i: &Instr) -> Option<String> {
     let c = c.value;
     if op.reads(rd) && !CSR_READ.contains(&c) {
         return Some(format!(
-            "it reads CSR {c:#x}, which is not in csrRead (cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus)"
+            "it reads CSR {c:#x}, which is not in csrRead (cycle, mhartid, mstatus, mtvec, mintthresh, mintstatus, mcycle)"
         ));
     }
     if op.writes(src) && !CSR_WRITE.contains(&c) {

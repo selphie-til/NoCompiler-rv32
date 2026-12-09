@@ -2365,8 +2365,9 @@ FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_r
                       "esp_panic_handler_disable_timg_wdts", "wdt_hal_disable"]
 FIXTURE_BLOCKED_ROM = {
     "delay_us": "CALLEE:blocked",  # its ROM callee ets_delay_us reads `mcycle`
-    # U19d: `mcycle` is not in csrRead, and the loop waits for the difference of two reads (no measure)
-    "ets_delay_us": ("CSR:mcycle", "LOOP:counter"),
+    # U19d: the loop waits for the difference of two reads of `mcycle` (no measure); U23c put `mcycle`
+    # in csrRead, so only the loop is left (the model does not count `partial` functions until U23d)
+    "ets_delay_us": "LOOP:counter",
     # U17c: the `__clz_tab` index is a `srl` by a register (`proved_assuming` with both callees assumed; the
     # model does not see that the screen passes them, so it does not count the caller with --assume either)
     "__udivdi3": "MEM:unknown-base",

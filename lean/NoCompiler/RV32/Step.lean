@@ -213,9 +213,11 @@ end Perm
     functions in view read, each readable on the ESP32-C61 (TRM v1.0, section 2.5.1) without a side
     effect. `cycle` (`0xC00`, the read-only shadow of `mcycle`), `mhartid` (`0xF14`), `mstatus`
     (`0x300`), `mtvec` (`0x305`), and the CLIC CSRs `mintthresh` (`0x347`) and `mintstatus`
-    (`0xFB1`). `mnxti` (`0x345`), whose read claims an interrupt, and `mscratchcsw` and
-    `mscratchcswl` (`0x348`, `0x349`) are not here. -/
-def csrRead : List (BitVec 12) := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1]
+    (`0xFB1`). (Unit U23c, docs/rv32/u23-may-loop-design.md question 8 (c1)) `mcycle` (`0xB00`), the
+    machine cycle counter that `cycle` shadows, which the ROM's `ets_delay_us` reads to wait (TRM
+    v1.0, register 2.37; reading it has no side effect). `mnxti` (`0x345`), whose read claims an
+    interrupt, and `mscratchcsw` and `mscratchcswl` (`0x348`, `0x349`) are not here. -/
+def csrRead : List (BitVec 12) := [0xC00, 0xF14, 0x300, 0x305, 0x347, 0xFB1, 0xB00]
 
 /-- The CSRs an instruction may write (docs/rv32/u19-zicsr-design.md, question 3 (a)): `mintthresh`
     (`0x347`), the CLIC interrupt threshold, with any value, raised or lowered. It changes which
