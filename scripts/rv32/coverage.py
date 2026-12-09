@@ -79,7 +79,12 @@ The blockers a function can have (each is a string `FAMILY:detail`):
               branch or jump to a shared tail that cannot reach it is no blocker (unit U16: the record
               calls the tail's points a tail, `Fn.tails`, and the edge needs no loop; counted as
               `back_tails`)
-    LOOP      a loop whose every branch compares only words read at a constant address (the window or a
+    LOOP      a loop that steps a kept register (`LOOP:kept`, below), the one blocker of this family since unit U23d.
+              The other four are marks, no blockers (`MAY_LOOP`, `Unit.own_loops`, by loop head): a `partial`
+              function keeps such a loop with an `inv` without `decreases` (U23b), and it and every caller are
+              `partial`, `proved_may_loop` (`Unit.partial`, U23c), as a stop gives `proved_may_stop`. Until U23d
+              they were blockers, as follows.
+              A loop whose every branch compares only words read at a constant address (the window or a
               global) in the same pass, through masks and shifts by constants (`LOOP:poll`, unit U17d): a
               wait for a status bit or a flag. The model reads every such word as arbitrary, so no measure
               exists and the checker refuses the back edge (`[rank]`, `rtc_clk_cpu_freq_to_xtal`). An operand
@@ -243,6 +248,10 @@ NORETURN_NAMES = {
 # noreturn function for the dataflow (its call has no successor, as in the checker), so it is not a
 # blocker but `CALL:stop`, kept apart from the blockers (`Unit.own_stops`)
 STOP_NAMES = ("abort", "__assert_func")
+# (unit U23d) The loops a `partial` function keeps without a measure (U23b: an `inv` without `decreases`; U23c: the
+# `mcycle` wait, `mcycle` in csrRead): no blockers, but marks by loop head (`Unit.own_loops`) that make the function
+# and every caller `partial`, the result `proved_may_loop` (`Unit.partial`), as a stop makes it `proved_may_stop`
+MAY_LOOP = ("LOOP:poll", "LOOP:poll-loaded", "LOOP:list", "LOOP:counter")
 
 # The instructions `Instr.effect` (crates/nocompiler-typed/src/rv32/check.rs) has a rule for: since U10
 # every register-writing instruction of RV32IM (docs/rv32/u10-arith.md).
@@ -262,7 +271,6 @@ GROUPS = [
     ("globals whose index a value read from memory bounds (invariants on global values)", ["GLOBAL:value"]),
     ("globals, all that remain", ["GLOBAL:*"]),
     ("writes to gp", ["GP:*"]),
-    ("loops that wait for a word read at a constant address (a measure on hardware or another task)", ["LOOP:poll"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
     ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
     ("noreturn callees that are no stop (ROM, esp_restart, panic path, callees that always stop)", ["CALL:noreturn"]),
@@ -278,8 +286,6 @@ GROUPS = [
     ("loaded pointers through fields the function writes (fields that change, (a2))", ["MEM:loaded-ptr-store"]),
     ("loaded pointers rooted at no argument (stack slots, joins, returned pointers)", ["MEM:loaded-ptr-other"]),
     ("loaded pointers, all that remain", ["MEM:loaded-ptr-*"]),
-    ("loops that wait for a word read through a loaded pointer", ["LOOP:poll-loaded"]),
-    ("loops that walk a list (p = p->next)", ["LOOP:list"]),
     ("loops that step a kept register (s0-s11 in inv)", ["LOOP:kept"]),
     ("kept registers that differ at a join (s0-s11 in join)", ["JOIN:kept"]),
     ("kept registers in inv and join", ["LOOP:kept", "JOIN:kept"]),
@@ -288,12 +294,12 @@ GROUPS = [
     ("variable or inconsistent sp", ["FRAME:variable", "FRAME:inconsistent"]),
     ("profile: A (Zaamo, Zalrsc)", ["PROFILE:A"]),
     ("CSR accesses outside the tables (csrRead, csrWrite)", ["CSR:*"]),
-    ("loops that read a CSR (a measure on a counter)", ["LOOP:counter"]),
-    ("the mcycle wait: mcycle in csrRead and a measure on the counter", ["CSR:mcycle", "LOOP:counter"]),
     ("profile: fence / ecall / wfi / ebreak / mret", ["PROFILE:fence", "PROFILE:ecall-priv"]),
-    ("CSR, its loops, fence and the rest of SYSTEM (U18's row)", ["CSR:*", "LOOP:counter", "PROFILE:fence",
-                                                                  "PROFILE:ecall-priv"]),
+    ("CSR, fence and the rest of SYSTEM (U18's row without LOOP:counter, a mark since U23d)",
+     ["CSR:*", "PROFILE:fence", "PROFILE:ecall-priv"]),
     ("profile: Zcmp / Zcb / Zcmt / Zb", ["PROFILE:Zcmp", "PROFILE:Zcb", "PROFILE:Zcmt", "PROFILE:Zb"]),
+    # (U23d) the ROM's register save and restore called with `jal t0` (the U23 design's question 9: another unit)
+    ("ROM calls of the register save and restore through jal t0", ["RULE:jal-link"]),
 ]
 # The order of the "first blocker". The checker meets the rule table early (`RULE`), but a missing
 # arithmetic rule is the cheapest thing to add, so the second order puts it last to show what is left.
@@ -771,6 +777,8 @@ class Unit:
         self.dead_pcs = set()  # the points an entry constraint can rule out (n1, `dead_points`)
         self.own_stops = {}  # (U20b) stop address -> the pcs of its live calls and jumps (`CALL:stop`)
         self.stops = set()  # (U20c) the own stops and every callee's (`with_callee_stops`)
+        self.own_loops = {}  # (U23d) loop head pc -> the MAY_LOOP families of the loops there (no blocker)
+        self.partial = False  # (U23d) an own loop without a measure or a `partial` callee (`proved_may_loop`)
         self.loops = False
         self.back_tails = []  # backward edges into a shared tail (U16, no blocker): their pcs
         self.frame_shape = "none"
@@ -806,6 +814,16 @@ class Unit:
         self.own.add(b)
         if pc is not None and len(self.reasons[b]) < 3:
             self.reasons[b].append((pc, text))
+
+    def spin(self, b, head, pc, text):
+        """(U23d) A loop of a MAY_LOOP family with its head at `head`: the `.ann` of a `partial` function omits its
+        `decreases`, so it is a mark, no blocker."""
+        self.own_loops.setdefault(head, set()).add(b)
+        if len(self.reasons[b]) < 3:
+            self.reasons[b].append((pc, text))
+
+    def partial_callees(self):
+        return sorted({v.name for v in self.callee_units if v.partial})
 
 
 def asm(i):
@@ -1294,6 +1312,7 @@ def classify(world, u, noreturn_addrs):
     u.calls, u.tails, u.mem = [], [], Counter()
     u.callee_units = []
     u.own_stops = {}
+    u.own_loops = {}
     u.nonstack = False
     u.io_reads, u.io_bad = [], False
     u.fields, u.field_pcs, u.loaded_reads = set(), [], []
@@ -1659,10 +1678,11 @@ def classify(world, u, noreturn_addrs):
         via.clear()
         if brs and all(compares_polled(j, t, kept) for j in brs):
             if via:
-                u.block("LOOP:poll-loaded", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read through "
-                        "a loaded pointer")
+                u.spin("LOOP:poll-loaded", insns[t].pc, i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read "
+                       "through a loaded pointer")
             else:
-                u.block("LOOP:poll", i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read at a constant address")
+                u.spin("LOOP:poll", insns[t].pc, i.pc, f"a loop from {insns[t].pc:#x} that waits for a word read at a "
+                       "constant address")
     # LOOP:list (U18d): a loop that carries a pointer round and reads it through itself (`lw r, k(r)`,
     # `p = p->next`), and branches on it or on a word read through it (a test for NULL, or for an item,
     # `vListInsert`): its length is a property of memory, which no measure of the checker (a Presburger
@@ -1717,7 +1737,7 @@ def classify(world, u, noreturn_addrs):
         if chase and any(insns[j].kind == "br" and (through(insns[j].rs1, j, t, chase) or through(insns[j].rs2, j, t, chase))
                          for j in sorted(body) if j >= t):
             r = min(chase)
-            u.block("LOOP:list", i.pc, f"a loop from {insns[t].pc:#x} that walks a list (x{r} = *(x{r} + k))")
+            u.spin("LOOP:list", insns[t].pc, i.pc, f"a loop from {insns[t].pc:#x} that walks a list (x{r} = *(x{r} + k))")
     # LOOP:kept (U21d): a loop that writes a kept register (s0 to s11) and needs the value it had at the loop
     # head: a branch that leaves the loop compares it, or a load or store uses it as its base, directly or
     # through `addi`, shifts and register operations in the pass. `inv` cannot type a kept register, and the
@@ -1823,8 +1843,8 @@ def classify(world, u, noreturn_addrs):
             continue
         m = next((m for m in csr_reads_live if t <= m <= k), None)
         if m is not None:
-            u.block("LOOP:counter", i.pc, f"a loop from {insns[t].pc:#x} that reads {csr_name(insns[m].imm)} at "
-                    f"{insns[m].pc:#x}")
+            u.spin("LOOP:counter", insns[t].pc, i.pc, f"a loop from {insns[t].pc:#x} that reads "
+                   f"{csr_name(insns[m].imm)} at {insns[m].pc:#x}")
     for pc, spk in ev["rets"]:
         if spk != ("SPA", 0):
             u.block("FRAME:inconsistent", pc, "sp is not the entry sp at `ret`")
@@ -2033,6 +2053,17 @@ def build(world):
             more = set().union(*(v.stops for v in u.callee_units)) - u.stops
             if more:
                 u.stops |= more
+                changed = True
+    # (U23d) a function with a loop without a measure is `partial` (U23b), and so is every caller of a `partial`
+    # callee (U23c: a total function may not call one)
+    for u in world.units:
+        u.partial = bool(u.own_loops)
+    changed = True
+    while changed:
+        changed = False
+        for u in world.units:
+            if not u.partial and any(v.partial for v in u.callee_units):
+                u.partial = True
                 changed = True
     return world
 
@@ -2285,6 +2316,40 @@ FIXTURE_CHECKED_STOP = {
     "spi_timing_get_flash_timing_param": (("abort",), False),
 }
 FIXTURE_STOPS = {0x40803FC0: "abort", 0x40804036: "__assert_func"}
+# (U23b, U23c) The functions `safe prove` proves `proved_may_loop` (fixture `.ann`s), name -> (the heads of their loops
+# without `decreases`, by address as `loops NAME+0xOFF@0xADDR`; their `partial` callees, `loops via NAME`; their stops).
+# The model must make them `partial` candidates with these heads and callees; a function of FIXTURE_PROVED or
+# FIXTURE_PROVED_STOP is not `partial`. The model's stops need only be among these: a stop call behind a branch on an
+# argument is dead in the model (n1, U11) when the `.ann` could rule it out, and the `.ann` need not (`div = 0` before
+# `abort` in rtc_clk_cpu_freq_to_xtal)
+FIXTURE_PROVED_LOOP = {
+    # U23b: waits for a word read through a field (leaves), and vPortYield's wait for INTPRI + 0x90 (IO-4)
+    "spi_flash_hal_poll_cmd_done": ((0x408024D4,), (), ()),
+    "spi_flash_hal_gpspi_poll_cmd_done": ((0x40801FA2,), (), ()),
+    "vPortYield": ((0x4080482E,), (), ("__assert_func",)),
+}
+# The same with `--rom`
+FIXTURE_PROVED_LOOP_ROM = {
+    # U23b: waits for a PCR bit, then a tail call of the ROM's ets_update_cpu_frequency
+    "rtc_clk_cpu_freq_to_xtal": ((0x40800D56,), (), ("abort",)),
+    "rtc_clk_cpu_freq_to_rc_fast": ((0x40803586,), (), ()),
+    # U23c: the ROM's `mcycle` wait, its jump-table entry and their callers; the callers of rtc_clk_cpu_freq_to_xtal
+    "ets_delay_us": ((0x4001BF80,), (), ()), "__call_ets_delay_us": ((), ("ets_delay_us",), ()),
+    "rtc_dig_clk8m_enable": ((), ("__call_ets_delay_us",), ()),
+    "rtc_dig_clk8m_disable": ((), ("__call_ets_delay_us",), ()),
+    "rtc_clk_8m_enable": ((), ("__call_ets_delay_us",), ()),
+    "rtc_clk_fast_src_set": ((), ("__call_ets_delay_us",), ("abort",)),
+    "rtc_clk_cpu_set_to_default_config": ((), ("rtc_clk_cpu_freq_to_xtal",), ("abort", "__assert_func")),
+    "rtc_clk_cpu_freq_set_xtal": ((), ("rtc_clk_cpu_set_to_default_config",), ("abort", "__assert_func")),
+}
+# (U23c) `safe check` says `checked` with these loops (scratch `.ann`s, not committed) and Lean does not finish in
+# 600 s (`NOT PROVED (timeout)`): no fixture, no proof. Stops: the model's
+FIXTURE_CHECKED_LOOP_ROM = {
+    "pvt_func_enable": ((), ("__call_ets_delay_us",), ()),
+    "pvt_auto_dbias_init": ((), ("__call_ets_delay_us",), ()),
+    "rtc_clk_cpu_freq_to_pll_160_mhz": ((0x4080363A,), ("pvt_auto_dbias_init", "pvt_func_enable"),
+                                        ("__assert_func", "abort")),
+}
 FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the doc's own notes on why the checker
     # refuses it)
     # U20d: noreturn callees that are no stop. `panic_abort` and `esp_restart_noos` (measured `[call]`, not in the
@@ -2292,7 +2357,7 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     # `prvDeleteTCB.part.0`, which never returns (an `ensures false` callee, refused: the design's question 7 (a))
     "esp_system_abort": "CALL:noreturn", "panic_restart": "CALL:noreturn", "_vector_table": "CALL:noreturn",
     "prvDeleteTCB": "CALL:noreturn",
-    "delay_us": "CALL:rom",
+    "delay_us": "CALL:rom",  # without `--rom`; with it, two functions of that name (`SELECT`)
     # lends its stack slot (`sw a0, 12(sp)`, `addi a0, sp, 12`) read-write to `_lock_close`, which writes 0 there
     # and keeps no pointer: L3 since U22c (model, not run: `_lock_close` calls `vQueueDelete`, which is blocked
     # through its own callees, so no closed set reaches this call). Before U22d: FRAME:addr-escape
@@ -2303,16 +2368,17 @@ FIXTURE_BLOCKED = {  # name -> a blocker it must have, or a tuple of them (the d
     # U15c: the loop bound is `s_log_cache_entry_count`, a value read from memory
     "fix_cache_generation_overflow": "GLOBAL:value",
     "call_start_cpu0": "GP:write",  # `auipc gp` / `addi gp` at start-up (U15c: gp is never written)
-    # U18d: what the word fields leave out (the design's "38 の分類")
-    "spi_flash_hal_poll_cmd_done": "LOOP:poll-loaded",  # waits for `host->spi` + 0 to clear
-    "spi_flash_hal_gpspi_poll_cmd_done": "LOOP:poll-loaded",
+    # U18d: what the word fields leave out (the design's "38 の分類"). `spi_flash_hal_poll_cmd_done` and its gpspi twin
+    # (`LOOP:poll-loaded`, proved_may_loop since U23b) moved to FIXTURE_PROVED_LOOP in U23d
     "uxListRemove": "MEM:loaded-ptr-store",  # clears the item's own `pvContainer` (+0x10)
     "vListInsertEnd": "MEM:loaded-ptr-store",  # writes `pxIndex->pxPrevious`, a field it reads
     "pvTaskIncrementMutexHeldCount": "MEM:loaded-ptr-global",  # `pxCurrentTCBs`, read three times
-    "find_desc_for_int.constprop.0": "LOOP:list",  # walks `vector_desc_head` to NULL
+    # walks `vector_desc_head` to NULL (`LOOP:list`, a mark since U23d), the head read at a constant address
+    "find_desc_for_int.constprop.0": "MEM:loaded-ptr-global",
     # U21d: waits twice for XTS_STATE, against `li a3, 1` and `li a3, 3` set before each loop head (measured
-    # `[rank]` at +0xe and +0x30); it also stores to XTS_RELEASE, a word U21a left in `ioDeny`
-    "spi_flash_encryption_hal_done": ("LOOP:poll", "PERIPH:store-deny"),
+    # `[rank]` at +0xe and +0x30; `LOOP:poll`, a mark since U23d); it also stores to XTS_RELEASE, a word U21a left in
+    # `ioDeny`
+    "spi_flash_encryption_hal_done": "PERIPH:store-deny",
     # U21d: the loop counter is s0 (measured `[edge] ... i >= 0 does not follow`); it also stores to
     # MMU_ITEM_INDEX, a word U21a left in `ioDeny`. (`mmu_hal_vaddr_to_paddr` jumps back to its `abort` call after
     # writing s0, which a `join` at the call accepts: measured, only its MMU_ITEM_INDEX stores are refused)
@@ -2364,19 +2430,13 @@ FIXTURE_PROVED_ROM = ["cache_hal_get_cache_line_size", "__shiftright128", "esp_r
                       # U22c: a range of the frame lent read-only (L3)
                       "esp_panic_handler_disable_timg_wdts", "wdt_hal_disable"]
 FIXTURE_BLOCKED_ROM = {
-    "delay_us": "CALLEE:blocked",  # its ROM callee ets_delay_us reads `mcycle`
-    # U19d: the loop waits for the difference of two reads of `mcycle` (no measure); U23c put `mcycle`
-    # in csrRead, so only the loop is left (the model does not count `partial` functions until U23d)
-    "ets_delay_us": "LOOP:counter",
+    # two functions of that name (`--function` cannot select them); until U23d also CALLEE:blocked, its ROM callee
+    # ets_delay_us waiting for `mcycle` (FIXTURE_PROVED_LOOP_ROM since U23c)
+    "delay_us": "SELECT:duplicate-name",
     # U17c: the `__clz_tab` index is a `srl` by a register (`proved_assuming` with both callees assumed; the
     # model does not see that the screen passes them, so it does not count the caller with --assume either)
     "__udivdi3": "MEM:unknown-base",
     "rtc_time_us_to_slowclk": "CALLEE:blocked",
-    # U17b: waits for a PCR bit after it writes the clock source ( at +0x5e)
-    "rtc_clk_cpu_freq_to_xtal": "LOOP:poll",
-    # U21d: waits for bits 14..16 of 0x600A080C to be 7, set by `li a4, 7` before the loop head (measured
-    # `[rank]` at +0xe, `--rom`)
-    "phy_pwdet_wait_idle": "LOOP:poll",
     # U20d: the ROM's `abort` (0x40025e38) is no stop (measured `[call]`, `--rom`, with a `join` at +0x10)
     "__addvsi3": "CALL:noreturn",
     "apm_hal_enable_ctrl_filter_all": "PERIPH:store-deny",
@@ -2516,6 +2576,10 @@ def main():
                               + "; own (CALL:stop): " + ", ".join(f"{world.stop_addrs[t]} at "
                                                                   + ",".join(f"{pc:#x}" for pc in pcs)
                                                                   for t, pcs in sorted(u.own_stops.items())))
+                    if u.partial:
+                        print("  may loop (U23): " + (", ".join(f"{'/'.join(sorted(fs))} at {h:#x}" for h, fs in
+                                                                 sorted(u.own_loops.items())) or "-")
+                              + "; partial callees: " + (", ".join(u.partial_callees()) or "-"))
                     if u.dead_pcs:
                         print(f"  dead under an entry constraint (n1, U11): {len(u.dead_pcs)} instructions from {min(u.dead_pcs):#x}")
                     print(f"  frame: {u.frame_shape} {u.frame_size}; addr_taken {u.addr_taken}; escape {u.addr_escape}; loops {u.loops}")
@@ -2523,6 +2587,9 @@ def main():
                     print(f"  calls: {u.calls}; tails: {u.tails}")
                     for b in sorted(eff[u]):
                         print(f"  blocker {b}: {u.reasons.get(b, '')}")
+                    for b in MAY_LOOP:
+                        if u.reasons.get(b):
+                            print(f"  loop mark {b}: {u.reasons[b]}")
         return 0
     if a.list:
         for u in world.units:
@@ -2557,13 +2624,25 @@ def main():
       + f"; calling one on a live path (CALL:stop, no blocker): {sum(1 for u in U if u.own_stops)} functions, "
       f"{sum(len(p) for u in U for p in u.own_stops.values())} sites; with stops, own or a callee's (U20c): "
       f"{sum(1 for u in U if u.stops)}")
-    may_stop = sorted((u for u in ok0 if u.stops), key=lambda u: u.addr)
+    may_stop = sorted((u for u in ok0 if u.stops and not u.partial), key=lambda u: u.addr)
     always = [u for u in may_stop if not u.may_return]
-    P(f"candidates that may stop (proved_may_stop): {len(may_stop)}; of them never return, every path ending at a "
+    P(f"candidates that may stop and do not loop (proved_may_stop): {len(may_stop)}; of them never return, every path ending at a "
       f"stop (the `.ann` needs `ensures false`, the design's question 7): {len(always)}; by stop: "
       + ", ".join(f"{nm} {sum(1 for u in may_stop if t in u.stops)}" for t, nm in sorted(world.stop_addrs.items())))
     P("  that may return: " + ", ".join(u.name for u in may_stop if u.may_return))
     P("  that never return: " + ", ".join(u.name for u in always))
+    # (U23d) loops without a measure (U23b) and `partial` callees (U23c)
+    may_loop = sorted((u for u in ok0 if u.partial), key=lambda u: u.addr)
+    fams_n = Counter(f for u in may_loop for f in set().union(*u.own_loops.values()))
+    P(f"candidates that may loop (proved_may_loop, U23): {len(may_loop)}; with an own loop without a measure: "
+      f"{sum(1 for u in may_loop if u.own_loops)}; that may also stop: {sum(1 for u in may_loop if u.stops)}; by family: "
+      + (", ".join(f"{f} {n}" for f, n in sorted(fams_n.items())) or "-")
+      + f"; functions with an own loop of MAY_LOOP: {sum(1 for u in U if u.own_loops)}")
+    P("  own loops: " + ", ".join(u.name + " (" + ", ".join(f"{'/'.join(sorted(fs))}@{h:#x}" for h, fs in
+                                                             sorted(u.own_loops.items())) + ")"
+                                  for u in may_loop if u.own_loops))
+    P("  through partial callees only: " + ", ".join(f"{u.name} (via {', '.join(u.partial_callees())})"
+                                                     for u in may_loop if not u.own_loops))
     P("")
     # profile
     prof = Counter()
@@ -2581,10 +2660,11 @@ def main():
       + ", ".join(csr_name(c) for c in sorted(CSR_WRITE)) + ") ==")
     n_csr = sum(1 for u in with_csr for i in u.insns if i.kind == "csr")
     P(f"functions with a CSR instruction: {len(with_csr)} ({n_csr} instructions); candidates: {sum(1 for u in with_csr if u in ok_all)}; with a CSR blocker: "
-      f"{sum(1 for u in with_csr if any(b.startswith('CSR:') for b in u.own))}; with LOOP:counter: "
-      f"{sum(1 for u in U if 'LOOP:counter' in u.own)}"
+      f"{sum(1 for u in with_csr if any(b.startswith('CSR:') for b in u.own))}; with LOOP:counter (a mark, U23d): "
+      f"{sum(1 for u in U if any('LOOP:counter' in fs for fs in u.own_loops.values()))}"
       + (f"; ROM functions with one: {len(rom_csr)}, candidates {sum(1 for u in rom_csr if u in ok_all)}, with "
-         f"LOOP:counter {sum(1 for u in rom_csr if 'LOOP:counter' in u.own)}" if rom_csr else ""))
+         f"LOOP:counter {sum(1 for u in rom_csr if any('LOOP:counter' in fs for fs in u.own_loops.values()))}"
+         if rom_csr else ""))
     csrb = Counter(b for u in U for b in u.own if b.startswith("CSR:"))
     P(md_table(["blocker", "functions"], sorted(csrb.items(), key=lambda kv: (-kv[1], kv[0]))))
     P("candidates with a CSR instruction: " + ", ".join(u.name for u in with_csr if u in ok_all))
@@ -2757,18 +2837,38 @@ def main():
         P(f"stops: {'abort and __assert_func of the firmware' if good else 'NOT the fixture stops: ' + str(world.stop_addrs)}")
         for nm in proved:
             u = byname.get(nm)
-            good = u in ok_all and not u.stops
+            good = u in ok_all and not u.stops and not u.partial
             bad += not good
-            P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u and u not in ok_all else 'may stop: ' + ', '.join(sorted(world.stop_addrs[t] for t in u.stops)) if u else 'missing'}")
+            P(f"{nm}: {'candidate (proved today)' if good else 'NOT a candidate: ' + str(sorted(eff[u])) if u and u not in ok_all else 'may loop' if u and u.partial else 'may stop: ' + ', '.join(sorted(world.stop_addrs[t] for t in u.stops)) if u else 'missing'}")
         for table, what in ((FIXTURE_PROVED_STOP, "proved_may_stop"), (FIXTURE_CHECKED_STOP, "checked, never returns")):
             for nm, (names, ret) in table.items():
                 u = byname.get(nm)
-                got = (tuple(sorted(world.stop_addrs[t] for t in u.stops)), u.may_return) if u in ok_all else None
+                got = (tuple(sorted(world.stop_addrs[t] for t in u.stops)), u.may_return) \
+                    if u in ok_all and not u.partial else None
                 good = got == (tuple(sorted(names)), ret)
                 bad += not good
                 P(f"{nm}: " + (f"candidate with stops {', '.join(names)} ({what})" if good else
+                               "may loop" if u and u.partial else
                                f"NOT a candidate: {sorted(eff[u])}" if u and got is None else
                                f"stops and return {got}, not {(names, ret)}" if u else "missing"))
+        loops = {**FIXTURE_PROVED_LOOP, **FIXTURE_PROVED_LOOP_ROM} if a.rom else FIXTURE_PROVED_LOOP
+        for table, what in ((loops, "proved_may_loop"),
+                            (FIXTURE_CHECKED_LOOP_ROM if a.rom else {}, "checked, Lean times out")):
+            for nm, (heads, via, names) in table.items():
+                u = byname.get(nm)
+                got = None
+                if u in ok_all and u.partial:
+                    got = (tuple(sorted(u.own_loops)), tuple(u.partial_callees()))
+                stops = sorted(world.stop_addrs[t] for t in u.stops) if u else []
+                good = got == (tuple(sorted(heads)), tuple(sorted(via))) and set(stops) <= set(names)
+                bad += not good
+                P(f"{nm}: " + (f"candidate that may loop, loops " + ", ".join([f"{h:#x}" for h in heads]
+                                                                               + [f"via {v}" for v in via])
+                               + (f", stops {', '.join(stops)}" if stops else "") + f" ({what})" if good else
+                               f"NOT a candidate: {sorted(eff[u])}" if u and u not in ok_all else
+                               "not partial" if u and got is None else
+                               f"loops, partial callees {got} and stops {stops}, not {(heads, via, names)}" if u
+                               else "missing"))
         for nm, b in blocked.items():
             u = byname.get(nm)
             bs = (b,) if isinstance(b, str) else b
@@ -2815,6 +2915,8 @@ def main():
                 "mem": dict(u.mem), "calls": u.calls, "tails": u.tails, "noreturn": u.noreturn,
                 "screen": u.screen, "candidate_assuming": u in ok_asm,
                 "stops": sorted(world.stop_addrs[t] for t in u.stops), "may_return": getattr(u, "may_return", None),
+                "partial": u.partial, "loops": [[h, sorted(fs)] for h, fs in sorted(u.own_loops.items())],
+                "partial_callees": u.partial_callees(),
                 "reasons": {b: [[pc, text] for pc, text in r] for b, r in sorted(u.reasons.items()) if r},
             })
         with open(a.json, "w") as fh:
