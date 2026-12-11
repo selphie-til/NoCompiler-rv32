@@ -61,7 +61,7 @@ ESP-IDF v6.1.1 の既定は `rv32imac_zicsr_zifencei_zaamo_zalrsc`。ハード�
 
 ## ビルド・テスト・証明チェック
 
-Cargo は常に `--release` を使う（dev プロファイルの `target/debug` はこのリポジトリで禁止）。開発機は RAM 8GB なので、Cargo と Lake を同時に走らせない。
+Cargo は常に `--release` を使う（dev プロファイルの `target/debug` はこのリポジトリで禁止）。現在の開発機は RAM 128GB・16 スレッド（Windows Native）なので、Cargo と Lake の並行実行や並列テスト（`--test-threads=8` 程度。旧 8GB 端末向けの直列・`--test-threads=2` 制限は不要）を行ってよい。
 
 ```sh
 cargo build --locked --release -p nocompiler-cli
@@ -85,17 +85,17 @@ cargo clippy --release --workspace --all-targets -- -D warnings
 証明のカーネル検査（指示書の `lean/scripts/kernelcheck.py` は Rust へ移植されて存在しない）：
 
 ```sh
-target/release/nocompiler safe prove --mem 4G --timeout 600 FILE.s[:fn]
+target/release/nocompiler safe prove --mem 16G --timeout 600 FILE.s[:fn]
 ```
 
-macOS では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。
+macOS / Windows では `systemd-run` の代わりに Lean の `-M` でメモリを制限する。128GB 端末では既定の `4G` だと大きい集合の証明が `-M4096` で落ちる場合があるため、通常は `KERNEL_MEM=16G`（大規模な関数では `--mem 32G` 等）を使い、並列実行時も合計メモリが 128GB に収まる範囲（例：8 並列 × 16G 上限）で調整する。
 
 RV32（ESP32-C61）の関数は ELF から切り出して検査・証明する。`checked` は Rust の検査器だけ、`proved` は Lean のカーネルが `Meets` を検査し、公理の監査（`propext`、`Classical.choice`、`Quot.sound` だけ）を通ったときだけ：
 
 ```sh
 target/release/nocompiler safe check tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann
-target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann [--mem 4G] [--timeout SECS] [--log-dir DIR]
-NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --release -p nocompiler-cli --test rv32   # `safe prove` の 3 関数を含む。Lean（`lake build` 済みの `lean/`）が要る
+target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function nc_sum --ann tests/rv32/fixtures/nc_sum.ann [--mem 16G] [--timeout SECS] [--log-dir DIR]
+NOCOMPILER_REQUIRE_RV32_ORACLES=1 KERNEL_MEM=16G cargo test --release -p nocompiler-cli --test rv32 -- --test-threads=8   # `safe prove` の検証を含む。Lean（`lake build` 済みの `lean/`）が要る。128GB・16 スレッド環境では 8 並列で安定動作
 # 呼び出しを含む関数：閉じた集合を一度に証明する（`proved`）。呼び出し先を仮定するときは --assume（`proved_assuming`、終了コードは 0）
 target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function realtime_getres --ann tests/rv32/fixtures/realtime_getres.ann --function esp_system_get_time_resolution --ann tests/rv32/fixtures/esp_system_get_time_resolution.ann
 target/release/nocompiler safe prove tests/rv32/fixtures/esp32c61.elf --function realtime_getres --ann tests/rv32/fixtures/realtime_getres.ann --assume esp_system_get_time_resolution=tests/rv32/fixtures/esp_system_get_time_resolution.ann
@@ -271,3 +271,4 @@ Rust 1.96.1、Lean 4.35.0。
 | 2026-12-09 | U23 の方式 | 推奨案一式（[`docs/rv32/u23-may-loop-design.md`](docs/rv32/u23-may-loop-design.md)）：(m1) `Core.ExecP` の上の `VerifiedImgP`、`MeetsP` を今の定義の横に足す（今の定理の文面と意味は不変、RV32 の信頼の根拠への追加）。(k1) 署名が `isPartial` の関数だけ、ループの頭への後ろ向きの辺で測度を落とす（共有の `Typed.Sig` の既存の旗、今のモジュールはバイト単位で不変）。(o1) `.ann` の `#: partial fn` で明示し、partial な callee を呼ぶ関数も partial。(s1) `decreases` を書かないループ。(v1) 空虚さは Rust の発見法で防ぐ（どの生きた点からも ret、末尾呼び出し、停止のどれかに行けること。`ensures false` は除く、定理の外）。`--assume` の callee も partial を持てる。新しい状態 `proved_may_loop`（終了コード 0、優先は `proved_assuming` > `proved_may_loop` > `proved_may_stop` > `proved`）。CSR の読み出しの表に `mcycle`（0xB00）を足す（信頼の根拠の表の変更、仮定 CSR-2 の範囲）。`RULE:jal-link` は別の単位。証明は AArch64 と同じく複製する。`trust.md` に主張しないことを書く。Lean の判定を関数ごとに分ける件は U23 の後に別の単位で決める | 今の増分は +14（`LOOP:poll` 5、`LOOP:poll-loaded` 2、`mcycle` 7、模型）。後の規則と合わせて上限は 482 から 557（`jal t0` 込み 649） |
 | 2026-12-09 | U23 の完了 | 完了（U23a〜U23d。CI run `48203886749`、`48210346194`、`48238894256`）。`VerifiedImgP`、`MeetsP` を今の定義の横に足し（今の定理は不変）、`#: partial fn`、partial な callee と `--assume`、CSR の読み出しの表に `mcycle`。ファームウェアの 11 関数（`vPortYield`、`*_poll_cmd_done`、`rtc_clk_cpu_freq_to_xtal`、`rtc_dig_clk8m_enable` など）と ROM の 7 関数（`ets_delay_us`、`ets_efuse_read` など）を `proved_may_loop`。候補は 288 から 302（`--rom`）。`pvt_func_enable`、`pvt_auto_dbias_init`、`rtc_clk_cpu_freq_to_pll_160_mhz` は検査器が受理するが Lean の検査が時間内に終わらない（1 関数の `Fn.check` が遅く、関数ごとに分けても直らない）。上限は 482 から 557（`jal t0` 込み 649）。残りの 202 のうち 164 は、検査器が拒否する 14 関数の呼び出しの循環（`esp_log`、`pvPortMalloc`、`heap_caps_*` など）に着く | [`docs/rv32/u23-may-loop-design.md`](docs/rv32/u23-may-loop-design.md) の「U23 のまとめ」、[`docs/rv32/coverage.md`](docs/rv32/coverage.md) の「U23 の後」 |
 | 2026-12-09 | U23 の後に進める単位 | 大きい関数の Lean の速度（U24）。まず原因を測り、設計案と選択肢を出す。生成するモジュールの文面か監査する定理の一覧が変わる場合は、設計案で改めて確認する | 検査器が受理する 4 関数（`pvt_func_enable`、`pvt_auto_dbias_init`、`rtc_clk_cpu_freq_to_pll_160_mhz`、`pmu_lp_system_init`）で Lean の検査が時間内に終わらない。`pvt_func_enable` の集合は、関数ごとに分けても、その 1 関数の `Fn.check` が 900 秒で終わらなかった（測定）。大きい関数はどの規則でも同じ問題に当たる |
+| 2026-12-12 | U24 の方式 | 推奨案一式（[`docs/rv32/u24-kernel-speed-design.md`](docs/rv32/u24-kernel-speed-design.md)）：(a1) 案 A2（`RV32/Check.lean` と `RV32/Sound/` 内部の高速化：健全な区間・整除評価、メモリアクセスの 2 パス化、遅延 `fieldTy`、1 変数リネーム＋正規化不等式一致の高速 `edge`、`fold`-first `ent`。既存出力・`audit`・共有 `Typed`・信頼の根拠は不変）、(b1) 案 B1（Rust 側での死変数事実の剪定。死変数のない関数はバイト同一、`audit`・定理文面・共有 `Typed`・信頼の根拠は不変）。定理分割 (p0)、証明書テーブルと共有 `Typed` (c0)、2 プロセス公理監査 (d0) は U24 では入れず、疎ブロック実行 (b4) も U24 の範囲外とする。U24a（A2）→ U24b（B1）→ U24c（対象関数の実証・回帰・文書）の順に 1 単位ずつ CI を通して進める | 128 GB Windows（Lean 4.35.0）での再実測・試作・独立監査により、A2 のみで本番 CLI が 4 GiB で 6/9・16 GiB で 8/9 を通過し、B1 追加で `pmu_hp_system_init` の `def types` エラボレーション失敗を解消して 16 GiB で全 9/9 が通過すると確認できたため。共有 `Typed` と信頼の根拠を変えない最小構成 |
