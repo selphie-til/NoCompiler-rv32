@@ -19,23 +19,18 @@ open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 /-- The store rule: the instruction is allowed by the permission (every byte it writes is in the
     region of a read-write borrowed capability, which `P.wr` holds) and does not fault on
     alignment. -/
-theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm}
+theorem store_sound_of_access {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm}
     (hs : f.sigOk = true) (h : Holds f ι0 S s ι) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → x.mode = .rw →
       BytesCap.region ιp x ∈ P.wr)
-    {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr}
-    (ha : S.reg rs1 = some a) (hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true) :
+    {op : StOp} {rs1 : Reg} {off : BitVec 12} {a : IExpr}
+    (ha : S.reg rs1 = some a) (hl : BorrowAccess f ι (a.add (.lit off.toInt)) op.width true) :
     (∀ i, i < op.width → ∃ r ∈ P.wr, r.mem (ea s rs1 off + BitVec.ofNat 32 i)) ∧
       aligned (ea s rs1 off) op.width := by
-  unfold Fn.storeOk at hl
-  simp only [Bool.and_eq_true, List.any_eq_true, Bool.or_eq_true, beq_iff_eq] at hl
-  obtain ⟨⟨b, hb, hcov⟩, halign⟩ := hl
-  obtain ⟨hg, x, hk, hh, hf, -, hbv, hlv⟩ := cap_shape hs hb
-  rw [hk] at hcov
-  simp only [Bool.and_eq_true, beq_iff_eq] at hcov
-  obtain ⟨⟨⟨hm, h1⟩, h2⟩, -⟩ := hcov
-  have c1 := h.ent h1
-  have c2 := h.ent h2
+  obtain ⟨⟨b, hb, x, hk, hm, c1, c2, _⟩, halign⟩ := hl
+  obtain ⟨_, x', hk', _, _, _, hbv, hlv⟩ := cap_shape hs hb
+  rw [hk] at hk'
+  cases hk'
   have hmem : ∀ p, p ∈ Fn.capFactsOf b → p ∈ f.globFacts := fun p hp =>
     List.mem_cons_of_mem _ (List.mem_append_left _ (List.mem_flatMap.2 ⟨b, hb, hp⟩))
   have g1 := h.glob _ (hmem (.le (.lit 0) x.base) (by simp [Fn.capFactsOf, hk]))
@@ -53,11 +48,11 @@ theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
     omega
   simp only [IExpr.eval_add, IExpr.eval_lit] at hw c1 c2
   refine ⟨fun i hi => ?_, ?_⟩
-  · refine ⟨_, hP b hb x hk hm, ?_⟩
+  · refine ⟨_, hP b hb x hk (hm rfl), ?_⟩
     exact mem_region (L := x.len.eval ιp) (by omega) (by omega) (by omega) (by omega) hw
   · rcases halign with h1 | h1
     · unfold aligned; rw [h1]; exact Nat.mod_one _
-    · have c3 := h.ent h1
+    · have c3 := h1
       simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_add, IExpr.eval_lit] at c3
       unfold aligned
       rw [hw]
@@ -66,23 +61,28 @@ theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P 
         rw [Int.natCast_emod, e]; exact c3
       exact_mod_cast this
 
+theorem store_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val} {P : Perm}
+    (hs : f.sigOk = true) (h : Holds f ι0 S s ι) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
+    (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → x.mode = .rw →
+      BytesCap.region ιp x ∈ P.wr)
+    {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr}
+    (ha : S.reg rs1 = some a) (hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true) :
+    (∀ i, i < op.width → ∃ r ∈ P.wr, r.mem (ea s rs1 off + BitVec.ofNat 32 i)) ∧
+      aligned (ea s rs1 off) op.width :=
+  store_sound_of_access hs h hι hP ha (storeOk_spec h hl)
+
 /-- Every block of `ioDeny` lies in the address space: its range does not wrap. -/
 theorem ioDeny_fits : ∀ r ∈ ioDeny, r.base.toNat + r.size ≤ 2 ^ 32 := by decide
 
 /-- The peripheral store rule (unit U14c): a `sw` whose address is known to be a 4-aligned word of
     the window and apart from every block of `ioDeny` is allowed (`InstrOk`'s window case: all four
     bytes `ioWritable`) and does not fault on alignment. Nothing of the permission is needed. -/
-theorem iostore_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm}
+theorem iostore_sound_of_access {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm}
     (h : Holds f ι0 S s ι) {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr}
-    (ha : S.reg rs1 = some a) (hl : f.ioStoreOk S (a.add (.lit off.toInt)) op.width = true) :
+    (ha : S.reg rs1 = some a) (hl : IoAccess ι (a.add (.lit off.toInt)) op.width true) :
     InstrOk P (.store op rs1 rs2 off) s ∧ aligned (ea s rs1 off) op.width ∧
       ∀ i, i < op.width → ioMem (ea s rs1 off + BitVec.ofNat 32 i) := by
-  unfold Fn.ioStoreOk Fn.ioLoadOk at hl
-  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hl
-  obtain ⟨⟨⟨⟨hw4, h1⟩, h2⟩, h3⟩, hd⟩ := hl
-  have c1 := h.ent h1
-  have c2 := h.ent h2
-  have c3 := h.ent h3
+  obtain ⟨hw4, c1, c2, c3, hd⟩ := hl
   simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] at c1 c2 c3
   have hea : HasInt ι (ea s rs1 off) (a.add (.lit off.toInt)) :=
     hasInt_add (h.reg ha) (hasInt_signExtend ι off)
@@ -97,7 +97,7 @@ theorem iostore_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : 
     simp only [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat, hb]
     omega
   refine ⟨Or.inr ⟨hw4, fun i hi => ⟨hio i (hw4 ▸ hi), fun r hr hm => ?_⟩⟩, ?_, hw4 ▸ hio⟩
-  · have c := h.ent (hd r hr)
+  · have c := hd rfl r hr
     simp only [Constr.holds, Constr.eval, Bool.or_eq_true, decide_eq_true_eq, IExpr.eval_lit,
       IExpr.eval_add] at c
     have hfit := ioDeny_fits r hr
@@ -109,5 +109,12 @@ theorem iostore_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : 
   · unfold aligned
     rw [hw4]
     omega
+
+theorem iostore_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Perm}
+    (h : Holds f ι0 S s ι) {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr}
+    (ha : S.reg rs1 = some a) (hl : f.ioStoreOk S (a.add (.lit off.toInt)) op.width = true) :
+    InstrOk P (.store op rs1 rs2 off) s ∧ aligned (ea s rs1 off) op.width ∧
+      ∀ i, i < op.width → ioMem (ea s rs1 off + BitVec.ofNat 32 i) :=
+  iostore_sound_of_access h ha (ioStoreOk_spec h hl)
 
 end NoCompiler.RV32

@@ -67,7 +67,7 @@ theorem Holds.glob0 {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
 /-- A query against the facts of every point alone holds where they do. -/
 theorem ent_glob {f : Fn} {ι : Val} (hg : ∀ p ∈ f.globFacts, p.holds ι) {ψ : Constr}
     (he : f.ent { regs := [], facts := [] } ψ = true) : ψ.holds ι :=
-  STy.ent_sound he (by
+  ent_sound he (by
     intro p hp
     simp only [Fn.sty, STy.hyps, List.filterMap_nil, List.append_nil] at hp
     exact hg p hp)
@@ -177,24 +177,19 @@ theorem fields_clear {f : Fn} (hs : f.sigOk = true) (hfo : f.fieldsOk = true) {T
 /-- **A store into a borrowed range misses every field.** The checker shows that it misses the
     fields of the read-write range it lies in (`storeOk`); a field of another borrow lies in that
     borrow's range, which the read-write one does not meet (`Separated`). -/
-theorem store_fields {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val}
+theorem store_fields_of_access {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val}
     (h : Holds f ι0 S s ι) {F : TokFp} (hsep : Separated ιp F f.sig.entryCaps)
     (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     {op : StOp} {rs1 : Reg} {off : BitVec 12} {a : IExpr}
-    (ha : S.reg rs1 = some a) (hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true) :
+    (ha : S.reg rs1 = some a) (hl : BorrowAccess f ι (a.add (.lit off.toInt)) op.width true) :
     ∀ j, j < op.width → ¬ f.FieldByte ι0 (ea s rs1 off + BitVec.ofNat 32 j) := by
   intro j hj hy
   have hy := fieldByte_params hs (fun y hy => (h.prot y (param_protected hy)).symm) hy
   have hsep := separated_params hs (fun y hy => (hι y hy).symm) hsep
-  unfold Fn.storeOk at hl
-  simp only [Bool.and_eq_true, List.any_eq_true] at hl
-  obtain ⟨⟨b, hb, hcov⟩, -⟩ := hl
-  obtain ⟨-, x, hk, -, -, hex, -⟩ := cap_shape hs hb
-  rw [hk] at hcov
-  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hcov
-  obtain ⟨⟨⟨hm, h1⟩, h2⟩, hfa⟩ := hcov
-  have c1 := h.ent h1
-  have c2 := h.ent h2
+  obtain ⟨⟨b, hb, x, hk, hm, c1, c2, hfa⟩, _⟩ := hl
+  obtain ⟨_, x', hx', _, _, hex, _⟩ := cap_shape hs hb
+  rw [hk] at hx'
+  cases hx'
   simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_lit, IExpr.eval_add] at c1 c2
   obtain ⟨g0, g1, g2, -⟩ := field_facts h.glob hb hk
   have hea : HasInt ι (ea s rs1 off) (a.add (.lit off.toInt)) :=
@@ -213,7 +208,7 @@ theorem store_fields {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : St
     subst hnn
     rw [hk] at hk'
     cases hk'
-    have c3 := h.ent (hfa fl hfl)
+    have c3 := hfa rfl fl hfl
     simp only [Fn.apart, Fn.fieldAt, Constr.holds, Constr.eval, Bool.or_eq_true, decide_eq_true_eq,
       IExpr.eval_lit, IExpr.eval_add] at c3
     omega
@@ -222,35 +217,75 @@ theorem store_fields {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : St
     have f1 := fp_of_region (F := F) hs hb hk
       (mem_region (E := a.eval ι + off.toInt) (i := j) g0 (by omega) (by omega) g2 hw)
     have f2 := fp_of_region (F := F) hs hb' hk' hreg'
+    have hm := hm rfl
     exact hsep n n' (by simpa using hn) (by simpa using hn') hnn
       (by simp only [List.getElem_map, hex, hm]; rfl) _ (by simpa using f1) (by simpa using f2)
 
+theorem store_fields {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι ιp : Val}
+    (h : Holds f ι0 S s ι) {F : TokFp} (hsep : Separated ιp F f.sig.entryCaps)
+    (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
+    {op : StOp} {rs1 : Reg} {off : BitVec 12} {a : IExpr}
+    (ha : S.reg rs1 = some a) (hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true) :
+    ∀ j, j < op.width → ¬ f.FieldByte ι0 (ea s rs1 off + BitVec.ofNat 32 j) :=
+  store_fields_of_access hs h hsep hι ha (storeOk_spec h hl)
+
 /-- **A load at a field reads the field.** When `fieldTy` gives the load at `e` the type `v`, the word
     of 4 bytes at an address of type `e` is `int(v)`. -/
+private theorem fieldTy_sound_of_eq {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (h : Holds f ι0 S s ι) {e : IExpr} {a : Word}
+    (ha : HasInt ι a e) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow) {x : Typed.BytesCap}
+    (hk : b.cap.kind = .bytes x) {fl : Typed.Field} (hfl : fl ∈ x.fields)
+    (hd : (e.eval ι - (Fn.fieldAt x fl).eval ι) % 2 ^ 32 = 0) : HasInt ι (read32 s.mem a) fl.ty := by
+  obtain ⟨_, x', hk', _, hf, _, hbv, _⟩ := cap_shape hs hb
+  rw [hk] at hk'
+  cases hk'
+  have hpar : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
+  simp only [Fn.fieldAt, IExpr.eval_add, IExpr.eval_lit] at hd
+  have hae : a = fieldAddr ι0 x fl := by
+    apply BitVec.eq_of_toNat_eq
+    unfold HasInt at ha
+    unfold fieldAddr
+    rw [BitVec.toNat_ofInt, eval_params hbv hpar]
+    have := a.isLt
+    omega
+  rw [hae]
+  exact (h.fields b hb x hk fl hfl).of_eq (eval_params (hf fl hfl).2 hpar)
+
 theorem fieldTy_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTy S e = some v) {a : Word}
     (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
   unfold Fn.fieldTy at hv
   obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
-  obtain ⟨-, x, hk, -, hf, -, hbv, -⟩ := cap_shape hs hb
+  obtain ⟨_, x, hk, _, _, _, _, _⟩ := cap_shape hs hb
   rw [hk] at hv
-  simp only at hv
   obtain ⟨fl, hfl, hv⟩ := List.exists_of_findSome?_eq_some hv
   split at hv
   · rename_i heq
     cases hv
-    have hpar : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
-    have hd := h.entEq heq
-    simp only [Fn.fieldAt, IExpr.eval_add, IExpr.eval_lit] at hd
-    have hae : a = fieldAddr ι0 x fl := by
-      apply BitVec.eq_of_toNat_eq
-      unfold HasInt at ha
-      unfold fieldAddr
-      rw [BitVec.toNat_ofInt, eval_params hbv hpar]
-      have := a.isLt
-      omega
-    rw [hae]
-    exact (h.fields b hb x hk fl hfl).of_eq (eval_params (hf fl hfl).2 hpar)
+    exact fieldTy_sound_of_eq hs h ha hb hk hfl (h.entEq heq)
+  · cases hv
+
+theorem fieldTyFast_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTyFast (f.bounds S) e = some v) {a : Word}
+    (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
+  unfold Fn.fieldTyFast at hv
+  obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
+  obtain ⟨_, x, hk, _, _, _, _, _⟩ := cap_shape hs hb
+  rw [hk] at hv
+  obtain ⟨fl, hfl, hv⟩ := List.exists_of_findSome?_eq_some hv
+  dsimp only at hv
+  split at hv
+  · rename_i heq
+    cases hv
+    apply fieldTy_sound_of_eq hs h ha hb hk hfl
+    simp only [Bool.or_eq_true, beq_iff_eq] at heq
+    have hd : e.eval ι = (Fn.fieldAt x fl).eval ι := by
+      rcases heq with heq | heq
+      · exact IExpr.eval_of_same heq ι
+      · have := Interval.interval_sound h.bounds_valid heq
+        simp only [IExpr.eval_sub] at this
+        omega
+    simp [hd]
   · cases hv
 
 /-- **The fields hold as `Sig.Post` reads them**, under any valuation that agrees with the entry one on

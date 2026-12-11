@@ -137,21 +137,25 @@ theorem edge_lt {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat} (he : f.edge k S k
   unfold Fn.edgeOk at hok
   simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
   rcases hok with hok | hok
-  · unfold Fn.edgeOk0 at hok
+  · unfold Fn.edgeOk0 Fn.edgeOkWith at hok
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
     exact hok.1.1.1.1
   · exact hok.1
 
 /-- A call instruction's only successor is the next instruction, typed by the type after the call. -/
+private theorem succsUsing_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat × Ty)}
+    {bs : List Interval.Bound} {field : Nat → LdOp → Reg → IExpr → Option IExpr}
+    (hc : d.instr.effect = Effect.call) (h : f.succsUsing bs k S d field = some outs) :
+    ∃ S', f.callAfter k S d.instr = some S' ∧ outs = [(k + d.len / 2, S')] := by
+  simp only [Fn.succsUsing, Fn.plan, hc, Effect.writesGp, Bool.false_eq_true, ↓reduceIte,
+    Option.map_map, Function.comp_def] at h
+  obtain ⟨S', hcall, hout⟩ := Option.map_eq_some_iff.mp h
+  exact ⟨S', hcall, hout.symm⟩
+
 theorem succs_call {f : Fn} {k : Nat} {S : Ty} {d : Decoded} {outs : List (Nat × Ty)}
     (hc : d.instr.effect = Effect.call) (h : f.succs k S d = some outs) :
-    ∃ S', f.callAfter k S d.instr = some S' ∧ outs = [(k + d.len / 2, S')] := by
-  unfold Fn.succs at h
-  rw [hc] at h
-  simp only [Effect.writesGp, Bool.false_eq_true, ↓reduceIte] at h
-  cases hca : f.callAfter k S d.instr with
-  | none => rw [hca] at h; cases h
-  | some S' => rw [hca] at h; cases h; exact ⟨S', rfl, rfl⟩
+    ∃ S', f.callAfter k S d.instr = some S' ∧ outs = [(k + d.len / 2, S')] :=
+  succsUsing_call hc h
 
 /-- (unit U23b) A run that does not start where `Q` holds starts with a step. -/
 theorem Reach.first {c : Code} {P : Perm} {D : Dom} {Q : State → Prop} {s : State}
@@ -265,11 +269,10 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
       rw [e]
       have hr := ret_sound hst he hpre hu hi0
       exact .inl ⟨hr.1, .inl hr.2⟩
-    · cases hsu : f.succs k S d with
+    · cases hsu : f.succsChecked k S d (fun (j, S') => f.edge (some k) S' j) with
       | none => rw [hsu] at hi0; cases hi0
       | some outs =>
-        rw [hsu] at hi0
-        simp only [List.all_eq_true] at hi0
+        obtain ⟨hsu, hi0⟩ := succsChecked_spec hsu
         have hι : ∀ y ∈ f.sig.params, ι y = ιp y := fun y hy => by
           rw [h.prot y (param_protected hy)]; exact entryVal_param hn ιp s0 hy
         have hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat := fun x hx => by
@@ -277,7 +280,7 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
           have := entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
           simpa using this
         by_cases hcl : d.instr.effect = Effect.call
-        · obtain ⟨S', hca, rfl⟩ := succs_call hcl hsu
+        · obtain ⟨S', hca, rfl⟩ := succsUsing_call hcl hsu
           have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
           obtain ⟨-, hex, hk2⟩ := call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1
               hpre.2.2.2.2.2.2.2
@@ -289,9 +292,9 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
             (fun s2 hl => hl.elim (fun hl => .inr (land_sound hst hk hgv hi0 hl))
               (fun hs2 => .inl ⟨hs2.1, .inr hs2.2⟩)) (hk2 s' h')⟩
         obtain ⟨hok, s1, hex, hspok, hlands⟩ :=
-          succs_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp
+          succsUsing_sound hs hι (perm_caps hs T ιp F s0) rfl (wr_clear hpre) (stk_clear hpre) hsp he.sp
             hpre.2.2.2.2.2.1
-            hspv hpf hgv hev hfc hpre.2.2.2.1 h hpc hlen hcl hsu
+            hspv hpf hgv hev hfc hpre.2.2.2.1 h hpc hlen hcl (chosenField_sound hs h) hsu
         refine ⟨hd, ⟨s1, .exec hf' hok hex hspok (Perm.Havoc.refl _ _ _)⟩, ?_⟩
         intro s' hst'
         obtain ⟨s2, hx2, -, hh⟩ := Step.inv hf' hst'

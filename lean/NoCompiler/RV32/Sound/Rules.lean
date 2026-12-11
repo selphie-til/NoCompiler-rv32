@@ -485,7 +485,7 @@ theorem spOk_same {f : Fn} {ι0 : Val} {S : Ty} {s s1 s0 : State} {ι : Val} {P 
 
 /-! ### Each rule -/
 
-theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
+theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
       BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr))
@@ -499,12 +499,15 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     (hfc : f.FieldsClear ι0 s0 P) {F : TokFp} (hsep : Separated ιp F f.sig.entryCaps)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
     (hnc : d.instr.effect ≠ Effect.call)
-    {outs : List (Nat × Ty)} (hs : f.succs k S d = some outs) :
+    {field : Nat → LdOp → Reg → IExpr → Option IExpr}
+    (hfield : ∀ next op rd e v a, field next op rd e = some v →
+      HasInt ι a e → HasInt ι (read32 s.mem a) v)
+    {outs : List (Nat × Ty)} (hs : f.succsUsing (f.bounds S) k S d field = some outs) :
     InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ P.spOk (s1.reg Reg.sp) ∧
       ∀ s', P.Havoc s s1 s' → Lands f ι0 ι s' outs := by
   have hsp0 : ∀ x, f.spVar = some x → ι0 x = (s0.reg Reg.sp).toNat := fun x hx =>
     (h.prot x (spVar_protected hx)).symm.trans (hsp x hx)
-  unfold Fn.succs at hs
+  unfold Fn.succsUsing Fn.plan at hs
   split at hs
   · cases hs
   cases he : d.instr.effect with
@@ -523,7 +526,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
         | some c =>
           simp only [hoff] at hs
           by_cases hc : (-(f.sig.stack : Int) ≤ c ∧ c ≤ 0)
-          · simp only [hc, and_self, decide_true, ↓reduceIte, Option.some.injEq] at hs
+          · simp only [hc, and_self, decide_true, ↓reduceIte, Option.map_some, Option.some.injEq] at hs
             subst hs
             have h1 := h.slots_sub (S' := { S with
               slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl (fun p hp =>
@@ -591,7 +594,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
               obtain ⟨hc1, hc2⟩ := hc
               exact hl2 ⟨hl.1.1, by omega⟩
           · simp [hc] at hs
-    · simp only [hrd, ↓reduceIte, Option.some.injEq] at hs
+    · simp only [hrd, ↓reduceIte, Option.map_some, Option.some.injEq] at hs
       subst hs
       obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd hval
       have hs1 : ((s.setReg rd v).setPc (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
@@ -602,6 +605,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
       exact Fn.pcOf_len k hlen
   | branch op rs1 rs2 off =>
     rw [he] at hs
+    simp only [Option.map_map, Function.comp_def] at hs
     obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
     obtain ⟨off', hi, rfl⟩ := effect_branch he
     obtain ⟨htj, hjlt⟩ := Fn.target_sound hj
@@ -623,6 +627,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
       · simp only [State.setPc, hpc]; exact Fn.pcOf_len k hlen
   | jump off =>
     rw [he] at hs
+    simp only [Option.map_map, Function.comp_def] at hs
     obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
     obtain ⟨off', hi, rfl⟩ := effect_jump he
     obtain ⟨htj, hjlt⟩ := Fn.target_sound hj
@@ -640,31 +645,37 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     cases hra : S.reg rs1 with
     | none => rw [hra] at hs; cases hs
     | some a =>
-      rw [hra] at hs
+      simp only [hra] at hs
       by_cases hrd : rd = Reg.sp
       · simp [hrd] at hs
-      · by_cases hl : f.loadOk S (a.add (.lit off.toInt)) op.width = true
-        · simp only [hrd, hl, ↓reduceIte, Option.some.injEq] at hs
-          subst hs
-          obtain ⟨hok, hal⟩ := load_sound hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hl
-          -- (unit U18a) a 4-byte load at a field reads the field
-          obtain ⟨ι', h', hlow⟩ := loadTyOf_holds hpf hgv h op rd hrd (a := ea s rs1 off)
-            (ov := f.fieldTy S (a.add (.lit off.toInt)))
-            (fun v hv => fieldTy_sound hsig h hv (hasInt_add (h.reg hra) (hasInt_signExtend ι off)))
-          rw [hi]
-          have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
-              (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
-            rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
-          refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
-            ?_, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hsp0 hstkle hstkio hfc hs1
-              ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
-          · simp [exec, hal]
-          · simp only [State.setPc, hpc]
-            exact Fn.pcOf_len k hlen
-        · by_cases hst : f.stackOk S (a.add (.lit off.toInt)) op.width = true
-          · simp only [hrd, hl, hst, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
+      · simp only [hrd, ↓reduceIte] at hs
+        have hw : 0 < op.width := by cases op <;> simp [LdOp.width]
+        cases hm : f.access (f.bounds S) S (a.add (.lit off.toInt)) op.width false with
+        | none => simp [hm] at hs
+        | some kind =>
+          have hm' := access_spec h hsp hal hstkle hw hm
+          cases kind with
+          | borrow =>
+            simp only [hm, Option.map_some, Option.some.injEq] at hs
             subst hs
-            obtain ⟨hok, hal', hslot⟩ := load_stack_sound hstkP h hsp hal hstkle hra hst
+            obtain ⟨hok, hal⟩ := load_sound_of_access hsig h hι (fun b hb x hk => (hP b hb x hk).1) hra hm'
+            obtain ⟨ι', h', hlow⟩ := loadTyOf_holds hpf hgv h op rd hrd (a := ea s rs1 off)
+              (ov := field (k + d.len / 2) op rd (a.add (.lit off.toInt)))
+              (fun v hv => hfield _ _ _ _ v _ hv (hasInt_add (h.reg hra) (hasInt_signExtend ι off)))
+            rw [hi]
+            have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
+                (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
+              rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
+            refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc (s.pc + BitVec.ofNat 32 d.len),
+              ?_, spOk_same hstkP hstkle h hsp hspv hs1, lands_havoc_of_sp hsp0 hstkle hstkio hfc hs1
+                ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
+            · simp [exec, hal]
+            · simp only [State.setPc, hpc]
+              exact Fn.pcOf_len k hlen
+          | stack =>
+            simp only [hm, Option.map_some, Option.some.injEq] at hs
+            subst hs
+            obtain ⟨hok, hal', hslot⟩ := load_stack_sound_of_access hstkP h hsp hstkle hra hm'
             obtain ⟨ι', h', hlow⟩ := loadTy_holds hpf hgv h op rd hrd hslot
             rw [hi]
             have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
@@ -676,25 +687,23 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
             · simp [exec, hal']
             · simp only [State.setPc, hpc]
               exact Fn.pcOf_len k hlen
-          · by_cases hio : f.ioLoadOk S (a.add (.lit off.toInt)) op.width = true
-            · simp only [hrd, hl, hst, hio, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
-              subst hs
-              obtain ⟨hok, hal'⟩ := ioload_sound (P := P) (rd := rd) h hra hio
-              obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd (form := .any)
-                (v := loadVal op s.mem (ea s rs1 off)) trivial
-              rw [hi]
-              have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
-                  (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
-                rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
-              refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
-                (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv hs1,
-                lands_havoc_of_sp hsp0 hstkle hstkio hfc hs1
-                  ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
-              · simp [exec, hal']
-              · simp only [State.setPc, hpc]
-                exact Fn.pcOf_len k hlen
-            · simp only [hrd, hl, hst, hio, Bool.false_eq_true, ↓reduceIte] at hs
-              cases hs
+          | io =>
+            simp only [hm, Option.map_some, Option.some.injEq] at hs
+            subst hs
+            obtain ⟨hok, hal'⟩ := ioload_sound_of_access (P := P) (rd := rd) h hra hm'
+            obtain ⟨ι', h', hlow⟩ := writeTy_holds hpf hgv h rd hrd (form := .any)
+              (v := loadVal op s.mem (ea s rs1 off)) trivial
+            rw [hi]
+            have hs1 : ((s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
+                (s.pc + BitVec.ofNat 32 d.len)).reg Reg.sp = s.reg Reg.sp := by
+              rw [State.reg_setPc]; exact State.reg_setReg_ne s (Ne.symm hrd) _
+            refine ⟨hok, (s.setReg rd (loadVal op s.mem (ea s rs1 off))).setPc
+              (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv hs1,
+              lands_havoc_of_sp hsp0 hstkle hstkio hfc hs1
+                ⟨_, List.mem_singleton_self _, ?_, ι', h'.setPc _, hlow⟩⟩
+            · simp [exec, hal']
+            · simp only [State.setPc, hpc]
+              exact Fn.pcOf_len k hlen
   | store op rs1 rs2 off =>
     rw [he] at hs
     dsimp only at hs
@@ -702,32 +711,25 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     cases hra : S.reg rs1 with
     | none => rw [hra] at hs; cases hs
     | some a =>
-      rw [hra] at hs
-      by_cases hl : f.storeOk S (a.add (.lit off.toInt)) op.width = true
-      · simp only [hl, ↓reduceIte, Option.some.injEq] at hs
-        subst hs
-        obtain ⟨hwr, hal'⟩ := store_sound (rs2 := rs2) hsig h hι (fun b hb x hk hm => (hP b hb x hk).2 hm) hra hl
-        have hok : InstrOk P (.store op rs1 rs2 off) s := Or.inl fun i hi => Or.inl (hwr i hi)
-        have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) := by
-          intro j hj hm
-          obtain ⟨r, hr, hrm⟩ := hwr j hj
-          exact hwclear r hr _ hrm hm
-        have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-            (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
-            (v := (s.reg rs2).toNat) (w := op.width) rfl hout (store_fields hsig h hsep hι hra hl)
-        rw [hi]
-        refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-          (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
-          ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
-        · simp [exec, hal']
-        · simp only [State.setPc, hpc]
-          exact Fn.pcOf_len k hlen
-      · by_cases hst : f.stackOk S (a.add (.lit off.toInt)) op.width = true
-        · simp only [hl, hst, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
+      simp only [hra] at hs
+      have hw : 0 < op.width := by cases op <;> simp [StOp.width]
+      cases hm : f.access (f.bounds S) S (a.add (.lit off.toInt)) op.width true with
+      | none => simp [hm] at hs
+      | some kind =>
+        have hm' := access_spec h hsp hal hstkle hw hm
+        cases kind with
+        | borrow =>
+          simp only [hm, Option.map_some, Option.some.injEq] at hs
           subst hs
-          obtain ⟨hok, hal', hH⟩ := store_stack_sound (s' := (s.setMem (writeLE s.mem (ea s rs1 off)
-            (s.reg rs2).toNat op.width)).setPc (s.pc + BitVec.ofNat 32 d.len)) hstkP h hsp hal hstkle
-            hra hst (fun _ => rfl) rfl (fun y hy => (hfc y hy).1)
+          obtain ⟨hwr, hal'⟩ := store_sound_of_access hsig h hι (fun b hb x hk hm => (hP b hb x hk).2 hm) hra hm'
+          have hok : InstrOk P (.store op rs1 rs2 off) s := Or.inl fun i hi => Or.inl (hwr i hi)
+          have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) := by
+            intro j hj hm
+            obtain ⟨r, hr, hrm⟩ := hwr j hj
+            exact hwclear r hr _ hrm hm
+          have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+              (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
+              (v := (s.reg rs2).toNat) (w := op.width) rfl hout (store_fields_of_access hsig h hsep hι hra hm')
           rw [hi]
           refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
             (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
@@ -735,32 +737,43 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
           · simp [exec, hal']
           · simp only [State.setPc, hpc]
             exact Fn.pcOf_len k hlen
-        · by_cases hio : f.ioStoreOk S (a.add (.lit off.toInt)) op.width = true
-          · simp only [hl, hst, hio, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
-            subst hs
-            obtain ⟨hok, hal', hwin⟩ := iostore_sound (P := P) (rs2 := rs2) h hra hio
-            have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) :=
-              fun j hj hm => (hstkio _ hm).1 (hwin j hj)
-            have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-                (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
-                (v := (s.reg rs2).toNat) (w := op.width) rfl hout
-                (fun j hj hy => (hfc _ hy).2.1 (hwin j hj))
-            rw [hi]
-            refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
-              (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
-              ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
-            · simp [exec, hal']
-            · simp only [State.setPc, hpc]
-              exact Fn.pcOf_len k hlen
-          · simp only [hl, hst, hio, Bool.false_eq_true, ↓reduceIte] at hs
-            cases hs
+        | stack =>
+          simp only [hm, Option.map_some, Option.some.injEq] at hs
+          subst hs
+          obtain ⟨hok, hal', hH⟩ := store_stack_sound_of_access (s' := (s.setMem (writeLE s.mem (ea s rs1 off)
+            (s.reg rs2).toNat op.width)).setPc (s.pc + BitVec.ofNat 32 d.len)) hstkP h hsp hstkle
+            hra hm' (fun _ => rfl) rfl (fun y hy => (hfc y hy).1)
+          rw [hi]
+          refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+            (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
+            ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
+          · simp [exec, hal']
+          · simp only [State.setPc, hpc]
+            exact Fn.pcOf_len k hlen
+        | io =>
+          simp only [hm, Option.map_some, Option.some.injEq] at hs
+          subst hs
+          obtain ⟨hok, hal', hwin⟩ := iostore_sound_of_access (P := P) (rs2 := rs2) h hra hm'
+          have hout : ∀ j, j < op.width → ¬ (Spec.stackRegion s0 f.sig.stack).mem (ea s rs1 off + BitVec.ofNat 32 j) :=
+            fun j hj hm => (hstkio _ hm).1 (hwin j hj)
+          have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+              (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
+              (v := (s.reg rs2).toNat) (w := op.width) rfl hout
+              (fun j hj hy => (hfc _ hy).2.1 (hwin j hj))
+          rw [hi]
+          refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
+            (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
+            ⟨_, List.mem_singleton_self _, ?_, ι, hH, fun _ _ => rfl⟩⟩
+          · simp [exec, hal']
+          · simp only [State.setPc, hpc]
+            exact Fn.pcOf_len k hlen
   | call => exact absurd he hnc
   | auipc rd imm =>
     rw [he] at hs
     have hi := effect_auipc he
     by_cases hrd : rd = Reg.sp
     · simp [hrd] at hs
-    · simp only [hrd, ↓reduceIte, Option.some.injEq] at hs
+    · simp only [hrd, ↓reduceIte, Option.map_some, Option.some.injEq] at hs
       subst hs
       rw [hi]
       have hv : HasInt ι (s.pc + imm.setWidth 32 <<< 12)
@@ -776,5 +789,83 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
       exact Fn.pcOf_len k hlen
   | ret => rw [he] at hs; cases hs
   | reject => rw [he] at hs; cases hs
+
+theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
+    (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
+    (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
+      BytesCap.region ιp x ∈ P.rd ++ P.wr ∧ (x.mode = .rw → BytesCap.region ιp x ∈ P.wr))
+    (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack)
+    (hwclear : ∀ r ∈ P.wr, ∀ x, r.mem x → ¬ (Spec.stackRegion s0 f.sig.stack).mem x)
+    (hstkio : ∀ x, (Spec.stackRegion s0 f.sig.stack).mem x → ¬ ioMem x ∧ ¬ P.shMem x)
+    (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hal : aligned (s0.reg Reg.sp) 16) (hstkle : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
+    (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
+    (hfc : f.FieldsClear ι0 s0 P) {F : TokFp} (hsep : Separated ιp F f.sig.entryCaps)
+    (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) {d : Decoded} (hlen : d.len = 2 ∨ d.len = 4)
+    (hnc : d.instr.effect ≠ Effect.call)
+    {outs : List (Nat × Ty)} (hs : f.succs k S d = some outs) :
+    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ P.spOk (s1.reg Reg.sp) ∧
+      ∀ s', P.Havoc s s1 s' → Lands f ι0 ι s' outs :=
+  succsUsing_sound hsig hι hP hstkP hwclear hstkio hsp hal hstkle hspv hpf hgv hev hfc hsep h hpc hlen hnc
+    (fun _ _ _ _ _ _ hv ha => fieldTy_sound hsig h hv ha) hs
+
+theorem borrowChoice_ok {f : Fn} {bs : List Interval.Bound} {S : Ty} {next : Nat}
+    {op : LdOp} {rd : Reg} {e : IExpr} {accept : Nat × Ty → Bool} {v : Option IExpr}
+    (h : f.borrowChoice bs S next op rd e accept = some v) :
+    accept (next, f.loadTyOf S op rd v) = true := by
+  unfold Fn.borrowChoice at h
+  dsimp only at h
+  repeat' (split at h)
+  all_goals simp_all [Bool.and_eq_true]
+
+theorem borrowChoice_field {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (h : Holds f ι0 S s ι) {next : Nat} {op : LdOp} {rd : Reg} {e v : IExpr}
+    {accept : Nat × Ty → Bool}
+    (hv : f.borrowChoice (f.bounds S) S next op rd e accept = some (some v)) {a : Word}
+    (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
+  have fast (hf : f.fieldTyFast (f.bounds S) e = some v) := fieldTyFast_sound hs h hf ha
+  have slow (hf : f.fieldTy S e = some v) := fieldTy_sound hs h hf ha
+  unfold Fn.borrowChoice at hv
+  dsimp only at hv
+  repeat' (split at hv)
+  all_goals simp_all [Bool.and_eq_true]
+
+theorem succsChecked_spec {f : Fn} {k : Nat} {S : Ty} {d : Decoded}
+    {outs : List (Nat × Ty)} {accept : Nat × Ty → Bool}
+    (h : f.succsChecked k S d accept = some outs) :
+    f.succsUsing (f.bounds S) k S d (fun next op rd e =>
+      (f.borrowChoice (f.bounds S) S next op rd e accept).getD none) = some outs ∧
+      ∀ p ∈ outs, accept p = true := by
+  unfold Fn.succsChecked at h
+  dsimp only at h
+  unfold Fn.succsUsing
+  split at h
+  · cases h
+  · rename_i result hp
+    split at h
+    · cases h
+      rw [hp]
+      exact ⟨rfl, List.all_eq_true.mp ‹_›⟩
+    · cases h
+  · rename_i next op rd e hp
+    cases hc : f.borrowChoice (f.bounds S) S next op rd e accept with
+    | none => simp [hc] at h
+    | some v =>
+      simp only [hc, Option.map_some, Option.some.injEq] at h
+      subst outs
+      rw [hp]
+      exact ⟨by simp [hc], by simpa using borrowChoice_ok hc⟩
+
+theorem chosenField_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (h : Holds f ι0 S s ι) {accept : Nat × Ty → Bool} :
+    ∀ next op rd e v a, (f.borrowChoice (f.bounds S) S next op rd e accept).getD none = some v →
+      HasInt ι a e → HasInt ι (read32 s.mem a) v := by
+  intro next op rd e v a hv ha
+  cases hc : f.borrowChoice (f.bounds S) S next op rd e accept
+  · simp [hc] at hv
+  · simp [hc] at hv
+    exact borrowChoice_field hs h (hc.trans (congrArg some hv)) ha
+
 
 end NoCompiler.RV32

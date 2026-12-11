@@ -1,3 +1,4 @@
+import NoCompiler.RV32.Interval
 import NoCompiler.RV32.Sem
 import NoCompiler.Typed.CheckBase
 
@@ -505,14 +506,41 @@ def globFacts : List Constr := f.sig.pre :: (f.sig.borrow.flatMap capFactsOf ++ 
 def sty (S : Ty) : STy := { regs := [], facts := f.globFacts ++ S.facts, caps := [], certs := S.certs }
 
 /-- `Ψ ⊢ ψ`. -/
-def ent (S : Ty) (ψ : Constr) : Bool := (f.sty S).ent ψ
+def ent (S : Ty) (ψ : Constr) : Bool := ψ.fold == .tt || (f.sty S).ent ψ
 
 /-- `a ≡ b (mod 2^32)` under Ψ. -/
 def entEq (S : Ty) (a b : IExpr) : Bool := a.same b || f.ent S (eqMod32 a b)
 
+def factSame (p q : Constr) : Bool :=
+  p == q || match p, q with
+  | .le a b, .le c d => (b.sub a).same (d.sub c)
+  | _, _ => false
+
+def sharedFacts : List Constr → List Constr → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | p :: ps, q :: qs => sharedFacts (if factSame p q then ps else p :: ps) qs
+
+def sameRegs (S t : Ty) : Bool :=
+  decide (S.regs = t.regs) ||
+  t.regs.all fun (r, e) => match S.reg r with
+    | some actual => decide (actual = e) || actual.same e
+    | none => false
+
+def sameSlots (S t : Ty) : Bool :=
+  decide (S.slots = t.slots) ||
+  t.slots.all fun (off, e) => match S.slots.lookup off with
+    | some actual => decide (actual = e) || actual.same e
+    | none => false
+
+def subId (S t : Ty) : Bool :=
+  sameRegs S t && sameSlots S t && sharedFacts t.facts S.facts
+
 /-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
 def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
-  S'.facts.all (fun p => f.ent S (p.subst θ)) &&
+  (θ.isEmpty && subId S S') ||
+  (sharedFacts (if θ.isEmpty then S'.facts else S'.facts.map (·.subst θ)) S.facts ||
+    S'.facts.all (fun p => f.ent S (p.subst θ))) &&
   S'.regs.all (fun (r, e') => match S.reg r with
     | some e => f.entEq S e (e'.subst θ)
     | none => false) &&
@@ -547,12 +575,7 @@ def entersTail (k k' : Nat) : Bool := f.tails.any fun T => T.contains k' && !T.c
 /-- (unit U16) The edge from `k` to `k'` leaves no tail: every tail holding `k` holds `k'`. -/
 def tailsClosed (k k' : Nat) : Bool := f.tails.all fun T => !T.contains k || T.contains k'
 
-/-- `edgeOk` along a path that may be taken: to a point of the function, binding no protected
-    variable and, along an edge inside a loop (other than a backward one to its head), no variable
-    of its measure, leaving no tail (U16); a backward edge (to an earlier or the same point) enters
-    a tail (U16), or goes to the head of a loop holding its source and lowers the loop's
-    non-negative measure; (unit U23b) in a `partial` function the measure is not asked for. -/
-def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+def edgeOkWith (k : Option Nat) (S : Ty) (k' : Nat) (θ : Subst) (checkSub : Unit → Bool) : Bool :=
   let back := match k with | some k => decide (k' ≤ k) | none => false
   decide (k' < f.size) &&
   θ.all (fun p => !f.protectedVars.contains p.1 &&
@@ -560,7 +583,7 @@ def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
       (match k with
        | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
        | none => true) || !K.meas.vars.contains p.1) &&
-  f.sub S θ S' &&
+  checkSub () &&
   (match k with | some k => f.tailsClosed k k' | none => true) &&
   (if back then
     (match k with | some k => f.entersTail k k' | none => false) ||
@@ -569,6 +592,17 @@ def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
         f.ent S (.lt (L.meas.subst θ) L.meas))
     | _, _ => false
    else true)
+
+/-- `edgeOk` along a path that may be taken: to a point of the function, binding no protected
+    variable and, along an edge inside a loop (other than a backward one to its head), no variable
+    of its measure, leaving no tail (U16); a backward edge (to an earlier or the same point) enters
+    a tail (U16), or goes to the head of a loop holding its source and lowers the loop's
+    non-negative measure; (unit U23b) in a `partial` function the measure is not asked for. -/
+def edgeOk0 (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
+  f.edgeOkWith k S k' θ (fun _ => f.sub S θ S')
+
+def edgeId (k : Option Nat) (S t : Ty) (k' : Nat) : Bool :=
+  f.edgeOkWith k S k' [] (fun _ => subId S t)
 
 /-- Check the edge from instruction `k` (or the entry, `k = none`) to `k'`, the type after the
     instruction being `S`: `edgeOk0`, or `S` is `dead` (a path never taken, U11: the target's type
@@ -580,29 +614,38 @@ def edgeOk (k : Option Nat) (S S' : Ty) (k' : Nat) (θ : Subst) : Bool :=
     does). -/
 def heur (S : Ty) : STy := { regs := S.regs, facts := S.facts }
 
-/-- Check the edge; the instantiation is found heuristically (untrusted, `edgeOk` re-checks). A
-    target without a recorded type is rejected. -/
+def edgeSubst (k : Option Nat) (S t : Ty) (k' : Nat) : Subst :=
+  let back := match k with | some j => decide (k' ≤ j) | none => false
+  let sv := (heur S).vars
+  let changed := t.regs.filterMap fun (r, e') =>
+    match e'.asVar with
+    | some y => if S.reg r == some e' then none else some y
+    | none => none
+  let bindable (x : Var) : Bool := !f.protectedVars.contains x &&
+    f.loops.all fun K =>
+      (match k with
+       | some j => !(inLoop K j && inLoop K k' && !(back && K.head == k'))
+       | none => true) || !K.meas.vars.contains x
+  let nv := (if back then ((f.loopAt k').map (·.vars)).getD [] else []) ++
+    ((heur t).vars.filter (fun x => !sv.contains x)).eraseDups ++
+    (changed.filter bindable).eraseDups
+  (heur S).instantiate (heur t) nv
+
+def edgeRename (S t : Ty) : Option Subst :=
+  t.regs.findSome? fun (r, e) => do
+    let y ← e.asVar
+    let actual ← S.reg r
+    let x ← actual.asVar
+    if x == y then none else some [(y, actual)]
+
+/-- Check the edge; heuristic substitutions are re-checked by the edge rules. -/
 def edge (k : Option Nat) (S : Ty) (k' : Nat) : Bool :=
   match f.tyAt k' with
   | none => false
-  | some S' =>
-    let back := match k with | some k => decide (k' ≤ k) | none => false
-    let sv := (heur S).vars
-    -- a register whose type is a bare variable that the source does not have there
-    let changed := S'.regs.filterMap fun (r, e') =>
-      match e'.asVar with
-      | some y => if S.reg r == some e' then none else some y
-      | none => none
-    let bindable (x : Var) : Bool := !f.protectedVars.contains x &&
-      f.loops.all fun K =>
-        (match k with
-         | some k => !(inLoop K k && inLoop K k' && !(back && K.head == k'))
-         | none => true) || !K.meas.vars.contains x
-    -- a backward edge rebinds the variables of the loop head
-    let nv := (if back then ((f.loopAt k').map (·.vars)).getD [] else []) ++
-      ((heur S').vars.filter (fun x => !sv.contains x)).eraseDups ++
-      (changed.filter bindable).eraseDups
-    f.edgeOk k S S' k' ((heur S).instantiate (heur S') nv)
+  | some t =>
+    f.edgeId k S t k' ||
+    (edgeRename S t).any (fun θ => f.edgeOk0 k S t k' θ) ||
+    f.edgeOk k S t k' (f.edgeSubst k S t k')
 
 /-! ### The rules -/
 
@@ -685,6 +728,64 @@ def stackOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
     f.ent S1 (.le es e) && f.ent S1 (.le (e.add (.lit w)) (.var x)) &&
     (w == 1 || f.ent S1 (.dvd w e))
   | _, _ => false
+
+open Interval in
+def bounds (S : Ty) : List Bound := boundsOf (S.facts ++ f.globFacts)
+
+section
+open Interval
+
+def affineLe (bs : List Bound) (a b : IExpr) : Bool :=
+  match evalLimit bs true (b.sub a) with
+  | some lo => decide (0 ≤ lo)
+  | none => false
+
+def apartFast (bs : List Bound) (a la b lb : IExpr) : Bool :=
+  affineLe bs (a.add la) b || affineLe bs (b.add lb) a
+
+def borrowFast (bs : List Bound) (e : IExpr) (w : Nat) (store : Bool) : Bool :=
+  (f.sig.borrow.any fun b => match b.cap.kind with
+    | .bytes x =>
+      (!store || x.mode == .rw) && affineLe bs x.base e &&
+        affineLe bs (e.add (.lit w)) (x.base.add x.len) &&
+        (!store || x.fields.all fun fl => apartFast bs e (.lit w) (fieldAt x fl) (.lit 4))
+    | .token _ => false) && (w == 1 || dvdFast bs w e)
+
+def stackFast (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+  match S.reg Reg.sp, f.offOf e with
+  | some es, some c =>
+    match f.offOf es with
+    | some s => decide (-(f.sig.stack : Int) ≤ s ∧ s ≤ c ∧ c + w ≤ 0 ∧ 0 < w ∧
+        (w : Int) ∣ c) && decide (w ∣ 16)
+    | none => false
+  | _, _ => false
+
+def ioFast (bs : List Bound) (e : IExpr) (w : Nat) (store : Bool) : Bool :=
+  w == 4 && (match interval bs e with
+    | none => false
+    | some (lo, hi) =>
+      decide (0x60000000 ≤ lo ∧ hi + 4 ≤ 0x600D0000) &&
+      dvdFast bs 4 e &&
+      (!store || ioDeny.all fun r =>
+        decide (hi + 4 ≤ (r.base.toNat : Int) ∨ (r.base.toNat : Int) + r.size ≤ lo)))
+
+end
+
+inductive Access where
+  | borrow | stack | io
+
+def firstAccess (borrow stack io : Unit → Bool) : Option Access :=
+  if borrow () then some .borrow
+  else if stack () then some .stack
+  else if io () then some .io
+  else none
+
+def access (bs : List Interval.Bound) (S : Ty) (e : IExpr) (w : Nat) (store : Bool) : Option Access :=
+  (firstAccess (fun _ => f.borrowFast bs e w store) (fun _ => f.stackFast S e w)
+    (fun _ => ioFast bs e w store)).orElse fun _ =>
+      firstAccess (fun _ => if store then f.storeOk S e w else f.loadOk S e w)
+        (fun _ => f.stackOk S e w)
+        (fun _ => if store then f.ioStoreOk S e w else f.ioLoadOk S e w)
 
 /-- The slots after a store of `w` bytes of `v` at `e` in the stack: the overlapped ones go; a 4-byte
     store at a known offset becomes a slot. An unknown offset forgets them all. -/
@@ -1015,11 +1116,32 @@ end Fn
 namespace Fn
 variable (f : Fn)
 
-/-- The successors of the instruction `d` at point `k` (type `S`) with the types after it; `none`
-    rejects it. The next instruction is `d.len / 2` parcels on. No instruction writes gp
-    (`Effect.writesGp`): ESP-IDF's interrupt entry does not set gp and its handlers address global
-    variables from it, so gp holds its entry value at every instruction, not only at the return. -/
-def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
+open Interval in
+def fieldTyFast (bs : List Bound) (e : IExpr) : Option IExpr :=
+  f.sig.borrow.findSome? fun b => match b.cap.kind with
+    | .bytes x => x.fields.findSome? fun fl =>
+      let field := fieldAt x fl
+      if e.same field || interval bs (e.sub field) == some (0, 0) then some fl.ty else none
+    | .token _ => none
+
+def borrowChoice (bs : List Interval.Bound) (S : Ty) (next : Nat)
+    (op : LdOp) (rd : Reg) (e : IExpr) (accept : Nat × Ty → Bool) : Option (Option IExpr) :=
+  let ok := fun v => accept (next, f.loadTyOf S op rd v)
+  if op == .lw then
+    let fast := f.fieldTyFast bs e
+    if fast.isSome && ok fast then some fast
+    else if ok none then some none
+    else
+      let slow := f.fieldTy S e
+      if slow.isSome && slow != fast && ok slow then some slow else none
+  else if ok none then some none else none
+
+inductive Plan where
+  | borrow (next : Nat) (op : LdOp) (rd : Reg) (addr : IExpr)
+  | plain (outs : List (Nat × Ty))
+
+/-- ESP-IDF interrupt handlers use the current gp to address globals. Reject every write to gp. -/
+def plan (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded) : Option Plan :=
   if d.instr.effect.writesGp then none else
   match d.instr.effect with
   | .write rd form =>
@@ -1030,43 +1152,63 @@ def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
         match f.offOf e with
         | some c =>
           if decide (-(f.sig.stack : Int) ≤ c ∧ c ≤ 0) then
-            some [(k + d.len / 2, { S.setReg rd e with slots := S.slots.filter fun p => decide (c ≤ p.1) })]
+            some (.plain [(k + d.len / 2, { S.setReg rd e with slots := S.slots.filter fun p => decide (c ≤ p.1) })])
           else none
         | none => none
       | none => none
-    else some [(k + d.len / 2, f.writeTy S rd form)]
+    else some (.plain [(k + d.len / 2, f.writeTy S rd form)])
   | .branch op rs1 rs2 off =>
     (f.target k off).map fun j =>
       let p := brFacts S op rs1 rs2
-      [(j, S.addFacts p.1), (k + d.len / 2, S.addFacts p.2)]
-  | .jump off => (f.target k off).map fun j => [(j, S)]
+      .plain [(j, S.addFacts p.1), (k + d.len / 2, S.addFacts p.2)]
+  | .jump off => (f.target k off).map fun j => .plain [(j, S)]
   | .load op rd rs1 off =>
     match S.reg rs1 with
     | some a =>
       let e := a.add (.lit off.toInt)
-      if rd = Reg.sp then none
-      else if f.loadOk S e op.width then
-        some [(k + d.len / 2, f.loadTyOf S op rd (f.fieldTy S e))]
-      else if f.stackOk S e op.width then some [(k + d.len / 2, f.loadTy S op rd e)]
-      else if f.ioLoadOk S e op.width then some [(k + d.len / 2, f.writeTy S rd .any)]
-      else none
+      let next := k + d.len / 2
+      if rd = Reg.sp then none else
+      match f.access bs S e op.width false with
+      | some .borrow => some (.borrow next op rd e)
+      | some .stack => some (.plain [(next, f.loadTy S op rd e)])
+      | some .io => some (.plain [(next, f.writeTy S rd .any)])
+      | none => none
     | none => none
   | .store op rs1 rs2 off =>
     match S.reg rs1 with
     | some a =>
       let e := a.add (.lit off.toInt)
-      if f.storeOk S e op.width then some [(k + d.len / 2, S)]
-      else if f.stackOk S e op.width then
-        some [(k + d.len / 2, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })]
-      else if f.ioStoreOk S e op.width then some [(k + d.len / 2, S)]
-      else none
+      let next := k + d.len / 2
+      match f.access bs S e op.width true with
+      | some .borrow | some .io => some (.plain [(next, S)])
+      | some .stack => some (.plain [(next, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })])
+      | none => none
     | none => none
-  | .call => (f.callAfter k S d.instr).map fun S' => [(k + d.len / 2, S')]
+  | .call => (f.callAfter k S d.instr).map fun S' => .plain [(k + d.len / 2, S')]
   | .auipc rd imm =>
     if rd = Reg.sp then none
-    else some [(k + d.len / 2, S.setReg rd (.lit ((f.pcOf k + imm.setWidth 32 <<< 12).toNat)))]
+    else some (.plain [(k + d.len / 2, S.setReg rd (.lit ((f.pcOf k + imm.setWidth 32 <<< 12).toNat)))])
   | .ret => none
   | .reject => none
+
+def succsUsing (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded)
+    (field : Nat → LdOp → Reg → IExpr → Option IExpr) : Option (List (Nat × Ty)) :=
+  (f.plan bs k S d).map fun
+    | .borrow next op rd e => [(next, f.loadTyOf S op rd (field next op rd e))]
+    | .plain outs => outs
+
+/-- The instruction's successors with their types before checking edges. -/
+def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
+  f.succsUsing (f.bounds S) k S d (fun _ _ _ e => f.fieldTy S e)
+
+def succsChecked (k : Nat) (S : Ty) (d : Decoded) (accept : Nat × Ty → Bool) :
+    Option (List (Nat × Ty)) :=
+  let bs := f.bounds S
+  match f.plan bs k S d with
+  | none => none
+  | some (.plain outs) => if outs.all accept then some outs else none
+  | some (.borrow next op rd e) =>
+    (f.borrowChoice bs S next op rd e accept).map fun v => [(next, f.loadTyOf S op rd v)]
 
 /-- The exit, as the instantiation heuristic reads it. -/
 def outHeur : STy := { regs := f.sig.outRegs, facts := [f.sig.post] }
@@ -1135,10 +1277,7 @@ def stopOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
 def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
   match d.instr.effect with
   | .ret => f.retOk S
-  | _ =>
-    match f.succs k S d with
-    | some outs => outs.all fun (k', S') => f.edge (some k) S' k'
-    | none => false
+  | _ => (f.succsChecked k S d (fun (k', S') => f.edge (some k) S' k')).isSome
 
 /-- Check the instruction at point `k` of the image. A point is a parcel index from the entry; the
     image may be larger than the function. The instruction passes its rule, or is a tail call

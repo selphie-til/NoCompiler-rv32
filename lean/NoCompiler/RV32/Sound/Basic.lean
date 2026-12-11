@@ -88,16 +88,22 @@ theorem spVar_protected {f : Fn} {x : Var} (h : f.spVar = some x) : x ∈ f.prot
   unfold Fn.spVar at h
   exact List.mem_append_right _ (List.mem_map.2 ⟨_, Typed.lookup_mem h, rfl⟩)
 
+theorem ent_sound {f : Fn} {S : Ty} {ι : Val} {p : Constr}
+    (he : f.ent S p = true) (h : ∀ q ∈ (f.sty S).hyps, q.holds ι) : p.holds ι := by
+  simp only [Fn.ent, Bool.or_eq_true, beq_iff_eq] at he
+  rcases he with hf | he
+  · have e := Constr.eval_fold ι p
+    simpa [hf, Constr.eval, Constr.holds] using e.symm
+  · exact STy.ent_sound he h
+
 namespace Holds
 variable {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
 
 theorem ent (h : Holds f ι0 S s ι) {ψ : Constr} (he : f.ent S ψ = true) : ψ.holds ι :=
-  STy.ent_sound he (by
+  ent_sound he (by
     intro p hp
     simp only [Fn.sty, STy.hyps, List.filterMap_nil, List.append_nil, List.mem_append] at hp
-    rcases hp with hp | hp
-    · exact h.glob p hp
-    · exact h.facts p hp)
+    exact hp.elim (h.glob p) (h.facts p))
 
 /-- No state has a `dead` type (unit U11): a fact `p` holds, and `¬p` follows. -/
 theorem not_dead (h : Holds f ι0 S s ι) (hd : f.dead S = true) : False := by
@@ -266,12 +272,89 @@ end Holds
 
 /-! ### Subtyping and edges -/
 
+theorem factSame_sound {ι : Val} {p q : Constr}
+    (h : Fn.factSame p q = true) (hq : q.holds ι) : p.holds ι := by
+  simp only [Fn.factSame, Bool.or_eq_true, beq_iff_eq] at h
+  rcases h with rfl | h
+  · exact hq
+  · cases p <;> cases q <;> try cases h
+    rename_i a b c d
+    have hn := IExpr.eval_of_same h ι
+    simp only [IExpr.eval_sub] at hn
+    simp only [Constr.holds, Constr.eval, decide_eq_true_eq] at hq ⊢
+    omega
+
+theorem sharedFacts_sound {ι : Val} {need facts : List Constr} (h : Fn.sharedFacts need facts = true)
+    (hf : ∀ p ∈ facts, p.holds ι) : ∀ p ∈ need, p.holds ι := by
+  induction facts generalizing need with
+  | nil => cases need <;> simp_all [Fn.sharedFacts]
+  | cons q qs ih =>
+    have ht : ∀ p ∈ qs, p.holds ι := fun p hp => hf p (List.mem_cons_of_mem _ hp)
+    cases need with
+    | nil => simp
+    | cons p ps =>
+      unfold Fn.sharedFacts at h
+      cases he : Fn.factSame p q with
+      | true =>
+        simp only [he, ↓reduceIte] at h
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx
+        · exact factSame_sound he (hf _ (List.mem_cons_self ..))
+        · exact ih h ht x hx
+      | false =>
+        simp only [he, Bool.false_eq_true, ↓reduceIte] at h
+        exact ih h ht
+
+private theorem subId_sound {f : Fn} {ι0 ι : Val} {S t : Ty} {s : State}
+    (h : Holds f ι0 S s ι) (hid : Fn.subId S t = true) : Holds f ι0 t s ι := by
+  simp only [Fn.subId, Bool.and_eq_true] at hid
+  obtain ⟨⟨hr, hs⟩, hf⟩ := hid
+  have hregs : ∀ p ∈ t.regs, HasInt ι (s.reg p.1) p.2 := by
+    simp only [Fn.sameRegs, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true] at hr
+    rcases hr with he | hr
+    · rw [← he]; exact h.regs
+    · intro p hp
+      have hpair := hr p hp
+      cases hv : S.reg p.1 with
+      | none => simp [hv] at hpair
+      | some v =>
+        simp only [hv, Bool.or_eq_true, decide_eq_true_eq] at hpair
+        rcases hpair with he | he
+        · subst v
+          exact h.reg hv
+        · exact (h.reg hv).of_eq (IExpr.eval_of_same he ι)
+  have hslot (p : Int × IExpr) (hp : p ∈ t.slots) :
+      ∃ q ∈ S.slots, q.1 = p.1 ∧ q.2.eval ι = p.2.eval ι := by
+    simp only [Fn.sameSlots, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true] at hs
+    rcases hs with he | hs
+    · exact ⟨p, he ▸ hp, rfl, rfl⟩
+    · have hpair := hs p hp
+      cases hv : S.slots.lookup p.1 with
+      | none => simp [hv] at hpair
+      | some v =>
+        simp only [hv, Bool.or_eq_true, decide_eq_true_eq] at hpair
+        exact ⟨(p.1, v), Typed.lookup_mem hv, rfl, hpair.elim
+          (fun e => congrArg (fun a : IExpr => a.eval ι) e) (fun e => IExpr.eval_of_same e ι)⟩
+  refine ⟨hregs, sharedFacts_sound hf h.facts, h.glob, h.prot, ?_, h.spLe, ?_, h.fields⟩
+  · intro p hp x hx
+    obtain ⟨q, hq, he, hev⟩ := hslot p hp
+    obtain ⟨hl, hu, hw⟩ := h.slots q hq x hx
+    exact ⟨by rwa [← he], by rwa [← he], by rw [← he]; exact hw.of_eq hev⟩
+  · intro p hp x hx
+    obtain ⟨q, hq, he, -⟩ := hslot p hp
+    rw [← he]
+    exact h.slotsAbove q hq x hx
+
 theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) {θ : Subst} (hθ : ∀ p ∈ θ, p.1 ∉ f.protectedVars)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (hsub : f.sub S θ S' = true) : Holds f ι0 S' s (IExpr.upd ι θ) := by
-  unfold Fn.sub at hsub
-  simp only [Bool.and_eq_true, List.all_eq_true] at hsub
+  simp only [Fn.sub, Bool.or_eq_true, Bool.and_eq_true] at hsub
+  rcases hsub with ⟨hempty, hid⟩ | hsub
+  · have hnil : θ = [] := by simpa using hempty
+    subst θ
+    exact subId_sound h hid
+  simp only [List.all_eq_true] at hsub
   obtain ⟨⟨hf, hr⟩, hsl⟩ := hsub
   have hupd : ∀ y ∈ f.protectedVars, IExpr.upd ι θ y = ι y := fun y hy =>
     Typed.upd_of_not_mem (fun p hp e => hθ p hp (e ▸ hy))
@@ -282,8 +365,14 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     · rename_i e he
       exact (h.reg he).congr' (by have := h.entEq this; simpa using this)
     · cases this
-  · have := h.ent (hf p hp)
-    simpa [Constr.holds] using this
+  · rcases hf with hf | hf
+    · cases θ with
+      | nil => exact sharedFacts_sound hf h.facts p hp
+      | cons t ts =>
+        have := sharedFacts_sound hf h.facts (p.subst (t :: ts)) (List.mem_map_of_mem hp)
+        simpa [Constr.holds] using this
+    · have := h.ent (hf p hp)
+      simpa [Constr.holds] using this
   · exact (holds_congr_vars (ι := IExpr.upd ι θ) (ι' := ι) (fun y hy => hupd y (hgv p hp y hy))).2 (h.glob p hp)
   · rw [hupd x hx]; exact h.prot x hx
   · have := hsl p hp
@@ -337,7 +426,7 @@ theorem edgeOk_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
   · -- a dead type (U11): no state has it
     simp only [Bool.and_eq_true] at he
     exact (h.not_dead he.2).elim
-  unfold Fn.edgeOk0 at he
+  unfold Fn.edgeOk0 Fn.edgeOkWith at he
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at he
   obtain ⟨⟨⟨⟨hk', hθ⟩, hsub⟩, hcl⟩, hback⟩ := he
   have hθp : ∀ p ∈ θ, p.1 ∉ f.protectedVars := fun p hp => by
@@ -394,6 +483,15 @@ theorem edge_sound {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat}
   split at he
   · cases he
   · rename_i S' hS'
-    exact ⟨S', _, hS', he⟩
+    simp only [Bool.or_eq_true, Option.any_eq_true] at he
+    rcases he with (hid | ⟨θ, _, hθ⟩) | he
+    · refine ⟨S', [], hS', ?_⟩
+      apply (Bool.or_eq_true _ _).mpr
+      left
+      simp only [Fn.edgeId, Fn.edgeOkWith, Bool.and_eq_true] at hid
+      simp only [Fn.edgeOk0, Fn.edgeOkWith, Bool.and_eq_true]
+      exact ⟨⟨⟨⟨hid.1.1.1.1, hid.1.1.1.2⟩, by simp [Fn.sub, hid.1.1.2]⟩, hid.1.2⟩, hid.2⟩
+    · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl hθ)⟩
+    · exact ⟨S', _, hS', he⟩
 
 end NoCompiler.RV32

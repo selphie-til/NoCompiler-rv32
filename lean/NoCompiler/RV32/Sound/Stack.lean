@@ -104,17 +104,27 @@ theorem stackRegion_mem {s0 : State} {n : Nat} {a : Word} {i : Nat}
   rw [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
   omega
 
-/-- **The stack rule.** An access the checker accepts through `stackOk` is at the address `e`
-    of its type, in `[sp₀ − stack, sp₀)`, not below the current sp, and aligned to its width. -/
-theorem stack_access {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} {a : Word} {e : IExpr}
-    {w : Nat} (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+def StackAccess (f : Fn) (ι : Val) (s : State) (e : IExpr) (w : Nat) : Prop :=
+  ∃ x, f.spVar = some x ∧ ι x - f.sig.stack ≤ (s.reg Reg.sp).toNat ∧
+    (s.reg Reg.sp).toNat ≤ e.eval ι ∧ e.eval ι + w ≤ ι x ∧
+    (w = 1 ∨ (w : Int) ∣ e.eval ι)
+
+private theorem stackAccess_of_sp {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} {e es : IExpr}
+    {w : Nat} {x : Var} (h : Holds f ι0 S s ι) (hr : S.reg Reg.sp = some es)
+    (hx : f.spVar = some x) (hsp : 0 ≤ ι x ∧ ι x < 2 ^ 32) (hw : 0 < w)
+    (hl : ι x - f.sig.stack ≤ es.eval ι) (hframe : f.sig.stack ≤ ι x)
+    (hm : es.eval ι ≤ e.eval ι) (hu : e.eval ι + w ≤ ι x)
+    (hd : w = 1 ∨ (w : Int) ∣ e.eval ι) : StackAccess f ι s e w := by
+  have hr := h.reg hr
+  unfold HasInt at hr
+  have := (s.reg Reg.sp).isLt
+  have heq : (s.reg Reg.sp).toNat = es.eval ι := by omega
+  exact ⟨x, hx, by omega, by omega, hu, hd⟩
+
+theorem stackOk_spec {f : Fn} {ι0 ι : Val} {S : Ty} {s s0 : State} {e : IExpr} {w : Nat}
+    (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
     (hal : aligned (s0.reg Reg.sp) 16) (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
-    (ha : HasInt ι a e) (hw0 : 0 < w) (hc : f.stackOk S e w = true) :
-    ∃ x, f.spVar = some x ∧ a.toNat = e.eval ι ∧ ι x - f.sig.stack ≤ e.eval ι ∧
-      e.eval ι + w ≤ ι x ∧
-      (∀ i, i < w → (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 i) ∧
-        (s.reg Reg.sp).toNat ≤ (a + BitVec.ofNat 32 i).toNat) ∧
-      (w = 1 ∨ a.toNat % w = 0) := by
+    (hw : 0 < w) (hc : f.stackOk S e w = true) : StackAccess f ι s e w := by
   cases hx : f.spVar with
   | none => simp [Fn.stackOk, hx] at hc
   | some x =>
@@ -129,29 +139,124 @@ theorem stack_access {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} {a 
       have g3 := h'.ent c3
       simp only [Constr.holds, Constr.eval, decide_eq_true_eq, IExpr.eval_add, IExpr.eval_lit,
         IExpr.eval_var] at g1 g2 g3
-      have hx0 := hsp x hx
-      have hlt := (s0.reg Reg.sp).isLt
-      have hsr := h.reg hr
-      unfold HasInt at hsr ha
-      have hsl := (s.reg Reg.sp).isLt
-      have hal' : a.toNat = e.eval ι := by
-        have := a.isLt
-        omega
-      have hspn : (s.reg Reg.sp).toNat = es.eval ι := by omega
-      refine ⟨x, rfl, hal', by omega, by omega, fun i hi => ?_, ?_⟩
-      · have hn : f.sig.stack ≤ (s0.reg Reg.sp).toNat := hstk
-        have e1 : (a + BitVec.ofNat 32 i).toNat = a.toNat + i :=
-          toNat_add_ofNat a i (by omega)
-        refine ⟨stackRegion_mem hn (by omega) (by omega), ?_⟩
-        rw [e1]; omega
-      · rcases c4 with c4 | c4
-        · exact Or.inl c4
-        · right
-          have g4 := h'.ent c4
-          simp only [Constr.holds, Constr.eval, decide_eq_true_eq] at g4
-          have : ((a.toNat % w : Nat) : Int) = 0 := by
-            rw [Int.natCast_emod, hal']; exact g4
-          exact_mod_cast this
+      have hsp' := hsp x hx
+      have := (s0.reg Reg.sp).isLt
+      apply stackAccess_of_sp h hr hx (by omega) hw (by omega) (by omega) g2 g3
+      exact c4.imp id fun hd => by
+        simpa [Constr.holds, Constr.eval, Int.dvd_iff_emod_eq_zero] using h'.ent hd
+
+theorem stackFast_spec {f : Fn} {ι0 ι : Val} {S : Ty} {s s0 : State} {e : IExpr} {w : Nat}
+    (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hal : aligned (s0.reg Reg.sp) 16) (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (hc : f.stackFast S e w = true) : StackAccess f ι s e w := by
+  cases hr : S.reg Reg.sp with
+  | none => simp [Fn.stackFast, hr] at hc
+  | some es =>
+    cases he : f.offOf e with
+    | none => simp [Fn.stackFast, hr, he] at hc
+    | some c =>
+      cases hs : f.offOf es with
+      | none => simp [Fn.stackFast, hr, he, hs] at hc
+      | some d =>
+        simp only [Fn.stackFast, hr, he, hs, Bool.and_eq_true, decide_eq_true_eq] at hc
+        obtain ⟨⟨hd, hdc, hcw, hw, hdiv⟩, hw16⟩ := hc
+        obtain ⟨x, hx, hev⟩ := offOf_sound he ι
+        obtain ⟨y, hy, hsv⟩ := offOf_sound hs ι
+        rw [hx] at hy
+        cases hy
+        have hsp' := hsp x hx
+        have := (s0.reg Reg.sp).isLt
+        apply stackAccess_of_sp h hr hx (by omega) (by omega) (by omega) (by omega)
+          (by omega) (by omega)
+        have h16 : (16 : Int) ∣ ι x := by
+          rw [hsp']
+          exact Int.ofNat_dvd.mpr (Nat.dvd_of_mod_eq_zero hal)
+        exact .inr (hev ▸ Int.dvd_add (Int.dvd_trans (Int.ofNat_dvd.mpr hw16) h16) hdiv)
+
+private theorem firstAccess_spec {b s i : Unit → Bool} {a : Fn.Access}
+    (h : Fn.firstAccess b s i = some a) :
+    match a with
+    | .borrow => b () = true
+    | .stack => s () = true
+    | .io => i () = true := by
+  unfold Fn.firstAccess at h
+  split at h
+  · cases h
+    assumption
+  · split at h
+    · cases h
+      assumption
+    · split at h
+      · cases h
+        assumption
+      · cases h
+
+theorem access_spec {f : Fn} {ι0 ι : Val} {S : Ty} {s s0 : State} {e : IExpr} {w : Nat}
+    (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hal : aligned (s0.reg Reg.sp) 16) (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (hw : 0 < w) {store : Bool} {a : Fn.Access}
+    (hc : f.access (f.bounds S) S e w store = some a) :
+    match a with
+    | .borrow => BorrowAccess f ι e w store
+    | .stack => StackAccess f ι s e w
+    | .io => IoAccess ι e w store := by
+  unfold Fn.access Option.orElse at hc
+  split at hc
+  · rename_i v hv
+    cases hc
+    have hh := firstAccess_spec hv
+    cases a with
+    | borrow => exact borrowFast_sound h hh
+    | stack => exact stackFast_spec h hsp hal hstk hh
+    | io => exact ioFast_sound h hh
+  · have hh := firstAccess_spec hc
+    cases a with
+    | borrow =>
+      cases store
+      · exact loadOk_spec h hh
+      · exact storeOk_spec h hh
+    | stack => exact stackOk_spec h hsp hal hstk hw hh
+    | io =>
+      cases store
+      · exact ioLoadOk_spec h hh
+      · exact ioStoreOk_spec h hh
+
+theorem stack_access_of_spec {f : Fn} {s s0 : State} {ι : Val} {a : Word} {e : IExpr} {w : Nat}
+    (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (ha : HasInt ι a e) (hw0 : 0 < w) (hc : StackAccess f ι s e w) :
+    ∃ x, f.spVar = some x ∧ a.toNat = e.eval ι ∧ ι x - f.sig.stack ≤ e.eval ι ∧
+      e.eval ι + w ≤ ι x ∧
+      (∀ i, i < w → (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 i) ∧
+        (s.reg Reg.sp).toNat ≤ (a + BitVec.ofNat 32 i).toNat) ∧
+      (w = 1 ∨ a.toNat % w = 0) := by
+  obtain ⟨x, hx, hl, hm, hu, hd⟩ := hc
+  have hx0 := hsp x hx
+  have := (s0.reg Reg.sp).isLt
+  have := a.isLt
+  unfold HasInt at ha
+  have hae : a.toNat = e.eval ι := by omega
+  refine ⟨x, hx, hae, by omega, hu, fun i hi => ?_, hd.imp id fun hd => ?_⟩
+  · have he := toNat_add_ofNat a i (by omega)
+    refine ⟨stackRegion_mem hstk (by omega) (by omega), ?_⟩
+    rw [he]; omega
+  · apply Nat.dvd_iff_mod_eq_zero.mp
+    apply Int.ofNat_dvd.mp
+    rw [hae]
+    exact hd
+
+/-- **The stack rule.** An access the checker accepts through `stackOk` is at the address `e`
+    of its type, in `[sp₀ − stack, sp₀)`, not below the current sp, and aligned to its width. -/
+theorem stack_access {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} {a : Word} {e : IExpr}
+    {w : Nat} (h : Holds f ι0 S s ι) (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hal : aligned (s0.reg Reg.sp) 16) (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (ha : HasInt ι a e) (hw0 : 0 < w) (hc : f.stackOk S e w = true) :
+    ∃ x, f.spVar = some x ∧ a.toNat = e.eval ι ∧ ι x - f.sig.stack ≤ e.eval ι ∧
+      e.eval ι + w ≤ ι x ∧
+      (∀ i, i < w → (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 i) ∧
+        (s.reg Reg.sp).toNat ≤ (a + BitVec.ofNat 32 i).toNat) ∧
+      (w = 1 ∨ a.toNat % w = 0) :=
+  stack_access_of_spec hsp hstk ha hw0 (stackOk_spec h hsp hal hstk hw0 hc)
 
 /-! ### A store and the slots -/
 
@@ -395,19 +500,19 @@ theorem Holds.store_stack {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
 
 /-- A load the checker accepts through `stackOk`: allowed by the permission at the current sp,
     aligned, and, when the address is a slot, the word read is the slot's type. -/
-theorem load_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} {P : Perm}
+theorem load_stack_sound_of_access {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} {P : Perm}
     (hP : P.stk = Spec.stackRegion s0 f.sig.stack) (h : Holds f ι0 S s ι)
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
-    (hal : aligned (s0.reg Reg.sp) 16) (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
     {op : LdOp} {rd rs1 : Reg} {off : BitVec 12} {a : IExpr} (ha : S.reg rs1 = some a)
-    (hc : f.stackOk S (a.add (.lit off.toInt)) op.width = true) :
+    (hc : StackAccess f ι s (a.add (.lit off.toInt)) op.width) :
     InstrOk P (.load op rd rs1 off) s ∧ aligned (ea s rs1 off) op.width ∧
       ∀ v, f.slotTy S (a.add (.lit off.toInt)) = some v →
         HasInt ι (read32 s.mem (ea s rs1 off)) v := by
   have hea : HasInt ι (ea s rs1 off) (a.add (.lit off.toInt)) :=
     hasInt_add (h.reg ha) (hasInt_signExtend ι off)
   have hw0 : 0 < op.width := by cases op <;> simp [LdOp.width]
-  obtain ⟨x, hx, hae, hlo, hhi, hbytes, hal'⟩ := stack_access h hsp hal hstk hea hw0 hc
+  obtain ⟨x, hx, hae, hlo, hhi, hbytes, hal'⟩ := stack_access_of_spec hsp hstk hea hw0 hc
   refine ⟨Or.inl fun i hi => Or.inr ?_, ?_, ?_⟩
   · show P.stk.mem _ ∧ _
     rw [hP]; exact hbytes i hi
@@ -434,8 +539,46 @@ theorem load_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val}
       rw [hca]
       exact r3
 
+theorem load_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} {P : Perm}
+    (hP : P.stk = Spec.stackRegion s0 f.sig.stack) (h : Holds f ι0 S s ι)
+    (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hal : aligned (s0.reg Reg.sp) 16) (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    {op : LdOp} {rd rs1 : Reg} {off : BitVec 12} {a : IExpr} (ha : S.reg rs1 = some a)
+    (hc : f.stackOk S (a.add (.lit off.toInt)) op.width = true) :
+    InstrOk P (.load op rd rs1 off) s ∧ aligned (ea s rs1 off) op.width ∧
+      ∀ v, f.slotTy S (a.add (.lit off.toInt)) = some v →
+        HasInt ι (read32 s.mem (ea s rs1 off)) v := by
+  have hw : 0 < op.width := by cases op <;> simp [LdOp.width]
+  exact load_stack_sound_of_access hP h hsp hstk ha (stackOk_spec h hsp hal hstk hw hc)
+
 /-- A store the checker accepts through `stackOk`: allowed by the permission at the current sp,
     aligned, and the slots after it hold. -/
+theorem store_stack_sound_of_access {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Val} {P : Perm}
+    (hP : P.stk = Spec.stackRegion s0 f.sig.stack) (h : Holds f ι0 S s ι)
+    (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
+    (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat)
+    {op : StOp} {rs1 rs2 : Reg} {off : BitVec 12} {a : IExpr} (ha : S.reg rs1 = some a)
+    (hc : StackAccess f ι s (a.add (.lit off.toInt)) op.width)
+    (hr : ∀ r, s'.reg r = s.reg r)
+    (hm : s'.mem = writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)
+    (hfs : ∀ y, f.FieldByte ι0 y → ¬ (Spec.stackRegion s0 f.sig.stack).mem y) :
+    InstrOk P (.store op rs1 rs2 off) s ∧ aligned (ea s rs1 off) op.width ∧
+      Holds f ι0 { S with slots := f.slotsAfter S (a.add (.lit off.toInt)) op.width (S.reg rs2) }
+        s' ι := by
+  have hea : HasInt ι (ea s rs1 off) (a.add (.lit off.toInt)) :=
+    hasInt_add (h.reg ha) (hasInt_signExtend ι off)
+  have hw0 : 0 < op.width := by cases op <;> simp [StOp.width]
+  obtain ⟨x, hx, hae, hlo, hhi, hbytes, hal'⟩ := stack_access_of_spec hsp hstk hea hw0 hc
+  refine ⟨Or.inl fun i hi => Or.inr ?_, ?_, ?_⟩
+  · show P.stk.mem _ ∧ _
+    rw [hP]; exact hbytes i hi
+  · rcases hal' with h1 | h1
+    · unfold aligned; rw [h1]; exact Nat.mod_one _
+    · exact h1
+  · exact h.store_stack hsp hstk hr hm hw0 x hx hae hlo hhi (by
+      have := (hbytes 0 hw0).2
+      simpa using this) (fun j hj hy => hfs _ hy (hbytes j hj).1)
+
 theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Val} {P : Perm}
     (hP : P.stk = Spec.stackRegion s0 f.sig.stack) (h : Holds f ι0 S s ι)
     (hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat)
@@ -448,19 +591,8 @@ theorem store_stack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
     InstrOk P (.store op rs1 rs2 off) s ∧ aligned (ea s rs1 off) op.width ∧
       Holds f ι0 { S with slots := f.slotsAfter S (a.add (.lit off.toInt)) op.width (S.reg rs2) }
         s' ι := by
-  have hea : HasInt ι (ea s rs1 off) (a.add (.lit off.toInt)) :=
-    hasInt_add (h.reg ha) (hasInt_signExtend ι off)
-  have hw0 : 0 < op.width := by cases op <;> simp [StOp.width]
-  obtain ⟨x, hx, hae, hlo, hhi, hbytes, hal'⟩ := stack_access h hsp hal hstk hea hw0 hc
-  refine ⟨Or.inl fun i hi => Or.inr ?_, ?_, ?_⟩
-  · show P.stk.mem _ ∧ _
-    rw [hP]; exact hbytes i hi
-  · rcases hal' with h1 | h1
-    · unfold aligned; rw [h1]; exact Nat.mod_one _
-    · exact h1
-  · exact h.store_stack hsp hstk hr hm hw0 x hx hae hlo hhi (by
-      have := (hbytes 0 hw0).2
-      simpa using this) (fun j hj hy => hfs _ hy (hbytes j hj).1)
+  have hw : 0 < op.width := by cases op <;> simp [StOp.width]
+  exact store_stack_sound_of_access hP h hsp hstk ha (stackOk_spec h hsp hal hstk hw hc) hr hm hfs
 
 /-! ### The top of the stack region -/
 
