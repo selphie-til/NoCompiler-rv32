@@ -476,6 +476,18 @@ fn write_ledger(
     std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Split `FILE.s[:FUNCTIONS]`, leaving a Windows drive prefix (`C:\...`) intact.
+fn split_file_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec.rsplit_once(':') {
+        Some((path, funcs))
+            if !funcs.is_empty() && !funcs.contains('/') && !funcs.contains('\\') =>
+        {
+            (path, Some(funcs))
+        }
+        _ => (spec, None),
+    }
+}
+
 impl Args {
     pub fn run(self) -> ExitCode {
         let o = Opts {
@@ -498,7 +510,7 @@ impl Args {
         let mut srcs: Vec<String> = self
             .files
             .iter()
-            .map(|s| s.split_once(':').map(|x| x.0).unwrap_or(s).to_string())
+            .map(|s| split_file_spec(s).0.to_string())
             .collect();
         srcs.sort();
         srcs.dedup();
@@ -582,12 +594,12 @@ impl Args {
         let mut all_proved = true;
         let mut invalid_input = false;
         for spec in &self.files {
-            let (src, only) = match spec.split_once(':') {
-                Some((s, fs)) => (
+            let (src, only) = match split_file_spec(spec) {
+                (s, Some(fs)) => (
                     s.to_string(),
                     fs.split(',').map(String::from).collect::<Vec<_>>(),
                 ),
-                None => (spec.clone(), vec![]),
+                (s, None) => (s.to_string(), vec![]),
             };
             let rows: Vec<Map<String, Value>> = match lean_runtime::workspace("kernelcheck-", None)
             {

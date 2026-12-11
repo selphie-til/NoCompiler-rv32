@@ -117,7 +117,7 @@ fn side(spec: &LinkedSide) -> Result<Code, String> {
 /// The precondition of the signature in `FILE.s` or `FILE.s:FUNCTION`.
 fn load_sig(spec: &str) -> Result<sigpre::SigPre, String> {
     let (f, name) = match spec.rsplit_once(':') {
-        Some((f, n)) if !n.contains('/') && !n.is_empty() => (f, Some(n)),
+        Some((f, n)) if !n.contains('/') && !n.contains('\\') && !n.is_empty() => (f, Some(n)),
         _ => (spec, None),
     };
     std::fs::read_to_string(f)
@@ -756,7 +756,11 @@ impl ProveArgs {
         }
         let preflight = [(&o.left, "left"), (&o.right, "right")].map(|(spec, side)| {
             let path = match spec.rsplit_once(':') {
-                Some((path, name)) if !name.is_empty() && !name.contains('/') => path,
+                Some((path, name))
+                    if !name.is_empty() && !name.contains('/') && !name.contains('\\') =>
+                {
+                    path
+                }
                 _ => spec,
             };
             std::fs::read_to_string(path)

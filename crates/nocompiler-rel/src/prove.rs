@@ -455,7 +455,9 @@ fn signed(text: &str, f: &str) -> bool {
 
 fn source_spec(spec: &str) -> (String, Option<String>) {
     match spec.rsplit_once(':') {
-        Some((s, f)) if !f.contains('/') && !f.is_empty() => (s.to_string(), Some(f.to_string())),
+        Some((s, f)) if !f.contains('/') && !f.contains('\\') && !f.is_empty() => {
+            (s.to_string(), Some(f.to_string()))
+        }
         _ => (spec.to_string(), None),
     }
 }

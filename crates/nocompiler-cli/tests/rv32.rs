@@ -177,7 +177,12 @@ fn objdump_function(object: &str, sym: &str) -> Vec<(u32, usize, String)> {
             continue;
         };
         let tokens: Vec<&str> = bytes.split_whitespace().collect();
-        if tokens.is_empty() || !l.contains('\t') {
+        if tokens.is_empty()
+            || !l.contains('\t')
+            || !tokens
+                .iter()
+                .all(|t| t.len() % 2 == 0 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             continue;
         }
         let value = if tokens.len() == 1 {
