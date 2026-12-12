@@ -1,0 +1,7 @@
+# read_word in callbacks.c. The caller lends one aligned word for reading.
+#: fn read_word [p]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[4] ro
+#:   where 4 ∣ p
+#:   out a0: int
+#:   stack 0

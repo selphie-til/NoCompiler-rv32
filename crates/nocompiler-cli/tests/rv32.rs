@@ -5202,6 +5202,125 @@ fn safe_prove_proves_large_u24_firmware_fixtures() {
     );
 }
 
+// U25b: the outermost caller supplies both callback addresses in its own
+// instructions. Only one word of readable memory is required at entry.
+#[test]
+fn safe_prove_follows_callbacks_from_c() {
+    let test = "safe_prove_follows_callbacks_from_c";
+    let dir = Scratch::new(test);
+    let Some(lld) = common::tool("LD_LLD", &["ld.lld", "ld.lld-20", "ld.lld-19", "ld.lld-18"])
+    else {
+        common::rv32_missing(test, "ld.lld (set LD_LLD)");
+        return;
+    };
+    if !proof_project_ready(test, &dir) {
+        return;
+    }
+    let src = root().join("examples/rv32/callbacks");
+    let obj = dir.path("callbacks.o");
+    let elf = dir.path("callbacks.elf");
+    let rows = dir.path("callbacks.jsonl");
+    let build = Command::new(clang())
+        .args([
+            "--target=riscv32-unknown-elf",
+            "-march=rv32imc",
+            "-mabi=ilp32",
+            "-O2",
+            "-ffreestanding",
+            "-c",
+        ])
+        .arg(src.join("callbacks.c"))
+        .args(["-o", &obj])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "clang: {}", stderr(&build));
+    let link = |reader: &str| {
+        let out = Command::new(&lld)
+            .args([
+                "-m",
+                "elf32lriscv",
+                "--entry=run",
+                &format!("--section-start=.reader={reader}"),
+                "--section-start=.transform=0x42000040",
+                "-Ttext=0x42000080",
+                &obj,
+                "-o",
+                &elf,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ld.lld: {}", stderr(&out));
+    };
+    let names = ["run", "dispatch", "increment", "read_word"];
+    let anns = names.map(|n| src.join(format!("{n}.ann")).to_str().unwrap().to_owned());
+    let mut args = vec!["safe", "prove", &elf];
+    for (name, ann) in names.iter().zip(&anns) {
+        args.extend(["--function", name, "--ann", ann]);
+    }
+    link("0x42000000");
+    let mut prove = args.clone();
+    prove.extend(["--mem", "4G", "--timeout", "180", "--out", &rows]);
+    let out = nc(&prove);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = std::fs::read_to_string(rows).unwrap();
+    let results: Vec<serde_json::Value> = text
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(results.len(), names.len(), "{text}");
+    for (i, name) in names.iter().enumerate() {
+        let row = results.iter().find(|r| r["function"] == *name).unwrap();
+        assert_eq!(row["result"], "proved", "{row}");
+        assert_eq!(row["set"], serde_json::json!(names), "{row}");
+        assert_eq!(
+            row["callees"],
+            serde_json::json!(names.get(i + 1).as_slice()),
+            "{row}"
+        );
+        assert_eq!(
+            row["axioms"],
+            serde_json::json!(["propext", "Classical.choice", "Quot.sound"]),
+            "{row}"
+        );
+    }
+
+    // A correct target still has to satisfy the callee's borrow.
+    args[1] = "check";
+    let short = dir.path("short.ann");
+    let dispatch = std::fs::read_to_string(&anns[1]).unwrap();
+    std::fs::write(&short, dispatch.replace("bytes[4]", "bytes[3]")).unwrap();
+    let mut limited = args.clone();
+    *limited.iter_mut().find(|a| **a == anns[1]).unwrap() = &short;
+    let out = nc(&limited);
+    let msg = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{msg}");
+    assert!(
+        msg.contains("dispatch+0x0")
+            && msg.contains("[call]")
+            && msg.contains("callee `increment` is lent bytes"),
+        "{msg}"
+    );
+
+    // Relink the same object without updating the address in the contract.
+    link("0x42000004");
+    let out = nc(&args);
+    let msg = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{msg}");
+    assert!(
+        msg.contains("increment+0x4")
+            && msg.contains("[call]")
+            && msg.contains("0x42000004")
+            && msg.contains("0x42000000"),
+        "{msg}"
+    );
+}
+
 // The tail case also checks that jalr clears the low bit of the loaded word.
 // U25 controls use real ELF instructions with deliberately chosen callback
 // contracts. These are not evidence of the callbacks installed at runtime.
