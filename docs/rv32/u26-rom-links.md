@@ -63,7 +63,7 @@ python3 -I scripts/rv32/rom-links.py --edges
 退避の大きい 3 入口は互いに範囲が重なり、復帰の 4 入口も互いに範囲が重なる。
 現行の証明集合は重なるコードセグメントを拒否するため、これらの別名や共有部分を
 個々の関数セグメントとして同じ集合に並べるとそこで拒否される。
-根拠は [RV32 の集合構築](../../crates/nocompiler-typed/src/rv32/mod.rs#L595)。
+根拠は [RV32 の集合構築](../../crates/nocompiler-typed/src/rv32/mod.rs)。
 
 ## `uart_tx_one_char` の経路
 
