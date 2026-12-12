@@ -1,0 +1,13 @@
+# ets_get_bootloader_offset from esp32c61_rev100_rom.elf (0x4001ce8c, 10 bytes, mask ROM): the flash
+# offset of the bootloader that ran. Firmware calls it through `__call_ets_get_bootloader_offset`
+# (0x40001548, the firmware's `ets_get_bootloader_offset` too).
+#
+#   ets_get_bootloader_offset():  a0 := g_offset_of_active_bootloader; ret
+#
+# `g_offset_of_active_bootloader` (0x4084e67c, 4 bytes, `.bss_ets`) is an object of the ROM image
+# below dram0_rtos_reserved_start (0x4084f5c8): ESP-IDF gives that memory to the heap after start-up,
+# so it may be named `ro` only (unit U17b).
+#: fn ets_get_bootloader_offset []
+#:   global g_offset_of_active_bootloader ro
+#:   out    a0: int
+#:   stack  0

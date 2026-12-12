@@ -1,0 +1,20 @@
+# modem_clock_hal_deselect_all_coex_lpclk_source from esp32c61.elf (0x420084aa, 28 bytes, flash):
+# writes MODEM_LPCON + 0x8 (COEX_LP_CLK_CONF) through the HAL context, clock registers of the modem
+# blocks that a store may write (unit U18c).
+#
+#   modem_clock_hal_deselect_all_coex_lpclk_source(hal, a1):  a5 := *(hal + 4); clear bits 0, 1,
+#       3, 2 of *(a5 + 0x8) in turn
+#
+# a0 is `modem_clock_hal_context_t *hal` (8 bytes): the word at + 0 is `syscon_dev`, the one
+# at + 4 `lpcon_dev`. The fields give them the bases of MODEM_SYSCON (0x600a9c00) and
+# MODEM_LPCON (0x600af000), the values `MODEM_CLOCK_instance` writes to `modem_clock_hal.1`
+# (unit U18b, word fields of a borrowed range).
+# `ioDeny` denies the other registers of the modem blocks (docs/isa/trust.md, "The peripheral
+# window"). The theorem assumes that no other task, interrupt handler or DMA transfer writes
+# the contexts while the function runs (FIELD-1). Safety only.
+#: fn modem_clock_hal_deselect_all_coex_lpclk_source [h, e]
+#:   in     a0: int(h)
+#:   in     a1: int(e)
+#:   borrow h ↦ bytes[8] ro {0: int(0x600A9C00), 4: int(0x600AF000)}
+#:   where  4 ∣ h
+#:   stack  0

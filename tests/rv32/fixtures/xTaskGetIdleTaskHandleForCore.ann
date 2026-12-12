@@ -1,0 +1,19 @@
+# xTaskGetIdleTaskHandleForCore from esp32c61.elf (0x4200c7e4, 34 bytes, flash): the idle task of a
+# core (one core on the ESP32-C61).
+#
+#   xTaskGetIdleTaskHandleForCore(core):  if core == 0 goto L;
+#   A: sp -= 16; save ra; __assert_func(...)   -- `auipc ra` + `jalr ra`, a stop
+#   L: a0 := xIdleTaskHandle[0]; if a0 == 0 goto A; ret
+#
+# Safety only. Both asserts may fail (the core number is any word, the handle a global variable),
+# so the call to `__assert_func` may be made: it is a stop (unit U20b), and the theorem is
+# `MeetsStop` with `__assert_func`. The second assert jumps back to the first one's block, a tail
+# that ends at the stop (unit U16): no edge leaves it.
+#: fn xTaskGetIdleTaskHandleForCore [core]
+#:   in     a0: int(core)
+#:   global xIdleTaskHandle ro
+#:   out    a0: int
+#:   stack  16
+
+[at .LxTaskGetIdleTaskHandleForCore_2]
+#: join

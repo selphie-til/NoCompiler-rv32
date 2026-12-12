@@ -1,0 +1,20 @@
+# esp_reset_reason_get_hint from esp32c61.elf (0x4200b174, 32 bytes, flash): the reset reason hint
+# kept in an LP_AON register, or 0 when its check bits do not match.
+#
+#   esp_reset_reason_get_hint():  a4 := *(uint32 *)(0x600b1000 + 24); a5 := 0x7fff;
+#       a3 := a4 >> 16; a0 := a4 & a5; a5 := a5 & a3; if a5 != a0 goto Z;
+#       if a4 < 0 (signed) goto R;  Z: a0 := 0;  R: ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, 0x600b1018). The result is the low 15
+# bits of the word read, or 0. Two edges reach Z (offset 0x1c) and two reach R (offset 0x1e).
+# Measured after U14b; not run by CI.
+#: fn esp_reset_reason_get_hint []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r < 32768
+#:   stack  0
+
+[at .Lesp_reset_reason_get_hint_1c]
+#: join
+
+[at .Lesp_reset_reason_get_hint_1e]
+#: join [v] a0: int(v) where 0 ≤ v ∧ v < 32768

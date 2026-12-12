@@ -1,0 +1,11 @@
+# esp_ptr_executable from esp32c61.elf (0x408030b2, 52 bytes, IRAM): whether an address is in one of three executable ranges. The first
+# test's taken path sets a5 and jumps back to the shared `mv a0, a5; ret`. No memory access.
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn esp_ptr_executable [p]
+#:   in     a0: int(p)
+#:   out    a0: int
+#:   stack  0
+
+[at .Lesp_ptr_executable_2c]
+#: join

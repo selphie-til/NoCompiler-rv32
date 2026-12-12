@@ -1,0 +1,10 @@
+# spi_flash_encryption_hal_disable from esp32c61.elf (0x40801e1e, 12 bytes, IRAM): clears bit 0 of
+# an HP_SYSTEM register, a read-modify-write.
+#
+#   spi_flash_encryption_hal_disable():  a5 := *(uint32 *)0x60095000; a5 := a5 & -2;
+#       *(uint32 *)0x60095000 := a5; ret
+#
+# Safety only. The `lw` reads a word of the peripheral window (unit U14b) and the `sw` writes the
+# same word (unit U14c, 0x60095000, HP_SYSTEM: in no block of `ioDeny`).
+#: fn spi_flash_encryption_hal_disable []
+#:   stack  0

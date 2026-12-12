@@ -1,0 +1,25 @@
+# esp_task_wdt_impl_timer_feed from esp32c61.elf (0x420083ea, 54 bytes, flash): feeds the task
+# watchdog's timer through the ROM's watchdog HAL (unit U22b: a range with fields lent to a callee).
+#
+#   esp_task_wdt_impl_timer_feed(obj):  if obj == NULL: return 0x103 (ESP_ERR_INVALID_STATE);
+#       wdt_hal_write_protect_disable(&obj->hal); wdt_hal_feed(&obj->hal);
+#       wdt_hal_write_protect_enable(&obj->hal); return 0
+#
+# a0 is `twdt_ctx_hard_t *obj`, whose first 8 bytes are `wdt_hal_context_t hal`: the word at + 0 is
+# `inst`, the one at + 4 the watchdog's registers. The fields say that `inst` is a main-system
+# watchdog (1 or 2) and the registers are TIMG0's (0x60008000). The firmware's watchdog is MWDT0:
+# esp_task_wdt_impl_timer_allocate calls `wdt_hal_init(&hal, 1, 20000, 1)` (at 0x42008380, through
+# `__call_wdt_hal_init`) and returns that context through its out-pointer (`sw s0, 0(s3)` at
+# 0x420083d0); the ROM's wdt_hal_init stores 1 and 0x60008000 for instance 1.
+# The U24c variants esp_task_wdt_impl_timer_feed.timg1-{range,disj}.ann cover both TIMG0 and TIMG1.
+# The calls go to the ROM's jump-table entries
+# `__call_wdt_hal_*`, which lend the range on to the ROM functions (wdt_hal_*.ann). Each call lends
+# the 8 bytes read-only, and the callee's `i` is this function's field at + 0 (unit U22b). The
+# theorem assumes that no other task, interrupt handler or DMA transfer writes the context while
+# the function runs (FIELD-1). Safety only.
+#: fn esp_task_wdt_impl_timer_feed [o, i]
+#:   in     a0: int(o)
+#:   borrow o ↦ bytes[8] ro {0: int(i), 4: int(0x60008000)}
+#:   where  4 ∣ o ∧ 1 ≤ i ∧ i ≤ 2
+#:   out    a0: int
+#:   stack  16

@@ -1,0 +1,11 @@
+# xPortInIsrContext from esp32c61.elf (0x40804858, 10 bytes, IRAM): nonzero inside an interrupt
+# handler.
+#
+#   xPortInIsrContext():  a5 := 0x40809000 (lui); a0 := *(uint32 *)(a5 + 0x54); ret
+#
+# Safety only. `port_uxInterruptNesting` (0x40809054, 4 bytes, `.dram0.bss`) is written by the
+# interrupt entry and exit; the `global` line makes its bytes shared (unit U15a).
+#: fn xPortInIsrContext []
+#:   global port_uxInterruptNesting ro
+#:   out    a0: int
+#:   stack  0

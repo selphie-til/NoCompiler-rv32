@@ -1,0 +1,9 @@
+# esp_cache_sync_ops_exit_critical_section from esp32c61.elf (0x40804390, 2 bytes, IRAM): leaves the cache sync operations' critical section.
+#
+#   esp_cache_sync_ops_exit_critical_section():  vPortExitCritical()   -- `c.j`, a tail call
+#
+# Safety only. The tail callee is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function may too (unit U20c).
+#: fn esp_cache_sync_ops_exit_critical_section []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState ro
+#:   stack  16

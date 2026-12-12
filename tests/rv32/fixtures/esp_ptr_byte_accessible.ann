@@ -1,0 +1,13 @@
+# esp_ptr_byte_accessible from esp32c61.elf (0x408030e6, 16 bytes, IRAM): whether an address is in
+# the byte-accessible range.
+#
+#   esp_ptr_byte_accessible(p):  a5 := 0xbf800000 (lui); a0 := p + a5; a5 := 0x50000 (lui);
+#       a0 := (a0 <u a5); ret
+#
+# Safety only, and the result is 0 or 1 (`sltu`). Unlocked by the U10 rules (`lui`, `sltu`);
+# run by CI (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn esp_ptr_byte_accessible [p]
+#:   in   a0: int(p)
+#:   out  a0: int(r)
+#:   where 0 ≤ r ≤ 1
+#:   stack 0

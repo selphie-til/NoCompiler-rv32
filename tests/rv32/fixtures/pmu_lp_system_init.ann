@@ -1,0 +1,19 @@
+# pmu_lp_system_init in esp32c61.elf at 0x4200310a, modes 0..1. FIELD-1 keeps the pointers to the PMU and the two
+# 12-byte parameter blocks stable. Execution can stop at abort or __assert_func.
+#: fn pmu_lp_system_init [c, h, m, p, w, n]
+#:   in     a0: int(c)
+#:   in     a1: int(m)
+#:   in     a2: int(p)
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[4] ro {0: int(0x600B0000)}
+#:   borrow p ↦ bytes[8] ro {0: int(w), 4: int(n)}
+#:   borrow w ↦ bytes[12] ro
+#:   borrow n ↦ bytes[12] ro
+#:   where  4 ∣ c ∧ 4 ∣ h ∧ 4 ∣ p ∧ 4 ∣ w ∧ 4 ∣ n ∧ 0 ≤ m ∧ m ≤ 1
+#:   stack  16
+
+[at .Lpmu_lp_system_init_9a]
+#: join
+
+[at .Lpmu_lp_system_init_b8]
+#: join

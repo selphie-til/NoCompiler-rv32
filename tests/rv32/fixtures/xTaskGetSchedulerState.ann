@@ -1,0 +1,16 @@
+# xTaskGetSchedulerState from esp32c61.elf (0x40804d6a, 28 bytes, IRAM): not started (1), running
+# (2) or suspended (0).
+#
+#   xTaskGetSchedulerState():  a0 := 1; if xSchedulerRunning != 0 a0 := (uxSchedulerSuspended == 0) << 1;
+#       ret
+#
+# Safety only. `xSchedulerRunning` and `uxSchedulerSuspended` (0x4080901c and 0x40809000, 4 bytes
+# each, `.dram0.bss`) are globals (unit U15a). Proved in unit U15d, from the coverage recount.
+#: fn xTaskGetSchedulerState []
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   out    a0: int
+#:   stack  0
+
+[at .LxTaskGetSchedulerState_1a]
+#: join a0: int

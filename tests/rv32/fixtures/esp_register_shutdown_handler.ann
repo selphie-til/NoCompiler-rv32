@@ -1,0 +1,17 @@
+# esp_register_shutdown_handler from esp32c61.elf (0x42000c72, 48 bytes, flash): register a shutdown
+# handler in the first free of five slots.
+#
+#   esp_register_shutdown_handler(h):  a4 := gp + 1484 (`shutdown_handlers`); a3 := a4; i := 0;
+#   L: if *a4 == h return 0x103; if *a4 == 0 { *(a3 + 4i) := h; return 0 };
+#       i += 1; a4 += 4; if i != 5 goto L; return 0x101
+#
+# Safety only. `shutdown_handlers` (0x408080d0, 20 bytes, `.dram0.bss`) is addressed from gp
+# (`in gp`, unit U15c), so the loop's pointer is the number `0x408080d0 + 4i`.
+#: fn esp_register_shutdown_handler [h]
+#:   in     a0: int(h), gp: int(__global_pointer$)
+#:   global shutdown_handlers rw
+#:   out    a0: int
+#:   stack  0
+
+[at .Lesp_register_shutdown_handler_a]
+#: inv [i] a5: int(i), a4: int(1082163408 + 4i) where 0 ≤ i ∧ i ≤ 4 decreases 5 − i

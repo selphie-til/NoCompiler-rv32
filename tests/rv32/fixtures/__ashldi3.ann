@@ -1,0 +1,19 @@
+# __ashldi3 from esp32c61_rev100_rom.elf (0x4002f1a2, 42 bytes, mask ROM): libgcc's 64-bit left
+# shift, (hi:lo) << n, in registers only. Firmware calls it through the ROM's jump-table entry
+# `__call___ashldi3` (0x4000087c), which `--rom` adds to the set with this signature (unit U17a).
+#
+#   __ashldi3(lo, hi, n):  if n == 0 goto R; a5 := 32 - n; if 0 < a5 goto S;
+#       a1 := lo << (n - 32); a4 := 0;  J: a0 := a4;  R: ret
+#   S: a4 := lo << n; a1 := hi << n | lo >> a5; goto J
+#
+# Safety only: no memory is touched. Two edges reach J (offset 0x16) and two reach R (0x18).
+#: fn __ashldi3 [lo, hi, n]
+#:   in     a0: int(lo), a1: int(hi), a2: int(n)
+#:   out    a0: int, a1: int
+#:   stack  0
+
+[at .L__ashldi3_16]
+#: join a1: int, a4: int
+
+[at .L__ashldi3_18]
+#: join a0: int, a1: int

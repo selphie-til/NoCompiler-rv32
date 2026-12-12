@@ -1,0 +1,15 @@
+# xTaskGetCurrentTaskHandleForCore from esp32c61.elf (0x4200c806, 32 bytes, flash): the running task
+# of a core (the chip has one).
+#
+#   xTaskGetCurrentTaskHandleForCore(n):  if n != 0 { call an assertion failure (it does not return) };
+#       a0 := pxCurrentTCBs[0]; ret
+#
+# Safety only. `pxCurrentTCBs` (0x40809038, 4 bytes, `.dram0.bss`) is a global (unit U15a). `n = 0`
+# makes the call a dead point (unit U11), so it is not checked. Proved in unit U15d, from the
+# coverage recount.
+#: fn xTaskGetCurrentTaskHandleForCore [n]
+#:   in     a0: int(n)
+#:   global pxCurrentTCBs ro
+#:   where  n = 0
+#:   out    a0: int
+#:   stack  0

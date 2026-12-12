@@ -1,0 +1,21 @@
+# get_act_lp_dbias from esp32c61.elf (0x420037a8, 52 bytes, flash): the active LP regulator bias,
+# from the eFuse block version and an EFUSE field.
+#
+#   get_act_lp_dbias():  sp -= 16; save ra; a0 := efuse_hal_blk_version()   -- `auipc ra` + `jalr ra`
+#       a4 := 25; if a0 == 0 goto L;
+#       a5 := (*(uint32 *)(0x600b4800 + 80) >> 1) & 15; if a5 == 0 goto L;
+#       a4 := a5 + 19; if 31 >= a4 (unsigned) goto L; a4 := 31;
+#   L: restore ra; a0 := a4; sp += 16; ret
+#
+# The `lw` reads the word at 0x600b4850 (EFUSE0 + 0x50), a word of the peripheral window (unit U14b).
+# The callee is in the closed set (`--function efuse_hal_blk_version`); its result only decides the
+# branch. Three edges reach L (offset 0x2c), with a4 = 25, a5 + 19 when it is at most 31 (U13), and
+# 31: the join says 20 ≤ v ≤ 31, and so does the result. The 16-byte frame holds the saved ra.
+# Run by CI (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn get_act_lp_dbias []
+#:   out    a0: int(r)
+#:   where  20 ≤ r ∧ r ≤ 31
+#:   stack  16
+
+[at .Lget_act_lp_dbias_2c]
+#: join [v] a4: int(v) where 20 ≤ v ∧ v ≤ 31

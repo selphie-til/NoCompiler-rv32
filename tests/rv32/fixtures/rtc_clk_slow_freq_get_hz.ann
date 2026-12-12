@@ -1,0 +1,16 @@
+# rtc_clk_slow_freq_get_hz from esp32c61.elf (0x40803790, 44 bytes, IRAM): the RTC slow clock
+# frequency for the source `rtc_clk_slow_src_get` reads.
+#
+#   rtc_clk_slow_freq_get_hz():  sp -= 16; save ra; a0 := rtc_clk_slow_src_get();
+#       a5 := 32768; if (a0 & ~2) == 1 goto L; a5 := 136000 & -(a0 == 0);
+#   L: restore ra; a0 := a5; sp += 16; ret
+#
+# Safety only: the `and` of two registers that are not constants is any word. A closed set with its
+# callee (`jal ra`), which reads the peripheral window (unit U14b). Two edges reach L (offset 0x24).
+# Measured after U14b; not run by CI.
+#: fn rtc_clk_slow_freq_get_hz []
+#:   out    a0: int
+#:   stack  16
+
+[at .Lrtc_clk_slow_freq_get_hz_24]
+#: join a5: int

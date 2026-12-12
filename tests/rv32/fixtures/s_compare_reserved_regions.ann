@@ -1,0 +1,14 @@
+# s_compare_reserved_regions from esp32c61.elf (0x42001db0, 8 bytes, flash): a qsort comparison of
+# two words behind two pointers.
+#
+#   s_compare_reserved_regions(const int *a, const int *b):  a0 := *a; a5 := *b; a0 := a0 - a5; ret
+#
+# Safety only. Two read-only words, 4-aligned; the difference is the type of `sub` (a linear form
+# of the two loaded values), which nothing here states of the result. Unlocked by the U10 rules; run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn s_compare_reserved_regions [p, q]
+#:   in     a0: int(p), a1: int(q)
+#:   borrow p ↦ bytes[4] ro, q ↦ bytes[4] ro
+#:   where  4 ∣ p, 4 ∣ q
+#:   out    a0: int
+#:   stack  0

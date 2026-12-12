@@ -1,0 +1,25 @@
+# Fixture configuration for ESP32-C61 (ESP-IDF v6.1.1).
+# Every option name below was read from the Kconfig at tag v6.1.1 of
+# https://github.com/espressif/esp-idf. The target itself is chosen by
+# `idf.py set-target esp32c61`, not here.
+
+# Optimize for size (-Os). Source: top-level Kconfig, `choice COMPILER_OPTIMIZATION`.
+# Why -Os and not -O2: it is the setting ESP-IDF documents for small images
+# (docs/en/api-guides/performance/size.rst), so it matches common firmware, and the
+# dense code it gives leans heavily on 16-bit RVC encodings, which the checker has
+# to decode. The ESP-IDF default is -Og, which a release image does not use.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Keep the ISA at the default. Source: top-level Kconfig, `config COMPILER_ENABLE_RISCV_ZCMP`
+# (default n, depends on SOC_CPU_ZCMP_WORKAROUND). With it off, components/soc/project_include.cmake
+# selects -march=rv32imac_zicsr_zifencei_zaamo_zalrsc for ESP32-C61 and adds no
+# Zcb/Zcmp/Zcmt. NoCompiler's first phase covers RV32IMC only, so this must stay off.
+# CONFIG_COMPILER_ENABLE_RISCV_ZCMP is not set
+
+# Silent assertions: failed asserts abort() without a per-assert file name string.
+# Smaller image. Source: top-level Kconfig, `choice COMPILER_OPTIMIZATION_ASSERTION_LEVEL`.
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+
+# Remove build dates and host paths from the image so a rebuild of the same
+# sources gives the same ELF. Source: top-level Kconfig, `config APP_REPRODUCIBLE_BUILD`.
+CONFIG_APP_REPRODUCIBLE_BUILD=y

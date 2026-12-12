@@ -340,29 +340,46 @@ pub(crate) const A64_CFLAGS: [&str; 3] = [
 
 /// The target of an assembly file: `--target` (REL_TARGET), else recognised from its text.
 fn target_of(text: &str) -> Option<nocompiler_typed::target::Target> {
+    use nocompiler_typed::target::Target;
     match env_or("REL_TARGET", "").as_str() {
-        "aarch64" => Some(nocompiler_typed::target::Target::Aarch64),
-        "riscv64" => Some(nocompiler_typed::target::Target::Riscv64),
-        _ => nocompiler_typed::target::Target::detect(text),
+        "aarch64" => Some(Target::Aarch64),
+        "riscv64" => Some(Target::Riscv64),
+        "riscv32" => Some(Target::Riscv32),
+        _ => Target::detect(text),
     }
 }
 
-/// The assembler flags for a typed assembly file's target, recognised from its text.
-pub(crate) fn cflags_for(text: &str) -> &'static [&'static str] {
-    match target_of(text) {
-        Some(nocompiler_typed::target::Target::Aarch64) => &A64_CFLAGS,
-        _ => &CFLAGS,
+/// The refusal for a typed assembly file of a target with no checker yet (`riscv32`).
+pub(crate) fn refuse_unsupported(text: &str) -> Result<(), String> {
+    match target_of(text).and_then(|t| t.unsupported()) {
+        Some(message) => Err(message.into()),
+        None => Ok(()),
     }
+}
+
+/// The assembler flags for a typed assembly file's target, recognised from its text. An
+/// error for a target with no checker yet: RV32 source is never assembled as RV64.
+pub(crate) fn cflags_for(text: &str) -> Result<&'static [&'static str], String> {
+    use nocompiler_typed::target::Target;
+    refuse_unsupported(text)?;
+    Ok(match target_of(text) {
+        Some(Target::Aarch64) => &A64_CFLAGS,
+        Some(Target::Riscv64) | None => &CFLAGS,
+        Some(Target::Riscv32) => unreachable!("refused above"),
+    })
 }
 
 /// The linker flags for a file's target: AArch64 links with `--no-relax`, so that ld.lld
 /// keeps `adrp` + `add :lo12:` as written instead of rewriting the pair to `nop` + `adr`
 /// (the checker reads the source's instructions; the Lean checker reads the image's).
-pub(crate) fn ldflags_for(text: &str) -> &'static [&'static str] {
-    match target_of(text) {
-        Some(nocompiler_typed::target::Target::Aarch64) => &["--no-relax"],
-        _ => &[],
-    }
+pub(crate) fn ldflags_for(text: &str) -> Result<&'static [&'static str], String> {
+    use nocompiler_typed::target::Target;
+    refuse_unsupported(text)?;
+    Ok(match target_of(text) {
+        Some(Target::Aarch64) => &["--no-relax"],
+        Some(Target::Riscv64) | None => &[],
+        Some(Target::Riscv32) => unreachable!("refused above"),
+    })
 }
 
 pub(crate) fn clang() -> String {
@@ -438,7 +455,9 @@ fn signed(text: &str, f: &str) -> bool {
 
 fn source_spec(spec: &str) -> (String, Option<String>) {
     match spec.rsplit_once(':') {
-        Some((s, f)) if !f.contains('/') && !f.is_empty() => (s.to_string(), Some(f.to_string())),
+        Some((s, f)) if !f.contains('/') && !f.contains('\\') && !f.is_empty() => {
+            (s.to_string(), Some(f.to_string()))
+        }
         _ => (spec.to_string(), None),
     }
 }
@@ -471,7 +490,7 @@ pub fn side(spec: &str, tag: &str, tmp: &Path) -> Result<Side, String> {
     std::fs::write(&local, &local_text).map_err(|e| e.to_string())?;
     let obj = tmp.join(format!("{tag}.o"));
     let r = run(Command::new(clang())
-        .args(cflags_for(&text))
+        .args(cflags_for(&text)?)
         .arg(&local)
         .arg("-o")
         .arg(&obj))?;
@@ -484,7 +503,7 @@ pub fn side(spec: &str, tag: &str, tmp: &Path) -> Result<Side, String> {
     let elf = tmp.join(format!("{tag}.elf"));
     link(&local_text, &obj, &elf, tmp, tag)?;
     let bytes = std::fs::read(&elf).map_err(|e| e.to_string())?;
-    let e = nocompiler_rv::elf::Elf::parse(&bytes).map_err(|e| e.to_string())?;
+    let e = nocompiler_rv::elf::Elf::parse64(&bytes).map_err(|e| e.to_string())?;
     let text_sec = e
         .sections
         .iter()
@@ -687,7 +706,7 @@ pub(crate) fn link(
         vec!["--entry=0"]
     };
     let ob = std::fs::read(obj).map_err(|e| e.to_string())?;
-    let o = nocompiler_rv::elf::Elf::parse(&ob).map_err(|e| e.to_string())?;
+    let o = nocompiler_rv::elf::Elf::parse64(&ob).map_err(|e| e.to_string())?;
     let mut undef: Vec<String> = o
         .symbols
         .iter()
@@ -708,7 +727,7 @@ pub(crate) fn link(
         std::fs::write(&stub_s, s).map_err(|e| e.to_string())?;
         let stub_o = tmp.join(format!("{stem}.stubs.o"));
         if run(Command::new(clang())
-            .args(cflags_for(text))
+            .args(cflags_for(text)?)
             .arg(&stub_s)
             .arg("-o")
             .arg(&stub_o))?
@@ -720,7 +739,7 @@ pub(crate) fn link(
     }
     let r = run(Command::new(ld_lld())
         .args(&entry)
-        .args(ldflags_for(text))
+        .args(ldflags_for(text)?)
         .arg("--unresolved-symbols=ignore-all")
         .arg("-o")
         .arg(elf)
@@ -2555,6 +2574,7 @@ pub fn prove(o: &Opts) -> Result<(Map<String, Value>, u8), String> {
         Some("riscv64") if a64 => {
             return Err("--target riscv64, but the sides are AArch64".into());
         }
+        Some("riscv32") => return Err(nocompiler_typed::target::RISCV32_UNSUPPORTED.into()),
         _ => {}
     }
     if o.replacement {
@@ -2564,7 +2584,7 @@ pub fn prove(o: &Opts) -> Result<(Map<String, Value>, u8), String> {
         res.insert("dir".into(), json!(tmp));
         for side in [&l, &r] {
             let bytes = replacement_image(side)?;
-            let elf = nocompiler_rv::elf::Elf::parse(&bytes).map_err(|e| e.to_string())?;
+            let elf = nocompiler_rv::elf::Elf::parse64(&bytes).map_err(|e| e.to_string())?;
             if elf.machine != nocompiler_rv::elf::EM_RISCV {
                 res.insert("status".into(), json!("unsupported"));
                 res.insert(
@@ -2871,8 +2891,9 @@ impl VerifyArgs {
         let missing = [&o.left, &o.right].into_iter().find_map(|spec| {
             let (path, _) = source_spec(spec);
             std::fs::read_to_string(&path)
+                .map_err(|e| format!("{path}: {e}"))
+                .and_then(|text| refuse_unsupported(&text))
                 .err()
-                .map(|e| format!("{path}: {e}"))
         });
         let (mut res, code) = if let Some(error) = missing {
             (

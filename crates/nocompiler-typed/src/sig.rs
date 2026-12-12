@@ -135,19 +135,30 @@ pub fn range_fact(k: RangeKind, e: &Lin) -> Formula {
     ])
 }
 
-fn fields(fs: &[SField], scope: &Scope) -> Result<BTreeMap<i128, Lin>, String> {
+fn fields(fs: &[SField], scope: &Scope, word: i128) -> Result<BTreeMap<i128, Lin>, String> {
     if fs.iter().any(|f| f.byte) {
         return Err(
             "a 'u8' field is only allowed on an entry capability (not on exit fields)".into(),
         );
     }
-    Ok(field_maps(fs, scope)?.0)
+    Ok(field_maps(fs, scope, word)?.0)
 }
 
 /// The word fields and the byte fields of a clause.
 type FieldMaps = (BTreeMap<i128, Lin>, BTreeMap<i128, Lin>);
 
-fn field_maps(fs: &[SField], scope: &Scope) -> Result<FieldMaps, String> {
+/// The width of a word field on `target`: 4 bytes on riscv32 (the 4-byte aligned word
+/// `lean/NoCompiler/RV32/Sem.lean` reads, unit U18b), 8 on the 64-bit targets.
+fn word_width(target: crate::target::Target) -> i128 {
+    if target == crate::target::Target::Riscv32 {
+        4
+    } else {
+        8
+    }
+}
+
+/// The fields of a clause, `word` bytes for a word field, refused if two of them overlap.
+fn field_maps(fs: &[SField], scope: &Scope, word: i128) -> Result<FieldMaps, String> {
     let mut m = BTreeMap::new();
     let mut be = BTreeMap::new();
     let mut spans = Vec::new();
@@ -159,7 +170,7 @@ fn field_maps(fs: &[SField], scope: &Scope) -> Result<FieldMaps, String> {
         if map.insert(f.off, lin(&f.ty, scope)?).is_some() {
             return Err(format!("field {} given twice", f.off));
         }
-        spans.push((f.off, if f.byte { 1 } else { 8 }));
+        spans.push((f.off, if f.byte { 1 } else { word }));
     }
     spans.sort();
     for w in spans.windows(2) {
@@ -171,10 +182,15 @@ fn field_maps(fs: &[SField], scope: &Scope) -> Result<FieldMaps, String> {
 }
 
 pub fn cap(c: &SCap, scope: &Scope) -> Result<SigCap, String> {
-    resolve_cap(c, scope, true)
+    resolve_cap(c, scope, true, 8)
 }
 
-fn resolve_cap(c: &SCap, scope: &Scope, resolve_exit_fields: bool) -> Result<SigCap, String> {
+fn resolve_cap(
+    c: &SCap,
+    scope: &Scope,
+    resolve_exit_fields: bool,
+    word: i128,
+) -> Result<SigCap, String> {
     let guard = match &c.guard {
         Some(g) => formula(g, scope)?,
         None => Formula::True,
@@ -195,7 +211,7 @@ fn resolve_cap(c: &SCap, scope: &Scope, resolve_exit_fields: bool) -> Result<Sig
         } => SigCap {
             guard,
             kind: {
-                let (fields, u8s) = field_maps(fs, scope)?;
+                let (fields, u8s) = field_maps(fs, scope, word)?;
                 if !u8s.is_empty() && (*mode != Mode::Ro || *heap) {
                     return Err("a 'u8' field is only allowed on a read-only capability".into());
                 }
@@ -209,7 +225,7 @@ fn resolve_cap(c: &SCap, scope: &Scope, resolve_exit_fields: bool) -> Result<Sig
                 }
             },
             out_fields: match out_fields {
-                Some(o) if resolve_exit_fields => Some(fields(o, scope)?),
+                Some(o) if resolve_exit_fields => Some(fields(o, scope, word)?),
                 _ => None,
             },
         },
@@ -261,6 +277,7 @@ pub fn resolve_for(
     syms: &Scope,
     target: crate::target::Target,
 ) -> Result<Sig, String> {
+    let word = word_width(target);
     let mut scope = syms.clone();
     let mut src_names: BTreeMap<Var, String> = BTreeMap::new();
     let mut params = Vec::new();
@@ -308,13 +325,13 @@ pub fn resolve_for(
     let borrow = s
         .borrow
         .iter()
-        .map(|c| resolve_cap(c, &scope, false))
+        .map(|c| resolve_cap(c, &scope, false, word))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|m| format!("in 'borrow': {m}"))?;
     let take = s
         .take
         .iter()
-        .map(|c| cap(c, &scope))
+        .map(|c| resolve_cap(c, &scope, true, word))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|m| format!("in 'take': {m}"))?;
     for t in &take {
@@ -367,7 +384,7 @@ pub fn resolve_for(
                 ..
             } = &sc.kind
             {
-                b.out_fields = Some(fields(o, &xscope)?);
+                b.out_fields = Some(fields(o, &xscope, word)?);
             }
             Ok(b)
         })
@@ -404,7 +421,7 @@ pub fn resolve_for(
     let give = s
         .give
         .iter()
-        .map(|c| cap(c, &xscope))
+        .map(|c| resolve_cap(c, &xscope, true, word))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|m| format!("in 'give': {m}"))?;
     for g in &give {
@@ -507,4 +524,50 @@ pub fn syscall_sig(num: i128, names: &mut Names) -> Option<Sig> {
     let mut sig = resolve(&s, 0, names).ok()?;
     sig.syscall = true;
     Some(sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{Annot, parse_annot_for};
+    use crate::target::Target;
+
+    fn sig_for(text: &str, target: Target) -> Result<Sig, String> {
+        let Annot::Sig(s) = parse_annot_for(text, target).unwrap() else {
+            panic!("not a signature");
+        };
+        resolve_for(&s, 1, &mut Names::default(), &Scope::new(), target)
+    }
+
+    /// (Unit U18b) A word field is 4 bytes on riscv32 and 8 on the 64-bit targets: two fields 4
+    /// bytes apart overlap only on the latter, two 2 bytes apart on all of them.
+    #[test]
+    fn word_fields_are_4_bytes_on_riscv32_and_8_elsewhere() {
+        let four = "fn f [p] borrow p ↦ bytes[8] ro {0: int(1), 4: int(2)}";
+        let two = "fn f [p] borrow p ↦ bytes[8] ro {0: int(1), 2: int(2)}";
+        let exit = "fn f [p] borrow p ↦ bytes[8] rw {0: int(1)} -> {0: int(1), 4: int(2)}";
+        let s = sig_for(four, Target::Riscv32).unwrap();
+        let CapKind::Bytes { fields, .. } = &s.borrow[0].kind else {
+            panic!("not a byte range");
+        };
+        assert_eq!(fields.keys().copied().collect::<Vec<_>>(), [0, 4]);
+        assert!(sig_for(exit, Target::Riscv32).is_ok());
+        assert_eq!(
+            sig_for(two, Target::Riscv32).unwrap_err(),
+            "in 'borrow': fields 0 and 2 overlap"
+        );
+        for t in [Target::Riscv64, Target::Aarch64] {
+            assert_eq!(
+                sig_for(four, t).unwrap_err(),
+                "in 'borrow': fields 0 and 4 overlap",
+                "{t:?}"
+            );
+            assert_eq!(
+                sig_for(exit, t).unwrap_err(),
+                "fields 0 and 4 overlap",
+                "{t:?}"
+            );
+            assert!(sig_for(two, t).is_err(), "{t:?}");
+        }
+    }
 }

@@ -1,0 +1,14 @@
+# regdma_link_update_branch_continuous_next_wrapper from esp32c61.elf (0x420044c8, 18 bytes,
+# flash): copies four words of a node into another.
+#
+#   f(node *dst, const node *src):  dst[1] := src[0]; dst[2] := src[1]; dst[3] := src[2]; dst[4] := src[3]; ret
+#
+# Safety only. The destination is written at bytes 4 to 19 (`bytes[20] rw`), the source read at
+# bytes 0 to 15 (`bytes[16] ro`); both 4-aligned. The two ranges must not overlap (the proof
+# module's `pre_sat` finds two addresses that do not). Found by `scripts/rv32/coverage.py`; run
+# by CI (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn regdma_link_update_branch_continuous_next_wrapper [p, q]
+#:   in     a0: int(p), a1: int(q)
+#:   borrow p ↦ bytes[20] rw, q ↦ bytes[16] ro
+#:   where  4 ∣ p, 4 ∣ q
+#:   stack  0

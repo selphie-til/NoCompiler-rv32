@@ -35,6 +35,12 @@ pub(crate) fn input_error(error: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(3)
 }
 
+/// The refusal of a target with no checker yet: the message, and exit status 3 (an input the
+/// tool does not take).
+fn refuse(target: Target) -> Option<ExitCode> {
+    target.unsupported().map(input_error)
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum LoopMode {
     Natural,
@@ -66,6 +72,23 @@ pub struct CheckArgs {
     pub(crate) lean_dir: Option<String>,
     #[arg(long, default_value = "natural")]
     loops: LoopMode,
+    /// riscv32: a function of the ELF32 image to check (FILE is the image). Repeat it, with an
+    /// `--ann` each, to check a closed set: every function the others call is in the set.
+    #[arg(long, value_name = "SYM")]
+    function: Vec<String>,
+    /// riscv32: the annotations of the function given at the same position (`safe annotate`
+    /// format, labels `.L<sym>_<hex offset>`).
+    #[arg(long, value_name = "FILE.ann")]
+    ann: Vec<String>,
+    /// riscv32: a callee whose contract is assumed, not proved (`SYM=FILE.ann`: the `.ann` holds
+    /// its signature). The result then depends on that contract holding for the callee's bytes.
+    #[arg(long, value_name = "SYM=FILE.ann")]
+    assume: Vec<String>,
+    /// riscv32: the ESP32-C61 mask ROM image (`esp32c61_rev100_rom.elf`, checked by its sha256):
+    /// a `--function` or `--assume` name the firmware has no function of is looked up there, and a
+    /// call through the ROM's jump table reaches the implementation named in the set.
+    #[arg(long, value_name = "ROM.elf")]
+    rom: Option<String>,
 }
 
 impl CheckArgs {
@@ -75,7 +98,7 @@ impl CheckArgs {
 }
 
 fn parse_target(value: &str) -> Result<crate::target::Target, &'static str> {
-    crate::target::Target::parse(value).ok_or("expected riscv64 or aarch64")
+    crate::target::Target::parse(value).ok_or("expected riscv64, aarch64 or riscv32")
 }
 
 #[derive(Args)]
@@ -134,13 +157,16 @@ pub fn link(args: LinkArgs) -> ExitCode {
     let natural = matches!(args.loops, LoopMode::Natural);
     let mut files = Vec::new();
     for path in args.files {
-        match std::fs::read_to_string(&path) {
+        match read_source(&path) {
             Ok(src) => files.push((path, src)),
-            Err(e) => {
-                eprintln!("{path}: {e}");
-                return ExitCode::from(3);
-            }
+            Err(code) => return code,
         }
+    }
+    if let Some(code) = files
+        .iter()
+        .find_map(|(_, src)| refuse(Target::detect(src)?))
+    {
+        return code;
     }
     let r = crate::link::link(
         &files,
@@ -161,6 +187,9 @@ pub fn link(args: LinkArgs) -> ExitCode {
                 return ExitCode::from(3);
             }
         };
+        if let Some(code) = Target::of_elf(&bytes).and_then(refuse) {
+            return code;
+        }
         if Target::of_elf(&bytes) != Some(Target::Riscv64) {
             return input_error(format!("{img_file}: expected an RV64 linked image"));
         }
@@ -233,14 +262,94 @@ pub fn link(args: LinkArgs) -> ExitCode {
     }
 }
 
-pub fn check_file(args: CheckArgs) -> ExitCode {
-    let file = &args.file;
-    let src = match std::fs::read_to_string(file) {
-        Ok(src) => src,
-        Err(e) => {
-            eprintln!("{file}: {e}");
-            return ExitCode::from(3);
+/// A typed assembly file's text. An ELF32 RISC-V file given in its place (a function's code,
+/// not typed assembly) gets the refusal of its target rather than a UTF-8 error.
+fn read_source(file: &str) -> Result<String, ExitCode> {
+    std::fs::read_to_string(file).map_err(|e| {
+        match std::fs::read(file)
+            .ok()
+            .as_deref()
+            .and_then(Target::of_elf)
+            .and_then(refuse)
+        {
+            Some(code) => code,
+            None => {
+                eprintln!("{file}: {e}");
+                ExitCode::from(3)
+            }
         }
+    })
+}
+
+/// `safe check` for riscv32: the functions of an ELF32 image (a closed set) with their `.ann` files. `None` when the
+/// arguments are not about riscv32 at all (the other targets go on as before).
+fn check_rv32(args: &CheckArgs) -> Option<ExitCode> {
+    let is_rv32_elf = std::fs::read(&args.file)
+        .ok()
+        .and_then(|b| Target::of_elf(&b))
+        == Some(Target::Riscv32);
+    if !is_rv32_elf {
+        if !args.function.is_empty()
+            || !args.ann.is_empty()
+            || !args.assume.is_empty()
+            || args.rom.is_some()
+        {
+            eprintln!(
+                "--function, --ann, --assume and --rom name functions of a riscv32 ELF32 image; {} is not one",
+                args.file
+            );
+            return Some(ExitCode::from(2));
+        }
+        return None;
+    }
+    if let Some(t) = args.target
+        && t != Target::Riscv32
+    {
+        return Some(input_error(format!(
+            "{}: expected {}, found riscv32",
+            args.file,
+            t.as_str()
+        )));
+    }
+    if args.function.is_empty() || args.ann.is_empty() {
+        return Some(input_error(crate::rv32::cli::NEEDS_FUNCTION));
+    }
+    if args.function.len() != args.ann.len() {
+        return Some(input_error(crate::rv32::cli::UNPAIRED));
+    }
+    let ignored = [
+        ("--prove", args.prove),
+        ("--certs", args.certs),
+        ("--lean-dir", args.lean_dir.is_some()),
+        ("--ledger", args.ledger.is_some()),
+        ("--states", args.states),
+        ("--object", args.object.is_some()),
+        ("--image", args.image.is_some()),
+        ("--export-json", args.export_json.is_some()),
+    ];
+    if let Some((flag, _)) = ignored.iter().find(|(_, set)| *set) {
+        return Some(input_error(format!(
+            "riscv32: {flag} is not available for riscv32 (the Lean proof is `safe prove ELF --function SYM --ann FILE.ann`)"
+        )));
+    }
+    Some(crate::rv32::cli::run(&crate::rv32::cli::Request {
+        file: &args.file,
+        functions: &args.function,
+        anns: &args.ann,
+        assumes: &args.assume,
+        rom: args.rom.as_deref(),
+        export_lean: args.export_lean.as_deref(),
+    }))
+}
+
+pub fn check_file(args: CheckArgs) -> ExitCode {
+    if let Some(code) = check_rv32(&args) {
+        return code;
+    }
+    let file = &args.file;
+    let src = match read_source(file) {
+        Ok(src) => src,
+        Err(code) => return code,
     };
     let target = args
         .target
@@ -250,8 +359,14 @@ pub fn check_file(args: CheckArgs) -> ExitCode {
         })
         .or_else(|| crate::target::Target::detect(&src))
         .unwrap_or(crate::target::Target::Riscv64);
-    if target == crate::target::Target::Aarch64 {
-        return crate::a64::cli::check_file(file, &src, &args);
+    match target {
+        Target::Aarch64 => return crate::a64::cli::check_file(file, &src, &args),
+        Target::Riscv32 => {
+            // a typed assembly text (`#! target riscv32`, `--target riscv32`) or an RV32 image
+            // given as `--image`: riscv32 is checked from an ELF32 function and its `.ann`
+            return input_error(crate::rv32::cli::TEXT_UNSUPPORTED);
+        }
+        Target::Riscv64 => {}
     }
     let natural = args.natural_loops();
     let CheckArgs {

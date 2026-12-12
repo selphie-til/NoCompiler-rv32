@@ -1,0 +1,12 @@
+# mmu_hal_ctx_init from esp32c61.elf (0x4080527e, 14 bytes, IRAM): copy the MMU page size from the
+# configuration into the HAL's context.
+#
+#   mmu_hal_ctx_init(p):  *(uint8 *)0x40808f9c := *(uint8 *)p; ret
+#
+# Safety only. `s_ctx` (0x40808f9c, 1 byte, `.dram0.bss`) is a global (unit U15a); the byte read
+# through `p` is lent by the caller. Proved in unit U15d, from the coverage recount.
+#: fn mmu_hal_ctx_init [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[1] ro
+#:   global s_ctx rw
+#:   stack  0

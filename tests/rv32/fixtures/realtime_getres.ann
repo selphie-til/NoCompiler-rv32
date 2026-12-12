@@ -1,0 +1,16 @@
+# realtime_getres from esp32c61.elf (0x4200589c, 38 bytes, flash): `clock_getres` for CLOCK_REALTIME.
+#
+#   realtime_getres(int32 *res):  sp -= 16; save s0 and ra; res[0] := 0; res[1] := 0; s0 := res;
+#       a0 := esp_system_get_time_resolution()   -- `auipc ra` + `jalr ra`, an IRAM function
+#       res[2] := a0; restore ra and s0; a0 := 0; sp += 16; ret
+#
+# The function borrows 12 bytes at `res`, read-write, 4-aligned (three word stores, at bytes 0, 4
+# and 8). The callee is in the closed set (`--function esp_system_get_time_resolution`) and is
+# proved in the same run: its `a0` is 1000, which this function stores, and it returns 0 whatever
+# the callee returned. The 16-byte frame holds the saved ra and s0.
+#: fn realtime_getres [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[12] rw
+#:   where  4 ∣ p
+#:   out    a0: int(0)
+#:   stack  16

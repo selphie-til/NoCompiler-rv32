@@ -1,0 +1,11 @@
+# xPortcheckValidStackMem from esp32c61.elf (0x420057be, 2 bytes, flash): the same check for a
+# task's stack.
+#
+#   xPortcheckValidStackMem(p):  tail xPortCheckValidListMem(p)   -- `c.j`
+#
+# As `xPortCheckValidTCBMem` (unit U12, docs/rv32/u12-tail.md).
+#: fn xPortcheckValidStackMem [p]
+#:   in   a0: int(p)
+#:   out  a0: int(r)
+#:   where 0 ≤ r ≤ 1
+#:   stack 0

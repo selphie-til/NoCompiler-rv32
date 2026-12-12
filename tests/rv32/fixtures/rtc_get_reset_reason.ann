@@ -1,0 +1,12 @@
+# rtc_get_reset_reason from esp32c61_rev100_rom.elf (0x4001da62, 12 bytes, mask ROM): the reset
+# reason of a CPU, the low 5 bits of an LP_CLKRST register. Firmware calls it through the ROM's
+# jump-table entry `__call_rtc_get_reset_reason` (0x40000018, the firmware's
+# `esp_rom_get_reset_reason`), which `--rom` adds to the set with this signature (unit U17a).
+#
+#   rtc_get_reset_reason(cpu):  a0 := *(uint32 *)(0x600b0000 + 1040) & 31; ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, 0x600b0410, LP_CLKRST).
+#: fn rtc_get_reset_reason [c]
+#:   in     a0: int(c)
+#:   out    a0: int
+#:   stack  0

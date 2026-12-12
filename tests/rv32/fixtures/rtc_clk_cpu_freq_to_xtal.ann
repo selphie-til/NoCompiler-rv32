@@ -1,0 +1,19 @@
+# rtc_clk_cpu_freq_to_xtal from esp32c61.elf (0x40800cfe, 108 bytes, IRAM): switches the CPU clock to
+# the crystal, with the divider `div`, and tells the ROM the new frequency.
+#
+#   rtc_clk_cpu_freq_to_xtal(freq, div):  if div = 0 then abort();
+#       set the dividers and the clock source in PCR (0x60096000 + 0xf0, 0xf4, 0xe8, 0x120);
+#       L: if *(uint32 *)0x60096120 & 1 goto L;           -- wait for the PCR to take the change
+#       ets_update_cpu_frequency(freq)                     -- `j`, the ROM function (unit U17a)
+#
+# The loop waits on a bit of PCR, which may change at every step: the function is `partial` and its
+# `inv` has no `decreases` (unit U23b). The call to `abort` when `div` is 0 is a stop (unit U20b).
+# The theorem is `MeetsP` with the stop `abort` (no termination). Proved with `--rom` and
+# `ets_update_cpu_frequency` in the closed set. Safety only.
+#: partial fn rtc_clk_cpu_freq_to_xtal [f, d]
+#:   in     a0: int(f), a1: int(d)
+#:   global s_ticks_per_us rw
+#:   stack  32
+
+[at .Lrtc_clk_cpu_freq_to_xtal_58]
+#: inv [] a0: int(f), a4: int(0x60096000)

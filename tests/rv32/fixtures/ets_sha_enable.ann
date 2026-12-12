@@ -1,0 +1,9 @@
+# ets_sha_enable from esp32c61_rev100_rom.elf (0x40026142, 56 bytes, mask ROM): sets the SHA clock bit in PCR + 0xA0,
+# clears the reset bits in PCR + 0xBC and PCR + 0xA0, and waits until bit 2 of PCR + 0xA0 is set.
+# The loop reads a peripheral word that the model lets hold any value after every step: nothing says it ends, so
+# the function is `partial` and its `inv` has no `decreases` (unit U23d). The theorem is `MeetsP`. Safety only.
+#: partial fn ets_sha_enable []
+#:   stack  0
+
+[at .Lets_sha_enable_2c]
+#: inv [] a4: int(0x60096000)

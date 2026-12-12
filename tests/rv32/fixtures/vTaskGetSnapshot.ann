@@ -1,0 +1,18 @@
+# vTaskGetSnapshot from esp32c61.elf (0x40804c70, 56 bytes, IRAM): fill a task snapshot (TCB, top of stack, end of stack) when
+# `xPortCheckValidTCBMem` accepts the TCB and the snapshot pointer is not NULL. The refusing paths set
+# a0 := 0 and jump back to the epilogue. Proved with its callees (a closed set of four).
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn vTaskGetSnapshot [p, q]
+#:   in     a0: int(p), a1: int(q)
+#:   borrow p ↦ bytes[72] ro
+#:   borrow q ↦ bytes[12] rw
+#:   where  4 ∣ p ∧ 4 ∣ q
+#:   out    a0: int
+#:   stack  32
+
+[at .LvTaskGetSnapshot_2c]
+#: join a0: int
+
+[at .LvTaskGetSnapshot_34]
+#: join

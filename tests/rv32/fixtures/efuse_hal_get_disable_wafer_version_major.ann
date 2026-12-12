@@ -1,0 +1,11 @@
+# efuse_hal_get_disable_wafer_version_major from esp32c61.elf (0x408006da, 16 bytes, IRAM): one bit
+# of an EFUSE register.
+#
+#   efuse_hal_get_disable_wafer_version_major():  a0 := (*(uint32 *)(0x600b4800 + 76) >> 6) & 1; ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, 0x600b484c). Measured after U14b; not
+# run by CI.
+#: fn efuse_hal_get_disable_wafer_version_major []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 1
+#:   stack  0

@@ -1,0 +1,23 @@
+# rtc_time_us_to_slowclk from esp32c61.elf (0x40803ea2, 150 bytes, IRAM): microseconds to RTC slow
+# clock cycles, ((hi:lo) << 19) / period, with libgcc's 64-bit division in the ROM (unit U17c).
+#
+#   rtc_time_us_to_slowclk(lo, hi, period):  sp -= 32; save ra, s0..s4;
+#       if period == 0: __assert_func(...)      -- dead under the entry constraint (U11)
+#       if hi < 0x2000: (a1:a0) := __udivdi3((hi:lo) << 19, period)        -- __call___udivdi3
+#       else: r := __umoddi3((hi:lo), period); q := __udivdi3(r << 19, period);
+#             p := __udivdi3((hi:lo), period); (a1:a0) := (p << 19) + q    -- with the carry
+#       J: restore; sp += 32; ret
+#
+# Safety only. Both callees are ROM functions that the checker cannot check (see `__udivdi3.ann`),
+# so they are assumed: `--assume __udivdi3=__udivdi3.ann --assume __umoddi3=__umoddi3.ann`, which
+# makes the result `proved_assuming`. They read `__clz_tab`, an object of the ROM image, which this
+# function names too (unit U15b). Two edges reach J (offset 0x36).
+#: fn rtc_time_us_to_slowclk [lo, hi, p]
+#:   in     a0: int(lo), a1: int(hi), a2: int(p)
+#:   where  1 ≤ p ∧ p < 2^32
+#:   global __clz_tab ro
+#:   out    a0: int, a1: int
+#:   stack  32
+
+[at .Lrtc_time_us_to_slowclk_36]
+#: join a0: int, a1: int

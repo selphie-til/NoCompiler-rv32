@@ -1,0 +1,11 @@
+# efuse_hal_get_major_chip_version from esp32c61.elf (0x40800708, 16 bytes, IRAM): the major chip
+# revision, 2 bits of an EFUSE register.
+#
+#   efuse_hal_get_major_chip_version():  a0 := (*(uint32 *)(0x600b4800 + 76) >> 4) & 3; ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, 0x600b484c). Called by
+# `efuse_hal_chip_revision` (a closed set). Measured after U14b; not run by CI.
+#: fn efuse_hal_get_major_chip_version []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r < 4
+#:   stack  0

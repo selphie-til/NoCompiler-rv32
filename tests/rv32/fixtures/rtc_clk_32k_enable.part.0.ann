@@ -1,0 +1,12 @@
+# rtc_clk_32k_enable.part.0 from esp32c61.elf (0x40803652, 66 bytes, IRAM): turns on the external
+# 32 kHz crystal, four read-modify-writes of one LP_CLKRST register and one of a PMU register.
+#
+#   rtc_clk_32k_enable.part.0():  r := 0x600b0400 + 44;  *r := *r | 0xe0000000;
+#       *r := *r & 0xfe3fffff;  *r := *r | 0x0e000000;  *r := *r | 0x10000000;
+#       *(uint32 *)0x600b00ac := *(uint32 *)0x600b00ac | 0x10000000;  ret
+#
+# Safety only. Every `lw` reads a word of the peripheral window (unit U14b) and every `sw` writes
+# one outside `ioDeny` (unit U14c: 0x600b042c in LP_CLKRST, 0x600b00ac in PMU). Measured after
+# U14c; not run by CI.
+#: fn rtc_clk_32k_enable.part.0 []
+#:   stack  0

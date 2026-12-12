@@ -1,0 +1,16 @@
+# rtc_clk_xtal_freq_get from esp32c61.elf (0x40800d6a, 44 bytes, IRAM): the crystal frequency in
+# MHz, from a register of the PCR block that the bootloader writes.
+#
+#   rtc_clk_xtal_freq_get():  a0 := (word at 0x600960e8 >> 24) & 0x7f;
+#       if a0 == 40 goto L; sp -= 16; save ra; a0 .. a3 := 0;
+#       __assert_func(...)   -- `jal ra`, a stop: it never returns
+#   L: ret
+#
+# Safety, and the value: on the path that returns a0 is 40 (the `beq` gives the fact). The value
+# read from the peripheral window may be anything, so the call to `__assert_func` may be made: it is
+# a stop (unit U20b, docs/rv32/u20-noreturn-design.md), the path ends there, and the theorem is
+# `MeetsStop` with `__assert_func`. `stack 16`: the frame of the path to the stop.
+#: fn rtc_clk_xtal_freq_get []
+#:   out    a0: int(r)
+#:   where  r = 40
+#:   stack  16

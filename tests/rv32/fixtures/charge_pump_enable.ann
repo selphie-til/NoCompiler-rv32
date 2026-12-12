@@ -1,0 +1,23 @@
+# charge_pump_enable from esp32c61.elf (0x40800fe4, 74 bytes, IRAM): turn the PVT charge pump on
+# (e != 0) or off (e = 0) on chips whose eFuse block version is at least 2, and record it in
+# `pvt_pump_enable_flag`.
+#
+#   charge_pump_enable(e):  sp -= 16; save s0, ra; s0 := e; a0 := efuse_hal_blk_version();
+#       a2 := 1; if a2 >= a0 (unsigned) goto L; f := *(uint8 *)0x40808ff8;
+#       if s0 == 0 goto OFF; if f != 0 goto L;
+#       set bit 9 of the PVT word at 0x60019028; *(uint8 *)0x40808ff8 := 1;
+#   L: restore ra, s0; sp += 16; ret                    -- at +0x2e
+#   OFF: if f == 0 goto L;                              -- backward (unit U16)
+#       clear bit 9 of the PVT word; *(uint8 *)0x40808ff8 := 0; goto L   -- backward (unit U16)
+#
+# `-Os` lays the epilogue L out before OFF, which jumps back to it twice. L cannot reach OFF: the
+# record calls L's points a tail (`Fn.tails`, unit U16, docs/rv32/u16-back-tail.md), so the two
+# backward edges need no loop. The callee, `efuse_hal_blk_version`, is proved in the same closed set
+# (its own `.ann`). Safety only.
+#: fn charge_pump_enable [e]
+#:   in     a0: int(e)
+#:   global pvt_pump_enable_flag rw
+#:   stack  16
+
+[at .Lcharge_pump_enable_2e]
+#: join

@@ -1,0 +1,14 @@
+# esp_log_early_timestamp from esp32c61.elf (0x40805928, 38 bytes, IRAM): milliseconds since start-up,
+# from the cycle counter.
+#
+#   esp_log_early_timestamp():  sp -= 16; save ra, s0; s0 := cycle (`rdcycle s0`);
+#       a0 := ets_get_cpu_frequency()   -- `auipc ra` + `jalr ra`, the ROM's jump-table entry
+#       a0 := s0 / (a0 * 1000) (`divu`); restore ra, s0; sp += 16; ret
+#
+# Safety only. `rdcycle` reads `cycle` (0xC00), a CSR of `csrRead` (unit U19b): the value read is an
+# unknown word. The callee reads `s_ticks_per_us`, an object of the ROM image (unit U17b), which this
+# function names too (a caller covers its callee's globals); `--rom` finds it.
+#: fn esp_log_early_timestamp []
+#:   global s_ticks_per_us ro
+#:   out    a0: int
+#:   stack  16

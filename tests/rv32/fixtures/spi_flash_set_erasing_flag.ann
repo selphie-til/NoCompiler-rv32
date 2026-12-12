@@ -1,0 +1,10 @@
+# spi_flash_set_erasing_flag from esp32c61.elf (0x40805e02, 10 bytes, IRAM): record whether a flash
+# erase is under way.
+#
+#   spi_flash_set_erasing_flag(bool status):  *(uint8 *)0x40808f78 := a0 (lui + sb); ret
+#
+# Safety only. Writes the byte of `flash_erasing` (0x40808f78, 1 byte, `.dram0.bss`), named by a
+# `global ... rw` line (unit U15a).
+#: fn spi_flash_set_erasing_flag []
+#:   global flash_erasing rw
+#:   stack  0

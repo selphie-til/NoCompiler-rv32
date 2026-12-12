@@ -1,0 +1,10 @@
+# increment in callbacks.c. The caller lends one aligned word for reading.
+#: fn increment [p]
+#:   in a0: int(p), a1: int(0x42000000)
+#:   borrow p ↦ bytes[4] ro
+#:   where 4 ∣ p
+#:   out a0: int
+#:   stack 16
+
+[at .Lincrement_4]
+#: target read_word

@@ -92,7 +92,9 @@ TOKEN
 - `@sym` is the address of a data symbol: `borrow @counter ↦ bytes[4] rw`.
 - A TOKEN (a name starting with an upper-case letter, e.g. `Heap`) is an opaque resource.
 - **Fields** state memory contents:
-  - `{k: int(e)}` means the 8-byte word at offset `k` is `e` (mod 2^64).
+  - `{k: int(e)}` means the 8-byte word at offset `k` is `e` (mod 2^64). For riscv32 (unit U18b)
+    it is the 4-byte aligned little-endian word at offset `k`, `e` mod 2^32, and two fields 4 bytes
+    apart do not overlap ([cli.md](cli.md)).
   - `{k: u8(e)}` means the byte at offset `k` is exactly `e`. Only on read-only entry
     capabilities.
   - On a `borrow`, `{…} -> {…}` gives entry fields, then exit fields; without `->` they are the
@@ -166,7 +168,7 @@ factor   ::= NUM ['^' NUM] | NAME | '@' SYMBOL | '(' expr ')' | '-' factor
 ## Targets
 
 `nocompiler safe check|prove` picks the target from `--target riscv64|aarch64`, else from the
-ELF header of `--image`, else from the file's mnemonics.
+ELF header of `--image`, else from the file's mnemonics. `--target riscv32` and an ELF32 RISC-V image are recognised but refused (no RV32 checker yet, Phase 4); the mnemonics cannot tell RV32 from RV64, so a source file selects it only with a `#! target riscv32` line.
 
 ### RISC-V
 

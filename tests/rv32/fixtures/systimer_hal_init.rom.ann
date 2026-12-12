@@ -1,0 +1,13 @@
+# systimer_hal_init from esp32c61_rev100_rom.elf (0x4001ff98, 26 bytes, ROM), named
+# `rom:systimer_hal_init` since the firmware has a function of the same name (unit U22a).
+#
+#   systimer_hal_init(hal):  *hal := 0x6000a000 (the SYSTIMER's base); *0x6000a000 |= 1 << 31; ret
+#
+# Safety only. The function touches only the first word of `hal` and writes it (`sw a4, 0(a0)`), so
+# the range is those 4 bytes, read-write. The firmware's systimer_hal_init lends it
+# (systimer_hal_init.ann).
+#: fn systimer_hal_init [h]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[4] rw
+#:   where  4 ∣ h
+#:   stack  0
