@@ -82,7 +82,9 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
       - name: RV32 CLI (safe disasm, safe check and safe prove on the ESP32-C61 fixture, riscv32 refusals)
-        run: cargo test --locked --release -p nocompiler-cli --test rv32 -- --nocapture
+        run: |
+          cargo test --locked --release -p nocompiler-cli --test rv32 -- --nocapture
+          python3 scripts/rv32/sweep.py
         env:
           NOCOMPILER_REQUIRE_RV32_ORACLES: "1"
           CARGO_PROFILE_RELEASE_LTO: "false"

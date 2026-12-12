@@ -232,7 +232,7 @@ U13 の後に 1 つ足すと増える数（受理されうる 123 から）：�
 
 証明していない 8 関数：
 
-- `efuse_hal_flash_encryption_enabled`：`srli` でビットを数えるループ。`srli` の結果はオペランドと無関係な新しい語なので（U10 の「足さなかったもの」）、ループの測度が減ることを示せない（推定。`.ann` は書いていない）。これを末尾呼び出しで呼ぶ `esp_efuse_is_flash_encryption_enabled`、呼び出す `esp_mspi_get_alignment` と `is_partition_encrypted` も同じ理由で通らない見込み。
+- `efuse_hal_flash_encryption_enabled`：`srli` でビットを数えるループ。`srli` の結果はオペランドと無関係な新しい語なので（U10 の「足さなかったもの」）、ループの測度が減ることを示せない（推定。`.ann` は書いていない）。これを末尾呼び出しで呼ぶ `esp_efuse_is_flash_encryption_enabled`、呼び出す `esp_mspi_get_alignment` と `is_partition_encrypted` も当時は未証明だった。[U29](u29-firmware-proofs.md) で 4 関数とも停止性を要求せずに証明した。
 - `panic_soc_fill_info`、`strcmp`：ループを持つ。試していない。
 - `spi_flash_hal_supports_direct_read`、`spi_flash_hal_supports_direct_write`：周辺レジスタに触れない。後者は U14a の前に `proved` を確かめた（設計案の「実際の関数」）。U14b とは関係がないので、`.ann` は置いていない。
 
@@ -1167,6 +1167,45 @@ PowerShell では最初の 2 行を `Push-Location lean; lake build NoCompiler; 
 ### U25 の間接呼び出し
 
 [U25 の計測と実証](u25-indirect-design.md) では `--rom` と `--indirect` を指定すると、模型で 26 入口が増える内訳を再現できる。単一の `target` 指定を実装しただけでこの 26 関数が証明できるわけではない。[C の例](../../examples/rv32/callbacks/README.md) は別の ELF である。既存のファームウェアでは標準ストリームの表にある `lseek` と、その呼び出し先 `_lseek_r`、`__errno` を閉じた集合で証明した。間接呼び出し元の `__bufio_seek` と `__bufio_flush_locked` は未証明である。
+
+### U26〜U30 の実証と再実行
+
+[U26](u26-rom-links.md) で ROM の保存・復元を調べ、[U27](u27-rom-frame.md) で USB の問い合わせから使う
+1 組を本体の一部として検査した。[U28](u28-rom-proofs.md) は ROM の文字列・メモリ操作 6 関数、
+[U29](u29-firmware-proofs.md) はファームウェアの 7 関数を扱う。
+
+U30 の [一覧](../../scripts/rv32/sweep.txt) は、各行の先頭の注釈を起点にして
+必要な関数を一緒に検査する。2 列目がその起点の期待判定、残りは依存先である。
+`rom:` は ROM を明示し、`.rom` は同名のファームウェア関数と区別する注釈、
+`.timg*` は契約の別版を表す。`__call_*` は自動追加される ROM の表の項、
+`?` は契約を仮定する関数を表す。後者は `rtc_time_us_to_slowclk` の
+`__udivdi3` と `__umoddi3` に限る。負例の `nc_sum_contradiction` も起点に含めない。
+
+| 起点の判定 | 集合数 |
+| --- | ---: |
+| `proved` | 199 |
+| `proved_may_stop` | 27 |
+| `proved_may_loop` | 25 |
+| `proved_assuming` | 1 |
+
+合計 252 は注釈ごとの集合数で、同じ関数の別契約を含む。上の模型が数える入口数と直接比較できない。
+停止先とループの両方がある場合は `proved_may_loop` に数えた。
+
+リポジトリ直下で release バイナリを作る。証明にはさらに `lean/` での `lake build NoCompiler` が必要。
+
+```sh
+cargo build --locked --release -p nocompiler-cli
+python3 scripts/rv32/sweep.py
+python3 scripts/rv32/sweep.py --prove --mem 16G --timeout 600
+python3 scripts/rv32/sweep.py --prove rom:usb_serial_device_print_is_enabled lseek
+```
+
+既定は直列。並列数は `--jobs` で指定し、メモリ上限は 1 証明ごとに適用される。
+CI の `core` では全行の `safe check` で集合の構成を照合し、CLI テストで代表例を証明する。
+`safe check` は入口契約の充足可能性や期待する証明判定を確認しない。全行をカーネルで再検査するには `--prove` を付ける。判定、公理、仮定した呼び出し先を
+JSON 出力で確認し、不一致があると終了コード 1 を返す。出力の先頭に実行ファイルの
+SHA-256、証明時には `lean/NoCompiler` 以下の Lean ソースをパス順に連結した SHA-256 も記録する。
+ビルド済みのモジュールがソースと一致することは実行前の Lake ビルドで確認する。
 
 ## 規則を 1 つ足すと何が増えるか
 
