@@ -489,6 +489,7 @@ pub fn check_set_rom(
     // (unit U17a) the ROM addresses the members call: a jump-table entry to a function of the set
     // or an assumed one joins the set; any other gets the message of its refused call
     let mut rom_calls: BTreeMap<u32, String> = BTreeMap::new();
+    let mut missing_stubs = BTreeMap::new();
     let mut assumed_stubs = BTreeSet::new();
     let mut reset_stubs = BTreeSet::new();
     if let Some(r) = rom {
@@ -555,6 +556,7 @@ pub fn check_set_rom(
                                 } else {
                                     im
                                 };
+                                missing_stubs.insert(t, im.clone());
                                 Some(format!(
                                     "the call goes to `{}` ({t:#010x}), the ROM's jump-table entry of `{im}` ({:#010x}): add `--function {im} --ann FILE.ann` (the entry then joins the set with that signature) or `--assume {im}=FILE.ann`",
                                     s.name, s.target
@@ -617,6 +619,10 @@ pub fn check_set_rom(
                 )
             } else if noreturn.contains(&addr) || reset_stubs.contains(&addr) {
                 format!("`target` cannot designate {addr:#010x}, which resets the chip")
+            } else if let Some(im) = missing_stubs.get(&addr) {
+                format!(
+                    "`target` at {addr:#010x} is a ROM jump-table entry for `{im}`: add `--function {im} --ann FILE.ann` to the closed set"
+                )
             } else if !by_entry.contains_key(&addr) {
                 format!("`target` address {addr:#010x} is not an entry of the closed set")
             } else {

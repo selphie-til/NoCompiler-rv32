@@ -154,24 +154,21 @@ pub fn parse(text: &str, sym: &str) -> Result<Ann, AnnError> {
             if a.is_empty() {
                 continue;
             }
-            if first_word(a) == "target" {
-                let mut words = a.split_whitespace();
-                let (Some("target"), Some(name), None) = (words.next(), words.next(), words.next())
-                else {
+            // In a header or a continued constraint, target can be a variable.
+            // Only a separate directive with a symbol or address starts an edge.
+            let mut words = a.split_whitespace();
+            if !in_header
+                && words.next() == Some("target")
+                && let Some(name) = words.next()
+                && name.starts_with(|c: char| c.is_alphanumeric() || "_.$".contains(c))
+            {
+                if words.next().is_some() {
                     return Err(AnnError {
                         line,
                         msg: "expected `target SYMBOL` or `target 0xADDRESS`".into(),
                     });
-                };
-                let offset = ann
-                    .blocks
-                    .last()
-                    .filter(|_| !in_header)
-                    .ok_or_else(|| AnnError {
-                        line,
-                        msg: "`target` must be inside an `[at LABEL]` block".into(),
-                    })?
-                    .offset;
+                }
+                let offset = ann.blocks.last().expect("a block was opened").offset;
                 if let Some(prev) = ann.targets.insert(
                     offset,
                     AnnText {

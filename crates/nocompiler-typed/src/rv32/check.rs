@@ -2008,7 +2008,9 @@ impl Fn {
             .map(|(_, n)| format!(" `{n}`"))
             .unwrap_or_default();
         bad(format!(
-            "indirect target{name} ({t:#010x}) is missing from this caller's callee table. The instruction scan cannot discover this edge from the register type alone"
+            "indirect target{name} ({t:#010x}) is missing from this caller's callee table. The instruction scan cannot discover this edge from the register type alone. For a callee in the closed set, add `#: target {t:#010x}` in `[at .L{}_{:x}]`",
+            super::bare_name(&self.name),
+            2 * k
         ))
     }
 

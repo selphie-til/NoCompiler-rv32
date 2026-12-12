@@ -1472,6 +1472,11 @@ fn a_register_jump_does_not_imply_an_external_target() {
     );
     assert!(!msg.contains("not in the closed set"), "{msg}");
     assert!(!msg.contains("--function"), "{msg}");
+    assert!(
+        msg.contains("[at .Lspi_flash_chip_generic_read_reg_8]")
+            && msg.contains("#: target 0x4200626e"),
+        "{msg}"
+    );
 
     let target = text
         .replace("t,f]", "t]")
@@ -1513,6 +1518,23 @@ const INDIRECT_CALL_ANN: &str = "#: fn spiflash_end_default [c,h,x]
 #: join
 [at .Lspiflash_end_default_1c]
 #: join";
+
+#[test]
+fn target_can_still_begin_a_constraint_continuation() {
+    let text = "#: fn nc_qmul [target, y]
+#: in a0: int(target), a1: int(y)
+#: where
+#:   target ≤ 5
+#: out a0: int
+#: stack 0";
+    let set = check_set(&elf(), &[("nc_qmul", text)]).unwrap();
+    assert!(set.members[0].outcome.accepted());
+    let a = nocompiler_typed::rv32::ann::parse(
+        "#: fn f []\n[at .Lf_4]\n#: join [target] a0: int(target) where\n#: target ≤5\n#: target callee", "f"
+    ).unwrap();
+    assert!(a.blocks[0].annots[0].text.ends_with("where target ≤5"));
+    assert_eq!(a.targets[&4].text, "callee");
+}
 
 #[test]
 fn an_indirect_target_supplies_a_closed_set_edge() {
@@ -1703,6 +1725,14 @@ fn an_indirect_rom_target_can_use_a_stub_of_a_closed_member() {
     let elf = elf();
     let callee = "rom:Cache_Get_Line_Size";
     let imp = ann("Cache_Get_Line_Size");
+    let missing = indirect_tail("0x40000614");
+    let msg = ann_error(with_rom(&elf, &[(INDIRECT_TAIL, &missing)], &[]));
+    assert!(
+        msg.contains("--function")
+            && msg.contains("Cache_Get_Line_Size")
+            && !msg.contains("--assume"),
+        "{msg}"
+    );
     for (target, addr, stubs) in [
         (
             "rom:__call_Cache_Get_Line_Size",
