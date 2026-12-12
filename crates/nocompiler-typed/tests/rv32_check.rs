@@ -2370,6 +2370,135 @@ fn only_the_pinned_rom_image_is_read() {
     );
 }
 
+const ROM_USB_PRINT: [(&str, &str); 2] = [
+    (
+        "rom:usb_serial_device_print_is_enabled",
+        "#: fn usb_serial_device_print_is_enabled [] out a0: int stack 16",
+    ),
+    (
+        "rom:ets_efuse_usb_print_is_disabled",
+        "#: fn ets_efuse_usb_print_is_disabled [] out a0: int stack 0\n\
+         [at .Lets_efuse_usb_print_is_disabled_18]\n\
+         #: join a0: int",
+    ),
+];
+
+#[test]
+fn a_rom_frame_is_checked_on_its_three_segments() {
+    let rom = rom();
+    let s = nocompiler_typed::rv32::check_set_rom(&elf(), Some(&rom), &ROM_USB_PRINT, &[])
+        .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert_eq!(s.members.len(), 2);
+    assert!(s.assumed.is_empty() && s.stubs.is_empty());
+    assert_eq!(s.rom.as_deref(), Some(rom.path.as_str()));
+    for m in &s.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+
+    let caller = &s.members[0];
+    assert_eq!(
+        caller.record.dom(),
+        [(0x4002_50d6, 16), (0x4003_4f22, 12), (0x4003_4f46, 12)]
+    );
+    // The two real callers return into the gap between the body and the helpers.
+    let witness = nocompiler_typed::rv32::witness::find_in(&caller.record, &s.image).unwrap();
+    assert_eq!(witness.ra, 0x4002_5474);
+    for ra in [0x4002_5474, 0x4002_54f6] {
+        assert!(!nocompiler_typed::rv32::check::dom_mem(
+            &caller.record.full_dom(),
+            ra
+        ));
+    }
+    assert_eq!(caller.record.callees.len(), 1);
+    assert_eq!(caller.record.callees[0].entry, 0x4001_f51a);
+    let expected: Vec<_> = [
+        "usb_serial_device_print_is_enabled",
+        "ets_efuse_usb_print_is_disabled",
+        "__riscv_save_0",
+        "__riscv_restore_0",
+    ]
+    .into_iter()
+    .map(|name| nocompiler_rv::rv32_elf::function(&rom.bytes, name).unwrap())
+    .collect();
+    assert_eq!(s.image.segs, expected);
+    let pcs = |segments: &[usize]| {
+        segments
+            .iter()
+            .flat_map(|i| expected[*i].instructions().into_iter().map(|(pc, _)| pc))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        caller
+            .record
+            .types
+            .iter()
+            .map(|(k, _)| caller.record.pc_of(*k))
+            .collect::<Vec<_>>(),
+        pcs(&[0, 2, 3])
+    );
+    assert_eq!(caller.record.tails.len(), 1);
+    let tail: Vec<_> = caller.record.tails[0]
+        .iter()
+        .map(|k| caller.record.pc_of(*k))
+        .collect();
+    assert_eq!(tail, [&pcs(&[0])[1..], &pcs(&[3])[..]].concat());
+}
+
+#[test]
+fn a_rom_frame_refuses_changes_to_any_segment() {
+    let rom = rom();
+    for (part, addr, changed) in [
+        ("caller", 0x4002_50de, 0x0005_3513),
+        ("__riscv_save_0", 0x4003_4f22, 0xc04a_1101),
+        ("__riscv_restore_0", 0x4003_4f46, 0x4492_4906),
+    ] {
+        let bad = nocompiler_typed::rv32::rom::Rom {
+            path: rom.path.clone(),
+            bytes: patched(&rom.bytes, addr, changed),
+        };
+        let Err((name, Failure::Elf(msg))) =
+            nocompiler_typed::rv32::check_set_rom(&elf(), Some(&bad), &ROM_USB_PRINT, &[])
+        else {
+            panic!("expected to refuse the modified {part}");
+        };
+        assert_eq!(name, ROM_USB_PRINT[0].0);
+        assert!(msg.contains(part), "{msg}");
+    }
+}
+
+#[test]
+fn a_rom_frame_needs_its_rom_image_and_stack_contract() {
+    let rom = rom();
+    let bare = ROM_USB_PRINT.map(|(n, a)| (n.strip_prefix("rom:").unwrap(), a));
+    let Err((_, Failure::Record { rejects, .. })) =
+        nocompiler_typed::rv32::check_set(&rom.bytes, &bare)
+    else {
+        panic!("expected to refuse this frame outside the ROM input");
+    };
+    assert_eq!(
+        (rejects[0].rule, rejects[0].offset),
+        (Rule::Profile, Some(0))
+    );
+
+    let mut fns = ROM_USB_PRINT;
+    let too_small = fns[0].1.replace("stack 16", "stack 0");
+    fns[0].1 = &too_small;
+    let s = with_rom(&elf(), &fns, &[]).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert!(!s.members[0].outcome.accepted());
+    assert!(
+        s.members[0]
+            .outcome
+            .rejects
+            .iter()
+            .any(|r| { r.rule == Rule::Sp && r.offset == Some(0x4003_4f22 - 0x4002_50d6) })
+    );
+}
+
 #[test]
 fn a_rom_function_joins_the_set_through_its_jump_table_entry() {
     let (caller, imp) = (

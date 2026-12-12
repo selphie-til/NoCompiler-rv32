@@ -277,3 +277,5 @@ Rust 1.96.1、Lean 4.35.0。
 | 2026-12-12 | U24 の完了 | U24c（`327153c8`、`a50a99cf`）の [CI run 48958171442](https://github.com/selphie-til/NoCompiler-rv32/actions/runs/48958171442) が成功。RV32 CLI は CI で 49 件成功、16 GiB の 1 件は対象外。Windows で `--include-ignored` を指定し 50 件すべて成功 | PSA は 22 を含む契約、PMU HP は各要素の大きさに合わせた借用で証明した。U24a〜c で信頼の根拠と共有の Typed は不変 |
 | 2026-12-12 | U25 の受理範囲 | [案 A](docs/rv32/u25-indirect-design.md) を承認。入口契約から行き先が 1 個に決まる通常・末尾呼び出しを閉じた集合で扱う | 既存の Lean 規則で検査する。複数候補、関数内ジャンプ、大域の不変性は別に判断する |
 | 2026-12-12 | U25a の完了 | `b077adc9` の [CI run 48964078943](https://github.com/selphie-til/NoCompiler-rv32/actions/runs/48964078943) で全 11 チェック成功。既存の割り込み処理の証明がメモリ不足と報告されたため、同じコミットで core を再実行した | `target` が指定する辺を集合構築に加え、レジスタ型から得る行き先と照合する。Lean の規則は不変。検証用に選んだ呼び出し先はファームウェアの実証件数に含めない |
+| 2026-12-13 | U25b・U25c の完了 | C のコールバックと TLS を使う lseek の閉集合を証明。最終 `b1b194b0` で全 11 チェック成功 | [実証と限界](docs/rv32/u25-indirect-design.md) |
+| 2026-12-13 | U27 の受理範囲 | 固定 ROM の保存・復元ヘルパーだけを対象に、実バイトを Lean で検査できる場合に限り承認。共有 Typed と信頼境界を維持 | [U26 の調査](docs/rv32/u26-rom-links.md)から [U27 の USB 問い合わせ](docs/rv32/u27-rom-frame.md)を選定。一般の `jal t0` は拒否を続ける |

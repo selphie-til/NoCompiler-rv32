@@ -613,6 +613,96 @@ pub fn fetch(code: &Code, k: usize) -> Option<Decoded> {
     decode_at(lo, code.halves.get(k + 1).copied())
 }
 
+/// The function body and, for the supported ROM caller, its two disjoint frame segments.
+#[derive(Clone, Copy)]
+pub(super) struct FunctionCode<'a> {
+    pub body: &'a Code,
+    pub frame: Option<&'a super::rom::StackFrame>,
+}
+
+impl<'a> From<&'a Code> for FunctionCode<'a> {
+    fn from(body: &'a Code) -> Self {
+        Self { body, frame: None }
+    }
+}
+
+impl<'a> FunctionCode<'a> {
+    pub fn size(self) -> usize {
+        let end = self.frame.map_or(self.body, |f| &f.segs[1]);
+        self.index(end.base) + end.halves.len()
+    }
+
+    fn index(self, addr: u32) -> usize {
+        (addr - self.body.base) as usize / 2
+    }
+
+    fn segments(self) -> impl Iterator<Item = &'a Code> {
+        std::iter::once(self.body).chain(self.frame.into_iter().flat_map(|f| &f.segs))
+    }
+
+    pub fn fetch(self, k: usize) -> Option<Decoded> {
+        self.segments()
+            .find_map(|s| k.checked_sub(self.index(s.base)).and_then(|i| fetch(s, i)))
+    }
+
+    pub fn instructions(self, size: usize) -> Result<Vec<(usize, Decoded)>, (usize, String)> {
+        if self.frame.is_some() && size != self.size() {
+            return Err((
+                0,
+                "the ROM frame record must end at the restore helper".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        for s in self.segments() {
+            let start = self.index(s.base);
+            let end = if self.frame.is_some() {
+                start + s.halves.len()
+            } else {
+                size
+            };
+            let mut k = start;
+            while k < end {
+                let d = fetch(s, k - start).ok_or_else(|| {
+                    (
+                        k,
+                        "the parcels here do not decode to an RV32IMC instruction".into(),
+                    )
+                })?;
+                let next = k + usize::from(d.len) / 2;
+                if next > end {
+                    return Err((
+                        k,
+                        "the instruction runs past the end of the function".into(),
+                    ));
+                }
+                out.push((k, d));
+                k = next;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The two edges that use t0 instead of ra. The resume edge still needs the right type of t0.
+    pub fn frame_target(self, k: usize, d: &Decoded) -> Option<usize> {
+        let save = &self.frame?.segs[0];
+        let start = self.index(save.base);
+        match d.instr {
+            Instr::Jal(rd, off) if k == 0 && rd.0 == 5 && d.len == 4 => {
+                (self.body.base.wrapping_add(off.signed() as u32) == save.base).then_some(start)
+            }
+            Instr::Jalr(rd, rs, off)
+                if k == start + save.halves.len() - 1
+                    && rd.0 == 0
+                    && rs.0 == 5
+                    && off.signed() == 0 =>
+            {
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The index of the parcel at `pc_of k + off`, if it is one of the function's (`Fn.target`).
 pub fn target_of(entry: u32, size: usize, k: usize, off: i32) -> Option<usize> {
     let pc = entry.wrapping_add(2 * k as u32);
@@ -1049,8 +1139,16 @@ impl Fn {
         self.stops.iter().map(|(a, _)| *a).collect()
     }
 
+    /// As in Lean's `Fn.romFrame`, size spans the gaps for PC arithmetic only.
+    pub(super) fn rom_frame(&self) -> bool {
+        self.entry == 0x4002_50d6 && self.size == (0x4003_4f52 - 0x4002_50d6) / 2
+    }
+
     /// The code region: the function's own parcels (`Fn.dom`).
     pub fn dom(&self) -> Dom {
+        if self.rom_frame() {
+            return vec![(self.entry, 16), (0x4003_4f22, 12), (0x4003_4f46, 12)];
+        }
         vec![(self.entry, 2 * self.size as u64)]
     }
 
@@ -2433,6 +2531,10 @@ impl Fn {
     /// the record, not part of the theorem (LEND-1 in docs/isa/trust.md): a word with no type is not
     /// looked at. `None` when none is seen.
     pub fn keeps_borrow(&self, code: &Code) -> Option<String> {
+        self.keeps_borrow_in(code.into())
+    }
+
+    pub(super) fn keeps_borrow_in(&self, code: FunctionCode<'_>) -> Option<String> {
         let vars: BTreeSet<Var> = self
             .sig
             .borrow
@@ -2447,7 +2549,7 @@ impl Fn {
             return None;
         }
         for (k, s) in &self.types {
-            let Some(d) = fetch(code, *k) else {
+            let Some(d) = code.fetch(*k) else {
                 continue;
             };
             let Instr::Store(_, rs1, rs2, off) = d.instr else {
@@ -2774,6 +2876,31 @@ impl Fn {
     /// (`succs`). With `side` false the side condition of a load is not checked: the record
     /// builder uses that to still produce a record that the checker then rejects.
     pub fn succs(&self, k: usize, s: &Ty, d: &Decoded, side: bool) -> R<Vec<(usize, Ty)>> {
+        self.succs_with_frame(k, s, d, side, None)
+    }
+
+    pub(super) fn succs_with_frame(
+        &self,
+        k: usize,
+        s: &Ty,
+        d: &Decoded,
+        side: bool,
+        frame_target: Option<usize>,
+    ) -> R<Vec<(usize, Ty)>> {
+        if let Some(j) = frame_target {
+            let link = i128::from(self.entry + 4);
+            return if k == 0 {
+                Ok(vec![(j, s.set_reg(5, Lin::konst(link)))])
+            } else if s.reg(5).and_then(|e| e.as_const()) == Some(link) {
+                Ok(vec![(j, s.clone())])
+            } else {
+                Err(Reject::at(
+                    Rule::Target,
+                    k,
+                    "t0 does not hold the return address of the ROM save helper",
+                ))
+            };
+        }
         let next = k + usize::from(d.len) / 2;
         // no instruction writes gp: interrupt handlers address global variables from it
         if side && effect(&d.instr).writes_gp() {
@@ -3233,17 +3360,17 @@ impl Fn {
     /// A jump without link out of the function is checked as a tail call (`ruleAt k S d ||
     /// tailOk k S d.instr`; the other rules refuse it). (Unit U20b) A call or jump to a stop ends
     /// the path (`|| stopOk k S d.instr`).
-    fn rule_at(&self, k: usize, s: &Ty, d: &Decoded) -> R<()> {
+    fn rule_at(&self, k: usize, s: &Ty, d: &Decoded, frame_target: Option<usize>) -> R<()> {
         if self.stop_at(k, s, &d.instr).is_some() {
             return Ok(());
         }
-        if self.tail_shaped(k, &d.instr) {
+        if frame_target.is_none() && self.tail_shaped(k, &d.instr) {
             return self.tail_ok(k, s, &d.instr);
         }
         match effect(&d.instr) {
             Effect::Ret => self.ret_ok(k, s),
             _ => {
-                for (kp, sp) in self.succs(k, s, d, true)? {
+                for (kp, sp) in self.succs_with_frame(k, s, d, true, frame_target)? {
                     self.edge(Some(k), &sp, kp)?;
                 }
                 Ok(())
@@ -3380,17 +3507,23 @@ impl Fn {
     /// Check the instruction at point `k` of the image (`instr`): a parcel without a recorded
     /// type has nothing to check, and neither has a point whose type is dead (U11).
     pub fn instr(&self, code: &Code, k: usize) -> R<()> {
+        self.instr_in(code.into(), k)
+    }
+
+    fn instr_in(&self, code: FunctionCode<'_>, k: usize) -> R<()> {
         match self.ty_at(k) {
             None => Ok(()),
             Some(s) => {
-                let r = match fetch(code, k) {
-                    Some(d) => self.rule_at(k, s, &d).map_err(|r| {
-                        if r.rule == Rule::Call {
-                            self.indirect_error(code, k, s, &d.instr).unwrap_or(r)
-                        } else {
-                            r
-                        }
-                    }),
+                let r = match code.fetch(k) {
+                    Some(d) => self
+                        .rule_at(k, s, &d, code.frame_target(k, &d))
+                        .map_err(|r| {
+                            if r.rule == Rule::Call {
+                                self.indirect_error(code.body, k, s, &d.instr).unwrap_or(r)
+                            } else {
+                                r
+                            }
+                        }),
                     None => Err(Reject::at(
                         Rule::Points,
                         k,
@@ -3604,39 +3737,33 @@ impl Fn {
     }
 
     /// The parcel indices at which the instructions start, found by decoding from parcel 0
-    /// (`starts`): `None` if a parcel does not decode, an instruction would run past `size`,
-    /// or the decoding does not end exactly at `size`.
+    /// (`starts`). An error identifies the parcel that fails to decode or overruns `size`.
     pub fn starts(&self, code: &Code) -> Result<Vec<usize>, (usize, String)> {
-        let mut out = Vec::new();
-        let mut k = 0;
-        while k != self.size {
-            match fetch(code, k) {
-                None => {
-                    return Err((
-                        k,
-                        "the parcels here do not decode to an RV32IMC instruction".into(),
-                    ));
-                }
-                Some(d) => {
-                    let n = usize::from(d.len) / 2;
-                    if k + n > self.size {
-                        return Err((
-                            k,
-                            "the instruction runs past the end of the function".into(),
-                        ));
-                    }
-                    out.push(k);
-                    k += n;
-                }
-            }
-        }
-        Ok(out)
+        self.starts_in(code.into())
+    }
+
+    fn starts_in(&self, code: FunctionCode<'_>) -> Result<Vec<usize>, (usize, String)> {
+        Ok(code
+            .instructions(self.size)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
     }
 
     /// The recorded points are exactly the starts of the decoded instructions (`pointsOk`).
     pub fn points_ok(&self, code: &Code) -> R<()> {
+        self.points_ok_in(code.into())
+    }
+
+    fn points_ok_in(&self, code: FunctionCode<'_>) -> R<()> {
+        if self.rom_frame() != code.frame.is_some() {
+            return Err(Reject::plain(
+                Rule::Points,
+                "the ROM frame record requires the matching save and restore segments",
+            ));
+        }
         let starts = self
-            .starts(code)
+            .starts_in(code)
             .map_err(|(k, m)| Reject::at(Rule::Points, k, m))?;
         let recorded: Vec<usize> = self.types.iter().map(|(k, _)| *k).collect();
         if starts == recorded {
@@ -3689,6 +3816,10 @@ impl Fn {
     /// instruction. Short-circuits as the Lean `&&` does between the four first, and then reports
     /// every instruction that fails (the first of them is what `first` names).
     pub fn check(&self, code: &Code) -> Outcome {
+        self.check_in(code.into())
+    }
+
+    pub(super) fn check_in(&self, code: FunctionCode<'_>) -> Outcome {
         if let Err((rule, m)) = self.struct_ok() {
             return Outcome {
                 first: Some(First::StructOk),
@@ -3701,7 +3832,7 @@ impl Fn {
                 rejects: vec![Reject::plain(Rule::Sig, m)],
             };
         }
-        if let Err(r) = self.points_ok(code) {
+        if let Err(r) = self.points_ok_in(code) {
             return Outcome {
                 first: Some(First::PointsOk),
                 rejects: vec![r],
@@ -3717,8 +3848,8 @@ impl Fn {
             };
         }
         let mut out = Outcome::default();
-        for k in 0..self.size {
-            if let Err(r) = self.instr(code, k) {
+        for &(k, _) in &self.types {
+            if let Err(r) = self.instr_in(code, k) {
                 if out.first.is_none() {
                     out.first = Some(First::Instr(k));
                 }
@@ -3756,7 +3887,7 @@ impl Fn {
     /// a function that never returns whatever its exit says; this keeps the result from being
     /// vacuous on a path the record shows. It is a heuristic, outside the theorem: a path may exist
     /// that no run takes.
-    fn exits_ok(&self, code: &Code) -> Result<(), Reject> {
+    fn exits_ok(&self, code: FunctionCode<'_>) -> Result<(), Reject> {
         if !self.sig.partial || self.sig.no_return() {
             return Ok(());
         }
@@ -3768,11 +3899,12 @@ impl Fn {
             if !live(s) {
                 continue;
             }
-            let Some(d) = fetch(code, *k) else { continue };
+            let Some(d) = code.fetch(*k) else { continue };
             let e = effect(&d.instr);
+            let frame_target = code.frame_target(*k, &d);
             if matches!(e, Effect::Ret)
                 || self.stop_at(*k, s, &d.instr).is_some()
-                || self.tail_shaped(*k, &d.instr)
+                || (frame_target.is_none() && self.tail_shaped(*k, &d.instr))
             {
                 exits.insert(*k);
                 continue;
@@ -3781,7 +3913,7 @@ impl Fn {
             let to: Vec<usize> = if matches!(e, Effect::Call) {
                 vec![next]
             } else {
-                self.succs(*k, s, &d, false)
+                self.succs_with_frame(*k, s, &d, false, frame_target)
                     .map(|v| {
                         v.into_iter()
                             .filter(|(_, t)| live(t))
@@ -3819,15 +3951,16 @@ impl Fn {
     /// (Unit U20b, design question 7 (a)) A function with stops whose record has no live return
     /// (`ret`, or a tail call) is accepted only with `ensures false`: the theorem then says it never
     /// returns. Rust alone checks this; `Fn.check` accepts such a record.
-    fn returns_ok(&self, code: &Code) -> Result<(), Reject> {
+    fn returns_ok(&self, code: FunctionCode<'_>) -> Result<(), Reject> {
         if self.stops.is_empty() || self.sig.no_return() {
             return Ok(());
         }
         let returns = self.types.iter().any(|(k, s)| {
             !s.is_bottom()
-                && fetch(code, *k).is_some_and(|d| {
+                && code.fetch(*k).is_some_and(|d| {
                     (matches!(effect(&d.instr), Effect::Ret)
-                        || (self.tail_shaped(*k, &d.instr)
+                        || (code.frame_target(*k, &d).is_none()
+                            && self.tail_shaped(*k, &d.instr)
                             && self.stop_at(*k, s, &d.instr).is_none()))
                         && !self.dead(s)
                 })

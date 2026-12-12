@@ -92,7 +92,7 @@ pub fn check_function(elf: &[u8], name: &str, ann_text: &str) -> Result<Checked,
 /// A closed set of functions checked together (U9b): every callee of a function is one of the
 /// set, and each is checked on its own bytes with the signatures of its callees in its table.
 pub struct SetChecked {
-    /// The image: the segments of the members, in the order of `members`.
+    /// The image: members' bodies in order, assumed callees, then any ROM frame helpers.
     pub image: Image,
     /// The members, callers first: the order of the Lean `Prog` (a function's callees all come
     /// after it, `Prog.ok`).
@@ -201,14 +201,14 @@ pub fn call_targets(code: &Code) -> BTreeSet<u32> {
 /// [`call_targets`] with the parcel index of each call or tail call (unit U20b: the record builder
 /// finds the calls to a stop with it).
 pub fn call_sites(code: &Code) -> Vec<(usize, u32)> {
-    scan_calls(code)
+    scan_calls(code, code.halves.len())
         .into_iter()
         .filter_map(|(k, t)| t.map(|t| (k, t)))
         .collect()
 }
 
 /// Call sites, including unresolved indirect calls eligible for a `target` annotation.
-fn scan_calls(code: &Code) -> BTreeMap<usize, Option<u32>> {
+fn scan_calls(code: &Code, size: usize) -> BTreeMap<usize, Option<u32>> {
     use check::{Effect, effect, fetch};
     use nocompiler_rv::rv32::Instr;
     let mut out = BTreeMap::new();
@@ -236,7 +236,7 @@ fn scan_calls(code: &Code) -> BTreeMap<usize, Option<u32>> {
             }
             (Effect::Jump(off), _) => {
                 let t = pc.wrapping_add(off as u32);
-                if t.wrapping_sub(code.base) >= 2 * code.halves.len() as u32 {
+                if t.wrapping_sub(code.base) >= 2 * size as u32 {
                     out.insert(k, Some(t));
                 }
             }
@@ -373,15 +373,23 @@ pub fn check_set_rom(
     let mut mnames: Vec<String> = Vec::new();
     let mut codes: Vec<Code> = Vec::new();
     let mut in_rom: Vec<bool> = Vec::new();
+    let mut frames = Vec::new();
     for (n, _) in fns {
         let (c, r) = read_function(elf, rom, n).map_err(|e| (n.to_string(), Failure::Elf(e)))?;
         if r && noreturn.contains(&c.base) {
             return Err(resets(n));
         }
         is_stop(n, &c, r)?;
+        let frame = match rom {
+            Some(rom) if r => rom
+                .stack_frame(&c)
+                .map_err(|e| (n.to_string(), Failure::Elf(e)))?,
+            _ => None,
+        };
         mnames.push(n.to_string());
         codes.push(c);
         in_rom.push(r);
+        frames.push(frame);
     }
     let mut anns: Vec<ann::Ann> = fns
         .iter()
@@ -473,8 +481,12 @@ pub fn check_set_rom(
     }
     let mut targets = Vec::new();
     let mut calls: Vec<BTreeSet<u32>> = Vec::new();
-    for ((name, code), ann) in mnames.iter().zip(&codes).zip(&anns) {
-        let scanned = scan_calls(code);
+    for (((name, body), ann), frame) in mnames.iter().zip(&codes).zip(&anns).zip(&frames) {
+        let code = check::FunctionCode {
+            body,
+            frame: frame.as_ref(),
+        };
+        let scanned = scan_calls(body, code.size());
         let explicit = targets::resolve(ann, &scanned, elf, rom, &stops)
             .map_err(|e| (name.clone(), Failure::Ann(e)))?;
         calls.push(
@@ -581,6 +593,7 @@ pub fn check_set_rom(
         }
         calls.extend(codes[given..].iter().map(call_targets));
         targets.resize_with(codes.len(), targets::Targets::new);
+        frames.resize_with(codes.len(), || None);
     }
     let stubs: Vec<String> = mnames[fns.len()..].to_vec();
     let all: Vec<(&str, &Code)> = mnames
@@ -588,9 +601,15 @@ pub fn check_set_rom(
         .map(String::as_str)
         .chain(assumed.iter().map(|(n, _)| *n))
         .zip(codes.iter().chain(&acodes))
+        .chain(
+            frames
+                .iter()
+                .flatten()
+                .flat_map(|frame| rom::FRAME_HELPERS.into_iter().zip(&frame.segs)),
+        )
         .collect();
     let image = Image {
-        segs: codes.iter().chain(&acodes).cloned().collect(),
+        segs: all.iter().map(|(_, code)| (*code).clone()).collect(),
     };
     if let Some((i, j)) = image.overlap() {
         return Err(set(if i == j {
@@ -729,8 +748,12 @@ pub fn check_set_rom(
             ),
         }));
         let code = codes[i].clone();
+        let function_code = check::FunctionCode {
+            body: &code,
+            frame: frames[i].as_ref(),
+        };
         let record = infer::build_with_targets(
-            &code,
+            function_code,
             name,
             &sig_names[i],
             &anns[i],
@@ -759,10 +782,10 @@ pub fn check_set_rom(
                 "the stop `{n}` ({a:#010x}) of `{name}` lies in its full region (its own code or a callee's); a stop is apart from the region of every function that may reach it"
             )));
         }
-        let outcome = record.check(&code);
+        let outcome = record.check_in(function_code);
         keeps.insert(
             i,
-            record.keeps_borrow(&code).or_else(|| {
+            record.keeps_borrow_in(function_code).or_else(|| {
                 edges[i].iter().find_map(|j| {
                     keeps[j]
                         .as_ref()
@@ -802,8 +825,10 @@ pub fn check_set_rom(
     let image = Image {
         segs: members
             .iter()
-            .map(|m| m.code.clone())
-            .chain(assumed.iter().map(|a| a.code.clone()))
+            .map(|m| &m.code)
+            .chain(assumed.iter().map(|a| &a.code))
+            .chain(frames.iter().flatten().flat_map(|frame| &frame.segs))
+            .cloned()
             .collect(),
     };
     Ok(SetChecked {

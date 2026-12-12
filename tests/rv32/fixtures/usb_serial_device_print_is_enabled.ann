@@ -1,0 +1,5 @@
+# ESP32-C61 rev 1.0 ROM at 0x400250d6. The 16 bytes of stack are
+# allocated by __riscv_save_0 and released by __riscv_restore_0.
+#: fn usb_serial_device_print_is_enabled []
+#:   out a0: int
+#:   stack 16

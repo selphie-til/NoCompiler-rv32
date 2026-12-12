@@ -22,6 +22,7 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 
 use super::ann::GlobalObj;
+use nocompiler_rv::rv32_elf::{Code, function};
 
 /// The file name of the one ROM image accepted, for the messages.
 pub const FILE: &str = "esp32c61_rev100_rom.elf";
@@ -61,7 +62,53 @@ pub struct Rom {
     pub bytes: Vec<u8>,
 }
 
+pub(super) const FRAME_HELPERS: [&str; 2] = ["__riscv_save_0", "__riscv_restore_0"];
+
+/// The fixed save and restore code of the supported ROM caller, read from the input ELF.
+pub(super) struct StackFrame {
+    pub segs: [Code; 2],
+}
+
 impl Rom {
+    pub(super) fn stack_frame(&self, code: &Code) -> Result<Option<StackFrame>, String> {
+        if code.base != 0x4002_50d6 || code.halves.len() != 8 {
+            return Ok(None);
+        }
+        // Keep the sparse record's scope in sync with the byte checks in Lean's pointsOk.
+        if code.halves
+            != [
+                0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650,
+            ]
+        {
+            return Err(format!(
+                "ROM frame caller at {:#010x} must have the expected bytes",
+                code.base
+            ));
+        }
+        let read = |name, addr, halves: [u16; 6]| {
+            let helper = function(&self.bytes, name)?;
+            if helper.base != addr || helper.halves != halves {
+                return Err(format!(
+                    "ROM frame helper `{name}` must have the expected bytes at {addr:#010x}"
+                ));
+            }
+            Ok(helper)
+        };
+        let save = read(
+            FRAME_HELPERS[0],
+            0x4003_4f22,
+            [0x1141, 0xc04a, 0xc226, 0xc422, 0xc606, 0x8282],
+        )?;
+        let restore = read(
+            FRAME_HELPERS[1],
+            0x4003_4f46,
+            [0x4902, 0x4492, 0x4422, 0x40b2, 0x0141, 0x8082],
+        )?;
+        Ok(Some(StackFrame {
+            segs: [save, restore],
+        }))
+    }
+
     /// Read `path` and check its sha256 against [`SHA256`].
     pub fn read(path: &str) -> Result<Rom, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;

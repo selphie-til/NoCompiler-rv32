@@ -30,7 +30,7 @@
 
 use super::ann::{Ann, AnnText};
 use super::check::{
-    CallNames, Callee, Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of,
+    CallNames, Callee, Effect, Fn, FunctionCode, KEPT, Loop, Reject, Rule, Ty, effect, target_of,
 };
 use super::targets::Targets;
 use crate::formula::Formula;
@@ -240,7 +240,7 @@ pub fn build_as(
         )]);
     }
     build_with_targets(
-        code,
+        code.into(),
         name,
         sig_name,
         ann,
@@ -253,7 +253,7 @@ pub fn build_as(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_with_targets(
-    code: &Code,
+    code: FunctionCode<'_>,
     name: &str,
     sig_name: &str,
     ann: &Ann,
@@ -325,7 +325,7 @@ fn point_live_vars(ty: &Ty) -> BTreeSet<Var> {
     live
 }
 
-fn prune_dead_facts(f: &mut Fn, code: &Code) {
+fn prune_dead_facts(f: &mut Fn, code: FunctionCode<'_>) {
     let sig = &f.sig;
     let mut protected: BTreeSet<_> = f.protected_vars().into_iter().collect();
     protected.extend(sig.out_vars.iter().copied());
@@ -382,14 +382,14 @@ fn prune_dead_facts(f: &mut Fn, code: &Code) {
 
     let mut predecessors = vec![Vec::new(); f.types.len()];
     for (i, (k, ty)) in f.types.iter().enumerate() {
-        let Some(d) = fetch(code, *k) else { continue };
+        let Some(d) = code.fetch(*k) else { continue };
         let effect = effect(&d.instr);
         let next = k + usize::from(d.len) / 2;
         let target = |off| target_of(f.entry, f.size, *k, off);
         let successors = match effect {
             Effect::Branch(_, _, _, off) => [Some(next), target(off)],
             Effect::Jump(off) => [target(off), None],
-            Effect::Ret | Effect::Reject => [None, None],
+            Effect::Ret | Effect::Reject => [code.frame_target(*k, &d), None],
             _ => [Some(next), None],
         };
         // Edge instantiation may lack a register to recover a fresh ID, or misidentify
@@ -442,7 +442,7 @@ fn with_callee_stops(mut f: Fn) -> Fn {
 /// [`build_as`] with the tails found with (`stop_tails`) or without an end at each call to a stop.
 #[allow(clippy::too_many_arguments)]
 fn build_tails(
-    code: &Code,
+    code: FunctionCode<'_>,
     name: &str,
     sig_name: &str,
     ann: &Ann,
@@ -452,8 +452,8 @@ fn build_tails(
     targets: &Targets,
     stop_tails: bool,
 ) -> Result<Fn, Rejects> {
-    let size = code.halves.len();
-    let entry = code.base;
+    let size = code.size();
+    let entry = code.body.base;
     let mut errs: Rejects = Vec::new();
 
     // ---- the signature ----
@@ -471,39 +471,13 @@ fn build_tails(
         .collect();
 
     // ---- the instructions, and their edges ----
-    let mut insns: Vec<(usize, Decoded)> = Vec::new();
-    let mut k = 0;
-    while k < size {
-        match fetch(code, k) {
-            Some(d) if k + usize::from(d.len) / 2 <= size => {
-                insns.push((k, d));
-                k += usize::from(d.len) / 2;
-            }
-            Some(_) => {
-                errs.push(Reject::at(
-                    Rule::Points,
-                    k,
-                    "the instruction runs past the end of the function",
-                ));
-                break;
-            }
-            None => {
-                errs.push(Reject::at(
-                    Rule::Points,
-                    k,
-                    "the parcels here do not decode to an RV32IMC instruction",
-                ));
-                break;
-            }
-        }
-    }
-    if !errs.is_empty() {
-        return Err(errs);
-    }
+    let insns = code
+        .instructions(size)
+        .map_err(|(k, msg)| vec![Reject::at(Rule::Points, k, msg)])?;
     let starts: BTreeSet<usize> = insns.iter().map(|(k, _)| *k).collect();
     // (U20b) the calls that go to a stop, as the instructions read (the types decide each below):
     // control does not go on after them
-    let stop_calls: BTreeSet<usize> = super::call_sites(code)
+    let stop_calls: BTreeSet<usize> = super::call_sites(code.body)
         .into_iter()
         .filter(|(_, t)| stop_tails && stop_table.iter().any(|(a, _)| a == t))
         .map(|(k, _)| k)
@@ -514,7 +488,7 @@ fn build_tails(
         match effect(&d.instr) {
             Effect::Branch(_, _, _, off) => target_of(entry, size, k, off).into_iter().collect(),
             Effect::Jump(off) => target_of(entry, size, k, off).into_iter().collect(),
-            _ => vec![],
+            _ => code.frame_target(k, d).into_iter().collect(),
         }
     };
     // every successor of an instruction (the next one included, where control continues)
@@ -558,10 +532,11 @@ fn build_tails(
         insns
             .iter()
             .filter(|(k, _)| body.contains(k))
-            .flat_map(|(_, d)| match effect(&d.instr) {
+            .flat_map(|(k, d)| match effect(&d.instr) {
                 Effect::Write(rd, _) | Effect::Load(_, rd, _, _) | Effect::Auipc(rd, _) => vec![rd],
                 // a call leaves only sp, gp, tp and s0 to s11 as they were (`afterCall`)
                 Effect::Call => (1u8..32).filter(|r| !KEPT[1..].contains(r)).collect(),
+                Effect::Reject if *k == 0 && code.frame_target(*k, d).is_some() => vec![5],
                 _ => vec![],
             })
             .collect()
@@ -570,14 +545,15 @@ fn build_tails(
     // ---- the annotations of the points ----
     let mut at: BTreeMap<usize, Vec<&AnnText>> = BTreeMap::new();
     for b in &ann.blocks {
-        if b.offset % 2 != 0 || b.offset as usize / 2 >= size {
+        let body_size = code.body.halves.len();
+        if b.offset % 2 != 0 || b.offset as usize / 2 >= body_size {
             errs.push(ann_err(
                 b.line,
                 format!(
                     "{}: offset {:#x} is not an instruction of the function ({} bytes)",
                     b.label,
                     b.offset,
-                    2 * size
+                    2 * body_size
                 ),
             ));
             continue;
@@ -836,7 +812,7 @@ fn build_tails(
                             && let nocompiler_rv::rv32::Instr::Jalr(rd, rs, _) = d.instr
                             && rd.0 == 0
                             && matches!(effect(&d.instr), Effect::Reject)
-                            && !super::call_sites(code)
+                            && !super::call_sites(code.body)
                                 .iter()
                                 .any(|(site, _)| *site == prev)
                         {
@@ -897,8 +873,9 @@ fn build_tails(
                 continue;
             }
             // the successors, for the points after this one (the side conditions are checked later)
-            if !matches!(effect(&d.instr), Effect::Ret | Effect::Reject) {
-                match f0.succs(*k, &ty, d, false) {
+            let frame_target = code.frame_target(*k, d);
+            if frame_target.is_some() || !matches!(effect(&d.instr), Effect::Ret | Effect::Reject) {
+                match f0.succs_with_frame(*k, &ty, d, false, frame_target) {
                     Ok(outs) => {
                         let branch = matches!(effect(&d.instr), Effect::Branch(..));
                         for (kp, sp) in outs {
@@ -919,11 +896,11 @@ fn build_tails(
                     // a call that has no type after it (no such callee, a parameter with no
                     // register) cannot be told apart from dead code below: say it here
                     Err(r) if matches!(effect(&d.instr), Effect::Call) => {
-                        errs.push(f0.indirect_error(code, *k, &ty, &d.instr).unwrap_or(r));
+                        errs.push(f0.indirect_error(code.body, *k, &ty, &d.instr).unwrap_or(r));
                         break;
                     }
                     Err(r) => {
-                        failed_edges.insert(k + usize::from(d.len) / 2, r);
+                        failed_edges.insert(frame_target.unwrap_or(k + usize::from(d.len) / 2), r);
                     }
                 }
             }
@@ -1106,7 +1083,7 @@ mod tests {
     fn unpruned(code: &Code, name: &str, text: &str) -> Fn {
         let ann = ann::parse(text, name).unwrap();
         build_tails(
-            code,
+            code.into(),
             name,
             name,
             &ann,
@@ -1194,7 +1171,7 @@ mod tests {
             },
         )];
 
-        prune_dead_facts(&mut f, &code);
+        prune_dead_facts(&mut f, (&code).into());
 
         assert_eq!(f.types[0].1.facts, [bounds, retained].concat());
         assert!(f.dead(&f.types[0].1));
@@ -1307,7 +1284,7 @@ mod tests {
         };
         let ann = ann::parse("#: fn caller [] stack 16", "caller").unwrap();
         let before = build_tails(
-            &code,
+            (&code).into(),
             "caller",
             "caller",
             &ann,

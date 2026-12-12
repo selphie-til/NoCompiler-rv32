@@ -501,7 +501,12 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
     let v = model(&facts, &vars).ok_or_else(|| none("no value found for the parameters"))?;
     // ra: the end of the function's own code if that is outside the whole region, else the end of
     // another segment, else the first address after all of them
-    let mut ras: Vec<u32> = vec![f.entry.wrapping_add(2 * f.size as u32)];
+    let mut ras = Vec::new();
+    if f.rom_frame() {
+        // Witness a real return into uart_tx_one_char, in the gap before save_0.
+        ras.push(0x4002_5474);
+    }
+    ras.push(f.entry.wrapping_add(2 * f.size as u32));
     for (b, n) in image.ranges() {
         if let Ok(e) = u32::try_from(b + n) {
             ras.push(e);

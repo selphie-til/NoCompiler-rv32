@@ -1,0 +1,8 @@
+# ESP32-C61 rev 1.0 ROM at 0x4001f51a. The two eFuse reads can
+# return arbitrary words. The second read is conditional.
+#: fn ets_efuse_usb_print_is_disabled []
+#:   out a0: int
+#:   stack 0
+
+[at .Lets_efuse_usb_print_is_disabled_18]
+#: join a0: int
