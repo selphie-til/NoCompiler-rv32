@@ -1,0 +1,16 @@
+# ESP32-C61 rev v1.0 mask ROM, 0x4003676a, 36 bytes.
+# The reverse scan has i bytes left. a5 holds p + i − 1, with
+# p − 1 as the sentinel when the range is exhausted.
+#: fn memrchr [p, c, n]
+#:   in a0: int(p), a1: int(c), a2: int(n)
+#:   borrow p ↦ bytes[n] ro
+#:   where n < 4294967296
+#:   out a0: int(r)
+#:   where r = 0 ∨ (p ≤ r ∧ r < p + n)
+#:   stack 0
+
+[at .Lmemrchr_e]
+#: inv [i] a5: int(p + i − 1) where 0 ≤ i ≤ n decreases i
+
+[at .Lmemrchr_22]
+#: join [r] a0: int(r) where r = 0 ∨ (p ≤ r ∧ r < p + n)

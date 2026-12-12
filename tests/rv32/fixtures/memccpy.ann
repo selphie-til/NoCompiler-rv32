@@ -1,0 +1,16 @@
+# ESP32-C61 rev v1.0 mask ROM, 0x400365e0, 32 bytes.
+# The ROM masks c to a byte, then copies up to n bytes from s to d.
+# A successful match returns the destination pointer just past it.
+#: fn memccpy [d, s, c, n]
+#:   in a0: int(d), a1: int(s), a2: int(c), a3: int(n)
+#:   borrow d ↦ bytes[n] rw, s ↦ bytes[n] ro
+#:   where n < 4294967296
+#:   out a0: int(r)
+#:   where r = 0 ∨ (d < r ∧ r ≤ d + n)
+#:   stack 0
+
+[at .Lmemccpy_6]
+#: inv [i] a0: int(d + i), a1: int(s + i) where 0 ≤ i ≤ n decreases n − i
+
+[at .Lmemccpy_1e]
+#: join [r] a0: int(r) where r = 0 ∨ (d < r ∧ r ≤ d + n)

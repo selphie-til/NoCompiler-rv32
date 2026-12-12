@@ -1,0 +1,18 @@
+# ESP32-C61 rev v1.0 mask ROM, 0x40037a12, 36 bytes.
+# The first loop copies bytes, then the second pads with zero bytes up
+# to the same end pointer d + n. The original destination stays in a0.
+#: fn strncpy [d, s, n]
+#:   in a0: int(d), a1: int(s), a2: int(n)
+#:   borrow d ↦ bytes[n] rw, s ↦ bytes[n] ro
+#:   where n < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lstrncpy_2]
+#: inv [i] a5: int(d + i), a1: int(s + i), a2: int(n − i) where 0 ≤ i ≤ n decreases n − i
+
+[at .Lstrncpy_14]
+#: join [i] a5: int(d + i), a2: int(n − i) where 0 ≤ i ≤ n
+
+[at .Lstrncpy_16]
+#: inv [i] a5: int(d + i) where 0 ≤ i ≤ n decreases n − i

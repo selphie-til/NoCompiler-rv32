@@ -1,0 +1,16 @@
+# ESP32-C61 rev v1.0 mask ROM, 0x40037a9e, 24 bytes.
+# The scan needs n readable bytes, with no alignment or NUL requirement.
+# a5 is the current pointer and a1 holds the end pointer.
+#: fn strnlen [p, n]
+#:   in a0: int(p), a1: int(n)
+#:   borrow p ↦ bytes[n] ro
+#:   where n < 4294967296
+#:   out a0: int(r)
+#:   where 0 ≤ r ≤ n
+#:   stack 0
+
+[at .Lstrnlen_4]
+#: inv [i] a5: int(p + i) where 0 ≤ i ≤ n decreases n − i
+
+[at .Lstrnlen_e]
+#: join [i] a5: int(p + i) where 0 ≤ i ≤ n
