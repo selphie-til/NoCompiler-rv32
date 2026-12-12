@@ -122,6 +122,8 @@ target/release/nocompiler safe prove "$d/esp32c61.elf" --mem 4G \
   --function __errno --ann "$d/__errno.ann"
 ```
 
+`_lseek_r` はこの ELF の `syscall_not_implemented` の弱い別名である。入口 `0x42005e1a` は `_open_r` や `_close_r` とも共通で、ここでは固定引数の `lseek` が使う契約だけを検査した。可変長引数の ABI 全般や他の別名の契約は対象外である。集合に呼び出し先がないときは同じ入口の名前を列挙する。上の手順では注釈の関数名に合わせて `_lseek_r` を選ぶ。
+
 3 関数は閉じた集合で `proved`。この集合内の辺は直接呼び出しであり、26 候補の間接呼び出し元は含まない。調査で残った制約は次のとおり。
 
 - `__bufio_seek` は +0x58 で表の `lseek` を呼ぶ前に `__bufio_setdir_locked` を呼ぶ。モード変更時の `__bufio_flush_locked` から `write` 経由で ROM の `uart_tx_one_char` に至る。先頭の `jal t0, 0x40034f22` はリンクレジスタが `ra` でないため未対応。ここで後続への `join` を案内していた診断を修正した。`_write_r_console` 単独でも、試した注釈では +0x32 の読み出しに必要な `s0` の型を得られなかった。

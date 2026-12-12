@@ -1433,6 +1433,41 @@ fn the_seek_callback_needs_a_writable_errno_word() {
     let (who, rule, offset, msg) = set_refused(&[(name, text), ("__errno", ann("__errno"))]);
     assert_eq!(who, name);
     assert_eq!((rule, offset), (Rule::Store, Some(0x1a)), "{msg}");
+
+    let caller = mutate(&ann("lseek"), "bytes[4] rw", "bytes[4] ro");
+    let (who, rule, offset, msg) = set_refused(&[
+        ("lseek", caller),
+        (name, ann(name)),
+        ("__errno", ann("__errno")),
+    ]);
+    assert_eq!(who, "lseek");
+    assert_eq!((rule, offset), (Rule::Call, Some(8)), "{msg}");
+    assert!(msg.contains("lent bytes"), "{msg}");
+}
+
+#[test]
+fn a_missing_seek_callee_reports_the_shared_entry_names() {
+    let (_, rule, offset, msg) = set_refused(&[("lseek", ann("lseek"))]);
+    assert_eq!((rule, offset), (Rule::Call, Some(8)), "{msg}");
+    assert!(
+        msg.contains("syscall_not_implemented") && msg.contains("_lseek_r"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn an_indirect_call_with_an_unsupported_link_register_is_refused() {
+    // Replace the final tail jump with jalr t0, 0(a1).
+    let r = flash_variant(5, &[0x82e7, 0x0005]);
+    assert_eq!(
+        (r[0].rule, r[0].offset),
+        (Rule::Profile, Some(0xa)),
+        "{r:?}"
+    );
+    assert!(
+        r[0].msg.contains("jalr t0") && r[0].msg.contains("link register"),
+        "{r:?}"
+    );
 }
 
 #[test]

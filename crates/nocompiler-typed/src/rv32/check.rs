@@ -2045,9 +2045,27 @@ impl Fn {
             Some(n) if n == &self.name => format!(
                 "the call goes to {t:#010x}, this function itself; a recursive call is not supported (the closed set has no cycle)"
             ),
-            Some(n) => format!(
-                "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run, or `--assume {n}=FILE.ann` to assume its contract (the result is then `proved_assuming`)"
-            ),
+            Some(n) => {
+                let mut names: Vec<_> = self
+                    .call_names
+                    .symbols
+                    .iter()
+                    .filter(|(addr, _)| *addr == t)
+                    .map(|(_, name)| name.as_str())
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                if names.len() > 1 {
+                    format!(
+                        "the call goes to {t:#010x}, which is not in the closed set. These symbols share the entry: {}. Use the name matching the contract in `--function NAME --ann FILE.ann` or `--assume NAME=FILE.ann` (the result is then `proved_assuming`)",
+                        names.join(", ")
+                    )
+                } else {
+                    format!(
+                        "the call goes to `{n}` ({t:#010x}), which is not in the closed set: add `--function {n} --ann FILE.ann` so that it is proved in the same run, or `--assume {n}=FILE.ann` to assume its contract (the result is then `proved_assuming`)"
+                    )
+                }
+            }
             None if ROM.contains(&t) => format!(
                 "the call goes to {t:#010x}, in the ROM region ({:#010x}..{:#010x}): give the ROM image (`--rom {}`) and add the ROM function to the set (`--function IMPL --ann FILE.ann`) or assume it (`--assume IMPL=FILE.ann`)",
                 ROM.start,
