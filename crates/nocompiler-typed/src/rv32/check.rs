@@ -1955,17 +1955,61 @@ impl Fn {
                     Ok(c.wrapping_add(off.signed() as u32) & !1)
                 }
                 Some(e) => Err(format!(
-                    "the call goes through {}, whose value {} is not a known constant (a call through a register of unknown value is not supported)",
+                    "{} has value {}, which is not a known constant",
                     reg_name(rs1.0),
                     self.show_lin(&e)
                 )),
-                None => Err(format!(
-                    "the call goes through {}, which has no type here",
-                    reg_name(rs1.0)
-                )),
+                None => Err(format!("{} has no type here", reg_name(rs1.0))),
             },
             _ => Err("not a call".into()),
         }
+    }
+
+    // Only on rejection: distinguish a missing member from an edge the scan
+    // cannot discover, even if the user includes both functions.
+    pub(crate) fn indirect_error(
+        &self,
+        code: &Code,
+        k: usize,
+        s: &Ty,
+        i: &Instr,
+    ) -> Option<Reject> {
+        let Instr::Jalr(rd, ..) = i else { return None };
+        let tail = self.tail_shaped(k, i);
+        if !tail && rd.0 != 1 {
+            return None;
+        }
+        let bad = |msg| Some(Reject::at(Rule::Call, k, msg));
+        let t = match self.call_target(k, s, i) {
+            Ok(t) => t,
+            Err(m) if tail => {
+                return bad(format!(
+                    "cannot resolve this indirect jump as a tail call: {m}. Indirect jumps within a function are unsupported"
+                ));
+            }
+            Err(_) => return None,
+        };
+        if self.callees.iter().any(|c| c.entry == t) {
+            return None;
+        }
+        if tail && ((t.wrapping_sub(self.entry) / 2) as usize) < self.size {
+            return bad(format!(
+                "indirect jump to {t:#010x} within this function is unsupported"
+            ));
+        }
+        if t == self.entry || super::call_sites(code).contains(&(k, t)) {
+            return None;
+        }
+        let name = self
+            .call_names
+            .symbols
+            .iter()
+            .find(|(a, _)| *a == t)
+            .map(|(_, n)| format!(" `{n}`"))
+            .unwrap_or_default();
+        bad(format!(
+            "indirect target{name} ({t:#010x}) is missing from this caller's callee table. The instruction scan cannot discover this edge from the register type alone"
+        ))
     }
 
     /// Why a call to `t` is not to a function of the closed set.
@@ -2611,7 +2655,9 @@ impl Fn {
     /// false only what the type after the call needs is looked for (the record builder).
     fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
         let bad = |m: String| Reject::at(Rule::Call, k, m);
-        let t = self.call_target(k, s, i).map_err(bad)?;
+        let t = self
+            .call_target(k, s, i)
+            .map_err(|m| bad(format!("cannot resolve an indirect call: {m}")))?;
         let Some(c) = self.callees.iter().find(|c| c.entry == t) else {
             return Err(bad(self.outside_msg(t)));
         };
@@ -3299,7 +3345,13 @@ impl Fn {
             None => Ok(()),
             Some(s) => {
                 let r = match fetch(code, k) {
-                    Some(d) => self.rule_at(k, s, &d),
+                    Some(d) => self.rule_at(k, s, &d).map_err(|r| {
+                        if r.rule == Rule::Call {
+                            self.indirect_error(code, k, s, &d.instr).unwrap_or(r)
+                        } else {
+                            r
+                        }
+                    }),
                     None => Err(Reject::at(
                         Rule::Points,
                         k,

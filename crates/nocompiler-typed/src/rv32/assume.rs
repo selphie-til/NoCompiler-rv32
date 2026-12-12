@@ -186,7 +186,7 @@ pub fn screen(
             }
             Instr::Jalr(..) => {
                 return Err(format!(
-                    "the `jalr` at {} is a call or a jump through a register (only `ret` is allowed); it leaves the callee's own region",
+                    "the `jalr` at {} is a call or a jump through a register (only `ret` is allowed); the screen cannot establish its destination",
                     at(*k)
                 ));
             }

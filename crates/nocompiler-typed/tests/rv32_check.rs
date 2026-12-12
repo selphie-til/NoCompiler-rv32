@@ -1419,6 +1419,73 @@ fn a_tail_call_before_the_frame_is_torn_down_is_refused() {
 }
 
 #[test]
+fn a_failed_load_is_reported_before_asking_for_a_join() {
+    let name = "spi_flash_hal_program_page";
+    let (_, rule, off, msg) = set_refused(&[(name, format!("#: fn {name} [] stack 0"))]);
+    assert_eq!((rule, off), (Rule::Load, Some(4)));
+    assert!(msg.contains("a0 has no type"), "{msg}");
+}
+
+#[test]
+fn rom_memset_reports_the_computed_jump_before_asking_for_a_join() {
+    let result = with_rom(&elf(), &[("rom:memset", "#: fn memset [] stack 0")], &[]);
+    let Err((_, Failure::Record { rejects, .. })) = result else {
+        panic!("expected a record rejection");
+    };
+    let r = &rejects[0];
+    assert_eq!((r.rule, r.offset), (Rule::Call, Some(0x36)), "{r:?}");
+    assert!(
+        r.msg.contains("indirect jump") && r.msg.contains("a3"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_register_jump_does_not_imply_an_external_target() {
+    let name = "spi_flash_chip_generic_read_reg";
+    let text = "#: fn spi_flash_chip_generic_read_reg [c,h,t,f]
+#:   in a0: int(c), a2: int
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[4] ro {0: int(t)}
+#:   borrow t ↦ bytes[28] ro {24: int(f)}
+#:   where 4 ∣ c ∧ 4 ∣ h ∧ 4 ∣ t
+#:   stack 64";
+    let (_, rule, off, msg) = set_refused(&[(name, text.to_owned())]);
+    assert_eq!((rule, off), (Rule::Call, Some(8)));
+    assert!(msg.contains("indirect jump") && msg.contains("a5"), "{msg}");
+    assert!(!msg.contains("out of the function"), "{msg}");
+
+    let fixed = text
+        .replace("t,f]", "t]")
+        .replace("int(f)", "int(0x4200626e)");
+    let internal = fixed.replace("0x4200626e", "0x40806394");
+    let (_, rule, off, msg) = set_refused(&[(name, internal)]);
+    assert_eq!((rule, off), (Rule::Call, Some(8)));
+    assert!(msg.contains("0x40806394 within this function"), "{msg}");
+    assert!(!msg.contains("tail call"), "{msg}");
+
+    let (_, rule, off, msg) = set_refused(&[(name, fixed), ("nc_qmul", ann("nc_qmul"))]);
+    assert_eq!((rule, off), (Rule::Call, Some(8)));
+    assert!(
+        msg.contains("nc_qmul") && msg.contains("callee table"),
+        "{msg}"
+    );
+    assert!(!msg.contains("not in the closed set"), "{msg}");
+    assert!(!msg.contains("--function"), "{msg}");
+
+    let target = text
+        .replace("t,f]", "t]")
+        .replace("int(f)", "int(0x40000498)");
+    let set = with_rom(&elf(), &[(name, &target)], &[]).unwrap();
+    let r = &set.members[0].outcome.rejects[0];
+    assert_eq!((r.rule, r.offset), (Rule::Call, Some(8)), "{r:?}");
+    assert!(
+        r.msg.contains("0x40000498") && !r.msg.contains("--rom"),
+        "{r:?}"
+    );
+}
+
+#[test]
 fn a_tail_call_through_a_register_of_unknown_value_is_refused() {
     // `jal x0, mspi_timing_flash_tuning` replaced by `jalr x0, 0(a1)`
     let r = flash_variant(5, &[0x8067, 0x0005]);

@@ -588,7 +588,7 @@ pub fn check_set_rom(
             Failure::Assume {
                 name: n.to_string(),
                 msg: format!(
-                    "no function of the set calls it ({:#010x}); an assumption that nothing uses is refused so that `proved_assuming` lists only contracts the result depends on",
+                    "the instruction scan found no call to it ({:#010x}); an assumption that nothing uses is refused so that `proved_assuming` lists only contracts the result depends on",
                     acodes[j].base
                 ),
             },

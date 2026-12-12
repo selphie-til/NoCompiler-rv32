@@ -2855,7 +2855,9 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         );
         assert_eq!(code, Some(1), "{cmd}: {all}");
         assert!(
-            all.contains("check_lock_nonzero: REJECTED [assume] no function of the set calls it"),
+            all.contains(
+                "check_lock_nonzero: REJECTED [assume] the instruction scan found no call to it"
+            ),
             "{cmd}: {all}"
         );
         // reads and writes `uxSchedulerSuspended` at a constant address, but its signature names no
@@ -2911,7 +2913,7 @@ fn safe_prove_refuses_an_assumed_callee_it_cannot_screen() {
         assert_eq!(code, Some(1), "{cmd}: {all}");
         assert!(
             all.contains(
-                "esp_system_get_time_resolution: REJECTED [assume] no function of the set calls it"
+                "esp_system_get_time_resolution: REJECTED [assume] the instruction scan found no call to it"
             ),
             "{cmd}: {all}"
         );

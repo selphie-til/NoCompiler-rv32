@@ -743,6 +743,7 @@ fn build_tails(
         let mut backs: Vec<(usize, Ty)> = Vec::new();
         let mut types: Vec<(usize, Ty)> = Vec::new();
         let mut stops: BTreeMap<u32, String> = BTreeMap::new();
+        let mut failed_edges = BTreeMap::new();
         for k in &order {
             let d = insn_at[k];
             let inc = incoming.remove(k).unwrap_or_default();
@@ -770,6 +771,28 @@ fn build_tails(
                 None => match inc.as_slice() {
                     [one] => one.clone(),
                     [] => {
+                        // A failed instruction can hide the cause behind a missing edge.
+                        // Only refine the diagnostic once inference already failed.
+                        if let Some(r) = failed_edges.remove(k) {
+                            errs.push(r);
+                            break;
+                        }
+                        // Rank order may visit this point before its physical
+                        // predecessor. Its register type is then still unknown.
+                        if let Some((&prev, d)) = insn_at.range(..*k).next_back()
+                            && let nocompiler_rv::rv32::Instr::Jalr(rd, rs, _) = d.instr
+                            && rd.0 == 0
+                            && matches!(effect(&d.instr), Effect::Reject)
+                            && !super::call_sites(code)
+                                .iter()
+                                .any(|(site, _)| *site == prev)
+                        {
+                            errs.push(Reject::at(Rule::Call, prev, format!(
+                                "the instruction scan cannot resolve this indirect jump through {}. No incoming edge was found at +{:#x}. Indirect jumps within a function are unsupported",
+                                Reg(rs.0).name(), 2 * k
+                            )));
+                            break;
+                        }
                         errs.push(Reject::at(
                             Rule::Annotation,
                             *k,
@@ -824,10 +847,12 @@ fn build_tails(
                     // a call that has no type after it (no such callee, a parameter with no
                     // register) cannot be told apart from dead code below: say it here
                     Err(r) if matches!(effect(&d.instr), Effect::Call) => {
-                        errs.push(r);
+                        errs.push(f0.indirect_error(code, *k, &ty, &d.instr).unwrap_or(r));
                         break;
                     }
-                    Err(_) => {}
+                    Err(r) => {
+                        failed_edges.insert(k + usize::from(d.len) / 2, r);
+                    }
                 }
             }
             types.push((*k, ty));
