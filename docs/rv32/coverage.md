@@ -1125,6 +1125,45 @@ U22 の後と比べると、周辺レジスタが 8 から 13、読み出した�
 
 `RULE:jal-link` も取り除いた 649 の外には 202 が残り、そのうち 164 は 14 関数の呼び出しの循環に着く。`esp_log`、`esp_log_impl_lock`、`esp_log_impl_lock_timeout`、`esp_log_is_tag_loggable`、`esp_log_level_get_timeout`、`log_level_get`、`xQueueCreateMutex`、`xQueueGenericCreate`、`pvPortMalloc`、`heap_caps_malloc`、`heap_caps_malloc_base`、`heap_caps_aligned_alloc_base`、`esp_heap_adjust_alignment_to_hw`、`esp_cache_get_alignment` が互いを呼ぶ（ログの錠を作る経路がヒープを呼び、ヒープの失敗の経路がログを呼ぶ）。循環の関数は自分の阻害要因を持たない。検査器は互いを呼ぶ関数の集合を `REJECTED [set]` で拒否し、模型も循環を受理しない（最小不動点）。`--rom` なしの 199 のうち 164 も同じ循環に着く。U22 の後の記述（「根のない関数は 0」）は `--rom` で `RULE:jal-link` を残したときの数で、`RULE:jal-link` を取り除くと循環が次の壁として現れる。残りの 38 は、自分の阻害要因が族の外にある 16 関数（上の表の 2 行目から 4 行目）と、それに着く関数である。着く先は `PROFILE:illegal`（13。そのうち 11 は、`unimp` を持つ `mmu_hal_map_region` を通る）、自分を呼ぶ再帰（8、`regdma_link_recursive_impl` と ROM の `qsort`）、行き先の分からない呼び出し（1）である。
 
+## U24 の後
+
+2026-12-12。U24b（`3b3895a6`）で `scripts/rv32/coverage.py --rom tests/rv32/fixtures/esp32c61_rev100_rom.elf` を再実行した。ファームウェアの異なる入口 851 件のうち、模型の候補は U23 と同じ 302 件だった。[U24](u24-kernel-speed-design.md) は、既に Rust が受理できた関数の Lean による検査を短縮した。
+
+次の 9 集合は Windows 上の `safe prove --mem 16G` で検証した。判定は各行の先頭関数について、対応する `.ann` の入口契約の下で成り立つ。関数数には ROM の関数とジャンプ表の入口も含む。集合間の重複がある。
+
+| 先頭関数 | 集合内の関数数 | 判定 |
+| --- | ---: | --- |
+| `nc_sum`（比較用） | 1 | `proved` |
+| `pvt_func_enable` | 4 | `proved_may_loop` |
+| `pvt_auto_dbias_init` | 4 | `proved_may_loop` |
+| `rtc_clk_cpu_freq_to_pll_160_mhz` | 10 | `proved_may_loop` |
+| `pmu_lp_system_init` | 1 | `proved_may_stop` |
+| `pmu_hp_system_init` | 1 | `proved_may_stop` |
+| `psa_free_key_slot` | 1 | `proved` |
+| `esp_task_wdt_impl_timer_feed`（範囲と整除） | 7 | `proved` |
+| `esp_task_wdt_impl_timer_feed`（選言） | 7 | `proved` |
+
+`proved_may_loop` は終了を保証しない。`proved_may_stop` は指定した停止先への到達を許す。PMU の 2 関数と `rtc_clk_cpu_freq_to_pll_160_mhz` の停止先は `abort` と `__assert_func` である。後者の表示は `proved_may_loop` が優先される。いずれの集合も `--assume` は使っていない。
+
+`psa_free_key_slot` の入口は `0 ≤ n ≤ 22` とした。22 は直接 0 を返す。23 以上のエラー経路は対象外である。`pmu_hp_system_init` が借りる `q0`〜`q4` は順に 12、16、4、12、8 バイトで、ELF の `hp_power.6`、`hp_clock.5`、`hp_digital.4`、`hp_analog.3`、`hp_retention.2` の各サイズを 3 モードで割った値に合う。
+
+最後の 2 行は同じ 7 関数に対する別々の契約である。タイマーの基底番地 `d` を、一方は `0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 0x1000 ∣ d`、他方は `d = 0x60008000 ∨ d = 0x60009000` と書いた。どちらも TIMG0 と TIMG1 の両方を含む。
+
+### U24c の再実行
+
+リポジトリのルートから実行する。入力は [フィクスチャ](../../tests/rv32/fixtures/) の `esp32c61.elf`、`esp32c61_rev100_rom.elf` と関数ごとの `.ann`。タイマーの 2 組には `.timg1-range.ann` と `.timg1-disj.ann` を使う。`psa_free_key_slot.ann` は U15 の記録と逆アセンブルから再構成した契約である。
+
+```sh
+(cd lean && lake build NoCompiler)
+export NOCOMPILER_REQUIRE_RV32_ORACLES=1
+cargo test --locked --release -p nocompiler-cli --test rv32 safe_prove_proves_firmware_functions -- --exact
+cargo test --locked --release -p nocompiler-cli --test rv32 u24 -- --include-ignored --test-threads=1
+```
+
+PowerShell では最初の 2 行を `Push-Location lean; lake build NoCompiler; Pop-Location` と `$env:NOCOMPILER_REQUIRE_RV32_ORACLES = '1'` に置き換える。Windows で上の模型も再計測するときは `$env:TMPDIR = $env:TEMP` を設定する。
+
+[CLI テスト](../../crates/nocompiler-cli/tests/rv32.rs) の既存の比較用関数は `nc_sum`。追加の 8 集合はすべて通常の `safe check` で検査する。うち 5 集合は CI の `core` でも `safe prove --mem 4G` を実行する。`pmu_hp_system_init`、`pvt_auto_dbias_init`、`rtc_clk_cpu_freq_to_pll_160_mhz` の 3 集合は上の `--include-ignored` で 16 GiB 上限の証明も実行する。各集合の全関数について判定と公理の一覧を照合する。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
