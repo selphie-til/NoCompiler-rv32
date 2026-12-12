@@ -1,0 +1,10 @@
+# esp32c61.elf, 0x408006ea. Reads the eFuse at 0x600b4830 and accumulates
+# the parity of bits 25:23. The loop carries its remaining bits in a5 and its
+# accumulator in a0. The checker gives srli a result bound, so this contract
+# checks safety with a partial signature.
+#: partial fn efuse_hal_flash_encryption_enabled []
+#:   out a0: int
+#:   stack 0
+
+[at .Lefuse_hal_flash_encryption_enabled_10]
+#: inv a5: int, a0: int

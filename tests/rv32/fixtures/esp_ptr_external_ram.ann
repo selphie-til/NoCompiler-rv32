@@ -1,0 +1,6 @@
+# esp32c61.elf, 0x408030f6. The external RAM predicate in this build returns
+# zero for every address and uses only registers.
+#: fn esp_ptr_external_ram [p]
+#:   in a0: int(p)
+#:   out a0: int(0)
+#:   stack 0
