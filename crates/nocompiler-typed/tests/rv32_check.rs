@@ -1721,6 +1721,30 @@ fn an_indirect_target_must_name_an_eligible_site_and_callee() {
 }
 
 #[test]
+fn an_indirect_poll_target_does_not_authorize_the_preceding_mspi_store() {
+    // The +64 word matches the initial esp_flash_default_host table at
+    // 0x40807704. The entry contract must supply it, even on a mutable host.
+    let caller = "spi_flash_hal_resume";
+    let callee = "spi_flash_hal_poll_cmd_done";
+    let text = "#: partial fn spi_flash_hal_resume [p,t]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[8] ro {0: int(t), 4: int(0x60003000)}
+#:   borrow t ↦ bytes[68] ro {64: int(0x408024d2)}
+#:   where 4 ∣ p ∧ 4 ∣ t
+#:   stack 0
+[at .Lspi_flash_hal_resume_12]
+#: target spi_flash_hal_poll_cmd_done";
+    let set = check_set(&elf(), &[(caller, text), (callee, &ann(callee))]).unwrap();
+    let resume = &set.members[0];
+    assert_eq!(resume.record.callees[0].name, callee);
+    assert!(set.members[1].outcome.accepted());
+    resume.record.instr(&resume.code, 0x12 / 2).unwrap();
+    let r = &resume.outcome.rejects[0];
+    assert_eq!((r.rule, r.offset), (Rule::Store, Some(0xa)), "{r:?}");
+    assert!(r.msg.contains("MSPI1"), "{r:?}");
+}
+
+#[test]
 fn an_indirect_rom_target_can_use_a_stub_of_a_closed_member() {
     let elf = elf();
     let callee = "rom:Cache_Get_Line_Size";
