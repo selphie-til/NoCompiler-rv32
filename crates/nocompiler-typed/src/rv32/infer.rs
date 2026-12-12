@@ -35,7 +35,7 @@ use super::check::{
 use crate::formula::Formula;
 use crate::isa::Reg;
 use crate::lin::{Lin, Names, Var};
-use crate::sig::{self, Scope};
+use crate::sig::{self, CapKind, Scope};
 use crate::syntax::{Annot, SInv, SRegTy, parse_annot_for};
 use crate::target::Target;
 use nocompiler_rv::rv32::Decoded;
@@ -241,18 +241,154 @@ pub fn build_as(
         stop_table,
         false,
     );
-    if stop_table.is_empty() || plain.as_ref().is_ok_and(|f| f.stops.is_empty()) {
-        return plain.map(with_callee_stops);
-    }
-    let ended = build_tails(
-        code, name, sig_name, ann, callees, call_names, stop_table, true,
-    );
-    let f = if ended.is_ok() || plain.is_err() {
-        ended
-    } else {
+    let inferred = if stop_table.is_empty() || plain.as_ref().is_ok_and(|f| f.stops.is_empty()) {
         plain
+    } else {
+        let ended = build_tails(
+            code, name, sig_name, ann, callees, call_names, stop_table, true,
+        );
+        if ended.is_ok() || plain.is_err() {
+            ended
+        } else {
+            plain
+        }
     };
-    f.map(with_callee_stops)
+    inferred.map(|mut f| {
+        prune_dead_facts(&mut f, code);
+        with_callee_stops(f)
+    })
+}
+
+/// The sole variable of bounds satisfied at zero. Even a dead variable's divisibility
+/// fact can supply a witness for a different variable in STy.factCands.
+fn zero_witness(fact: &Formula) -> Option<Var> {
+    let expr = match fact {
+        Formula::Ge(e) if e.konst >= 0 => e,
+        Formula::And(fs) => {
+            let (first, rest) = fs.split_first()?;
+            let v = zero_witness(first)?;
+            return rest.iter().all(|f| zero_witness(f) == Some(v)).then_some(v);
+        }
+        _ => return None,
+    };
+    if expr.terms.len() == 1 {
+        expr.vars().next()
+    } else {
+        None
+    }
+}
+
+fn point_live_vars(ty: &Ty) -> BTreeSet<Var> {
+    let mut live = ty
+        .regs
+        .iter()
+        .flat_map(|(_, e)| e.vars())
+        .chain(ty.slots.iter().flat_map(|(_, e)| e.vars()))
+        .collect();
+    for fact in &ty.facts {
+        if zero_witness(fact).is_none() {
+            fact.vars(&mut live);
+        }
+    }
+    live
+}
+
+fn prune_dead_facts(f: &mut Fn, code: &Code) {
+    let sig = &f.sig;
+    let mut protected: BTreeSet<_> = f.protected_vars().into_iter().collect();
+    protected.extend(sig.out_vars.iter().copied());
+    protected.extend(sig.ins.iter().chain(&sig.outs).flat_map(|(_, e)| e.vars()));
+    for fact in sig.pre.iter().chain(&sig.post) {
+        fact.vars(&mut protected);
+    }
+    for cap in sig.borrow.iter().chain(&sig.take).chain(&sig.give) {
+        cap.guard.vars(&mut protected);
+        if let CapKind::Bytes {
+            base,
+            len,
+            fields,
+            u8s,
+            ..
+        } = &cap.kind
+        {
+            protected.extend(base.vars().chain(len.vars()));
+            protected.extend(fields.values().chain(u8s.values()).flat_map(Lin::vars));
+        }
+        protected.extend(
+            cap.out_fields
+                .iter()
+                .flat_map(|fs| fs.values())
+                .flat_map(Lin::vars),
+        );
+    }
+    for l in &f.loops {
+        protected.extend(l.vars.iter().copied().chain(l.meas.vars()));
+    }
+
+    let mut pending = Vec::new();
+    let mut removable: Vec<BTreeSet<_>> = f
+        .types
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| {
+            let mut live = point_live_vars(ty);
+            let mut dead = BTreeSet::new();
+            for v in ty.facts.iter().filter_map(zero_witness) {
+                if protected.contains(&v) {
+                    live.insert(v);
+                } else if !live.contains(&v) {
+                    dead.insert(v);
+                }
+            }
+            pending.extend(live.into_iter().map(|v| (i, v)));
+            dead
+        })
+        .collect();
+    if removable.iter().all(BTreeSet::is_empty) {
+        return;
+    }
+
+    let mut predecessors = vec![Vec::new(); f.types.len()];
+    for (i, (k, ty)) in f.types.iter().enumerate() {
+        let Some(d) = fetch(code, *k) else { continue };
+        let effect = effect(&d.instr);
+        let next = k + usize::from(d.len) / 2;
+        let target = |off| target_of(f.entry, f.size, *k, off);
+        let successors = match effect {
+            Effect::Branch(_, _, _, off) => [Some(next), target(off)],
+            Effect::Jump(off) => [target(off), None],
+            Effect::Ret | Effect::Reject => [None, None],
+            _ => [Some(next), None],
+        };
+        // Edge instantiation may lack a register to recover a fresh ID, or misidentify
+        // overlapping IDs when a call produces several results. Preserve freshAt when a
+        // successor needs one of these results.
+        let fresh_base = matches!(
+            effect,
+            Effect::Call | Effect::Write(0, _) | Effect::Load(_, 0, _, _)
+        )
+        .then(|| Var(ty.max_var()))
+        .filter(|max| max.0 >= f.fresh && removable[i].contains(max));
+        for kp in successors.into_iter().flatten() {
+            if let Ok(j) = f.types.binary_search_by_key(&kp, |(k, _)| *k) {
+                predecessors[j].push((i, fresh_base));
+            }
+        }
+    }
+
+    while let Some((j, needed)) = pending.pop() {
+        for &(i, fresh_base) in &predecessors[j] {
+            let needed = fresh_base.filter(|max| needed > *max).unwrap_or(needed);
+            if removable[i].remove(&needed) {
+                pending.push((i, needed));
+            }
+        }
+    }
+    for ((_, ty), dead) in f.types.iter_mut().zip(removable) {
+        // Every dropped variable is absent from the retained facts and can be set to zero.
+        ty.facts
+            .retain(|fact| zero_witness(fact).is_none_or(|v| !dead.contains(&v)));
+    }
 }
 
 /// (Unit U20c) The record with its callees' stops added to its own (`Prog.okAS` asks a callee's
@@ -860,5 +996,261 @@ fn annotated_ty(
         regs,
         facts: r.facts.clone(),
         slots,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rv32::{ann, lean};
+    use crate::sig::SigCap;
+    use crate::syntax::Mode;
+
+    fn unpruned(code: &Code, name: &str, text: &str) -> Fn {
+        let ann = ann::parse(text, name).unwrap();
+        build_tails(
+            code,
+            name,
+            name,
+            &ann,
+            vec![],
+            CallNames::default(),
+            &[],
+            false,
+        )
+        .unwrap()
+    }
+
+    fn var(n: u32) -> Lin {
+        Lin::var(Var(n))
+    }
+
+    #[test]
+    fn only_isolated_zero_witnessed_facts_are_removed() {
+        let code = Code {
+            base: 0x4200_0000,
+            halves: vec![0x8082],
+        };
+        let mut f = unpruned(&code, "f", "#: fn f [] stack 0\n");
+        f.sig.params = vec![Var(100)];
+        f.sig.ins = vec![(Reg(10), var(101))];
+        f.sig.out_vars = vec![Var(102)];
+        f.sig.outs = vec![(Reg(10), var(103))];
+        f.sig.pre = vec![Formula::Ge(var(104))];
+        f.sig.post = vec![Formula::Ge(var(105))];
+        f.sig.borrow = vec![SigCap {
+            guard: Formula::Ge(var(106)),
+            kind: CapKind::Bytes {
+                base: var(107),
+                len: var(108),
+                mode: Mode::Ro,
+                heap: false,
+                fields: BTreeMap::from([(0, var(109))]),
+                u8s: BTreeMap::from([(4, var(110))]),
+            },
+            out_fields: Some(BTreeMap::from([(0, var(111))])),
+        }];
+        f.loops = vec![Loop {
+            head: 0,
+            last: 0,
+            vars: vec![Var(112)],
+            meas: var(113),
+            spin: false,
+        }];
+        let kept_entry = f.reg_var[0].1;
+        let bounds: Vec<_> = (100..=125)
+            .chain([kept_entry.0])
+            .map(|v| Formula::Ge(var(v)))
+            .collect();
+        let retained = vec![
+            Formula::Ge(var(116).add(&var(117)).unwrap()),
+            Formula::Ge(var(118).add_const(-1).unwrap()),
+            Formula::Ge(var(119).scale(-1).unwrap().add_const(-1).unwrap()),
+            Formula::Eq(var(120).add_const(-3).unwrap()),
+            Formula::And(vec![
+                Formula::Ge(var(121).add_const(-1).unwrap()),
+                Formula::Ge(var(121).scale(-1).unwrap()),
+            ]),
+            Formula::Not(Box::new(Formula::Ge(var(122)))),
+            Formula::Or(vec![Formula::Ge(var(123)), Formula::Ge(var(124))]),
+            Formula::Dvd(4, var(125).add_const(1).unwrap()),
+            Formula::Dvd(4, var(128)),
+            Formula::Ge(var(128)),
+        ];
+        let mut facts = bounds.clone();
+        facts.extend(retained.iter().cloned());
+        facts.extend([
+            Formula::Ge(var(126)),
+            Formula::le(&var(126), &Lin::konst((1 << 32) - 1)).unwrap(),
+            Formula::And(vec![
+                Formula::le(&Lin::konst(-(1 << 31)), &var(127)).unwrap(),
+                Formula::Ge(var(127)),
+            ]),
+        ]);
+        f.types = vec![(
+            0,
+            Ty {
+                regs: vec![(10, var(114))],
+                facts,
+                slots: vec![(-4, var(115))],
+            },
+        )];
+
+        prune_dead_facts(&mut f, &code);
+
+        assert_eq!(f.types[0].1.facts, [bounds, retained].concat());
+        assert!(f.dead(&f.types[0].1));
+    }
+
+    #[test]
+    fn divisibility_witnesses_survive_register_overwrites() {
+        // li a1,0; andi a1,a1,3; li a1,0; nop; then fall through or loop.
+        let prefix = [0x0593, 0, 0xf593, 0x0035, 0x0593, 0, 0x0013, 0];
+        let straight = [0x0013, 0, 0x8067, 0];
+        let looping = [0x2673, 0xc000, 0x1ee3, 0xfe06, 0x8067, 0]; // rdcycle a2; bnez a2,-4; ret
+        for (tail, text) in [
+            (
+                &straight[..],
+                "#: fn f [] out a1: int(0) where 4 | q stack 0\n",
+            ),
+            (
+                &straight[..],
+                "#: fn f [] stack 0\n[at .Lf_10]\n#: join [q] where 4 | (q + 4)\n",
+            ),
+            (
+                &looping[..],
+                "#: partial fn f [] stack 0\n[at .Lf_10]\n#: inv [q] where 4 | q\n",
+            ),
+        ] {
+            let code = Code {
+                base: 0x4200_0000,
+                halves: [&prefix[..], tail].concat(),
+            };
+            assert!(unpruned(&code, "f", text).check(&code).accepted());
+            let checked = crate::rv32::check_code(code, "f", text).unwrap();
+            assert!(
+                checked.outcome.accepted(),
+                "{text}: {:?}",
+                checked.outcome.rejects
+            );
+        }
+    }
+
+    #[test]
+    fn overwriting_unknown_words_shrinks_the_checked_export() {
+        let mut halves = [0x2573, 0xc000, 0x4501].repeat(32); // rdcycle a0; li a0, 0
+        halves.extend([0x2573, 0xc000, 0x8082]); // rdcycle a0; ret
+        let code = Code {
+            base: 0x4200_0000,
+            halves,
+        };
+        let name = "reads";
+        let text = "#: fn reads [] out a0: int stack 0\n";
+        let before = unpruned(&code, name, text);
+        let checked = crate::rv32::check_code(code, name, text).unwrap();
+        assert!(checked.outcome.accepted(), "{:?}", checked.outcome.rejects);
+        let after = &checked.record;
+        let point = 3;
+        assert!(
+            after.fresh_at(after.ty_at(point).unwrap())
+                < before.fresh_at(before.ty_at(point).unwrap())
+        );
+        let export = |f: &Fn| {
+            let outcome = f.check(&checked.code);
+            assert!(outcome.accepted(), "{:?}", outcome.rejects);
+            lean::module(f, &checked.code, &outcome, None, "Export")
+        };
+        assert!(export(after).len() * 2 < export(&before).len());
+    }
+
+    #[test]
+    fn an_overwritten_word_does_not_shift_a_calls_result_variables() {
+        check_call_after_discard(&[0x0001]); // nop
+    }
+
+    #[test]
+    fn a_discarded_csr_read_does_not_shift_a_calls_result_variables() {
+        check_call_after_discard(&[0x2073, 0xc000]); // rdcycle zero
+    }
+
+    #[test]
+    fn a_discarded_load_does_not_shift_a_calls_result_variables() {
+        check_call_after_discard(&[0x2003, 0x0041]); // lw zero, 4(sp)
+    }
+
+    #[test]
+    fn a_chain_of_discarded_reads_does_not_shift_a_calls_result_variables() {
+        // rdcycle zero; nop; lw zero, 4(sp); nop
+        check_call_after_discard(&[0x2073, 0xc000, 0x0001, 0x2003, 0x0041, 0x0001]);
+    }
+
+    fn check_call_after_discard(discard: &[u16]) {
+        // Save ra, rdcycle a2, li a2, 0, discard, call, restore ra and sp, ret.
+        let mut halves = vec![0x1141, 0xc606, 0x2673, 0xc000, 0x4601];
+        halves.extend_from_slice(discard);
+        halves.extend([0x00ef, 0x00a0, 0x40b2, 0x0141, 0x8082]);
+        let code = Code {
+            base: 0x4200_0000,
+            halves,
+        };
+        let entry = code.base + 2 * code.halves.len() as u32;
+        let callee_ann = ann::parse(
+            "#: fn callee [] out a0: int(2x), a1: int(2y) stack 0",
+            "callee",
+        )
+        .unwrap();
+        let callee = Callee {
+            name: "callee".into(),
+            entry,
+            sig: signature("callee", &callee_ann).unwrap(),
+            dom: vec![(entry, 6)],
+            stops: vec![],
+            keeps: None,
+        };
+        let ann = ann::parse("#: fn caller [] stack 16", "caller").unwrap();
+        let before = build_tails(
+            &code,
+            "caller",
+            "caller",
+            &ann,
+            vec![callee.clone()],
+            CallNames::default(),
+            &[],
+            false,
+        )
+        .unwrap()
+        .check(&code);
+        assert!(before.accepted(), "unpruned: {:?}", before.rejects);
+        let f = build_in(&code, "caller", &ann, vec![callee], CallNames::default()).unwrap();
+        let outcome = f.check(&code);
+        assert!(outcome.accepted(), "{:?}", outcome.rejects);
+    }
+
+    #[test]
+    fn an_overwritten_word_does_not_shift_a_fact_only_result() {
+        let code = Code {
+            base: 0x4200_0000,
+            // rdcycle a2; li a2, 0; andi zero, a0, 3; ret
+            halves: vec![0x2673, 0xc000, 0x4601, 0x7013, 0x0035, 0x8082],
+        };
+        let text = "#: fn f [p] in a0: int(p) where 4 | (p - 8) stack 0\n\
+                    [at .Lf_0]\n#: join [] a0: int(p) where 4 | (p - 8)\n";
+        let checked = crate::rv32::check_code(code, "f", text).unwrap();
+        assert!(checked.outcome.accepted(), "{:?}", checked.outcome.rejects);
+    }
+
+    #[test]
+    fn nc_sum_exports_the_same_bytes() {
+        let elf = include_bytes!("../../../../tests/rv32/fixtures/esp32c61.elf");
+        let text = include_str!("../../../../tests/rv32/fixtures/nc_sum.ann");
+        let code = nocompiler_rv::rv32_elf::function(elf, "nc_sum").unwrap();
+        let before = unpruned(&code, "nc_sum", text);
+        let checked = crate::rv32::check_function(elf, "nc_sum", text).unwrap();
+        let export = |f: &Fn| {
+            let outcome = f.check(&code);
+            assert!(outcome.accepted(), "{:?}", outcome.rejects);
+            lean::module(f, &code, &outcome, None, "Export")
+        };
+        assert_eq!(export(&checked.record), export(&before));
     }
 }
