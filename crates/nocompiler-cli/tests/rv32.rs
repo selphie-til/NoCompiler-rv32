@@ -4970,3 +4970,225 @@ fn safe_prove_proves_callers_of_partial_callees() {
         );
     }
 }
+
+struct U24Fixture {
+    members: &'static [(&'static str, &'static str)],
+    with_rom: bool,
+    ann_suffix: &'static str,
+}
+
+impl U24Fixture {
+    fn args(&self, action: &str) -> Vec<String> {
+        let mut args = vec!["safe".into(), action.into(), fixture_elf()];
+        if self.with_rom {
+            args.extend(["--rom".into(), rom_elf()]);
+        }
+        for &(name, _) in self.members {
+            if !name.starts_with("__call_") {
+                args.extend([
+                    "--function".into(),
+                    name.into(),
+                    "--ann".into(),
+                    fixture_ann(&format!("{name}{}", self.ann_suffix)),
+                ]);
+            }
+        }
+        args
+    }
+
+    fn label(&self) -> String {
+        format!("{}{}", self.members[0].0, self.ann_suffix)
+    }
+}
+
+const U24_TIMG_MEMBERS: &[(&str, &str)] = &[
+    ("esp_task_wdt_impl_timer_feed", "proved"),
+    ("wdt_hal_write_protect_disable", "proved"),
+    ("wdt_hal_feed", "proved"),
+    ("wdt_hal_write_protect_enable", "proved"),
+    ("__call_wdt_hal_write_protect_disable", "proved"),
+    ("__call_wdt_hal_write_protect_enable", "proved"),
+    ("__call_wdt_hal_feed", "proved"),
+];
+
+const U24_CI_FIXTURES: &[U24Fixture] = &[
+    U24Fixture {
+        members: &[("psa_free_key_slot", "proved")],
+        with_rom: false,
+        ann_suffix: "",
+    },
+    U24Fixture {
+        members: &[("pmu_lp_system_init", "proved_may_stop")],
+        with_rom: false,
+        ann_suffix: "",
+    },
+    U24Fixture {
+        members: &[
+            ("pvt_func_enable", "proved_may_loop"),
+            ("efuse_hal_blk_version", "proved"),
+            ("ets_delay_us", "proved_may_loop"),
+            ("__call_ets_delay_us", "proved_may_loop"),
+        ],
+        with_rom: true,
+        ann_suffix: "",
+    },
+    // The two contracts encode the same timer bases as equalities or a page-aligned range.
+    U24Fixture {
+        members: U24_TIMG_MEMBERS,
+        with_rom: true,
+        ann_suffix: ".timg1-disj",
+    },
+    U24Fixture {
+        members: U24_TIMG_MEMBERS,
+        with_rom: true,
+        ann_suffix: ".timg1-range",
+    },
+];
+
+const U24_LARGE_FIXTURES: &[U24Fixture] = &[
+    U24Fixture {
+        members: &[("pmu_hp_system_init", "proved_may_stop")],
+        with_rom: false,
+        ann_suffix: "",
+    },
+    U24Fixture {
+        members: &[
+            ("pvt_auto_dbias_init", "proved_may_loop"),
+            ("efuse_hal_blk_version", "proved"),
+            ("ets_delay_us", "proved_may_loop"),
+            ("__call_ets_delay_us", "proved_may_loop"),
+        ],
+        with_rom: true,
+        ann_suffix: "",
+    },
+    U24Fixture {
+        members: &[
+            ("rtc_clk_cpu_freq_to_pll_160_mhz", "proved_may_loop"),
+            ("pvt_func_enable", "proved_may_loop"),
+            ("pvt_auto_dbias_init", "proved_may_loop"),
+            ("charge_pump_init", "proved"),
+            ("charge_pump_enable", "proved"),
+            ("efuse_hal_blk_version", "proved"),
+            ("ets_update_cpu_frequency", "proved"),
+            ("ets_delay_us", "proved_may_loop"),
+            ("__call_ets_update_cpu_frequency", "proved"),
+            ("__call_ets_delay_us", "proved_may_loop"),
+        ],
+        with_rom: true,
+        ann_suffix: "",
+    },
+];
+
+fn prove_u24_fixtures(test: &str, fixtures: &[U24Fixture], mem: &str) {
+    let Some(lake) = common::lake_or_skip(test) else {
+        return;
+    };
+    let dir = Scratch::new(&format!("u24-prove-{mem}"));
+    let probe = dir.path("probe.lean");
+    std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
+    let built = Command::new(&lake)
+        .args(["env", "lean"])
+        .arg(&probe)
+        .current_dir(root().join("lean"))
+        .output()
+        .unwrap();
+    if !built.status.success() {
+        common::rv32_missing(
+            test,
+            "the built Lean project (cd lean && lake build NoCompiler)",
+        );
+        return;
+    }
+    let axioms = serde_json::json!(["propext", "Classical.choice", "Quot.sound"]);
+    let timer_writes = serde_json::json!(["TIMG0", "TIMG1"]);
+    for fixture in fixtures {
+        let label = fixture.label();
+        let rows = dir.path(&format!("{label}.jsonl"));
+        let args = fixture.args("prove");
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend(["--mem", mem, "--timeout", "180", "--out", &rows]);
+        let out = nc(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&rows)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), fixture.members.len(), "{label}: {rows:?}");
+        for &(name, status) in fixture.members {
+            let row = rows
+                .iter()
+                .find(|row| row["function"] == name)
+                .unwrap_or_else(|| panic!("{label}: missing proof row for {name}: {rows:?}"));
+            assert_eq!(row["target"], "riscv32", "{label}: {row}");
+            assert_eq!(row["result"], status, "{label}: {row}");
+            assert_eq!(row["axioms"], axioms, "{label}: {row}");
+            if matches!(
+                name,
+                "pmu_lp_system_init" | "pmu_hp_system_init" | "rtc_clk_cpu_freq_to_pll_160_mhz"
+            ) {
+                let stops = serde_json::json!([
+                    {"name": "abort", "address": "0x40803fc0"},
+                    {"name": "__assert_func", "address": "0x40804036"}
+                ]);
+                assert_eq!(row["stops"], stops, "{label}: {row}");
+            } else {
+                assert!(row.get("stops").is_none(), "{label}: {row}");
+            }
+            if name.starts_with("wdt_hal_") {
+                assert_eq!(row["peripherals"]["writes"], timer_writes, "{label}: {row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn safe_check_checks_u24_firmware_fixtures() {
+    for fixture in U24_CI_FIXTURES.iter().chain(U24_LARGE_FIXTURES) {
+        let args = fixture.args("check");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = nc(&args);
+        let text = stdout(&out);
+        let label = fixture.label();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: {text}{}",
+            stderr(&out)
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), fixture.members.len(), "{label}: {text}");
+        for &(name, _) in fixture.members {
+            let prefix = format!("{name}: checked (");
+            assert!(
+                lines.iter().any(|line| line.starts_with(&prefix)),
+                "{label}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn safe_prove_proves_u24_firmware_fixtures() {
+    prove_u24_fixtures(
+        "safe_prove_proves_u24_firmware_fixtures",
+        U24_CI_FIXTURES,
+        "4G",
+    );
+}
+
+#[test]
+#[ignore = "large U24 Lean proofs use up to 16 GiB outside the 4 GiB CI budget"]
+fn safe_prove_proves_large_u24_firmware_fixtures() {
+    prove_u24_fixtures(
+        "safe_prove_proves_large_u24_firmware_fixtures",
+        U24_LARGE_FIXTURES,
+        "16G",
+    );
+}
