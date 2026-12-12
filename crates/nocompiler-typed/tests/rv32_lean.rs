@@ -646,19 +646,18 @@ fn record(elf: &[u8], name: &str, ann: &str) -> Result<nocompiler_typed::rv32::C
 fn messages(output: &str) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     for l in output.lines() {
-        let mut parts = l.splitn(4, ':');
-        let header = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(_), Some(line), Some(col), Some(rest))
-                if col.chars().all(|c| c.is_ascii_digit())
-                    && !col.is_empty()
-                    && ["error", "warning", "info"]
-                        .iter()
-                        .any(|k| rest.trim_start().starts_with(k)) =>
+        let header = l.split_once(": ").and_then(|(location, msg)| {
+            if !["error", "warning", "info"]
+                .iter()
+                .any(|k| msg.trim_start().starts_with(k))
             {
-                line.parse::<usize>().ok()
+                return None;
             }
-            _ => None,
-        };
+            let mut parts = location.rsplitn(3, ':');
+            parts.next()?.parse::<usize>().ok()?;
+            let line = parts.next()?.parse::<usize>().ok()?;
+            parts.next().map(|_| line)
+        });
         match (header, out.last_mut()) {
             (Some(n), _) => out.push((n, l.to_string())),
             (None, Some(last)) => {
@@ -669,6 +668,16 @@ fn messages(output: &str) -> Vec<(usize, String)> {
         }
     }
     out
+}
+
+#[test]
+fn diagnostics_keep_line_numbers_across_drive_letters() {
+    let first = r"C:\proofs\Batch.lean:17:4: error: failed";
+    let second = "/tmp/Batch.lean:23:0: warning: unused";
+    assert_eq!(
+        messages(&format!("{first}\n  goal: False\n{second}")),
+        vec![(17, format!("{first}\n  goal: False")), (23, second.into())]
+    );
 }
 
 /// Several generated modules in one Lean file (each in its own namespace, so one `import` and one
