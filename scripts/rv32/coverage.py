@@ -4,7 +4,7 @@
 Run from anywhere, with isolated mode:
 
     python3 -I scripts/rv32/coverage.py [ELF] [--rom ROM.elf] [--no-build] [--dump FILE] [--json OUT]
-                                          [--list FAMILY] [--show NAME ...]
+                                          [--list FAMILY] [--show NAME ...] [--indirect]
 
 It builds and runs `crates/nocompiler-rv/examples/rv32_dump.rs`, which reads the ELF with the same
 decoder as the checker and the Lean model (`nocompiler_rv::rv32`), then classifies every function.
@@ -261,6 +261,7 @@ RULE_ROP = {"add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"
             "mulhsu", "mulhu", "div", "divu", "rem", "remu"}
 
 # The groups of blockers that one new rule would remove, for the ranking. Patterns are fnmatch.
+INDIRECT = ["CALL:reg", "JUMP:*"]
 GROUPS = [
     ("peripheral loads the checker refuses (indexed, not a word)", ["PERIPH:load"]),
     ("peripheral stores the checker refuses (indexed, not a word)", ["PERIPH:store"]),
@@ -272,7 +273,7 @@ GROUPS = [
     ("globals, all that remain", ["GLOBAL:*"]),
     ("writes to gp", ["GP:*"]),
     ("ROM callee contracts", ["CALL:rom", "TAIL:rom"]),
-    ("register calls and jump tables", ["CALL:reg", "JUMP:*"]),
+    ("register calls and jump tables", INDIRECT),
     ("noreturn callees that are no stop (ROM, esp_restart, panic path, callees that always stop)", ["CALL:noreturn"]),
     ("stack address escaping (Frame.addr)", ["FRAME:addr-escape"]),
     ("lending a callee what U22 does not (all CALLEE:cap-*)", ["CALLEE:cap-*"]),
@@ -770,6 +771,7 @@ class Unit:
         self.own = set()
         self.reasons = defaultdict(list)  # blocker -> a few (pc, text)
         self.calls = []  # (pc, target or None, kind)
+        self.indirect_jumps = []
         self.tails = []
         self.mem = Counter()  # access class -> count
         self.noreturn = False
@@ -1365,7 +1367,8 @@ def classify(world, u, noreturn_addrs):
     # control
     for pc, why in ev["ctrl"]:
         u.block("CTRL:out", pc, why)
-    for pc in ev["jumpreg"]:
+    u.indirect_jumps = ev["jumpreg"]
+    for pc in u.indirect_jumps:
         u.block("JUMP:reg", pc)
     if any(i.pc + i.imm <= i.pc for i in insns if i.kind in ("br",) or (i.kind == "jal" and i.rd == 0)):
         u.loops = True
@@ -2550,6 +2553,38 @@ def rom_section(P, world, U, ok_all, ok0, ok_asm, eff, stubs):
     P("")
 
 
+def report_indirect(world, baseline):
+    """Firmware gained by ignoring indirect transfers. Their destinations are still unknown."""
+    expanded = closure(world, INDIRECT)[0]
+    added = sorted((u for u in expanded - baseline if not u.rom), key=lambda u: u.addr)
+    counts = Counter()
+    direct = 0
+    for u in added:
+        calls = [e["pc"] for e in u.calls if e["kind"] == "reg"]
+        sites = [(pc, "call") for pc in calls] + [(pc, "jump") for pc in u.indirect_jumps]
+        if not sites:
+            print(f"{u.addr:#x} {u.name} transitive")
+            continue
+        direct += 1
+        for pc, kind in sorted(sites):
+            k = u.cfg[4][pc]
+            i = u.insns[k]
+            tag, value = u.cfg[1][k][0][i.rs1]
+            if tag == "LOADED" and value == "glob":
+                source = "global"
+            elif tag == "LOADED" and isinstance(value, tuple) and value[0] == "arg":
+                source = "field"
+            elif tag == "ARG":
+                source = "argument"
+            else:
+                source = "other"
+            counts[kind, source] += 1
+            print(f"{pc:#x} {u.name} {kind} x{i.rs1} {source} {tag} {value}")
+    print(f"firmware: +{len(added)} ({direct} direct, {len(added) - direct} transitive)")
+    for (kind, source), n in sorted(counts.items()):
+        print(f"{kind} {source}: {n}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("elf", nargs="?", default=DEFAULT_ELF)
@@ -2562,6 +2597,8 @@ def main():
     ap.add_argument("--list", metavar="PATTERN", help="list the functions with an own blocker matching PATTERN (fnmatch)")
     ap.add_argument("--only", metavar="PATTERN", help="with --list: only those whose blockers are all matched by PATTERN")
     ap.add_argument("--show", nargs="+", metavar="NAME", help="print the classification of these functions")
+    ap.add_argument("--indirect", action="store_true",
+                    help="show firmware candidates gained by ignoring register calls and jumps, with each site's source")
     ap.add_argument("--smallest", type=int, default=25, help="how many smallest candidates to print")
     ap.add_argument("--n1-branches", choices=["eq", "all"], default="all",
                     help="which branches give the facts that can rule out a path to a noreturn call (U11): "
@@ -2589,6 +2626,9 @@ def main():
         return {u for u in ok if not u.rom}
 
     ok_all, why0, _ = closure(world, [])
+    if a.indirect:
+        report_indirect(world, ok_all)
+        return 0
     # before U18: no word fields, so every access through a loaded pointer blocks (U18d)
     ok_nofield = app(closure(world, [], {u: {"MEM:loaded-ptr-field"} for u in world.units if u.field_pcs})[0])
     ok0 = app(ok_all)
