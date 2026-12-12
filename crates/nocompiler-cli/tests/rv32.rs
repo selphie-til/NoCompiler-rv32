@@ -5081,11 +5081,10 @@ const U24_LARGE_FIXTURES: &[U24Fixture] = &[
     },
 ];
 
-fn prove_u24_fixtures(test: &str, fixtures: &[U24Fixture], mem: &str) {
+fn proof_project_ready(test: &str, dir: &Scratch) -> bool {
     let Some(lake) = common::lake_or_skip(test) else {
-        return;
+        return false;
     };
-    let dir = Scratch::new(&format!("u24-prove-{mem}"));
     let probe = dir.path("probe.lean");
     std::fs::write(&probe, "import NoCompiler.RV32.Sound.Prog\n").unwrap();
     let built = Command::new(&lake)
@@ -5099,6 +5098,14 @@ fn prove_u24_fixtures(test: &str, fixtures: &[U24Fixture], mem: &str) {
             test,
             "the built Lean project (cd lean && lake build NoCompiler)",
         );
+        return false;
+    }
+    true
+}
+
+fn prove_u24_fixtures(test: &str, fixtures: &[U24Fixture], mem: &str) {
+    let dir = Scratch::new(&format!("u24-prove-{mem}"));
+    if !proof_project_ready(test, &dir) {
         return;
     }
     let axioms = serde_json::json!(["propext", "Classical.choice", "Quot.sound"]);
@@ -5193,4 +5200,101 @@ fn safe_prove_proves_large_u24_firmware_fixtures() {
         U24_LARGE_FIXTURES,
         "16G",
     );
+}
+
+// The tail case also checks that jalr clears the low bit of the loaded word.
+// U25 controls use real ELF instructions with deliberately chosen callback
+// contracts. These are not evidence of the callbacks installed at runtime.
+#[test]
+fn safe_prove_checks_single_indirect_targets() {
+    let dir = Scratch::new("u25-single-target");
+    if !proof_project_ready("safe_prove_checks_single_indirect_targets", &dir) {
+        return;
+    }
+    let elf = fixture_elf();
+    for (caller, callee, ann, addr) in [
+        (
+            "spiflash_end_default",
+            "esp_system_get_time_resolution",
+            "#: fn spiflash_end_default [c,h,x]
+#:   in a0: int(c), a1: int(x)
+#:   borrow c ↦ bytes[16] ro {8: int(h)}
+#:   borrow h ↦ bytes[8] ro {4: int(0x408002c4)}
+#:   where 4 ∣ c ∧ 4 ∣ h
+#:   stack 32
+[at .Lspiflash_end_default_4]
+#: join a1: int
+[at .Lspiflash_end_default_14]
+#: target esp_system_get_time_resolution
+[at .Lspiflash_end_default_1c]
+#: join",
+            "0x408002c4",
+        ),
+        (
+            "spi_flash_chip_generic_read_reg",
+            "nc_qmul",
+            "#: fn spi_flash_chip_generic_read_reg [c,h,t,x]
+#:   in a0: int(c), a2: int(x)
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[4] ro {0: int(t)}
+#:   borrow t ↦ bytes[28] ro {24: int(0x4200626f)}
+#:   where 4 ∣ c ∧ 4 ∣ h ∧ 4 ∣ t
+#:   stack 64
+[at .Lspi_flash_chip_generic_read_reg_8]
+#: target 0x4200626e",
+            "0x4200626f",
+        ),
+    ] {
+        let source = dir.path(&format!("{caller}.ann"));
+        let rows = dir.path(&format!("{caller}.jsonl"));
+        let callee_ann = fixture_ann(callee);
+        // Put the caller first so that its dependency must be discovered.
+        let args = [
+            &elf[..],
+            "--function",
+            caller,
+            "--ann",
+            &source,
+            "--function",
+            callee,
+            "--ann",
+            &callee_ann,
+        ];
+        std::fs::write(&source, ann).unwrap();
+        let mut prove = vec!["safe", "prove"];
+        prove.extend(args);
+        prove.extend(["--mem", "4G", "--timeout", "180", "--out", &rows]);
+        let out = nc(&prove);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{caller}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = std::fs::read_to_string(&rows).unwrap();
+        let results: Vec<serde_json::Value> = text
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(results.len(), 2, "{text}");
+        for name in [caller, callee] {
+            let row = results.iter().find(|r| r["function"] == name).unwrap();
+            assert_eq!(row["result"], "proved", "{text}");
+            assert_eq!(
+                row["axioms"],
+                serde_json::json!(["propext", "Classical.choice", "Quot.sound"]),
+                "{text}"
+            );
+        }
+
+        // Keep the directive and both members, changing only the loaded word.
+        std::fs::write(&source, ann.replace(addr, "0x42000000")).unwrap();
+        let mut check = vec!["safe", "check"];
+        check.extend(args);
+        let out = nc(&check);
+        let msg = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{msg}");
+        assert!(msg.contains(caller) && msg.contains("0x42000000"), "{msg}");
+    }
 }

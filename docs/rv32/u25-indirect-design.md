@@ -29,7 +29,7 @@ python3 -I scripts/rv32/coverage.py --rom tests/rv32/fixtures/esp32c61_rev100_ro
 
 大域の初期値から番地を読めた 9 箇所について、その値が変わらないと仮定して模型の呼び出し辺を補い、貸し出しと呼び出しの閉包を計算し直した。すると `app_main` と mbed TLS 関連の 8 入口が候補から外れた。たとえば `app_main` の最初の呼び出しで `nc_sum` に配列を貸すには、大域の範囲についても検査が必要になる。残り 17 入口にも未解決の辺がある。この試算で使った仮定は検査器には入れていない。
 
-## どこで止まるか
+## U24c でどこで止まるか
 
 1. [Rust の集合構築](../../crates/nocompiler-typed/src/rv32/mod.rs) の `call_sites` は、型推論に先立って命令列を走査する。`jalr` は基底レジスタに追跡中の `auipc` の値がある場合だけ行き先を登録する。`call_targets` から ROM の入口、集合の辺、仮定する callee を求め、callee を先に検査する。単に関数を 2 個指定しても両者の間に辺はできない。
 2. [Rust の call_target](../../crates/nocompiler-typed/src/rv32/check.rs) と [Lean の Fn.callTarget](../../lean/NoCompiler/RV32/Check.lean) は命令点のレジスタ型を使う。線形式の変数項が空なら即値を加算し、32 ビットで折り返して下位 1 ビットを落とす。型が変数で、別の事実から値が一意に決まるだけでは定数として扱わない。
@@ -53,19 +53,37 @@ python3 -I scripts/rv32/coverage.py --rom tests/rv32/fixtures/esp32c61_rev100_ro
 
 ### U25a の回帰試験
 
-[CLI のテスト](../../crates/nocompiler-cli/tests/rv32.rs) では、上の末尾呼び出しに次の指定を加える。
+[CLI のテスト](../../crates/nocompiler-cli/tests/rv32.rs) では、上の末尾呼び出しでフィールドを奇数 `0x4200626f` に変え、次の指定を加える。`jalr` が下位 1 ビットを落とした後の番地と照合する。
 
 ```text
 [at .Lspi_flash_chip_generic_read_reg_8]
-#: target nc_qmul
+#: target 0x4200626e
 ```
 
 通常呼び出しには `spiflash_end_default`（`0x40805d4c`）の +0x14 を使う。引数の +8 からたどる表の +4 を `esp_system_get_time_resolution`（`0x408002c4`）とする。これも人工的な契約である。ELF の `esp_flash_spi1_default_os_functions` と `esp_flash_noos_functions` の初期値はそれぞれ `spi1_end`（`0x40800320`）と `end`（`0x40800362`）である。後者には未対応の CSR 書き込みがある。どちらの表を実行時に使うかは仮定しない。
 
-両試験で呼び出し元と呼び出し先の判定と公理を検査する。次に指定と集合を保ったままフィールドを `0x42000000` に変更し、拒否を確かめる。
+通常呼び出しも上の対照実験と同じ方法で callee を渡し、`U25Normal.proved` を Lean カーネルで検査した。依存公理は同じ 3 個だった。
+
+両試験で呼び出し元と呼び出し先がともに `proved` となり、依存公理が標準の 3 個だけであることを確認した。次に指定と集合を保ったままフィールドを `0x42000000` に変更すると、両試験とも `safe check` が拒否した。
 
 ```sh
 NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cli --test rv32 safe_prove_checks_single_indirect_targets -- --exact
+```
+
+### 引数から決まる末尾呼び出し
+
+`modem_clock_configure_impl`（`0x408013be`）でも次の注釈と既存の `nc_qmul.ann` を使い、4 GiB 上限の `safe prove` で 2 関数とも `proved` を確認した。依存公理は同じ 3 個である。分岐後の合流点で `a6` の型を保ち、+0x50 の飛び先を検査する。実際に渡される `a3` は確認できていない。この例も検査用の契約である。
+
+```text
+#: fn modem_clock_configure_impl [c,i,x]
+#:   in a0: int(c), a1: int(i), a2: int(x), a3: int(0x4200626f)
+#:   borrow c ↦ bytes[16] ro
+#:   where 4 ∣ c ∧ 0 ≤ i ∧ i ≤ 13
+#:   stack 16
+[at .Lmodem_clock_configure_impl_42]
+#: join a2: int, a6: int(0x4200626f), a7: int(x)
+[at .Lmodem_clock_configure_impl_50]
+#: target 0x4200626e
 ```
 
 ### 実物の表を使う場合
@@ -74,9 +92,13 @@ NOCOMPILER_REQUIRE_RV32_ORACLES=1 cargo test --locked --release -p nocompiler-cl
 
 ELF の初期値だけで実行中の表が不変とは言えない。引数からたどるフィールドは入口契約と FIELD-1 が必要である。割り込みなどが変更しうる大域の読み出しに、初期値をそのまま使う規則は入れない。
 
+## U25a の集合構築
+
+[注釈の読み込み](../../crates/nocompiler-typed/src/rv32/ann.rs) は `target` をバイトオフセットごとに記録する。[行き先の解決](../../crates/nocompiler-typed/src/rv32/targets.rs) は命令走査で行き先が分からなかった点だけを対象にし、重複や停止先を拒否する。集合構築では通常の走査結果にこの辺を足す。推論では指定のある点に生きた辺が入り、型から得た番地が一致することを検査する。注釈そのものは Lean には渡さない。生成したレコードの各呼び出しを既存の Lean 検査器が判定する。
+
 ## 拒否の診断
 
-命令走査で検出した辺には従来どおり、追加すべき関数を案内する。型だけで判明する行き先は、走査が辺を検出できない旨を報告する。`--assume` の未使用判定も走査の結果である。ROM の `memset` では +0x36 の間接ジャンプのために +0x3a への辺を作れない。ここで `join` を足しても行き先は決まらない。さらに +0x96 にはリンクを伴う関数内の `jalr ra, -88(a3)` があり、案 C でジャンプ表だけを扱っても足りない。
+命令走査で検出した辺には従来どおり、追加すべき関数を案内する。型だけで判明する行き先に指定がない場合は、走査が辺を検出できない旨を報告する。`--assume` の未使用判定も走査の結果である。ROM の `memset` では +0x36 の間接ジャンプのために +0x3a への辺を作れない。ここで `join` を足しても行き先は決まらない。さらに +0x96 にはリンクを伴う関数内の `jalr ra, -88(a3)` があり、案 C でジャンプ表だけを扱っても足りない。
 
 ## 選択肢
 
