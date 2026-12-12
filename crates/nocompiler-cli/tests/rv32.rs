@@ -4975,13 +4975,13 @@ fn safe_prove_proves_callers_of_partial_callees() {
     }
 }
 
-struct U24Fixture {
+struct ProofFixture {
     members: &'static [(&'static str, &'static str)],
     with_rom: bool,
     ann_suffix: &'static str,
 }
 
-impl U24Fixture {
+impl ProofFixture {
     fn args(&self, action: &str) -> Vec<String> {
         let mut args = vec!["safe".into(), action.into(), fixture_elf()];
         if self.with_rom {
@@ -4993,7 +4993,11 @@ impl U24Fixture {
                     "--function".into(),
                     name.into(),
                     "--ann".into(),
-                    fixture_ann(&format!("{name}{}", self.ann_suffix)),
+                    fixture_ann(&format!(
+                        "{}{}",
+                        name.trim_start_matches("rom:"),
+                        self.ann_suffix
+                    )),
                 ]);
             }
         }
@@ -5001,7 +5005,112 @@ impl U24Fixture {
     }
 
     fn label(&self) -> String {
-        format!("{}{}", self.members[0].0, self.ann_suffix)
+        format!(
+            "{}{}",
+            self.members[0].0.trim_start_matches("rom:"),
+            self.ann_suffix
+        )
+    }
+}
+
+#[test]
+fn safe_prove_u27_rom_frame() {
+    prove_fixtures(
+        "safe_prove_u27_rom_frame",
+        &[ProofFixture {
+            members: &[
+                ("rom:usb_serial_device_print_is_enabled", "proved"),
+                ("rom:ets_efuse_usb_print_is_disabled", "proved"),
+            ],
+            with_rom: true,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
+fn safe_prove_u28_rom_buffers() {
+    prove_fixtures(
+        "safe_prove_u28_rom_buffers",
+        &[ProofFixture {
+            members: &[
+                ("rom:strnlen", "proved"),
+                ("rom:memchr", "proved"),
+                ("rom:strncmp", "proved"),
+                ("rom:strncpy", "proved"),
+                ("rom:memccpy", "proved"),
+                ("rom:memrchr", "proved"),
+            ],
+            with_rom: true,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
+fn safe_prove_u29_flash_queries() {
+    prove_fixtures(
+        "safe_prove_u29_flash_queries",
+        &[ProofFixture {
+            members: &[
+                ("esp_mspi_get_alignment", "proved_may_loop"),
+                ("is_partition_encrypted", "proved_may_loop"),
+                ("esp_ptr_external_ram", "proved"),
+                ("esp_efuse_is_flash_encryption_enabled", "proved_may_loop"),
+                ("efuse_hal_flash_encryption_enabled", "proved_may_loop"),
+                ("spi_flash_encryption_hal_check", "proved"),
+                ("spi_flash_chip_winbond_get_caps", "proved"),
+            ],
+            with_rom: false,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
+fn u28_u29_refuse_insufficient_borrows() {
+    let dir = Scratch::new("bad-borrows");
+    for (name, before, after, site, rule) in [
+        (
+            "rom:memccpy",
+            "bytes[n] rw",
+            "bytes[n] ro",
+            "memccpy+0x16 ",
+            "[store]",
+        ),
+        (
+            "spi_flash_chip_winbond_get_caps",
+            "p + 24 ↦",
+            "p + 23 ↦",
+            "spi_flash_chip_winbond_get_caps+0x0 ",
+            "[load]",
+        ),
+    ] {
+        let ann = std::fs::read_to_string(fixture_ann(name.trim_start_matches("rom:"))).unwrap();
+        assert_eq!(ann.matches(before).count(), 1);
+        let path = dir.path("bad.ann");
+        std::fs::write(&path, ann.replace(before, after)).unwrap();
+        let out = nc(&[
+            "safe",
+            "check",
+            &fixture_elf(),
+            "--rom",
+            &rom_elf(),
+            "--function",
+            name,
+            "--ann",
+            &path,
+        ]);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains(site) && line.contains(rule)),
+            "{text}"
+        );
     }
 }
 
@@ -5015,18 +5124,18 @@ const U24_TIMG_MEMBERS: &[(&str, &str)] = &[
     ("__call_wdt_hal_feed", "proved"),
 ];
 
-const U24_CI_FIXTURES: &[U24Fixture] = &[
-    U24Fixture {
+const U24_CI_FIXTURES: &[ProofFixture] = &[
+    ProofFixture {
         members: &[("psa_free_key_slot", "proved")],
         with_rom: false,
         ann_suffix: "",
     },
-    U24Fixture {
+    ProofFixture {
         members: &[("pmu_lp_system_init", "proved_may_stop")],
         with_rom: false,
         ann_suffix: "",
     },
-    U24Fixture {
+    ProofFixture {
         members: &[
             ("pvt_func_enable", "proved_may_loop"),
             ("efuse_hal_blk_version", "proved"),
@@ -5037,25 +5146,25 @@ const U24_CI_FIXTURES: &[U24Fixture] = &[
         ann_suffix: "",
     },
     // The two contracts encode the same timer bases as equalities or a page-aligned range.
-    U24Fixture {
+    ProofFixture {
         members: U24_TIMG_MEMBERS,
         with_rom: true,
         ann_suffix: ".timg1-disj",
     },
-    U24Fixture {
+    ProofFixture {
         members: U24_TIMG_MEMBERS,
         with_rom: true,
         ann_suffix: ".timg1-range",
     },
 ];
 
-const U24_LARGE_FIXTURES: &[U24Fixture] = &[
-    U24Fixture {
+const U24_LARGE_FIXTURES: &[ProofFixture] = &[
+    ProofFixture {
         members: &[("pmu_hp_system_init", "proved_may_stop")],
         with_rom: false,
         ann_suffix: "",
     },
-    U24Fixture {
+    ProofFixture {
         members: &[
             ("pvt_auto_dbias_init", "proved_may_loop"),
             ("efuse_hal_blk_version", "proved"),
@@ -5065,7 +5174,7 @@ const U24_LARGE_FIXTURES: &[U24Fixture] = &[
         with_rom: true,
         ann_suffix: "",
     },
-    U24Fixture {
+    ProofFixture {
         members: &[
             ("rtc_clk_cpu_freq_to_pll_160_mhz", "proved_may_loop"),
             ("pvt_func_enable", "proved_may_loop"),
@@ -5105,8 +5214,8 @@ fn proof_project_ready(test: &str, dir: &Scratch) -> bool {
     true
 }
 
-fn prove_u24_fixtures(test: &str, fixtures: &[U24Fixture], mem: &str) {
-    let dir = Scratch::new(&format!("u24-prove-{mem}"));
+fn prove_fixtures(test: &str, fixtures: &[ProofFixture], mem: &str) {
+    let dir = Scratch::new(test);
     if !proof_project_ready(test, &dir) {
         return;
     }
@@ -5187,7 +5296,7 @@ fn safe_check_checks_u24_firmware_fixtures() {
 
 #[test]
 fn safe_prove_proves_u24_firmware_fixtures() {
-    prove_u24_fixtures(
+    prove_fixtures(
         "safe_prove_proves_u24_firmware_fixtures",
         U24_CI_FIXTURES,
         "4G",
@@ -5197,7 +5306,7 @@ fn safe_prove_proves_u24_firmware_fixtures() {
 #[test]
 #[ignore = "large U24 Lean proofs use up to 16 GiB outside the 4 GiB CI budget"]
 fn safe_prove_proves_large_u24_firmware_fixtures() {
-    prove_u24_fixtures(
+    prove_fixtures(
         "safe_prove_proves_large_u24_firmware_fixtures",
         U24_LARGE_FIXTURES,
         "16G",
