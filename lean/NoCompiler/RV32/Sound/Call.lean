@@ -1308,9 +1308,10 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     (hcp : CallerPerm f P ιp s0) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hspv : ∃ x, f.spVar = some x) (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars) (hev : f.entry.toNat % 2 = 0)
-    (hsz : 2 * f.size < 2 ^ 32) (hk : k < f.size) (hfc : f.FieldsClear ι0 s0 P)
+    (hfc : f.FieldsClear ι0 s0 P)
     (h : Holds f ι0 S s ι) (hpc : s.pc = f.pcOf k) (hf : c.fetch s.pc = some d)
-    (hlen : d.len = 2 ∨ d.len = 4) (hk' : k + d.len / 2 < f.size) (hDf : f.dom.sub D)
+    (hlen : d.len = 2 ∨ d.len = 4) (hd : InD D s)
+    (hdom : f.dom.mem (f.pcOf (k + d.len / 2)))
     {R : (State → Prop) → State → Prop} (hR : Runs c P D R)
     (hcalls : ∀ t g Dg, f.callees.lookup t = some (g, Dg) →
       (∃ Sg, CalleeRuns R P Dg t (Sig.spec g T) Sg ∧ ∀ x ∈ Sg, x ∈ f.stops ∧ ¬ D.mem x) ∧ Dg.sub D)
@@ -1355,9 +1356,8 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨cs1, cs2, cs3⟩ := callStack_sound h hsp hal hstkle hstkok
   have hin1 : InstrOk P d.instr s := by
     rcases effect_call hc with ⟨off, hi⟩ | ⟨rs1, off, hi⟩ <;> rw [hi] <;> trivial
-  have hdom : (f.dom).mem (f.pcOf (k + d.len / 2)) := Fn.pcOf_mem hsz hk'
   have hnd : ¬ Dg.mem (f.pcOf (k + d.len / 2)) := Dom.apart_spec hap _ hdom
-  refine ⟨hDf _ (by rw [hpc]; exact Fn.pcOf_mem hsz hk), ⟨s1, .exec hf hin1 hex hspok
+  refine ⟨hd, ⟨s1, .exec hf hin1 hex hspok
     (Perm.Havoc.refl _ _ _)⟩, fun s1' hst' => ?_⟩
   obtain ⟨s1'', hx1, -, hh⟩ := Step.inv hf hst'
   rw [hex] at hx1; cases hx1

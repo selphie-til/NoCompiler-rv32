@@ -2,6 +2,7 @@ import NoCompiler.RV32.Sound.Load
 import NoCompiler.RV32.Sound.Store
 import NoCompiler.RV32.Sound.Field
 import NoCompiler.RV32.Sound.Arith
+import NoCompiler.RV32.Sound.Ret
 
 /-
 Lemma 2 for RV32, instruction by instruction: from a state the point's type describes, the
@@ -485,6 +486,50 @@ theorem spOk_same {f : Fn} {ι0 : Val} {S : Ty} {s s1 s0 : State} {ι : Val} {P 
 
 /-! ### Each rule -/
 
+private theorem romFrameSucc_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} {P : Perm} {k : Nat}
+    {d : Decoded} {p : Nat × Ty} (hev : f.entry.toNat % 2 = 0) (h : Holds f ι0 S s ι)
+    (hpc : s.pc = f.pcOf k) (hs : f.romFrameSucc k S d = some p) :
+    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧
+      s1.reg Reg.sp = s.reg Reg.sp ∧ Lands f ι0 ι s1 [p] := by
+  unfold Fn.romFrameSucc at hs
+  split at hs
+  · cases hi : d.instr <;> simp only [hi] at hs <;> try contradiction
+    case jal rd off =>
+      split at hs
+      · rename_i hguard
+        obtain ⟨hrd, hk, hlen, -⟩ := hguard
+        obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
+        subst rd k
+        have he : s.pc = f.entry := by simpa [Fn.pcOf] using hpc
+        have ht : s.pc + off.signExtend 32 = f.pcOf j := by rw [hpc]; exact (Fn.target_sound hj).1
+        have hv : HasInt ι (f.entry + 4) (.lit ((f.entry + 4).toNat : Int)) := by simp [HasInt]
+        refine ⟨trivial, (s.setReg 5 (f.entry + 4)).setPc (f.pcOf j), ?_, ?_,
+          ⟨_, List.mem_singleton_self _, rfl, ι, (h.setReg 5 (by decide) hv).setPc _, fun _ _ => rfl⟩⟩
+        · change jumpTo (s.setReg 5 (s.pc + BitVec.ofNat 32 d.len)) (s.pc + off.signExtend 32) = _
+          rw [ht, he, hlen]
+          simp [jumpTo, Fn.pcOf_aligned hev j]
+        · rw [State.reg_setPc]; exact State.reg_setReg_ne s (by decide) _
+      · cases hs
+    case jalr rd rs off =>
+      split at hs
+      · rename_i hguard
+        obtain ⟨hrd, hrs, hoff, -, hc⟩ := hguard
+        cases hs
+        subst rd rs off
+        have hv : HasInt ι (f.entry + 4) (.lit ((f.entry + 4).toNat : Int)) := by simp [HasInt]
+        have ht : s.reg 5 = f.pcOf 2 :=
+          (hasInt_of_litOf (fun _ _ hr => h.reg hr) hc).word_eq hv
+        have hal := Fn.pcOf_aligned hev 2
+        refine ⟨trivial, s.setPc (f.pcOf 2), ?_, rfl,
+          ⟨_, List.mem_singleton_self _, rfl, ι, h.setPc _, fun _ _ => rfl⟩⟩
+        have htarget : (s.reg 5 + (0 : BitVec 12).signExtend 32) &&& ~~~1 = f.pcOf 2 := by
+          have hz : (0 : BitVec 12).signExtend 32 = 0 := by decide
+          simpa [ht, hz] using and_clear (f.pcOf 2) hal
+        simp only [exec, State.setReg, htarget, jumpTo]
+        simp [hal]
+      · cases hs
+  · cases hs
+
 theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
@@ -788,7 +833,13 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
       simp only [State.setPc, hpc]
       exact Fn.pcOf_len k hlen
   | ret => rw [he] at hs; cases hs
-  | reject => rw [he] at hs; cases hs
+  | reject =>
+    rw [he] at hs
+    simp only [Option.map_map, Function.comp_def] at hs
+    obtain ⟨p, hp, rfl⟩ := Option.map_eq_some_iff.1 hs
+    obtain ⟨hok, s1, hex, hsp1, hl⟩ := romFrameSucc_sound (P := P) hev h hpc hp
+    exact ⟨hok, s1, hex, spOk_same hstkP hstkle h hsp hspv hsp1,
+      lands_havoc_of_sp hsp0 hstkle hstkio hfc hsp1 hl⟩
 
 theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)

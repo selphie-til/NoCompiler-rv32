@@ -339,7 +339,7 @@ theorem Fn.pre_sat_in (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true)
 theorem Fn.pre_sat (f : Fn) (c : Code) (T : TokEnv) (hchk : f.check c = true) (w : Wit)
     (hw : f.satOk c w = true) :
     ∃ (a : Typed.Val × TokFp) (s : State),
-      Entry [(f.entry, 2 * f.size)] f.entry s ∧ (Sig.spec f.sig T).pre a s ∧
+      Entry f.dom f.entry s ∧ (Sig.spec f.sig T).pre a s ∧
         Protected c ((Sig.spec f.sig T).perm a s) :=
   f.pre_sat_in c T hchk f.dom w hw
 

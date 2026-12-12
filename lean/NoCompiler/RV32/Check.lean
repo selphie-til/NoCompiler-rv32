@@ -456,8 +456,14 @@ variable (f : Fn)
 def pcOf (k : Nat) : Word := f.entry + BitVec.ofNat 32 (2 * k)
 def tyAt (k : Nat) : Option Ty := f.types.lookup k
 
+/-- Identify the USB print query and its two ROM fragments by their parcel numbering. -/
+def romFrame : Bool :=
+  f.entry == 0x400250d6 && f.size == (0x40034f52 - 0x400250d6) / 2
+
 /-- The code region: the function's own parcels. -/
-def dom : Dom := [(f.entry, 2 * f.size)]
+def dom : Dom :=
+  if f.romFrame then [(f.entry, 16), (0x40034f22, 12), (0x40034f46, 12)]
+  else [(f.entry, 2 * f.size)]
 
 /-- The code region of the function and of every callee it calls (each callee's entry in the table
     holds its own full region). -/
@@ -1140,6 +1146,22 @@ inductive Plan where
   | borrow (next : Nat) (op : LdOp) (rd : Reg) (addr : IExpr)
   | plain (outs : List (Nat × Ty))
 
+/-- Two internal edges for the ESP32-C61 ROM's `__riscv_save_0`: enter it with the link in t0,
+    then resume at the second instruction once t0 is known to hold that link. -/
+def romFrameSucc (k : Nat) (S : Ty) (d : Decoded) : Option (Nat × Ty) :=
+  if f.romFrame then
+    match d.instr with
+    | .jal rd off =>
+      if rd = 5 ∧ k = 0 ∧ d.len = 4 ∧ f.pcOf k + off.signExtend 32 = 0x40034f22 then
+        (f.target k (off.signExtend 32)).map fun j => (j, S.setReg 5 (.lit (f.entry + 4).toNat))
+      else none
+    | .jalr rd rs off =>
+      if rd = 0 ∧ rs = 5 ∧ off = 0 ∧ f.pcOf k = 0x40034f2c ∧
+          litOf (S.reg 5) = some ((f.entry + 4).toNat : Int) then some (2, S)
+      else none
+    | _ => none
+  else none
+
 /-- ESP-IDF interrupt handlers use the current gp to address globals. Reject every write to gp. -/
 def plan (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded) : Option Plan :=
   if d.instr.effect.writesGp then none else
@@ -1189,7 +1211,7 @@ def plan (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded) : Option Pl
     if rd = Reg.sp then none
     else some (.plain [(k + d.len / 2, S.setReg rd (.lit ((f.pcOf k + imm.setWidth 32 <<< 12).toNat)))])
   | .ret => none
-  | .reject => none
+  | .reject => (f.romFrameSucc k S d).map fun p => .plain [p]
 
 def succsUsing (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded)
     (field : Nat → LdOp → Reg → IExpr → Option IExpr) : Option (List (Nat × Ty)) :=
@@ -1331,7 +1353,7 @@ def sigOk : Bool :=
 
 /-- The conditions on the record and the entry: variables apart and below `fresh`, the kept
     registers, loops in range and nested or apart, an even entry (so that every point is
-    2-aligned) and a size in range. -/
+    2-aligned), a size in range, and typed points in the code region for the ROM frame. -/
 def structOk : Bool :=
   f.sigOk &&
   f.regVar.map (·.1) == keptRegs &&
@@ -1342,7 +1364,8 @@ def structOk : Bool :=
      L.meas.vars.all (· < f.fresh)) &&
   -- loops in the order of their heads, each apart from or inside the ones before it
   decide (f.loops.Pairwise fun K L => K.head < L.head ∧ (K.last < L.head ∨ L.last ≤ K.last)) &&
-  decide (f.entry.toNat % 2 = 0) && decide (2 * f.size < 2 ^ 32)
+  decide (f.entry.toNat % 2 = 0) && decide (2 * f.size < 2 ^ 32) &&
+  (!f.romFrame || f.types.all fun p => decide (f.dom.mem (f.pcOf p.1)))
 
 /-- The parcel indices at which the instructions of the function start, found by decoding from
     parcel 0 (`fuel` parcels at most): `none` if a parcel does not decode, an instruction would
@@ -1357,12 +1380,24 @@ def starts (c : Code) : Nat → Nat → Option (List Nat)
 
 /-- The recorded points are exactly the starts of the decoded instructions, so no branch can land in
     the middle of a 32-bit instruction. -/
-def pointsOk (c : Code) : Bool := f.starts c f.size 0 == some (f.types.map (·.1))
+def pointsOk (c : Code) : Bool :=
+  let points := f.types.map (·.1)
+  if f.romFrame then
+    -- U27. Check the three actual segments, including the links. Parcel indices span the
+    -- gaps so they still give the address displacement from the entry.
+    let segment := fun (base : Word) (hs : Array Half) =>
+      c.segs.any fun g => g.base == base && g.halves == hs
+    let six := fun (a : Nat) => (List.range 6).map fun i => (a - 0x400250d6) / 2 + i
+    segment 0x400250d6 #[0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650] &&
+    segment 0x40034f22 #[0x1141, 0xc04a, 0xc226, 0xc422, 0xc606, 0x8282] &&
+    segment 0x40034f46 #[0x4902, 0x4492, 0x4422, 0x40b2, 0x0141, 0x8082] &&
+    points == [0, 2, 4, 6] ++ six 0x40034f22 ++ six 0x40034f46
+  else f.starts c f.size 0 == some points
 
 /-- The whole function. -/
 def check (c : Code) : Bool :=
   f.structOk && f.fieldsOk && f.pointsOk c && f.edge none f.initTy 0 &&
-    (List.range f.size).all (f.instr c)
+    f.types.all (fun p => f.instr c p.1)
 
 end Fn
 

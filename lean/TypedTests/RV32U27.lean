@@ -1,0 +1,42 @@
+import NoCompiler.RV32.Check
+
+namespace TypedTests.RV32U27
+open NoCompiler.RV32
+
+-- Test the kernel's image and control-flow gates independently of Rust's ROM reader.
+private def body : Seg :=
+  ⟨0x400250d6, #[0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650]⟩
+private def save : Seg := ⟨0x40034f22, #[0x1141, 0xc04a, 0xc226, 0xc422, 0xc606, 0x8282]⟩
+private def restore : Seg := ⟨0x40034f46, #[0x4902, 0x4492, 0x4422, 0x40b2, 0x0141, 0x8082]⟩
+private def points (s : Seg) :=
+  (List.range 6).map fun i => (s.base - body.base).toNat / 2 + i
+
+private def emptyTy : Ty := { regs := [], facts := [] }
+private def f : Fn :=
+  { entry := body.base, size := 32574, regVar := [], loops := [], fresh := 0
+    types := ([0, 2, 4, 6] ++ points save ++ points restore).map (·, emptyTy)
+    sig := { params := [], inRegs := [], borrow := [], take := [], pre := .tt,
+             outVars := [], outRegs := [], give := [], post := .tt, stack := 16 } }
+
+example : f.pointsOk ⟨[body, save, restore]⟩ = true := by decide +kernel
+example : f.pointsOk ⟨[body, save]⟩ = false := by decide +kernel
+example : f.pointsOk ⟨[body, { save with halves := save.halves.set! 5 0x8082 }, restore]⟩ =
+    false := by decide +kernel
+example : f.pointsOk ⟨[body, save, { restore with halves := restore.halves.set! 3 0x0001 }]⟩ =
+    false := by decide +kernel
+
+private def resume (link : Nat) : Option Nat := do
+  let d ← save.fetch 0x40034f2c
+  let (k, _) ← f.romFrameSucc ((0x40034f2c - 0x400250d6) / 2) (emptyTy.setReg 5 (.lit link)) d
+  return k
+
+example : resume 0x400250da = some 2 := by decide +kernel
+example : resume 0x400250de = none := by decide +kernel
+
+-- The actual return PCs in uart_tx_one_char and uart_tx_one_char3.
+example : ¬ f.dom.mem 0x40025474 := by decide +kernel
+example : ¬ f.dom.mem 0x400254f6 := by decide +kernel
+example : f.dom.mem 0x40034f2c := by decide +kernel
+example : f.dom.mem 0x40034f50 := by decide +kernel
+
+end TypedTests.RV32U27

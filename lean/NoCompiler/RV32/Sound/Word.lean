@@ -103,13 +103,15 @@ theorem target_sound {k j : Nat} {off : Word} (h : f.target k off = some j) :
   · cases h; rename_i hc; exact ⟨hc.1.symm, hc.2⟩
   · cases h
 
-theorem pcOf_mem (hsz : 2 * f.size < 2 ^ 32) {k : Nat} (hk : k < f.size) :
+theorem pcOf_mem_of_not_romFrame (hr : f.romFrame = false)
+    (hsz : 2 * f.size < 2 ^ 32) {k : Nat} (hk : k < f.size) :
     Dom.mem f.dom (f.pcOf k) := by
   have e : (f.pcOf k - f.entry).toNat = 2 * k := by
     unfold Fn.pcOf
     rw [show f.entry + BitVec.ofNat 32 (2 * k) - f.entry = BitVec.ofNat 32 (2 * k) by bv_omega,
       BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  simp only [Fn.dom, Dom.mem, List.any_cons, List.any_nil, Bool.or_false, decide_eq_true_eq, e]
+  simp only [Fn.dom, hr, Bool.false_eq_true, ↓reduceIte, Dom.mem, List.any_cons, List.any_nil,
+    Bool.or_false, decide_eq_true_eq, e]
   omega
 
 end Fn

@@ -190,10 +190,10 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
   obtain ⟨k, ι⟩ := a
   obtain ⟨hk, hpc, S, hS, h⟩ := hat
   dsimp only at hk hpc hS h
-  obtain ⟨hs, hrk, hn, hpf, -, -, -, hev, hsz⟩ := structOk_spec hst
+  obtain ⟨hs, hrk, hn, hpf, -, -, -, hev, -⟩ := structOk_spec hst
   have hspv := spVar_some hrk
   have hgv := globFacts_vars hs
-  have hd : InD D s := by unfold InD; rw [hpc]; exact hDf _ (Fn.pcOf_mem hsz hk)
+  have hd : InD D s := by unfold InD; rw [hpc]; exact hDf _ (Fn.pcOf_mem hst hk hS)
   have hi0 := hck k hk
   unfold Fn.instr at hi0
   rw [hS] at hi0
@@ -281,13 +281,13 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
           simpa using this
         by_cases hcl : d.instr.effect = Effect.call
         · obtain ⟨S', hca, rfl⟩ := succsUsing_call hcl hsu
-          have hk' : k + d.len / 2 < f.size := edge_lt (hi0 _ (List.mem_singleton_self _))
+          have he' := hi0 _ (List.mem_singleton_self _)
+          obtain ⟨_, _, hS', -⟩ := edge_sound he'
+          have hdom := Fn.pcOf_mem hst (edge_lt he') hS'
           obtain ⟨-, hex, hk2⟩ := call_sound (F := F) rfl hsp he.sp hpre.2.2.2.2.2.1
               hpre.2.2.2.2.2.2.2
               (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre) hs (callerPerm_of_pre hs hpre) hι
-              hspv
-              hpf hgv hev hsz hk hfc h hpc hf' hlen hk'
-              hDf hR hcalls hcl hca
+              hspv hpf hgv hev hfc h hpc hf' hlen hd hdom hR hcalls hcl hca
           exact ⟨hd, hex, fun s' h' => hR.mono
             (fun s2 hl => hl.elim (fun hl => .inr (land_sound hst hk hgv hi0 hl))
               (fun hs2 => .inl ⟨hs2.1, .inr hs2.2⟩)) (hk2 s' h')⟩
@@ -332,15 +332,20 @@ theorem Fn.check_start {f : Fn} {c : Code} {T : TokEnv} {D : Dom} (h : f.check c
       f.FieldsClear (f.entryVal ιp s0) s0 ((Sig.spec f.sig T).perm (ιp, F) s0) ∧
       ∃ a, At f (f.entryVal ιp s0) a s0 := by
   unfold Fn.check at h
-  simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨hst, hfo⟩, -⟩, hentry⟩, hinstr⟩ := h
+  have hall : ∀ k < f.size, f.instr c k = true := by
+    intro k _
+    cases ht : f.tyAt k with
+    | none => simp [Fn.instr, ht]
+    | some S => exact hinstr (k, S) (Typed.lookup_mem ht)
   have h0 := init_holds hst hpre
   obtain ⟨hs, -, hn, -⟩ := structOk_spec hst
   have hfc := fields_clear hs hfo hpre (h0.glob0 (globFacts_vars hs))
     (fun y hy => entryVal_param hn ιp s0 hy)
   obtain ⟨S0, θ, hS0, hok⟩ := edge_sound hentry
   obtain ⟨hk0, h1, -⟩ := edgeOk_sound (globFacts_vars hs) h0 hok
-  exact ⟨hst, hinstr, hfc, (0, IExpr.upd (f.entryVal ιp s0) θ),
+  exact ⟨hst, hall, hfc, (0, IExpr.upd (f.entryVal ιp s0) θ),
     ⟨hk0, by simp [Fn.pcOf, he.pc], S0, hS0, h1⟩⟩
 
 /-- **Soundness of the RV32 checker, with stops** (unit U20b): an accepted function meets its
