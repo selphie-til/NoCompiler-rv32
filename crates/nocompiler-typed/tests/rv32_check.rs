@@ -1738,10 +1738,32 @@ fn an_indirect_poll_target_does_not_authorize_the_preceding_mspi_store() {
     let resume = &set.members[0];
     assert_eq!(resume.record.callees[0].name, callee);
     assert!(set.members[1].outcome.accepted());
-    resume.record.instr(&resume.code, 0x12 / 2).unwrap();
+    let site = 0x12 / 2;
+    let ty = resume
+        .record
+        .ty_at(site)
+        .expect("type at the indirect jump");
+    assert!(!ty.is_bottom() && !resume.record.dead(ty));
+    resume.record.instr(&resume.code, site).unwrap();
+    assert_eq!(
+        resume.outcome.rejects.len(),
+        1,
+        "{:?}",
+        resume.outcome.rejects
+    );
     let r = &resume.outcome.rejects[0];
     assert_eq!((r.rule, r.offset), (Rule::Store, Some(0xa)), "{r:?}");
     assert!(r.msg.contains("MSPI1"), "{r:?}");
+
+    // Keep the declared callee, but point the table past its entry.
+    let wrong = mutate(text, "0x408024d2", "0x408024d4");
+    let (name, rule, offset, msg) = set_refused(&[(caller, wrong), (callee, ann(callee))]);
+    assert_eq!(name, caller);
+    assert_eq!((rule, offset), (Rule::Call, Some(0x12)), "{msg}");
+    assert!(
+        msg.contains("0x408024d2") && msg.contains("0x408024d4"),
+        "{msg}"
+    );
 }
 
 #[test]
