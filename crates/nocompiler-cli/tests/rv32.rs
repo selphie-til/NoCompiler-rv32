@@ -1526,7 +1526,9 @@ fn safe_prove_proves_the_surveyed_firmware_functions() {
         return;
     }
     let elf = fixture_elf();
-    let sets: [&[&str]; 3] = [
+    let sets: [&[&str]; 4] = [
+        // U25c: the seek callback in the standard streams' initial tables.
+        &["lseek", "_lseek_r", "__errno"],
         &[
             "regdma_link_get_next_continuous_wrapper",
             "regdma_link_update_branch_continuous_next_wrapper",

@@ -1427,6 +1427,15 @@ fn a_failed_load_is_reported_before_asking_for_a_join() {
 }
 
 #[test]
+fn the_seek_callback_needs_a_writable_errno_word() {
+    let name = "_lseek_r";
+    let text = mutate(&ann(name), "bytes[4] rw", "bytes[4] ro");
+    let (who, rule, offset, msg) = set_refused(&[(name, text), ("__errno", ann("__errno"))]);
+    assert_eq!(who, name);
+    assert_eq!((rule, offset), (Rule::Store, Some(0x1a)), "{msg}");
+}
+
+#[test]
 fn rom_memset_reports_the_computed_jump_before_asking_for_a_join() {
     let result = with_rom(&elf(), &[("rom:memset", "#: fn memset [] stack 0")], &[]);
     let Err((_, Failure::Record { rejects, .. })) = result else {

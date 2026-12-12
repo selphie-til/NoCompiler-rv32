@@ -1,0 +1,9 @@
+# lseek (0x42005dfc) shuffles the arguments and tail-calls _lseek_r.
+# This firmware always returns -1. The callee needs the errno word at tp.
+# The contract covers all values of the descriptor, offset and origin.
+#: fn lseek [p]
+#:   in tp: int(p)
+#:   borrow p ↦ bytes[4] rw
+#:   where 4 ∣ p
+#:   out a0: int(-1)
+#:   stack 48

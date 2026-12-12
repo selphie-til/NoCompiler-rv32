@@ -1,0 +1,9 @@
+# _lseek_r (0x42005e1a) saves registers in a 48-byte frame, calls __errno,
+# stores 88 through its result and returns -1. The caller must provide
+# exclusive writable access to the aligned thread-local errno word.
+#: fn _lseek_r [p]
+#:   in tp: int(p)
+#:   borrow p ↦ bytes[4] rw
+#:   where 4 ∣ p
+#:   out a0: int(-1)
+#:   stack 48

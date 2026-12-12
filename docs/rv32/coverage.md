@@ -1164,6 +1164,10 @@ PowerShell では最初の 2 行を `Push-Location lean; lake build NoCompiler; 
 
 [CLI テスト](../../crates/nocompiler-cli/tests/rv32.rs) の既存の比較用関数は `nc_sum`。追加の 8 集合はすべて通常の `safe check` で検査する。うち 5 集合は CI の `core` でも `safe prove --mem 4G` を実行する。`pmu_hp_system_init`、`pvt_auto_dbias_init`、`rtc_clk_cpu_freq_to_pll_160_mhz` の 3 集合は上の `--include-ignored` で 16 GiB 上限の証明も実行する。各集合の全関数について判定と公理の一覧を照合する。
 
+### U25 の間接呼び出し
+
+[U25 の計測と実証](u25-indirect-design.md) では `--rom` と `--indirect` を指定すると、模型で 26 入口が増える内訳を再現できる。単一の `target` 指定を実装しただけでこの 26 関数が証明できるわけではない。[C の例](../../examples/rv32/callbacks/README.md) は別の ELF である。既存のファームウェアでは標準ストリームの表にある `lseek` と、その呼び出し先 `_lseek_r`、`__errno` を閉じた集合で証明した。間接呼び出し元の `__bufio_seek` と `__bufio_flush_locked` は未証明である。
+
 ## 規則を 1 つ足すと何が増えるか
 
 「増分」は、その族の阻害要因をすべて取り除いたとき（callee も同じ条件で再帰的に）新しく候補になる関数の数。「唯一の阻害要因」は、自分の阻害要因がその族だけの関数の数で、callee が受理されなければ増分にならない。「いずれか」は阻害要因を持つ関数の数（上限）。
