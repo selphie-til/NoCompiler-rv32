@@ -857,6 +857,41 @@ fn rom_elf() -> Vec<u8> {
 }
 
 #[test]
+fn lean_runs_the_rom_save_restore_pairs() {
+    use std::fmt::Write;
+    let Some(lake) = common::lake_or_skip("lean_runs_the_rom_save_restore_pairs") else {
+        return;
+    };
+    let rom = rom_elf();
+    let mut source = include_str!("rv32gen/RomFrames.lean").to_owned();
+    for (n, frame, peak, count) in [
+        (0, 16, 16, 4),
+        (4, 32, 64, 8),
+        (8, 48, 64, 12),
+        (12, 64, 64, 13),
+    ] {
+        let save = function(&rom, &format!("__riscv_save_{n}")).unwrap();
+        let restore = function(&rom, &format!("__riscv_restore_{n}")).unwrap();
+        writeln!(
+            source,
+            "\ndef save{n} := {}\ndef restore{n} := {}",
+            save.lean(),
+            restore.lean()
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "#guard RomFrames.roundTrip save{n} restore{n} {frame} {peak} {count}"
+        )
+        .unwrap();
+    }
+    source.push_str("#guard !RomFrames.roundTrip save4 restore0 32 64 8\n");
+    let file = scratch("rom-frames").join("RomFrames.lean");
+    std::fs::write(&file, source).unwrap();
+    lean_eval(&lake, &file);
+}
+
+#[test]
 fn a_jump_table_entry_is_one_jal_zero() {
     use nocompiler_rv::rv32_elf::stub;
     let rom = rom_elf();
