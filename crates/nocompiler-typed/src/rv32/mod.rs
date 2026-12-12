@@ -22,6 +22,7 @@ pub mod cli;
 pub mod infer;
 pub mod lean;
 pub mod rom;
+mod targets;
 pub mod witness;
 
 use nocompiler_rv::rv32_elf::{Code, Image};
@@ -200,9 +201,17 @@ pub fn call_targets(code: &Code) -> BTreeSet<u32> {
 /// [`call_targets`] with the parcel index of each call or tail call (unit U20b: the record builder
 /// finds the calls to a stop with it).
 pub fn call_sites(code: &Code) -> Vec<(usize, u32)> {
+    scan_calls(code)
+        .into_iter()
+        .filter_map(|(k, t)| t.map(|t| (k, t)))
+        .collect()
+}
+
+/// Call sites, including unresolved indirect calls eligible for a `target` annotation.
+fn scan_calls(code: &Code) -> BTreeMap<usize, Option<u32>> {
     use check::{Effect, effect, fetch};
     use nocompiler_rv::rv32::Instr;
-    let mut out = Vec::new();
+    let mut out = BTreeMap::new();
     let mut consts: BTreeMap<u8, u32> = BTreeMap::new();
     let mut k = 0;
     while k < code.halves.len() {
@@ -213,25 +222,31 @@ pub fn call_sites(code: &Code) -> Vec<(usize, u32)> {
                 consts.insert(rd, pc.wrapping_add(imm << 12));
             }
             (Effect::Call, Instr::Jal(_, off)) => {
-                out.push((k, pc.wrapping_add(off.signed() as u32)));
+                out.insert(k, Some(pc.wrapping_add(off.signed() as u32)));
                 consts.retain(|r, _| check::KEPT[1..].contains(r));
             }
             (Effect::Call, Instr::Jalr(_, rs1, off)) => {
-                if let Some(c) = consts.get(&rs1.0) {
-                    out.push((k, c.wrapping_add(off.signed() as u32) & !1));
-                }
+                out.insert(
+                    k,
+                    consts
+                        .get(&rs1.0)
+                        .map(|c| c.wrapping_add(off.signed() as u32) & !1),
+                );
                 consts.retain(|r, _| check::KEPT[1..].contains(r));
             }
             (Effect::Jump(off), _) => {
                 let t = pc.wrapping_add(off as u32);
                 if t.wrapping_sub(code.base) >= 2 * code.halves.len() as u32 {
-                    out.push((k, t));
+                    out.insert(k, Some(t));
                 }
             }
             (Effect::Reject, Instr::Jalr(rd, rs1, off)) if rd.0 == 0 => {
-                if let Some(c) = consts.get(&rs1.0) {
-                    out.push((k, c.wrapping_add(off.signed() as u32) & !1));
-                }
+                out.insert(
+                    k,
+                    consts
+                        .get(&rs1.0)
+                        .map(|c| c.wrapping_add(off.signed() as u32) & !1),
+                );
             }
             (Effect::Write(rd, _) | Effect::Load(_, rd, _, _), _) => {
                 consts.remove(&rd);
@@ -289,9 +304,9 @@ pub fn callee_first_order(edges: &[Vec<usize>]) -> Result<Vec<usize>, Vec<usize>
 /// Check the functions `fns` (name and `.ann` text) of the ELF32 image `elf` as one closed set.
 ///
 /// Each function's table holds the functions of the set that it calls, found by
-/// [`call_targets`]; they are checked callees first (a callee's signature and full region are in
-/// its callers' tables), and the result lists them callers first. A cycle among the calls, a name
-/// twice, or overlapping segments is [`Failure::Set`].
+/// [`call_targets`] and `target` annotations. Callees are checked first so their signatures and
+/// full regions are in their callers' tables. The result lists callers first. A cycle among the
+/// calls, a name twice, or overlapping segments is [`Failure::Set`].
 pub fn check_set(elf: &[u8], fns: &[(&str, &str)]) -> Result<SetChecked, SetError> {
     check_set_assuming(elf, fns, &[])
 }
@@ -414,6 +429,15 @@ pub fn check_set_rom(
         is_stop(n, &c, r)?;
         let a = parse_ann(elf, rom, r, text, bare_name(n))
             .map_err(|e| (n.to_string(), Failure::Ann(e)))?;
+        if let Some(target) = a.targets.values().next() {
+            return Err((
+                n.to_string(),
+                Failure::Ann(ann::AnnError {
+                    line: target.line,
+                    msg: "`target` is available only in a function checked as part of the set, not in an `--assume` annotation".into(),
+                }),
+            ));
+        }
         let sig = infer::signature(bare_name(n), &a).map_err(|rejects| {
             (
                 n.to_string(),
@@ -447,15 +471,32 @@ pub fn check_set_rom(
         asigs.push((sig, sig_text));
         astops.push(found);
     }
+    let mut targets = Vec::new();
+    let mut calls: Vec<BTreeSet<u32>> = Vec::new();
+    for ((name, code), ann) in mnames.iter().zip(&codes).zip(&anns) {
+        let scanned = scan_calls(code);
+        let explicit = targets::resolve(ann, &scanned, elf, rom, &stops)
+            .map_err(|e| (name.clone(), Failure::Ann(e)))?;
+        calls.push(
+            scanned
+                .into_values()
+                .flatten()
+                .chain(explicit.values().map(|t| t.addr))
+                .collect(),
+        );
+        targets.push(explicit);
+    }
     // (unit U17a) the ROM addresses the members call: a jump-table entry to a function of the set
     // or an assumed one joins the set; any other gets the message of its refused call
     let mut rom_calls: BTreeMap<u32, String> = BTreeMap::new();
+    let mut assumed_stubs = BTreeSet::new();
+    let mut reset_stubs = BTreeSet::new();
     if let Some(r) = rom {
         let rom_fns = nocompiler_rv::rv32_elf::function_symbols(&r.bytes).unwrap_or_default();
         let fn_at = |a: u32| rom_fns.iter().find(|(b, _, _)| *b == a).map(|(_, _, n)| n);
         let given = codes.len();
-        for k in 0..given {
-            for t in call_targets(&codes[k]) {
+        for caller in &calls {
+            for &t in caller {
                 let known = codes.iter().chain(&acodes).any(|c| c.base == t);
                 if !check::ROM.contains(&t) || known || rom_calls.contains_key(&t) {
                     continue;
@@ -463,11 +504,14 @@ pub fn check_set_rom(
                 let st = nocompiler_rv::rv32_elf::stub(&r.bytes, t);
                 let resets_at = |a: u32| noreturn.contains(&a);
                 let msg = match &st {
-                    Ok(s) if resets_at(t) || resets_at(s.target) => Some(format!(
-                        "the call goes to `{}` ({t:#010x}), the ROM's jump-table entry of `{}`, which resets the chip: it never returns on the chip, though its bytes return, and it is refused by name (docs/isa/trust.md, \"The ROM\")",
-                        s.name,
-                        fn_at(s.target).map_or("?", String::as_str)
-                    )),
+                    Ok(s) if resets_at(t) || resets_at(s.target) => {
+                        reset_stubs.insert(t);
+                        Some(format!(
+                            "the call goes to `{}` ({t:#010x}), the ROM's jump-table entry of `{}`, which resets the chip: it never returns on the chip, though its bytes return, and it is refused by name (docs/isa/trust.md, \"The ROM\")",
+                            s.name,
+                            fn_at(s.target).map_or("?", String::as_str)
+                        ))
+                    }
                     Ok(s) => {
                         let im = codes[..given]
                             .iter()
@@ -484,6 +528,7 @@ pub fn check_set_rom(
                                 let (sig_name, a) = match im {
                                     Impl::Member(i) => (sig_names[i].clone(), anns[i].clone()),
                                     Impl::Assumed(j) => {
+                                        assumed_stubs.insert(t);
                                         (bare_name(assumed[j].0).to_string(), aanns[j].clone())
                                     }
                                 };
@@ -496,6 +541,7 @@ pub fn check_set_rom(
                                 sig_names.push(sig_name);
                                 anns.push(ann::Ann {
                                     blocks: Vec::new(),
+                                    targets: BTreeMap::new(),
                                     ..a
                                 });
                                 None
@@ -531,6 +577,8 @@ pub fn check_set_rom(
                 }
             }
         }
+        calls.extend(codes[given..].iter().map(call_targets));
+        targets.resize_with(codes.len(), targets::Targets::new);
     }
     let stubs: Vec<String> = mnames[fns.len()..].to_vec();
     let all: Vec<(&str, &Code)> = mnames
@@ -555,29 +603,50 @@ pub fn check_set_rom(
     // the call graph on the set's functions
     let by_entry: BTreeMap<u32, usize> =
         codes.iter().enumerate().map(|(i, c)| (c.base, i)).collect();
-    let edges: Vec<Vec<usize>> = codes
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            call_targets(c)
-                .into_iter()
-                .filter_map(|t| by_entry.get(&t).copied())
-                .filter(|j| *j != i)
-                .collect()
-        })
-        .collect();
-    // the assumed callees each function calls (the callees of the set's functions are above)
     let a_by_entry: BTreeMap<u32, usize> = acodes
         .iter()
         .enumerate()
         .map(|(i, c)| (c.base, i))
         .collect();
-    let a_edges: Vec<Vec<usize>> = codes
+    for (name, explicit) in mnames.iter().zip(&targets) {
+        for t in explicit.values() {
+            let addr = t.addr;
+            let msg = if assumed_stubs.contains(&addr) || a_by_entry.contains_key(&addr) {
+                format!(
+                    "`target` at {addr:#010x} requires a callee of the closed set; `--assume` cannot supply it"
+                )
+            } else if noreturn.contains(&addr) || reset_stubs.contains(&addr) {
+                format!("`target` cannot designate {addr:#010x}, which resets the chip")
+            } else if !by_entry.contains_key(&addr) {
+                format!("`target` address {addr:#010x} is not an entry of the closed set")
+            } else {
+                continue;
+            };
+            return Err((
+                name.clone(),
+                Failure::Ann(ann::AnnError { line: t.line, msg }),
+            ));
+        }
+    }
+    let edges: Vec<Vec<usize>> = calls
         .iter()
-        .map(|c| {
-            call_targets(c)
-                .into_iter()
-                .filter_map(|t| a_by_entry.get(&t).copied())
+        .enumerate()
+        .map(|(i, calls)| {
+            let explicit_self = targets[i].values().any(|t| t.addr == codes[i].base);
+            calls
+                .iter()
+                .filter_map(|t| by_entry.get(t).copied())
+                .filter(|j| *j != i || explicit_self)
+                .collect()
+        })
+        .collect();
+    // the assumed callees each function calls (the callees of the set's functions are above)
+    let a_edges: Vec<Vec<usize>> = calls
+        .iter()
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|t| a_by_entry.get(t).copied())
                 .collect()
         })
         .collect();
@@ -654,7 +723,7 @@ pub fn check_set_rom(
             ),
         }));
         let code = codes[i].clone();
-        let record = infer::build_as(
+        let record = infer::build_with_targets(
             &code,
             name,
             &sig_names[i],
@@ -662,6 +731,7 @@ pub fn check_set_rom(
             callees,
             call_names.clone(),
             &stops,
+            &targets[i],
         )
         .map_err(|rejects| {
             (

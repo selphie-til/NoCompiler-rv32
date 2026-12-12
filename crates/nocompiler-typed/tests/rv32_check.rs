@@ -1485,6 +1485,247 @@ fn a_register_jump_does_not_imply_an_external_target() {
     );
 }
 
+const INDIRECT_TAIL: &str = "spi_flash_chip_generic_read_reg";
+const INDIRECT_TAIL_SIG: &str = "#: fn spi_flash_chip_generic_read_reg [c,h,t,x]
+#:   in a0: int(c), a1: int(x)
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[4] ro {0: int(t)}
+#:   borrow t ↦ bytes[28] ro {24: int(0x4200626e)}
+#:   where 4 ∣ c ∧ 4 ∣ h ∧ 4 ∣ t
+#:   stack 64";
+
+fn indirect_tail(target: &str) -> String {
+    format!("{INDIRECT_TAIL_SIG}\n[at .L{INDIRECT_TAIL}_8]\n#: target {target}")
+}
+
+const INDIRECT_CALL: &str = "spiflash_end_default";
+const INDIRECT_CALL_TARGET: &str = "esp_system_get_time_resolution";
+const INDIRECT_CALL_ANN: &str = "#: fn spiflash_end_default [c,h,x]
+#:   in a0: int(c), a1: int(x)
+#:   borrow c ↦ bytes[16] ro {8: int(h)}
+#:   borrow h ↦ bytes[8] ro {4: int(0x408002c4)}
+#:   where 4 ∣ c ∧ 4 ∣ h
+#:   stack 32
+[at .Lspiflash_end_default_4]
+#: join a1: int
+[at .Lspiflash_end_default_14]
+#: target esp_system_get_time_resolution
+#: join
+[at .Lspiflash_end_default_1c]
+#: join";
+
+#[test]
+fn an_indirect_target_supplies_a_closed_set_edge() {
+    let elf = elf();
+    let qmul = ann("nc_qmul");
+    for target in ["nc_qmul", "0x4200626e"] {
+        // The pointer value may be odd. A jalr clears that bit before comparing.
+        let caller = mutate(&indirect_tail(target), "int(0x4200626e)", "int(0x4200626f)");
+        let set = check_set(&elf, &[(INDIRECT_TAIL, &caller), ("nc_qmul", &qmul)]).unwrap();
+        assert_eq!(set.members[0].record.name, INDIRECT_TAIL);
+        assert_eq!(set.members[0].record.callees[0].name, "nc_qmul");
+        assert_eq!(set.members[1].record.name, "nc_qmul");
+        for member in set.members {
+            assert!(member.outcome.accepted(), "{:?}", member.outcome.rejects);
+        }
+    }
+}
+
+#[test]
+fn a_regular_indirect_call_may_have_a_join_and_a_target() {
+    let set = check_set(
+        &elf(),
+        &[
+            (INDIRECT_CALL, INDIRECT_CALL_ANN),
+            (INDIRECT_CALL_TARGET, &ann(INDIRECT_CALL_TARGET)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(set.members[0].record.callees[0].name, INDIRECT_CALL_TARGET);
+    for member in set.members {
+        assert!(member.outcome.accepted(), "{:?}", member.outcome.rejects);
+    }
+}
+
+#[test]
+fn an_indirect_edge_propagates_the_callees_stops() {
+    let callee = "xTaskGetIdleTaskHandleForCore";
+    let caller = mutate(
+        &mutate(&indirect_tail(callee), "0x4200626e", "0x4200c7e4"),
+        "4 ∣ t\n#:   stack 64",
+        "4 ∣ t
+#:     ∧ c + 4 ≤ 0x40809004 ∧ h + 4 ≤ 0x40809004 ∧ t + 28 ≤ 0x40809004
+#:   global xIdleTaskHandle ro
+#:   stack 64",
+    );
+    let set = check_set(&elf(), &[(INDIRECT_TAIL, &caller), (callee, &ann(callee))]).unwrap();
+    for member in &set.members {
+        assert!(member.outcome.accepted(), "{:?}", member.outcome.rejects);
+    }
+    assert_eq!(set.members[0].record.stops, set.members[1].record.stops);
+    assert_eq!(set.members[0].record.stops[0].1, "__assert_func");
+}
+
+#[test]
+fn an_indirect_target_must_agree_with_the_register_type() {
+    let qmul = ann("nc_qmul");
+    let caller = indirect_tail("nc_qmul");
+    let nonconstant = mutate(
+        &mutate(&caller, "[c,h,t,x]", "[c,h,t,x,f]"),
+        "int(0x4200626e)",
+        "int(f)",
+    );
+    for (caller, why) in [
+        (
+            mutate(&caller, "int(0x4200626e)", "int(0x42000000)"),
+            "0x42000000",
+        ),
+        (nonconstant, "not a known constant"),
+    ] {
+        let (_, rule, off, msg) =
+            set_refused(&[(INDIRECT_TAIL, caller), ("nc_qmul", qmul.clone())]);
+        assert_eq!((rule, off), (Rule::Call, Some(8)));
+        assert!(
+            msg.contains("designates 0x4200626e") && msg.contains(why),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn an_indirect_target_cannot_be_unused_or_discover_an_assumption() {
+    use nocompiler_typed::rv32::check_set_assuming;
+
+    let elf = elf();
+    let qmul = ann("nc_qmul");
+    let caller = indirect_tail("nc_qmul");
+    let error = ann_error(check_set(&elf, &[(INDIRECT_TAIL, &caller)]));
+    assert!(error.contains("not an entry of the closed set"), "{error}");
+    let error = ann_error(check_set_assuming(
+        &elf,
+        &[(INDIRECT_TAIL, &caller)],
+        &[("nc_qmul", &qmul)],
+    ));
+    assert!(error.contains("`--assume` cannot supply it"), "{error}");
+    let error = ann_error(check_set_assuming(
+        &elf,
+        &[(INDIRECT_TAIL, INDIRECT_TAIL_SIG)],
+        &[(
+            "nc_qmul",
+            &format!("{qmul}\n[at nc_qmul]\n#: target nc_qmul"),
+        )],
+    ));
+    assert!(error.contains("in an `--assume` annotation"), "{error}");
+
+    // The first branch of spiflash_end_default takes the return when the field is zero.
+    let dead = mutate(INDIRECT_CALL_ANN, "{8: int(h)}", "{8: int(0)}");
+    let error = check_set(
+        &elf,
+        &[
+            (INDIRECT_CALL, &dead),
+            (INDIRECT_CALL_TARGET, &ann(INDIRECT_CALL_TARGET)),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, (_, Failure::Record { rejects, .. })
+        if rejects[0].offset == Some(0x14) && rejects[0].msg.contains("unreachable")));
+}
+
+#[test]
+fn an_indirect_target_must_name_an_eligible_site_and_callee() {
+    let elf = elf();
+    let caller = indirect_tail("nc_qmul");
+    for (name, text, why) in [
+        (
+            INDIRECT_TAIL,
+            mutate(&caller, "_8]", "_9]"),
+            "start of an unresolved indirect call",
+        ),
+        (
+            INDIRECT_TAIL,
+            mutate(&caller, "_8]", "_ff]"),
+            "start of an unresolved indirect call",
+        ),
+        (
+            INDIRECT_TAIL,
+            format!("{caller}\n#: target nc_qmul"),
+            "second `target`",
+        ),
+        (
+            INDIRECT_TAIL,
+            indirect_tail("abort"),
+            "cannot designate the stop",
+        ),
+        (INDIRECT_TAIL, indirect_tail("0x4200626f"), "odd address"),
+        (
+            INDIRECT_TAIL,
+            indirect_tail("0x100000000"),
+            "not a 32-bit hexadecimal address",
+        ),
+        (
+            INDIRECT_TAIL,
+            indirect_tail("esp_flash_default_host"),
+            "symbols are named",
+        ),
+        (
+            "flash_init_state",
+            format!(
+                "{}\n[at .Lflash_init_state_4]\n#: target nc_qmul",
+                ann("flash_init_state")
+            ),
+            "instruction scan already found",
+        ),
+        (
+            "nc_qmul",
+            format!("{}\n[at .Lnc_qmul_e]\n#: target nc_qmul", ann("nc_qmul")),
+            "other than `ret`",
+        ),
+        (
+            "realtime_getres",
+            format!(
+                "{}\n[at .Lrealtime_getres_16]\n#: target nc_qmul",
+                ann("realtime_getres")
+            ),
+            "instruction scan already found",
+        ),
+    ] {
+        let error = ann_error(check_set(&elf, &[(name, &text)]));
+        assert!(error.contains(why), "{error}");
+    }
+    let caller = indirect_tail(INDIRECT_TAIL);
+    let error = check_set(&elf, &[(INDIRECT_TAIL, &caller)]).err().unwrap();
+    assert!(matches!(error, (_, Failure::Set(msg)) if msg.contains("cycle")));
+}
+
+#[test]
+fn an_indirect_rom_target_can_use_a_stub_of_a_closed_member() {
+    let elf = elf();
+    let callee = "rom:Cache_Get_Line_Size";
+    let imp = ann("Cache_Get_Line_Size");
+    for (target, addr, stubs) in [
+        (
+            "rom:__call_Cache_Get_Line_Size",
+            "0x40000614",
+            &["__call_Cache_Get_Line_Size"][..],
+        ),
+        (callee, "0x4002ae14", &[][..]),
+    ] {
+        let caller = mutate(&indirect_tail(target), "0x4200626e", addr);
+        let set = with_rom(&elf, &[(INDIRECT_TAIL, &caller), (callee, &imp)], &[]).unwrap();
+        assert_eq!(set.stubs, stubs);
+        for member in set.members {
+            assert!(member.outcome.accepted(), "{:?}", member.outcome.rejects);
+        }
+        let error = ann_error(with_rom(
+            &elf,
+            &[(INDIRECT_TAIL, &caller)],
+            &[(callee, &imp)],
+        ));
+        assert!(error.contains("`--assume` cannot supply it"), "{error}");
+    }
+}
+
 #[test]
 fn a_tail_call_through_a_register_of_unknown_value_is_refused() {
     // `jal x0, mspi_timing_flash_tuning` replaced by `jalr x0, 0(a1)`

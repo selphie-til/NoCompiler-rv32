@@ -32,6 +32,7 @@ use super::ann::{Ann, AnnText};
 use super::check::{
     CallNames, Callee, Effect, Fn, KEPT, Loop, Reject, Rule, Ty, effect, fetch, target_of,
 };
+use super::targets::Targets;
 use crate::formula::Formula;
 use crate::isa::Reg;
 use crate::lin::{Lin, Names, Var};
@@ -231,6 +232,36 @@ pub fn build_as(
     call_names: CallNames,
     stop_table: &[(u32, String)],
 ) -> Result<Fn, Rejects> {
+    if let Some((&offset, target)) = ann.targets.first_key_value() {
+        return Err(vec![ann_err_at(
+            target.line,
+            (offset / 2) as usize,
+            "`target` requires ELF closed-set checking",
+        )]);
+    }
+    build_with_targets(
+        code,
+        name,
+        sig_name,
+        ann,
+        callees,
+        call_names,
+        stop_table,
+        &Targets::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_with_targets(
+    code: &Code,
+    name: &str,
+    sig_name: &str,
+    ann: &Ann,
+    callees: Vec<Callee>,
+    call_names: CallNames,
+    stop_table: &[(u32, String)],
+    targets: &Targets,
+) -> Result<Fn, Rejects> {
     let plain = build_tails(
         code,
         name,
@@ -239,13 +270,14 @@ pub fn build_as(
         callees.clone(),
         call_names.clone(),
         stop_table,
+        targets,
         false,
     );
     let inferred = if stop_table.is_empty() || plain.as_ref().is_ok_and(|f| f.stops.is_empty()) {
         plain
     } else {
         let ended = build_tails(
-            code, name, sig_name, ann, callees, call_names, stop_table, true,
+            code, name, sig_name, ann, callees, call_names, stop_table, targets, true,
         );
         if ended.is_ok() || plain.is_err() {
             ended
@@ -417,6 +449,7 @@ fn build_tails(
     callees: Vec<Callee>,
     call_names: CallNames,
     stop_table: &[(u32, String)],
+    targets: &Targets,
     stop_tails: bool,
 ) -> Result<Fn, Rejects> {
     let size = code.halves.len();
@@ -751,6 +784,19 @@ fn build_tails(
             // they reach is dead itself, and so are the points after it
             let all_dead = !inc.is_empty() && inc.iter().all(Ty::is_bottom);
             let inc: Vec<Ty> = inc.into_iter().filter(|t| !t.is_bottom()).collect();
+            let target = targets.get(k);
+            let dead_target =
+                |line| ann_err_at(line, *k, "`target` is unused at an unreachable instruction");
+            if let Some(t) = target
+                && inc.is_empty()
+            {
+                errs.push(
+                    failed_edges
+                        .remove(k)
+                        .unwrap_or_else(|| dead_target(t.line)),
+                );
+                break;
+            }
             if all_dead {
                 let mut next = succ_targets(*k, d);
                 next.push(k + usize::from(d.len) / 2);
@@ -814,6 +860,25 @@ fn build_tails(
                     }
                 },
             };
+            if let Some(t) = target {
+                if f0.dead(&ty) {
+                    errs.push(dead_target(t.line));
+                    break;
+                }
+                let why = match f0.call_target(*k, &ty, &d.instr) {
+                    Ok(addr) if addr == t.addr => None,
+                    Ok(addr) => Some(format!("the register type gives {addr:#010x}")),
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = why {
+                    errs.push(Reject::at(
+                        Rule::Call,
+                        *k,
+                        format!("`target` designates {:#010x}, but {why}", t.addr),
+                    ));
+                    break;
+                }
+            }
             // (U20b) a stop ends the path: the instruction after a call is reached by no edge from it
             if let Some((t, n)) = stop_of(*k, &ty, d) {
                 stops.insert(t, n);
@@ -1041,6 +1106,7 @@ mod tests {
             vec![],
             CallNames::default(),
             &[],
+            &Targets::new(),
             false,
         )
         .unwrap()
@@ -1241,6 +1307,7 @@ mod tests {
             vec![callee.clone()],
             CallNames::default(),
             &[],
+            &Targets::new(),
             false,
         )
         .unwrap()

@@ -21,6 +21,8 @@
 //! `extern`, `partial`, `inv`, `join` or `with` begins an annotation; any other `#:` line
 //! continues the one before it. Which annotations a point may carry, and what they mean, is
 //! `infer.rs`.
+//! A separate `#: target SYMBOL` or `#: target 0xADDRESS` line names the callee of an indirect
+//! call at an `[at LABEL]` block.
 //!
 //! (unit U15a) A header line `global SYM ro|rw` names a data object of the image: [`expand_globals`]
 //! replaces it with `borrow ADDR ↦ bytes[SIZE] ro|rw`, the address and size of the symbol, before the
@@ -29,6 +31,8 @@
 //!
 //! (unit U15c) The header may write the linker symbol `__global_pointer$` ([`GP_SYM`]) for gp's value,
 //! `in gp: int(__global_pointer$)`: [`expand_gp`] replaces it with the symbol's address.
+
+use std::collections::BTreeMap;
 
 /// A problem with the file, at a 1-based line.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +62,8 @@ pub struct Block {
 pub struct Ann {
     pub header: Vec<AnnText>,
     pub blocks: Vec<Block>,
+    /// Explicit indirect callees, by byte offset, separate from invariants and joins.
+    pub targets: BTreeMap<u32, AnnText>,
     /// The data objects the header's `global` lines named, `(symbol, address, size)`, in the order
     /// written ([`expand_globals`]); the report of the globals a function touches names them.
     pub globals: Vec<(String, u32, u32)>,
@@ -143,16 +149,51 @@ pub fn parse(text: &str, sym: &str) -> Result<Ann, AnnError> {
             }
             continue;
         }
-        let list = if in_header {
-            &mut ann.header
-        } else {
-            &mut ann.blocks.last_mut().expect("a block was opened").annots
-        };
         if let Some(a) = t.strip_prefix("#:") {
             let a = a.trim();
             if a.is_empty() {
                 continue;
             }
+            if first_word(a) == "target" {
+                let mut words = a.split_whitespace();
+                let (Some("target"), Some(name), None) = (words.next(), words.next(), words.next())
+                else {
+                    return Err(AnnError {
+                        line,
+                        msg: "expected `target SYMBOL` or `target 0xADDRESS`".into(),
+                    });
+                };
+                let offset = ann
+                    .blocks
+                    .last()
+                    .filter(|_| !in_header)
+                    .ok_or_else(|| AnnError {
+                        line,
+                        msg: "`target` must be inside an `[at LABEL]` block".into(),
+                    })?
+                    .offset;
+                if let Some(prev) = ann.targets.insert(
+                    offset,
+                    AnnText {
+                        text: name.to_string(),
+                        line,
+                    },
+                ) {
+                    return Err(AnnError {
+                        line,
+                        msg: format!(
+                            "a second `target` at offset {offset:#x} (first on line {})",
+                            prev.line
+                        ),
+                    });
+                }
+                continue;
+            }
+            let list = if in_header {
+                &mut ann.header
+            } else {
+                &mut ann.blocks.last_mut().expect("a block was opened").annots
+            };
             match list.last_mut() {
                 Some(prev) if !START_KW.contains(&first_word(a)) => {
                     prev.text.push(' ');
@@ -182,6 +223,8 @@ pub fn parse(text: &str, sym: &str) -> Result<Ann, AnnError> {
             });
         }
     }
+    ann.blocks
+        .retain(|b| !b.annots.is_empty() || !ann.targets.contains_key(&b.offset));
     Ok(ann)
 }
 
