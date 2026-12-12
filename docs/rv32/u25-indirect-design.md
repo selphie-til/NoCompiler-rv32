@@ -108,6 +108,25 @@ ELF の初期値だけで実行中の表が不変とは言えない。引数か�
 
 [検査テスト](../../crates/nocompiler-typed/tests/rv32_check.rs) の `an_indirect_poll_target_does_not_authorize_the_preceding_mspi_store` は、上記の `spi_flash_hal_resume` に +0x12 で `target spi_flash_hal_poll_cmd_done` を指定する。両方を `partial` とし、表の +64 の値と MSPI1 の基底を入口で要求した。呼び出し先は Rust 検査を通り、呼び出し元の +0x12 でも末尾呼び出し規則は成立する。一方、+0xa の MSPI1 への書き込みは引き続き拒否される。集合全体は証明されていない。
 
+## U25c　標準ストリームのコールバック
+
+`esp32c61.elf` の `__stdin`（`0x4080751c`）、`__stdout`（`0x408074cc`）、`__stderr`（`0x4080747c`）の初期値を照合した。各表の +0x44 に `write`（`0x42005df2`）、+0x48 に `lseek`（`0x42005dfc`）がある。これは実行時の不変性を示さない。
+
+証明した集合の入口は [lseek](../../tests/rv32/fixtures/lseek.ann) である。ファイル記述子や位置の値には制約を置かない。`tp` の指す整列済み 4 バイトを排他的に読み書きでき、48 バイトのスタックを使えると仮定する。末尾呼び出し先の [_lseek_r](../../tests/rv32/fixtures/_lseek_r.ann) は [__errno](../../tests/rv32/fixtures/__errno.ann) が返す `tp` に 88 を書き、−1 を返す。書き込み値は命令列から読んだ。出口契約に含めたのは戻り値である。借用を読み取り専用にすると +0x1a の `sw` が拒否される。
+
+```sh
+d=tests/rv32/fixtures
+target/release/nocompiler safe prove "$d/esp32c61.elf" --mem 4G \
+  --function lseek --ann "$d/lseek.ann" \
+  --function _lseek_r --ann "$d/_lseek_r.ann" \
+  --function __errno --ann "$d/__errno.ann"
+```
+
+3 関数は閉じた集合で `proved`。この集合内の辺は直接呼び出しであり、26 候補の間接呼び出し元は含まない。調査で残った制約は次のとおり。
+
+- `__bufio_seek` は +0x58 で表の `lseek` を呼ぶ前に `__bufio_setdir_locked` を呼ぶ。モード変更時の `__bufio_flush_locked` から `write` 経由で ROM の `uart_tx_one_char` に至る。先頭の `jal t0, 0x40034f22` はリンクレジスタが `ra` でないため未対応。ここで後続への `join` を案内していた診断を修正した。`_write_r_console` 単独でも、試した注釈では +0x32 の読み出しに必要な `s0` の型を得られなかった。
+- `dev.1`（`0x408078c0`）の +0x38 は `modem_clock_configure_impl` 自身の入口を指す。同関数が +0x50 で使うコールバックの引数 `a3` の供給元は未確認である。
+
 ## 選択肢
 
 | 案 | 扱える範囲 | 変更と限界 |

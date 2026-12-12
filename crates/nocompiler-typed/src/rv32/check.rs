@@ -1965,6 +1965,22 @@ impl Fn {
         }
     }
 
+    pub(crate) fn unsupported_link(&self, k: usize, i: &Instr) -> Option<Reject> {
+        let (Instr::Jal(rd, _) | Instr::Jalr(rd, _, _)) = i else {
+            return None;
+        };
+        (rd.0 > 1).then(|| {
+            Reject::at(
+                Rule::Profile,
+                k,
+                format!(
+                    "`{}` is outside the profile: calls must use ra as the link register",
+                    i.asm(self.pc_of(k))
+                ),
+            )
+        })
+    }
+
     // Only on rejection: distinguish a missing member from an edge the scan
     // cannot discover, even if the user includes both functions.
     pub(crate) fn indirect_error(
@@ -2925,6 +2941,9 @@ impl Fn {
             }
             Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
             Effect::Reject => {
+                if let Some(r) = self.unsupported_link(k, &d.instr) {
+                    return Err(r);
+                }
                 let asm = d.instr.asm(self.pc_of(k));
                 Err(Reject::at(
                     Rule::Profile,

@@ -1436,6 +1436,27 @@ fn the_seek_callback_needs_a_writable_errno_word() {
 }
 
 #[test]
+fn rom_uart_reports_the_unsupported_link_register_before_asking_for_a_join() {
+    let result = with_rom(
+        &elf(),
+        &[(
+            "rom:uart_tx_one_char",
+            "#: partial fn uart_tx_one_char\n#: stack 208",
+        )],
+        &[],
+    );
+    let Err((_, Failure::Record { rejects, .. })) = result else {
+        panic!("expected a record rejection");
+    };
+    let r = &rejects[0];
+    assert_eq!((r.rule, r.offset), (Rule::Profile, Some(0)), "{r:?}");
+    assert!(
+        r.msg.contains("jal t0") && r.msg.contains("link register"),
+        "{r:?}"
+    );
+}
+
+#[test]
 fn rom_memset_reports_the_computed_jump_before_asking_for_a_join() {
     let result = with_rom(&elf(), &[("rom:memset", "#: fn memset [] stack 0")], &[]);
     let Err((_, Failure::Record { rejects, .. })) = result else {

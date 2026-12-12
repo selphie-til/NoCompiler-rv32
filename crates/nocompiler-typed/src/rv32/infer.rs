@@ -825,7 +825,14 @@ fn build_tails(
                         }
                         // Rank order may visit this point before its physical
                         // predecessor. Its register type is then still unknown.
-                        if let Some((&prev, d)) = insn_at.range(..*k).next_back()
+                        let predecessor = insn_at.range(..*k).next_back();
+                        if let Some((&prev, d)) = predecessor
+                            && let Some(r) = f0.unsupported_link(prev, &d.instr)
+                        {
+                            errs.push(r);
+                            break;
+                        }
+                        if let Some((&prev, d)) = predecessor
                             && let nocompiler_rv::rv32::Instr::Jalr(rd, rs, _) = d.instr
                             && rd.0 == 0
                             && matches!(effect(&d.instr), Effect::Reject)
