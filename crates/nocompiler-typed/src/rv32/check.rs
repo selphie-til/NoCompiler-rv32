@@ -280,6 +280,8 @@ pub struct Reject {
     pub offset: Option<u32>,
     pub line: Option<usize>,
     pub msg: String,
+    /// Candidate recovered from the register type for batch checking.
+    pub(super) indirect_target: Option<u32>,
 }
 
 impl Reject {
@@ -289,6 +291,7 @@ impl Reject {
             offset: Some(2 * k as u32),
             line: None,
             msg: msg.into(),
+            indirect_target: None,
         }
     }
     pub fn plain(rule: Rule, msg: impl Into<String>) -> Reject {
@@ -297,6 +300,7 @@ impl Reject {
             offset: None,
             line: None,
             msg: msg.into(),
+            indirect_target: None,
         }
     }
 }
@@ -2111,12 +2115,14 @@ impl Fn {
         if self.callees.iter().any(|c| c.entry == t) {
             return None;
         }
-        if tail && ((t.wrapping_sub(self.entry) / 2) as usize) < self.size {
+        let internal = dom_mem(&self.dom(), t);
+        if tail && internal {
             return bad(format!(
                 "indirect jump to {t:#010x} within this function is unsupported"
             ));
         }
-        if t == self.entry || super::call_sites(code).contains(&(k, t)) {
+        let scanned = super::scan_calls(code, code.halves.len());
+        if t == self.entry || scanned.get(&k) == Some(&Some(t)) {
             return None;
         }
         let name = self
@@ -2126,11 +2132,21 @@ impl Fn {
             .find(|(a, _)| *a == t)
             .map(|(_, n)| format!(" `{n}`"))
             .unwrap_or_default();
-        bad(format!(
-            "indirect target{name} ({t:#010x}) is missing from this caller's callee table. The instruction scan cannot discover this edge from the register type alone. For a callee in the closed set, add `#: target {t:#010x}` in `[at .L{}_{:x}]`",
-            super::bare_name(&self.name),
-            2 * k
-        ))
+        let mut reject = Reject::at(
+            Rule::Call,
+            k,
+            format!(
+                "indirect target{name} ({t:#010x}) is missing from this caller's callee table. The instruction scan cannot discover this edge from the register type alone. For a callee in the closed set, add `#: target {t:#010x}` in `[at .L{}_{:x}]`",
+                super::bare_name(&self.name),
+                2 * k
+            ),
+        );
+        if !internal && scanned.get(&k) == Some(&None) {
+            let queries = self.queries.get();
+            reject.indirect_target = (!self.dead(s)).then_some(t);
+            self.queries.set(queries);
+        }
+        Some(reject)
     }
 
     /// Why a call to `t` is not to a function of the closed set.

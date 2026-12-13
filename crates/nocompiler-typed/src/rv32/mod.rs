@@ -17,6 +17,7 @@
 
 pub mod ann;
 pub mod assume;
+pub mod batch_infer;
 pub mod check;
 pub mod cli;
 pub mod infer;
@@ -196,6 +197,17 @@ pub fn stop_table(elf: &[u8]) -> Result<Vec<(u32, String)>, Failure> {
 /// this misses is refused there, and one it invents costs a table entry that nothing uses.
 pub fn call_targets(code: &Code) -> BTreeSet<u32> {
     call_sites(code).into_iter().map(|(_, t)| t).collect()
+}
+
+/// Direct ROM dependencies, excluding internal transfers to verified frame fragments.
+pub fn rom_call_targets(code: &Code, rom: &rom::Rom) -> Result<BTreeSet<u32>, String> {
+    let frame = rom.stack_frame(code)?;
+    let size = check::FunctionCode {
+        body: code,
+        frame: frame.as_ref(),
+    }
+    .size();
+    Ok(scan_calls(code, size).into_values().flatten().collect())
 }
 
 /// [`call_targets`] with the parcel index of each call or tail call (unit U20b: the record builder
@@ -986,3 +998,5 @@ mod tests {
         assert_eq!(callee_first_order(&[vec![1], vec![0]]), Err(vec![0, 1, 0]));
     }
 }
+
+pub mod batch_target;

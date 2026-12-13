@@ -48,19 +48,15 @@ type Rejects = Vec<Reject>;
 
 fn ann_err(line: usize, msg: impl Into<String>) -> Reject {
     Reject {
-        rule: Rule::Annotation,
-        offset: None,
         line: Some(line),
-        msg: msg.into(),
+        ..Reject::plain(Rule::Annotation, msg)
     }
 }
 
 fn ann_err_at(line: usize, k: usize, msg: impl Into<String>) -> Reject {
     Reject {
-        rule: Rule::Annotation,
-        offset: Some(2 * k as u32),
         line: Some(line),
-        msg: msg.into(),
+        ..Reject::at(Rule::Annotation, k, msg)
     }
 }
 

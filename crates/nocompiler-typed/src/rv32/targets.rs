@@ -15,7 +15,7 @@ pub(super) struct Target {
 
 /// Resolve a symbol in the firmware first, or in ROM when it has no definition in firmware.
 /// `rom:` explicitly selects the ROM image.
-fn address(text: &str, elf: &[u8], rom: Option<&Rom>) -> Result<u32, String> {
+pub(super) fn address(text: &str, elf: &[u8], rom: Option<&Rom>) -> Result<u32, String> {
     if let Some(hex) = text.strip_prefix("0x") {
         return u32::from_str_radix(hex, 16)
             .ok()
