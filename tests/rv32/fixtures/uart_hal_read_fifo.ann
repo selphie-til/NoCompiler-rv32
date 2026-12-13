@@ -1,0 +1,8 @@
+# ESP32-C61 rev 1.0 ROM at 0x400389b8. Read a word at base + 0 and mask to a byte.
+# 0, 1 and 6 select UART0/1/2. Index 2 reads MSPI0, never writes it.
+#: fn uart_hal_read_fifo [i]
+#:   in a0: int(i)
+#:   where (0 ≤ i ≤ 2) ∨ i = 6
+#:   out a0: int(r)
+#:   where 0 ≤ r ≤ 255
+#:   stack 0
