@@ -44,7 +44,9 @@ def cases():
             raise ValueError(f"unknown verdict for {root}: {expected}")
         sets[root] = (expected, deps)
     files = {p.stem for p in FX.glob("*.ann")} - {
-        "__udivdi3", "__umoddi3", "nc_sum_contradiction"
+        "__udivdi3", "__umoddi3", "nc_sum_contradiction",
+        # Separate alignment experiment, checked explicitly in CI (U52).
+        "memcpy.variant",
     }
     roots = {name.removeprefix("rom:") for name in sets}
     if files != roots:

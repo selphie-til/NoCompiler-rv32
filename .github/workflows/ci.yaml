@@ -86,6 +86,7 @@ jobs:
           cargo test --locked --release -p nocompiler-cli --test rv32 -- --nocapture
           python3 scripts/rv32/frame-bodies.py
           python3 scripts/rv32/check-rom-traces.py
+          target/release/nocompiler safe check tests/rv32/fixtures/esp32c61.elf --function memcpy --ann tests/rv32/fixtures/memcpy.variant.ann
           python3 scripts/rv32/test_batch_repair.py
           python3 -m unittest discover -s scripts/rv32 -p test_sweep.py
           python3 scripts/rv32/sweep.py
