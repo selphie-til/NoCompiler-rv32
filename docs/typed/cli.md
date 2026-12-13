@@ -8,6 +8,26 @@
 
 `riscv32` (`--target riscv32` or `rv32`; `riscv` still means `riscv64`) names the ESP32-C61 RV32IMC target. A `#! target riscv32` line in a typed assembly file selects it, and so does an ELF32 RISC-V file (class and `e_machine` in the header). Three commands work on it: `safe disasm` reads, `safe check` checks and `safe prove` proves in Lean one function, or a closed set of functions, of an ELF32 image (below). The rest (`safe link`, `safe skeleton`, `safe verify-text`, `equiv check|infer|prove|sig` and `verify`) stop at once with `riscv32: the type checker and its Lean proof are not implemented yet (Phase 4)` and exit 3, and never run the RV64 checker; `safe prove` does the same for a typed assembly text (`#! target riscv32`), and takes an ELF32 image only with `--function` and `--ann`. `safe check` has no riscv32 front end for typed assembly text: a `#! target riscv32` file, `--target riscv32` with a text file, and `--image` with an RV32 image say `riscv32: typed assembly text is not checked; check one function of an ELF32 image: ...` and exit 3.
 
+### `safe batch ELF --infer [--prove]` (riscv32)
+
+Select all firmware entries, or repeat `--function SYM` to select roots. The batch driver
+discovers dependencies, proposes missing contracts and runs the usual RV32 checker.
+Use `--ann-dir DIR` for supplied contracts, `--rom ROM.elf` for ROM dependencies and
+`--prove` to require the same Lean and axiom checks as `safe prove`. The batch driver
+never assumes an external callee. Inferred field borrows require explicit review because
+they exclude device memory. Such rows are marked `needs_review` and receive no proof.
+Review each inferred signature before applying the result.
+
+```sh
+nocompiler safe batch esp32c61.elf --infer --function nc_sum --prove \
+  --report results.json --html results.html
+```
+
+Without `--report`, JSON goes to stdout. Output files must be new. A partial run writes
+its report and exits with status 1. `--previous OLD.json` compares runs. Adding
+`--changed-only` skips unchanged proof requests and marks them `skipped_unchanged`,
+which does not count as a proof. See [batch verification](../rv32/u37-u47-batch.md).
+
 ### `safe check ELF --function SYM --ann FILE.ann` (riscv32)
 
 ```sh
