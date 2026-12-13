@@ -1168,11 +1168,14 @@ PowerShell では最初の 2 行を `Push-Location lean; lake build NoCompiler; 
 
 [U25 の計測と実証](u25-indirect-design.md) では `--rom` と `--indirect` を指定すると、模型で 26 入口が増える内訳を再現できる。単一の `target` 指定を実装しただけでこの 26 関数が証明できるわけではない。[C の例](../../examples/rv32/callbacks/README.md) は別の ELF である。既存のファームウェアでは標準ストリームの表にある `lseek` と、その呼び出し先 `_lseek_r`、`__errno` を閉じた集合で証明した。間接呼び出し元の `__bufio_seek` と `__bufio_flush_locked` は未証明である。
 
-### U26〜U30 の実証と再実行
+### U26〜U31 の実証と再実行
 
 [U26](u26-rom-links.md) で ROM の保存・復元を調べ、[U27](u27-rom-frame.md) で USB の問い合わせから使う
 1 組を本体の一部として検査した。[U28](u28-rom-proofs.md) は ROM の文字列・メモリ操作 6 関数、
 [U29](u29-firmware-proofs.md) はファームウェアの 7 関数を扱う。
+
+[U31](u31-rom-uart.md) で ROM の 6 関数を追加した。送信と送信待ちは `proved_may_loop`、
+残る 4 関数は `proved` である。U30 の 252 集合から 258 集合に増えた。
 
 U30 の [一覧](../../scripts/rv32/sweep.txt) は、各行の先頭の注釈を起点にして
 必要な関数を一緒に検査する。2 列目がその起点の期待判定、残りは依存先である。
@@ -1183,12 +1186,12 @@ U30 の [一覧](../../scripts/rv32/sweep.txt) は、各行の先頭の注釈を
 
 | 起点の判定 | 集合数 |
 | --- | ---: |
-| `proved` | 199 |
+| `proved` | 203 |
 | `proved_may_stop` | 27 |
-| `proved_may_loop` | 25 |
+| `proved_may_loop` | 27 |
 | `proved_assuming` | 1 |
 
-合計 252 は注釈ごとの集合数で、同じ関数の別契約を含む。上の模型が数える入口数と直接比較できない。
+合計 258 は注釈ごとの集合数で、同じ関数の別契約を含む。上の模型が数える入口数と直接比較できない。
 停止先とループの両方がある場合は `proved_may_loop` に数えた。
 
 リポジトリ直下で release バイナリを作る。証明にはさらに `lean/` での `lake build NoCompiler` が必要。

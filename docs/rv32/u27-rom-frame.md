@@ -39,5 +39,6 @@ Rust はハッシュを検査した ROM から 4 セグメントを切り出す�
 `Fn.check` は記録された点を走査する。型のない点は `Fn.instr` が常に真を返すため、
 [check_start](../../lean/NoCompiler/RV32/Sound/Main.lean) では従来どおり全点の判定を導ける。
 
-一般の `jal t0`、別の本体（`uart_tx_one_char` を含む）、他の保存・復元の組には
+[U31](u31-rom-uart.md) で UART の 2 本体を追加し、独立した根の間で断片を共有できるようにした。
+一般の `jal t0`、未登録の本体（`uart_tx_one_char` を含む）、他の保存・復元の組には
 この規則を使えない。4 組の具体実行は [U26](u26-rom-links.md) のテストに限る。
