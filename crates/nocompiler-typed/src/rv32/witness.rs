@@ -503,11 +503,14 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
     // another segment, else the first address after all of them
     let mut ras = Vec::new();
     if f.rom_frame().is_some() {
-        // Real return PCs in uart_tx_one_char, uart_tx_one_char2 and uart_tx_flush.
+        // Prefer observed ROM return PCs over padding after the restore fragment.
         match f.entry {
             0x4002_50d6 => ras.push(0x4002_5474),
             0x4002_5340 => ras.extend([0x4002_54a6, 0x4002_54e8]),
             0x4002_5368 => ras.push(0x4002_552e),
+            0x4002_5394 => ras.push(0x4002_5576),
+            0x4002_53ac => ras.push(0x4002_559a),
+            0x4002_542c => ras.push(0x4001_cf32),
             _ => {}
         }
     }

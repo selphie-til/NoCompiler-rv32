@@ -56,4 +56,25 @@ example : flush.pointsOk ⟨[⟨flush.entry, flush.romBody.set! 2 0x0001⟩, sav
     false := by decide +kernel
 example : tx.pointsOk ⟨[⟨flush.entry, flush.romBody⟩, save, restore]⟩ = false := by decide +kernel
 
+-- U33: the nonblocking receiver has an early return via a backwards jump.
+-- Check the exact instruction boundaries, including the code after the restore jump.
+private def rx := uart 0x400253ac [0,2,3,4,6,7,8,10,12,13,15,16]
+private def waitRx := uart 0x40025394 [0,2,3,4,6,7,8,10]
+private def rxImage : Code :=
+  ⟨[⟨rx.entry, rx.romBody⟩, ⟨waitRx.entry, waitRx.romBody⟩, save, restore]⟩
+
+example : rx.pointsOk rxImage && waitRx.pointsOk rxImage := by decide +kernel
+example : (uart 0x400253ac [0,2,3,4,6,7,8,10,12,13]).pointsOk rxImage = false := by decide +kernel
+example : rx.pointsOk ⟨[⟨rx.entry, rx.romBody.set! 10 0x0001⟩, save, restore]⟩ =
+    false := by decide +kernel
+example : ¬ rx.dom.mem 0x4002559a := by decide +kernel
+example : ¬ waitRx.dom.mem 0x40025576 := by decide +kernel
+
+private def switchTx := uart 0x4002542c [0,2,4]
+example : switchTx.pointsOk ⟨[⟨switchTx.entry, switchTx.romBody⟩, save, restore]⟩ :=
+  by decide +kernel
+example : switchTx.pointsOk ⟨[⟨switchTx.entry, switchTx.romBody.set! 2 0x0001⟩, save, restore]⟩ =
+    false := by decide +kernel
+example : ¬ switchTx.dom.mem 0x4001cf32 := by decide +kernel
+
 end TypedTests.RV32U27
