@@ -1,5 +1,9 @@
 //! RV32 batch driver. Discovery and inference propose inputs only. The existing
 //! check_set_rom and safe prove paths remain the two authorities for results.
+#[path = "batch/analysis.rs"]
+mod analysis;
+#[path = "batch/backward.rs"]
+mod backward;
 #[path = "batch/graph.rs"]
 mod graph;
 #[path = "batch/proofs.rs"]
@@ -131,15 +135,16 @@ fn repaired(name: &str, before: &str, after: &str) -> Result<()> {
     Ok(())
 }
 impl Input<'_> {
-    fn candidates(&self, root: &str, name: &str) -> Result<Vec<String>> {
-        let family = self
-            .args
+    fn family(&self, root: &str) -> String {
+        self.args
             .variant
             .iter()
             .find(|(n, _)| n == root)
             .map(|(_, s)| s.clone())
-            .unwrap_or_default();
-        let key = (family, name.to_owned());
+            .unwrap_or_default()
+    }
+    fn candidates(&self, root: &str, name: &str) -> Result<Vec<String>> {
+        let key = (self.family(root), name.to_owned());
         let mut catalog = self.catalog.lock().unwrap();
         if !catalog.contains_key(&key) {
             catalog.insert(key.clone(), self.generate(root, name)?);
@@ -199,13 +204,19 @@ impl Input<'_> {
         name: &str,
         choices: &mut BTreeMap<String, Vec<String>>,
         selected: &mut Contracts,
+        baseline: Option<&Contracts>,
     ) -> Result<()> {
         for n in graph::closure(&self.nodes, name)? {
             if selected.contains_key(&n) {
                 continue;
             }
             let mut variants = self.candidates(root, &n)?;
-            if let Some(repair) = self.repairs.get(&n) {
+            if let Some(prior) = baseline
+                && let Some(repair) = self.repairs.get(&n)
+            {
+                if let Some(text) = prior.get(&n) {
+                    variants.push(text.clone());
+                }
                 if !variants.iter().any(|s| repaired(&n, s, repair).is_ok()) {
                     return Err(format!(
                         "{n}: repair must preserve the signature and targets"
@@ -237,10 +248,28 @@ impl Input<'_> {
         }
     }
 
-    fn check(&self, root: &str, selected: &mut Contracts) -> Result<()> {
+    fn check(&self, root: &str, selected: &mut Contracts, blocker: &mut Value) -> Result<()> {
+        if self.repairs.is_empty() {
+            return self.attempt(root, selected, blocker, None);
+        }
+        // Reproduce propagated headers from this exact closure, including
+        // candidates reached before a later rejection. Never trust a report.
+        let mut baseline = Contracts::new();
+        let _ = self.attempt(root, &mut baseline, &mut Value::Null, None);
+        self.attempt(root, selected, blocker, Some(&baseline))
+    }
+
+    fn attempt(
+        &self,
+        root: &str,
+        selected: &mut Contracts,
+        blocker: &mut Value,
+        baseline: Option<&Contracts>,
+    ) -> Result<()> {
         let mut choices = BTreeMap::new();
-        self.extend(root, root, &mut choices, selected)?;
+        self.extend(root, root, &mut choices, selected, baseline)?;
         for _ in 0..64 {
+            *blocker = Value::Null;
             let mut requested = BTreeSet::new();
             for (name, text) in selected.iter() {
                 for addr in rv32::batch_target::requested(self.elf, self.rom, name, text)? {
@@ -252,7 +281,7 @@ impl Input<'_> {
             }
             if !requested.is_empty() {
                 for dep in requested {
-                    self.extend(root, dep, &mut choices, selected)?;
+                    self.extend(root, dep, &mut choices, selected, baseline)?;
                 }
                 continue;
             }
@@ -262,11 +291,23 @@ impl Input<'_> {
                 .collect();
             let result = rv32::check_set_rom(self.elf, self.rom, &refs, &[]);
             let (bad, reason) = match result {
-                Err((n, f)) => (n, format!("{f:?}")),
+                Err((n, f)) => {
+                    *blocker = match &f {
+                        rv32::Failure::Record { rejects, .. } if !rejects.is_empty() => {
+                            analysis::rejection(&n, &rejects[0])
+                        }
+                        rv32::Failure::Set(msg) => {
+                            json!({"rule":if msg.contains("overlap"){"overlap"}else{"set"},"message":msg})
+                        }
+                        _ => json!({"member":n,"rule":"input"}),
+                    };
+                    (n, format!("{f:?}"))
+                }
                 Ok(set) => {
                     let Some(m) = set.members.iter().rev().find(|m| !m.outcome.accepted()) else {
                         return Ok(());
                     };
+                    *blocker = analysis::rejection(&m.record.name, &m.outcome.rejects[0]);
                     (m.record.name.clone(), format!("{:?}", m.outcome.rejects[0]))
                 }
             };
@@ -274,11 +315,28 @@ impl Input<'_> {
                 && let Some((caller, text, addr)) =
                     rv32::batch_target::suggest(self.elf, self.rom, &refs)
             {
-                self.extend(root, self.target(addr)?, &mut choices, selected)?;
+                self.extend(root, self.target(addr)?, &mut choices, selected, baseline)?;
                 if selected.get(&caller) != Some(&text) {
                     selected.insert(caller, text);
                     continue;
                 }
+            }
+            // Never rewrite supplied contracts or turn an inferred MMIO-sensitive
+            // field into an unflagged contract through header modification.
+            if self.args.infer
+                && blocker["rule"] == "call"
+                && (baseline.is_none() || !self.repairs.contains_key(&bad))
+                && self
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .get(&(self.family(root), bad.clone()))
+                    .is_some_and(|c| c.supplied.is_none() && c.field.is_none())
+                && let Some(text) = backward::suggest(self, &bad, selected)
+                && selected.get(&bad) != Some(&text)
+            {
+                selected.insert(bad, text);
+                continue;
             }
             if let Some(next) = choices.get_mut(&bad).and_then(Vec::pop) {
                 selected.insert(bad, next);
@@ -286,6 +344,7 @@ impl Input<'_> {
                 return Err(format!("{bad}: {reason}"));
             }
         }
+        *blocker = json!({"rule":"candidate_limit"});
         Err("candidate limit reached".into())
     }
 }
@@ -355,6 +414,22 @@ fn execute(args: &Args) -> Result<bool> {
         rom: rom.as_ref(),
         nodes,
         repairs,
+    };
+    // A second discovery graph can propose omitting cyclic dependencies.
+    // It has no role in checking the original instructions or emitting Lean.
+    let cycles = analysis::cycles(&input.nodes);
+    let cyclic: BTreeSet<_> = cycles.iter().flatten().collect();
+    let mut pruned = input.nodes.clone();
+    for n in &mut pruned {
+        n.deps.retain(|dep| !cyclic.contains(dep));
+    }
+    let fallback = Input {
+        nodes: pruned,
+        catalog: Catalog::default(),
+        args,
+        elf: &elf,
+        rom: rom.as_ref(),
+        repairs: input.repairs.clone(),
     };
     let mut roots = BTreeSet::new();
     for name in &args.function {
@@ -433,7 +508,24 @@ fn execute(args: &Args) -> Result<bool> {
             continue;
         }
         let mut selected = Contracts::new();
-        let mut result = input.check(&node.name, &mut selected);
+        let mut blocker = Value::Null;
+        let mut result = input.check(&node.name, &mut selected, &mut blocker);
+        let mut used_cut = false;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.starts_with("call cycle: "))
+            && !node.deps.is_empty()
+        {
+            let mut trial = Contracts::new();
+            if fallback
+                .check(&node.name, &mut trial, &mut Value::Null)
+                .is_ok()
+            {
+                selected = trial;
+                result = Ok(());
+                used_cut = true;
+            }
+        }
         // A syntactic dependency may be dead under the root contract. Drop it
         // only if the ordinary checker independently accepts the singleton.
         if result.is_err()
@@ -450,17 +542,15 @@ fn execute(args: &Args) -> Result<bool> {
             result = Ok(());
         }
         let mut row = json!({"function":node.name,"entry":format!("{:#010x}",node.entry),"aliases":node.aliases,
-            "direct":node.deps,"annotations":selected,"result":"checked"});
-        let family = args
-            .variant
-            .iter()
-            .find(|(n, _)| n == &node.name)
-            .map(|(_, s)| s.clone())
-            .unwrap_or_default();
+            "direct":node.deps,"omitted_cyclic_dependencies":used_cut,"annotations":selected,"result":"checked"});
+        let family = input.family(&node.name);
         let mut review = vec![];
         let mut sources = BTreeMap::new();
         for (n, text) in &selected {
-            let catalog = input.catalog.lock().unwrap();
+            let catalog = if used_cut { &fallback } else { &input }
+                .catalog
+                .lock()
+                .unwrap();
             let Some(source) = catalog.get(&(family.clone(), n.clone())) else {
                 return Err(format!("no annotation source for {n}"));
             };
@@ -468,8 +558,11 @@ fn execute(args: &Args) -> Result<bool> {
             if repair {
                 used_repairs.insert(n.clone());
             }
+            let propagated = !source.texts.iter().any(|s| repaired(n, s, text).is_ok());
+            let targets =
+                |s: &str| rv32::ann::parse(s, rv32::bare_name(n)).map_or(0, |a| a.targets.len());
             sources.insert(n,json!({"origin":if source.supplied.is_some(){"supplied"}else{"inferred"},
-                "path":source.supplied,"repair":repair,"target_added": !source.texts.contains(text) && !repair}));
+                "path":source.supplied,"repair":repair,"propagated":propagated,"target_added":targets(text)>source.texts.first().map_or(0,|s|targets(s))}));
             if source
                 .field
                 .as_ref()
@@ -481,6 +574,19 @@ fn execute(args: &Args) -> Result<bool> {
         row["sources"] = json!(sources);
         if let Err(e) = result {
             row["result"] = json!("blocked");
+            row["blocker"] = if blocker.is_null() {
+                if let Some(path) = e.strip_prefix("call cycle: ") {
+                    json!({"rule":"cycle","path":path.split(" -> ").collect::<Vec<_>>()})
+                } else {
+                    let member = e
+                        .split_once(": ")
+                        .map(|(n, _)| n)
+                        .filter(|n| input.nodes.iter().any(|x| x.name == *n));
+                    json!({"rule":"discovery","member":member})
+                }
+            } else {
+                blocker
+            };
             row["reason"] = Value::String(e);
         } else if !review.is_empty() {
             row["result"] = json!("needs_review");

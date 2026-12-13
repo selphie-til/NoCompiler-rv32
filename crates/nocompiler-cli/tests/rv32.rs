@@ -5380,6 +5380,149 @@ fn batch_discovers_a_typed_target_and_replays_the_explicit_edge() {
     assert!(doc["rows"][0].get("proof").is_none());
 }
 
+#[path = "../../nocompiler-rv/tests/elfbuild/mod.rs"]
+mod elfbuild;
+
+#[test]
+fn batch_u56_only_omits_an_unreachable_cycle() {
+    use nocompiler_rv::elf::{EM_RISCV, ET_EXEC, STT_FUNC};
+    let tmp = tempfile::tempdir().unwrap();
+    let elf = tmp.path().join("cycle.elf");
+    // f branches to ret when a0=0, otherwise tail-calls g. g calls itself.
+    let words = [
+        0x00050463u32,
+        0x0080006f,
+        0x00008067,
+        0x000000ef,
+        0x00008067,
+    ];
+    let start = 0x42000000;
+    let data = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    std::fs::write(
+        &elf,
+        elfbuild::build(
+            false,
+            ET_EXEC,
+            EM_RISCV,
+            1,
+            &[elfbuild::Sec {
+                name: ".text",
+                kind: elfbuild::PROGBITS,
+                flags: elfbuild::AX,
+                addr: start,
+                data,
+            }],
+            &[
+                elfbuild::Sym {
+                    name: "f",
+                    value: start,
+                    size: 12,
+                    kind: STT_FUNC,
+                    shndx: 1,
+                },
+                elfbuild::Sym {
+                    name: "g",
+                    value: start + 12,
+                    size: 8,
+                    kind: STT_FUNC,
+                    shndx: 1,
+                },
+            ],
+        ),
+    )
+    .unwrap();
+    for (value, want) in [(0, "checked"), (1, "blocked")] {
+        std::fs::write(
+            tmp.path().join("f.ann"),
+            format!("#: fn f [] in a0: int({value}) stack 0\n"),
+        )
+        .unwrap();
+        let out = nc(&[
+            "safe",
+            "batch",
+            elf.to_str().unwrap(),
+            "--function",
+            "f",
+            "--ann-dir",
+            tmp.path().to_str().unwrap(),
+        ]);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["rows"][0]["result"], want, "{doc}");
+        assert_eq!(doc["rows"][0]["omitted_cyclic_dependencies"], value == 0);
+    }
+}
+
+#[test]
+fn batch_u60_reports_the_actual_cycle_and_rechecks_propagated_contracts() {
+    let elf = fixture_elf();
+    let out = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--infer",
+        "--function",
+        "regdma_link_recursive_impl",
+    ]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(doc["blockers"]["rules"]["cycle"], 1);
+    assert!(
+        doc["static_cycles"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["regdma_link_recursive_impl"]))
+    );
+    assert!(doc["rows"][0].get("proof").is_none());
+
+    let dir = Scratch::new("batch-u60");
+    if !proof_project_ready("batch-u60", &dir) {
+        return;
+    }
+    let out = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--infer",
+        "--prove",
+        "--function",
+        "esp_register_shutdown_handler",
+        "--function",
+        "_multi_heap_lock",
+    ]);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["counts"], serde_json::json!({"proved":2}));
+    let lock = doc["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "_multi_heap_lock")
+        .unwrap();
+    assert_eq!(lock["sources"]["_multi_heap_lock"]["propagated"], true);
+    assert!(
+        lock["proof_annotations"]["_multi_heap_lock"]
+            .as_str()
+            .unwrap()
+            .contains("global port_uxInterruptNesting ro")
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("replay.json");
+    std::fs::write(&path, serde_json::to_vec(&lock["annotations"]).unwrap()).unwrap();
+    let replay = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--infer",
+        "--function",
+        "_multi_heap_lock",
+        "--repairs",
+        path.to_str().unwrap(),
+    ]);
+    assert!(replay.status.success(), "{}", stdout(&replay));
+    let doc: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(doc["rows"][0]["annotations"], lock["annotations"]);
+}
+
 #[test]
 fn batch_proves_the_55_unannotated_leaves() {
     let dir = Scratch::new("batch-leaves");

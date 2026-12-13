@@ -60,6 +60,8 @@ pub(super) fn write(
             };
         }
     }
+    doc["static_cycles"] = json!(analysis::cycles(&input.nodes));
+    doc["blockers"] = analysis::summary(&rows);
     doc["schema"] = json!(1);
     doc["mode"] = json!(if input.args.prove { "prove" } else { "check" });
     doc["counts"] = json!(counts);
