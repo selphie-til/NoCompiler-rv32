@@ -1140,14 +1140,19 @@ impl Fn {
     }
 
     /// As in Lean's `Fn.romFrame`, size spans the gaps for PC arithmetic only.
-    pub(super) fn rom_frame(&self) -> bool {
-        self.entry == 0x4002_50d6 && self.size == (0x4003_4f52 - 0x4002_50d6) / 2
+    pub(super) fn rom_frame(&self) -> Option<&'static [u16]> {
+        super::rom::frame_body(self.entry)
+            .filter(|_| self.size == (0x4003_4f52 - self.entry) as usize / 2)
     }
 
     /// The code region: the function's own parcels (`Fn.dom`).
     pub fn dom(&self) -> Dom {
-        if self.rom_frame() {
-            return vec![(self.entry, 16), (0x4003_4f22, 12), (0x4003_4f46, 12)];
+        if let Some(body) = self.rom_frame() {
+            return vec![
+                (self.entry, 2 * body.len() as u64),
+                (0x4003_4f22, 12),
+                (0x4003_4f46, 12),
+            ];
         }
         vec![(self.entry, 2 * self.size as u64)]
     }
@@ -3756,7 +3761,7 @@ impl Fn {
     }
 
     fn points_ok_in(&self, code: FunctionCode<'_>) -> R<()> {
-        if self.rom_frame() != code.frame.is_some() {
+        if self.rom_frame().is_some() != code.frame.is_some() {
             return Err(Reject::plain(
                 Rule::Points,
                 "the ROM frame record requires the matching save and restore segments",

@@ -456,13 +456,24 @@ variable (f : Fn)
 def pcOf (k : Nat) : Word := f.entry + BitVec.ofNat 32 (2 * k)
 def tyAt (k : Nat) : Option Ty := f.types.lookup k
 
-/-- Identify the USB print query and its two ROM fragments by their parcel numbering. -/
+/-- Complete bodies using the fixed save_0/restore_0 pair in the rev 1.0 ROM. -/
+def romBody : Array Half :=
+  if f.entry == 0x400250d6 then
+    #[0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650]
+  else if f.entry == 0x40025340 then
+    #[0xf2ef, 0x3e30, 0x1141, 0x842a, 0x0493, 0x07f0, 0x8522, 0xc62e,
+      0x30ef, 0x4ee1, 0x45b2, 0xebe3, 0xfea4, 0x8522, 0x30ef, 0x6501,
+      0x4501, 0x0141, 0xf06f, 0x3e30]
+  else if f.entry == 0x40025368 then
+    #[0xf2ef, 0x3bb0, 0x842a, 0x8522, 0x30ef, 0x4ce1, 0xfd6d, 0xf06f, 0x3d10]
+  else #[]
+
 def romFrame : Bool :=
-  f.entry == 0x400250d6 && f.size == (0x40034f52 - 0x400250d6) / 2
+  !f.romBody.isEmpty && f.size == (0x40034f52 - f.entry.toNat) / 2
 
 /-- The code region: the function's own parcels. -/
 def dom : Dom :=
-  if f.romFrame then [(f.entry, 16), (0x40034f22, 12), (0x40034f46, 12)]
+  if f.romFrame then [(f.entry, 2 * f.romBody.size), (0x40034f22, 12), (0x40034f46, 12)]
   else [(f.entry, 2 * f.size)]
 
 /-- The code region of the function and of every callee it calls (each callee's entry in the table
@@ -1387,11 +1398,12 @@ def pointsOk (c : Code) : Bool :=
     -- gaps so they still give the address displacement from the entry.
     let segment := fun (base : Word) (hs : Array Half) =>
       c.segs.any fun g => g.base == base && g.halves == hs
-    let six := fun (a : Nat) => (List.range 6).map fun i => (a - 0x400250d6) / 2 + i
-    segment 0x400250d6 #[0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650] &&
+    let six := fun (a : Nat) => (List.range 6).map fun i => (a - f.entry.toNat) / 2 + i
+    let body := { f with size := f.romBody.size }
+    segment f.entry f.romBody &&
     segment 0x40034f22 #[0x1141, 0xc04a, 0xc226, 0xc422, 0xc606, 0x8282] &&
     segment 0x40034f46 #[0x4902, 0x4492, 0x4422, 0x40b2, 0x0141, 0x8082] &&
-    points == [0, 2, 4, 6] ++ six 0x40034f22 ++ six 0x40034f46
+    ((body.starts c body.size 0).map fun ks => ks ++ six 0x40034f22 ++ six 0x40034f46) == some points
   else f.starts c f.size 0 == some points
 
 /-- The whole function. -/

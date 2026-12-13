@@ -39,4 +39,21 @@ example : ¬ f.dom.mem 0x400254f6 := by decide +kernel
 example : f.dom.mem 0x40034f2c := by decide +kernel
 example : f.dom.mem 0x40034f50 := by decide +kernel
 
+-- U31: one physical copy of each helper, different links and instruction widths.
+private def uart (pc : Word) (starts : List Nat) : Fn :=
+  let aux := fun (s : Seg) => (List.range 6).map fun i => (s.base - pc).toNat / 2 + i
+  { f with entry := pc, size := (0x40034f52 - pc.toNat) / 2
+           types := (starts ++ aux save ++ aux restore).map (·, emptyTy) }
+
+private def tx := uart 0x40025340 [0,2,3,4,6,7,8,10,11,13,14,16,17,18]
+private def flush := uart 0x40025368 [0,2,3,4,6,7]
+private def uartImage : Code :=
+  ⟨[⟨tx.entry, tx.romBody⟩, ⟨flush.entry, flush.romBody⟩, save, restore]⟩
+
+example : tx.pointsOk uartImage && flush.pointsOk uartImage := by decide +kernel
+example : (uart 0x40025368 [0,1,2,3,4,6,7]).pointsOk uartImage = false := by decide +kernel
+example : flush.pointsOk ⟨[⟨flush.entry, flush.romBody.set! 2 0x0001⟩, save, restore]⟩ =
+    false := by decide +kernel
+example : tx.pointsOk ⟨[⟨flush.entry, flush.romBody⟩, save, restore]⟩ = false := by decide +kernel
+
 end TypedTests.RV32U27

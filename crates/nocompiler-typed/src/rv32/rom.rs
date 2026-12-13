@@ -62,6 +62,23 @@ pub struct Rom {
     pub bytes: Vec<u8>,
 }
 
+/// Exact bodies accepted with save_0/restore_0, as in Lean's Fn.romBody.
+pub(super) fn frame_body(entry: u32) -> Option<&'static [u16]> {
+    match entry {
+        0x4002_50d6 => Some(&[
+            0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650,
+        ]),
+        0x4002_5340 => Some(&[
+            0xf2ef, 0x3e30, 0x1141, 0x842a, 0x0493, 0x07f0, 0x8522, 0xc62e, 0x30ef, 0x4ee1, 0x45b2,
+            0xebe3, 0xfea4, 0x8522, 0x30ef, 0x6501, 0x4501, 0x0141, 0xf06f, 0x3e30,
+        ]),
+        0x4002_5368 => Some(&[
+            0xf2ef, 0x3bb0, 0x842a, 0x8522, 0x30ef, 0x4ce1, 0xfd6d, 0xf06f, 0x3d10,
+        ]),
+        _ => None,
+    }
+}
+
 pub(super) const FRAME_HELPERS: [&str; 2] = ["__riscv_save_0", "__riscv_restore_0"];
 
 /// The fixed save and restore code of the supported ROM caller, read from the input ELF.
@@ -71,15 +88,10 @@ pub(super) struct StackFrame {
 
 impl Rom {
     pub(super) fn stack_frame(&self, code: &Code) -> Result<Option<StackFrame>, String> {
-        if code.base != 0x4002_50d6 || code.halves.len() != 8 {
+        let Some(body) = frame_body(code.base) else {
             return Ok(None);
-        }
-        // Keep the sparse record's scope in sync with the byte checks in Lean's pointsOk.
-        if code.halves
-            != [
-                0xf2ef, 0x64d0, 0xa0ef, 0xc40f, 0x3513, 0x0015, 0xf06f, 0x6650,
-            ]
-        {
+        };
+        if code.halves != body {
             return Err(format!(
                 "ROM frame caller at {:#010x} must have the expected bytes",
                 code.base

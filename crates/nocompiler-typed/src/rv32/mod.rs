@@ -596,17 +596,19 @@ pub fn check_set_rom(
         frames.resize_with(codes.len(), || None);
     }
     let stubs: Vec<String> = mnames[fns.len()..].to_vec();
+    // All supported bodies use the same two byte-checked segments from one ROM.
+    // Keep only one copy in the image, even when the bodies are independent roots.
+    let helpers: &[Code] = frames
+        .iter()
+        .flatten()
+        .next()
+        .map_or(&[], |frame| &frame.segs);
     let all: Vec<(&str, &Code)> = mnames
         .iter()
         .map(String::as_str)
         .chain(assumed.iter().map(|(n, _)| *n))
         .zip(codes.iter().chain(&acodes))
-        .chain(
-            frames
-                .iter()
-                .flatten()
-                .flat_map(|frame| rom::FRAME_HELPERS.into_iter().zip(&frame.segs)),
-        )
+        .chain(rom::FRAME_HELPERS.into_iter().zip(helpers))
         .collect();
     let image = Image {
         segs: all.iter().map(|(_, code)| (*code).clone()).collect(),
@@ -827,7 +829,7 @@ pub fn check_set_rom(
             .iter()
             .map(|m| &m.code)
             .chain(assumed.iter().map(|a| &a.code))
-            .chain(frames.iter().flatten().flat_map(|frame| &frame.segs))
+            .chain(helpers)
             .cloned()
             .collect(),
     };
