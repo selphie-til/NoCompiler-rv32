@@ -40,5 +40,6 @@ Rust はハッシュを検査した ROM から 4 セグメントを切り出す�
 [check_start](../../lean/NoCompiler/RV32/Sound/Main.lean) では従来どおり全点の判定を導ける。
 
 [U31](u31-rom-uart.md) で UART の 2 本体を追加し、独立した根の間で断片を共有できるようにした。
+[U33 と U35](u32-u36-rom.md) で受信 2 本体と送信チャネル切り替えを追加した。
 一般の `jal t0`、未登録の本体（`uart_tx_one_char` を含む）、他の保存・復元の組には
 この規則を使えない。4 組の具体実行は [U26](u26-rom-links.md) のテストに限る。

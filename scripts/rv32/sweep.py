@@ -14,6 +14,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FX = ROOT / "tests/rv32/fixtures"
+FIRMWARE = FX / "esp32c61.elf"
+ROM = FX / "esp32c61_rev100_rom.elf"
 AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 
 
@@ -50,10 +52,23 @@ def cases():
     return sets
 
 
+def image_matches(rows, members, rom_sha):
+    """Every result must describe the same set and identify any ROM it uses."""
+    uses_rom = any(n.startswith(("rom:", "__call_")) for n in members)
+    for row in rows:
+        if sorted(row.get("set", [])) != sorted(members):
+            return False
+        rom = row.get("rom")
+        if uses_rom or rom is not None:
+            if not rom or rom.get("name") != ROM.name or rom.get("sha256") != rom_sha:
+                return False
+    return True
+
+
 def run(opts, sets, root):
     expected, deps = sets[root]
-    cmd = [opts.nc, "safe", "prove" if opts.prove else "check", FX / "esp32c61.elf",
-           "--rom", FX / "esp32c61_rev100_rom.elf"]
+    cmd = [opts.nc, "safe", "prove" if opts.prove else "check", FIRMWARE,
+           "--rom", ROM]
     members = {}
     assumptions = []
     for spec in [root, *deps]:
@@ -89,6 +104,7 @@ def run(opts, sets, root):
         rows = [json.loads(s) for s in out.read_text(encoding="utf8").splitlines()]
         results = {r["function"]: r["result"] for r in rows}
         if (len(results) != len(rows) or results != members
+                or not image_matches(rows, members, opts.rom_sha)
                 or any(r["target"] != "riscv32" or r["axioms"] != AXIOMS
                        or [a["name"] for a in r.get("assumes", [])] != assumptions
                        for r in rows)):
@@ -116,7 +132,10 @@ def main():
         if name not in sets:
             parser.error(f"unknown root {name}")
     print("CLI sha256", digest([opts.nc]))
+    print("Firmware sha256", digest([FIRMWARE]))
     if opts.prove:
+        opts.rom_sha = digest([ROM])
+        print("ROM sha256", opts.rom_sha)
         print("Lean source sha256", digest(sorted((ROOT / "lean/NoCompiler").rglob("*.lean"))))
     counts = Counter()
     with ThreadPoolExecutor(opts.jobs) as pool:
