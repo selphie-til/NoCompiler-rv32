@@ -1,0 +1,6 @@
+# Index 2 reads MSPI0. Index 6 selects UART2.
+#: fn uart_hal_get_intsts_mask [n]
+#:   in a0: int(n), a1: int
+#:   where 0 <= n <= 2 || n = 6
+#:   out a0: int
+#:   stack 0

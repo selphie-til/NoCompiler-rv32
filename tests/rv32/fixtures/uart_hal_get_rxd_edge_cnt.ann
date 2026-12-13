@@ -1,0 +1,7 @@
+# Index 2 reads MSPI0. Index 6 selects UART2.
+#: fn uart_hal_get_rxd_edge_cnt [n]
+#:   in a0: int(n)
+#:   where 0 <= n <= 2 || n = 6
+#:   out a0: int(r)
+#:   where 0 <= r <= 1023
+#:   stack 0
