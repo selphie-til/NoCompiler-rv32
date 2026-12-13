@@ -1,0 +1,523 @@
+//! RV32 batch driver. Discovery and inference propose inputs only. The existing
+//! check_set_rom and safe prove paths remain the two authorities for results.
+#[path = "batch/graph.rs"]
+mod graph;
+#[path = "batch/proofs.rs"]
+mod proofs;
+#[path = "batch/report.rs"]
+mod report;
+
+use graph::Node;
+use nocompiler_typed::rv32::{self, rom::Rom};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("source").required(true).multiple(true).args(["infer","ann_dir"])))]
+pub struct Args {
+    /// Linked RV32 firmware ELF.
+    elf: PathBuf,
+    /// Use the pinned ESP32-C61 ROM.
+    #[arg(long)]
+    rom: Option<String>,
+    /// Select a root by name (repeatable). Defaults to every firmware entry.
+    #[arg(long)]
+    function: Vec<String>,
+    /// Synthesize missing annotations and resolve uniquely typed indirect calls.
+    #[arg(long)]
+    infer: bool,
+    /// Directory of NAME.ann contracts. Supplied signatures take precedence.
+    #[arg(long)]
+    ann_dir: Option<PathBuf>,
+    /// Per-root contract family, ROOT=SUFFIX. Prefer NAME.SUFFIX.ann in this closure.
+    #[arg(long, requires="ann_dir",value_parser=variant)]
+    variant: Vec<(String, String)>,
+    /// Recheck proposed block repairs from a JSON object mapping names to annotations.
+    #[arg(long)]
+    repairs: Option<PathBuf>,
+    /// Request Lean kernel proofs. Without this flag, only check types.
+    #[arg(long)]
+    prove: bool,
+    /// Maximum simultaneous proof processes.
+    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=64))]
+    jobs: u32,
+    /// Target number of functions per proof. A single closure is never split.
+    #[arg(long, default_value_t=10, value_parser=clap::value_parser!(u32).range(1..=256))]
+    batch_size: u32,
+    /// Memory per proof, in GiB (e.g. 4G).
+    #[arg(long, default_value="4G",value_parser=memory)]
+    mem: String,
+    /// Seconds per proof.
+    #[arg(long, default_value_t=180, value_parser=clap::value_parser!(u32).range(1..))]
+    timeout: u32,
+    /// Write a new HTML report (.html) or JSON file. Default: JSON on stdout.
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// Also write a new interactive HTML report alongside the JSON output.
+    #[arg(long)]
+    html: Option<PathBuf>,
+    /// Compare to a prior JSON report. Prior verdicts never authorize a proof.
+    #[arg(long)]
+    previous: Option<PathBuf>,
+    /// Skip unchanged prior proof inputs after Rust rechecking. Skips are never marked proved.
+    #[arg(long, requires_all=["previous","prove"])]
+    changed_only: bool,
+}
+
+fn variant(s: &str) -> Result<(String, String)> {
+    let (root, family) = s.split_once('=').ok_or("expected ROOT=SUFFIX")?;
+    if root.is_empty()
+        || family.is_empty()
+        || !family
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    {
+        return Err("invalid variant".into());
+    }
+    Ok((root.into(), family.into()))
+}
+fn memory(s: &str) -> Result<String> {
+    if s.strip_suffix('G')
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|v| (1..=4096).contains(&v))
+    {
+        Ok(s.into())
+    } else {
+        Err("expected 1G through 4096G".into())
+    }
+}
+type Contracts = BTreeMap<String, String>;
+type Result<T> = std::result::Result<T, String>;
+#[derive(Clone)]
+struct Candidates {
+    texts: Vec<String>,
+    supplied: Option<PathBuf>,
+    field: Option<String>,
+}
+type Catalog = std::sync::Mutex<BTreeMap<(String, String), Candidates>>;
+struct Input<'a> {
+    catalog: Catalog,
+    args: &'a Args,
+    elf: &'a [u8],
+    rom: Option<&'a Rom>,
+    nodes: Vec<Node>,
+    repairs: Contracts,
+}
+fn read(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn repaired(name: &str, before: &str, after: &str) -> Result<()> {
+    let parse = |s: &str| rv32::ann::parse(s, rv32::bare_name(name)).map_err(|e| e.msg);
+    let (a, b) = (parse(before)?, parse(after)?);
+    if a.header
+        .iter()
+        .map(|h| &h.text)
+        .ne(b.header.iter().map(|h| &h.text))
+        || a.targets
+            .iter()
+            .any(|(k, v)| b.targets.get(k).is_none_or(|other| other.text != v.text))
+    {
+        return Err(format!("{name}: repair changed signature or targets"));
+    }
+    Ok(())
+}
+impl Input<'_> {
+    fn candidates(&self, root: &str, name: &str) -> Result<Vec<String>> {
+        let family = self
+            .args
+            .variant
+            .iter()
+            .find(|(n, _)| n == root)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        let key = (family, name.to_owned());
+        let mut catalog = self.catalog.lock().unwrap();
+        if !catalog.contains_key(&key) {
+            catalog.insert(key.clone(), self.generate(root, name)?);
+        }
+        Ok(catalog[&key].texts.clone())
+    }
+    fn generate(&self, root: &str, name: &str) -> Result<Candidates> {
+        let bare = rv32::bare_name(name);
+        if bare.is_empty()
+            || bare.contains(['/', '\\', ':', '\0', '\n', '\r'])
+            || bare.starts_with('-')
+        {
+            return Err(format!("unsupported symbol {name:?}"));
+        }
+        let rom = name.starts_with("rom:");
+        if let Some(dir) = &self.args.ann_dir {
+            let mut paths = vec![dir.join(format!("{bare}.ann"))];
+            if rom {
+                paths.insert(0, dir.join(format!("{bare}.rom.ann")));
+            }
+            if let Some((_, suffix)) = self.args.variant.iter().find(|(n, _)| n == root) {
+                paths.insert(0, dir.join(format!("{bare}.{suffix}.ann")));
+            }
+            for path in paths {
+                match fs::read_to_string(&path) {
+                    Ok(s) => {
+                        return Ok(Candidates {
+                            texts: vec![s],
+                            supplied: Some(path),
+                            field: None,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                }
+            }
+        }
+        if !self.args.infer {
+            return Err(format!("missing annotation for {name}"));
+        }
+        let bytes = if rom {
+            &self.rom.ok_or("missing ROM")?.bytes[..]
+        } else {
+            self.elf
+        };
+        let (texts, field) = rv32::batch_infer::proposals(bytes, bare)?;
+        Ok(Candidates {
+            texts,
+            supplied: None,
+            field,
+        })
+    }
+
+    fn extend(
+        &self,
+        root: &str,
+        name: &str,
+        choices: &mut BTreeMap<String, Vec<String>>,
+        selected: &mut Contracts,
+    ) -> Result<()> {
+        for n in graph::closure(&self.nodes, name)? {
+            if selected.contains_key(&n) {
+                continue;
+            }
+            let mut variants = self.candidates(root, &n)?;
+            if let Some(repair) = self.repairs.get(&n) {
+                if !variants.iter().any(|s| repaired(&n, s, repair).is_ok()) {
+                    return Err(format!(
+                        "{n}: repair must preserve the signature and targets"
+                    ));
+                }
+                variants = vec![repair.clone()];
+            }
+            variants.reverse();
+            selected.insert(
+                n.clone(),
+                variants
+                    .pop()
+                    .ok_or_else(|| format!("no candidate for {n}"))?,
+            );
+            choices.insert(n, variants);
+        }
+        Ok(())
+    }
+
+    fn target(&self, addr: u32) -> Result<&str> {
+        let addr = self
+            .rom
+            .and_then(|rom| nocompiler_rv::rv32_elf::stub(&rom.bytes, addr).ok())
+            .map_or(addr, |s| s.target);
+        let mut matches = self.nodes.iter().filter(|n| n.entry == addr);
+        match (matches.next(), matches.next()) {
+            (Some(n), None) => Ok(&n.name),
+            _ => Err(format!("no unique entry at {addr:#x}")),
+        }
+    }
+
+    fn check(&self, root: &str, selected: &mut Contracts) -> Result<()> {
+        let mut choices = BTreeMap::new();
+        self.extend(root, root, &mut choices, selected)?;
+        for _ in 0..64 {
+            let mut requested = BTreeSet::new();
+            for (name, text) in selected.iter() {
+                for addr in rv32::batch_target::requested(self.elf, self.rom, name, text)? {
+                    let dep = self.target(addr)?;
+                    if !selected.contains_key(dep) {
+                        requested.insert(dep);
+                    }
+                }
+            }
+            if !requested.is_empty() {
+                for dep in requested {
+                    self.extend(root, dep, &mut choices, selected)?;
+                }
+                continue;
+            }
+            let refs: Vec<_> = selected
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.as_str()))
+                .collect();
+            let result = rv32::check_set_rom(self.elf, self.rom, &refs, &[]);
+            let (bad, reason) = match result {
+                Err((n, f)) => (n, format!("{f:?}")),
+                Ok(set) => {
+                    let Some(m) = set.members.iter().rev().find(|m| !m.outcome.accepted()) else {
+                        return Ok(());
+                    };
+                    (m.record.name.clone(), format!("{:?}", m.outcome.rejects[0]))
+                }
+            };
+            if self.args.infer
+                && let Some((caller, text, addr)) =
+                    rv32::batch_target::suggest(self.elf, self.rom, &refs)
+            {
+                self.extend(root, self.target(addr)?, &mut choices, selected)?;
+                if selected.get(&caller) != Some(&text) {
+                    selected.insert(caller, text);
+                    continue;
+                }
+            }
+            if let Some(next) = choices.get_mut(&bad).and_then(Vec::pop) {
+                selected.insert(bad, next);
+            } else {
+                return Err(format!("{bad}: {reason}"));
+            }
+        }
+        Err("candidate limit reached".into())
+    }
+}
+
+pub fn run(args: Args) -> ExitCode {
+    match execute(&args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("safe batch: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn execute(args: &Args) -> Result<bool> {
+    if let Some(p) = &args.html
+        && (p.exists() || args.report.as_ref() == Some(p))
+    {
+        return Err("HTML output must be a new, separate file".into());
+    }
+    if let Some(path) = &args.report
+        && path.try_exists().map_err(|e| e.to_string())?
+    {
+        return Err(format!("report already exists: {}", path.display()));
+    }
+    if let Some(dir) = &args.ann_dir
+        && !dir.is_dir()
+    {
+        return Err(format!("not an annotation directory: {}", dir.display()));
+    }
+    let elf = read(&args.elf)?;
+    let rom = args.rom.as_deref().map(Rom::read).transpose()?;
+    let mut nodes = graph::discover(&elf, rom.as_ref().map(|r| r.bytes.as_slice()), true)?;
+    // Prefer the annotated alias only when it denotes exactly the same bytes.
+    if let Some(dir) = &args.ann_dir {
+        for n in &mut nodes {
+            if n.issue.is_some() || n.aliases.is_empty() || n.name.starts_with("rom:") {
+                continue;
+            }
+            let annotated = |name: &str| {
+                !name.contains(['/', '\\', ':']) && dir.join(format!("{name}.ann")).is_file()
+            };
+            if annotated(&n.name) {
+                continue;
+            }
+            if let Ok(code) = nocompiler_rv::rv32_elf::function(&elf, &n.name)
+                && let Some(alias) = n.aliases.iter_mut().find(|a| {
+                    annotated(a)
+                        && nocompiler_rv::rv32_elf::function(&elf, a).is_ok_and(|other| {
+                            other.base == code.base && other.halves == code.halves
+                        })
+                })
+            {
+                std::mem::swap(&mut n.name, alias);
+            }
+        }
+    }
+    let repairs = match &args.repairs {
+        None => Contracts::new(),
+        Some(p) => serde_json::from_slice(&read(p)?).map_err(|e| e.to_string())?,
+    };
+    let input = Input {
+        catalog: Catalog::default(),
+        args,
+        elf: &elf,
+        rom: rom.as_ref(),
+        nodes,
+        repairs,
+    };
+    let mut roots = BTreeSet::new();
+    for name in &args.function {
+        let ids: Vec<_> = input
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| &n.name == name || n.aliases.contains(name))
+            .map(|(i, _)| i)
+            .collect();
+        if ids.len() != 1 {
+            return Err(format!("unknown or ambiguous root {name}"));
+        }
+        roots.insert(ids[0]);
+    }
+    let mut families = BTreeSet::new();
+    for (root, suffix) in &args.variant {
+        let members = graph::closure(&input.nodes, root)?;
+        if members.first() != Some(root)
+            || !families.insert(root)
+            || !members.iter().any(|name| {
+                let n = rv32::bare_name(name);
+                !n.contains(['/', '\\', ':'])
+                    && args
+                        .ann_dir
+                        .as_ref()
+                        .unwrap()
+                        .join(format!("{n}.{suffix}.ann"))
+                        .is_file()
+            })
+        {
+            return Err(format!("duplicate or missing variant for {root}"));
+        }
+    }
+    let mut rows = vec![];
+    let mut used_repairs = BTreeSet::new();
+    let mut jobs = vec![];
+    let previous = args
+        .previous
+        .as_ref()
+        .map(|path| -> Result<Value> {
+            serde_json::from_slice(&read(path)?).map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    let cli_hash = hash(&read(&std::env::current_exe().map_err(|e| e.to_string())?)?);
+    let identity = json!({"firmware_sha256":hash(&elf),"rom_sha256":input.rom.map(|_|rv32::rom::SHA256),"cli_sha256":cli_hash});
+    let mut prior = BTreeMap::new();
+    if let Some(doc) = previous {
+        if doc["schema"] != 1 {
+            return Err("unsupported previous report".into());
+        }
+        let same = identity
+            .as_object()
+            .unwrap()
+            .iter()
+            .all(|(k, v)| doc[k] == *v);
+        for r in doc["rows"].as_array().ok_or("missing previous rows")? {
+            let mut old = r.clone();
+            old["same_inputs"] = json!(same);
+            prior.insert(
+                r["function"]
+                    .as_str()
+                    .ok_or("missing previous function")?
+                    .to_owned(),
+                old,
+            );
+        }
+    }
+    for (id, node) in input.nodes.iter().enumerate() {
+        let skip = if args.function.is_empty() {
+            node.name.starts_with("rom:")
+        } else {
+            !roots.contains(&id)
+        };
+        if skip {
+            continue;
+        }
+        let mut selected = Contracts::new();
+        let mut result = input.check(&node.name, &mut selected);
+        // A syntactic dependency may be dead under the root contract. Drop it
+        // only if the ordinary checker independently accepts the singleton.
+        if result.is_err()
+            && node.issue.is_none()
+            && !node.deps.is_empty()
+            && !input.repairs.contains_key(&node.name)
+            && let Ok(candidates) = input.candidates(&node.name, &node.name)
+            && let Some(text) = candidates.into_iter().find(|s| {
+                rv32::check_set_rom(input.elf, input.rom, &[(&node.name, s)], &[])
+                    .is_ok_and(|set| set.members.iter().all(|m| m.outcome.accepted()))
+            })
+        {
+            selected = Contracts::from([(node.name.clone(), text)]);
+            result = Ok(());
+        }
+        let mut row = json!({"function":node.name,"entry":format!("{:#010x}",node.entry),"aliases":node.aliases,
+            "direct":node.deps,"annotations":selected,"result":"checked"});
+        let family = args
+            .variant
+            .iter()
+            .find(|(n, _)| n == &node.name)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        let mut review = vec![];
+        let mut sources = BTreeMap::new();
+        for (n, text) in &selected {
+            let catalog = input.catalog.lock().unwrap();
+            let Some(source) = catalog.get(&(family.clone(), n.clone())) else {
+                return Err(format!("no annotation source for {n}"));
+            };
+            let repair = input.repairs.contains_key(n);
+            if repair {
+                used_repairs.insert(n.clone());
+            }
+            sources.insert(n,json!({"origin":if source.supplied.is_some(){"supplied"}else{"inferred"},
+                "path":source.supplied,"repair":repair,"target_added": !source.texts.contains(text) && !repair}));
+            if source
+                .field
+                .as_ref()
+                .is_some_and(|field| repaired(n, field, text).is_ok())
+            {
+                review.push(n);
+            }
+        }
+        row["sources"] = json!(sources);
+        if let Err(e) = result {
+            row["result"] = json!("blocked");
+            row["reason"] = Value::String(e);
+        } else if !review.is_empty() {
+            row["result"] = json!("needs_review");
+            row["reason"] = json!(format!(
+                "{}: inferred field borrow excludes MMIO; verify RAM provenance and supply an explicit contract",
+                review.into_iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        } else if args.changed_only
+            && prior.get(&node.name).is_some_and(|p| {
+                p["same_inputs"] == true
+                    && p["entry"] == row["entry"]
+                    && p["annotations"] == row["annotations"]
+                    && matches!(
+                        p.get("prior_proof").unwrap_or(&p["result"]).as_str(),
+                        Some("proved" | "proved_may_stop" | "proved_may_loop")
+                    )
+            })
+        {
+            row["result"] = json!("skipped_unchanged");
+            let p = &prior[&node.name];
+            row["prior_proof"] = p.get("prior_proof").unwrap_or(&p["result"]).clone();
+        } else if args.prove {
+            jobs.push(proofs::Job {
+                index: rows.len(),
+                contracts: selected,
+            });
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        return Err("no firmware entries".into());
+    }
+    for n in input.repairs.keys().filter(|n| !used_repairs.contains(*n)) {
+        eprintln!("safe batch: unused repair for {n}");
+    }
+    if args.prove && !jobs.is_empty() {
+        proofs::run(&input, jobs, &mut rows)?;
+    }
+    report::write(&input, rows, prior, identity)
+}
