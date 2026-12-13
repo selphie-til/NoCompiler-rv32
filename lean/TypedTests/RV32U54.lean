@@ -1,0 +1,49 @@
+import NoCompiler.RV32.Step
+
+namespace TypedTests.RV32U54
+open NoCompiler.RV32
+
+-- ESP32-C61 rev 1.0 memset+0x2a through the linked jalr at +0x96.
+private def fragment : Seg := ⟨0x400367b8, #[
+  0x06b3,0x40c3,0x068a,0x0297,0x0000,0x9696,0x8067,0x00a6,
+  0x0723,0x00b7,0x06a3,0x00b7,0x0623,0x00b7,0x05a3,0x00b7,
+  0x0523,0x00b7,0x04a3,0x00b7,0x0423,0x00b7,0x03a3,0x00b7,
+  0x0323,0x00b7,0x02a3,0x00b7,0x0223,0x00b7,0x01a3,0x00b7,
+  0x0123,0x00b7,0x00a3,0x00b7,0x0023,0x00b7,0x8082,
+  0xf593,0x0ff5,0x9693,0x0085,0x8dd5,0x9693,0x0105,0x8dd5,0xb761,
+  0x9693,0x0027,0x0297,0x0000,0x9696,0x8286,0x80e7,0xfa86]⟩
+
+private def advance : Nat → State → Option State
+  | 0, s => some s
+  | n+1, s => do
+    let d ← fragment.fetch s.pc
+    advance n (← exec d.instr d.len s)
+
+-- A concrete dispatch and store trace. The sentinel at the upper bound must survive.
+private def trace (linked : Bool) (i : Nat) : Bool := Id.run do
+  let count := if linked then 16 - i else i
+  let link : Word := if linked then 0x40036828 else 0x42000000
+  let initial : State := {
+    pc := if linked then 0x40036818 else fragment.base
+    regs := fun r => match r.val with
+      | 1 => 0x42000000
+      | 6 => 15
+      | 11 => 0x5a
+      | 12 | 15 => BitVec.ofNat 32 i
+      | 14 => 0x40800000
+      | _ => 0
+    mem := fun _ => 0 }
+  let some start := advance 5 initial | return false
+  if start.pc != 0x40036804 - BitVec.ofNat 32 (4 * count) || start.reg 1 != link then
+    return false
+  let some last := advance (count+1) start | return false
+  return last.pc == link && (List.range 17).all fun j =>
+    last.mem (0x40800000 + BitVec.ofNat 32 j) == (if j < count then 0x5a else 0)
+
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+example : (List.range 16).all (trace false) = true := by decide +kernel
+example : (List.range 15).all (fun i => trace true (i+1)) = true := by decide +kernel
+example : trace false 16 = false := by decide +kernel
+
+end TypedTests.RV32U54
