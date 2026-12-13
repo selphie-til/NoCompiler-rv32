@@ -9,6 +9,7 @@ __esp_sys_init_fn_init_bootloader_offset proved esp_rom_get_bootloader_offset et
 __esp_sys_init_fn_init_libc_stdio proved esp_libc_init_global_stdio
 __log10Pow2 proved
 __lshrdi3 proved
+__pow5Factor proved_may_loop
 __shiftright128 proved __ashldi3 __lshrdi3 __call___ashldi3 __call___lshrdi3
 _lseek_r proved __errno
 _multi_heap_lock proved xPortInIsrContext vPortEnterCritical
