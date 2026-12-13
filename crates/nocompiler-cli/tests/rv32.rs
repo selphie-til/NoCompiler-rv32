@@ -5299,6 +5299,201 @@ const U24_LARGE_FIXTURES: &[ProofFixture] = &[
     },
 ];
 
+#[test]
+fn batch_does_not_claim_an_mmio_field_is_ram() {
+    let out = nc(&[
+        "safe",
+        "batch",
+        &fixture_elf(),
+        "--infer",
+        "--function",
+        "pau_hal_set_regdma_entry_link_addr",
+        "--prove",
+    ]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let row = &doc["rows"][0];
+    assert_eq!(row["result"], "needs_review", "{doc}");
+    assert!(row.get("proof").is_none());
+    assert_eq!(
+        row["sources"]["pau_hal_set_regdma_entry_link_addr"]["origin"],
+        "inferred"
+    );
+}
+
+#[test]
+fn batch_discovers_a_typed_target_and_replays_the_explicit_edge() {
+    let scratch = Scratch::new("batch-target");
+    if !proof_project_ready("batch-target", &scratch) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let name = "spi_flash_chip_generic_read_reg";
+    let path = dir.path().join(format!("{name}.ann"));
+    std::fs::write(
+        &path,
+        "#: fn spi_flash_chip_generic_read_reg [c,h,t,x]
+#:   in a0: int(c), a2: int(x)
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[4] ro {0: int(t)}
+#:   borrow t ↦ bytes[28] ro {24: int(0x4200626f)}
+#:   where 4 ∣ c ∧ 4 ∣ h ∧ 4 ∣ t
+#:   stack 64",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("nc_qmul.ann"),
+        include_str!("../../../tests/rv32/fixtures/nc_qmul.ann"),
+    )
+    .unwrap();
+    let elf = fixture_elf();
+    let base = [
+        "safe",
+        "batch",
+        &elf,
+        "--ann-dir",
+        dir.path().to_str().unwrap(),
+        "--function",
+        name,
+    ];
+    let mut args = base.to_vec();
+    args.extend(["--prove", "--infer"]);
+    let out = nc(&args);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &doc["rows"][0];
+    assert_eq!(row["result"], "proved");
+    let ann = row["annotations"][name].as_str().unwrap();
+    assert!(ann.contains("#: target 0x4200626e"));
+    std::fs::write(path, ann).unwrap();
+    assert!(nc(&base).status.success());
+    let previous = dir.path().join("previous.json");
+    std::fs::write(&previous, out.stdout).unwrap();
+    args.extend(["--previous", previous.to_str().unwrap(), "--changed-only"]);
+    let diff = nc(&args);
+    assert!(diff.status.success());
+    std::fs::write(&previous, &diff.stdout).unwrap();
+    let diff = nc(&args);
+    assert!(diff.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(doc["rows"][0]["result"], "skipped_unchanged");
+    assert!(doc["rows"][0].get("proof").is_none());
+}
+
+#[test]
+fn batch_proves_the_55_unannotated_leaves() {
+    let dir = Scratch::new("batch-leaves");
+    if !proof_project_ready("batch-leaves", &dir) {
+        return;
+    }
+    let elf = fixture_elf();
+    let mut args = vec!["safe", "batch", &elf, "--infer", "--prove"];
+    let names = include_str!("../../../scripts/rv32/batch-leaves.txt");
+    for name in names.lines() {
+        args.extend(["--function", name]);
+    }
+    let out = nc(&args);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["counts"], serde_json::json!({"proved":55}));
+    for row in report["rows"].as_array().unwrap() {
+        let n = row["function"].as_str().unwrap();
+        assert_eq!(row["annotations"][n], format!("#: fn {n} [] stack 0\n"));
+    }
+}
+
+#[test]
+fn batch_rechecks_repairs_without_changing_the_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = fixture_elf();
+    let good = include_str!("../../../tests/rv32/fixtures/nc_sum.ann");
+    let header = good.split("[at ").next().unwrap();
+    std::fs::write(dir.path().join("nc_sum.ann"), header).unwrap();
+    let repair = dir.path().join("proposal.json");
+    let check = |text: &str| {
+        std::fs::write(&repair, serde_json::json!({"nc_sum":text}).to_string()).unwrap();
+        let out = nc(&[
+            "safe",
+            "batch",
+            &elf,
+            "--ann-dir",
+            dir.path().to_str().unwrap(),
+            "--function",
+            "nc_sum",
+            "--repairs",
+            repair.to_str().unwrap(),
+        ]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), json)
+    };
+    let (code, report) = check(good);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["counts"]["checked"], 1);
+    let (code, report) = check(&good.replace("fn nc_sum", "partial fn nc_sum"));
+    assert_eq!(code, Some(1));
+    assert!(
+        report["rows"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("preserve")
+    );
+}
+
+#[test]
+fn batch_proves_closures_and_splits_off_empty_contracts() {
+    let dir = Scratch::new("batch");
+    if !proof_project_ready("batch", &dir) {
+        return;
+    }
+    let elf = fixture_elf();
+    let anns = tempfile::tempdir().unwrap();
+    for n in ["realtime_getres", "esp_system_get_time_resolution"] {
+        std::fs::copy(
+            root().join(format!("tests/rv32/fixtures/{n}.ann")),
+            anns.path().join(format!("{n}.ann")),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        anns.path().join("nc_qmul.ann"),
+        "#: fn nc_qmul [x] in a0: int(x) where x < x stack 0\n",
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--ann-dir",
+        anns.path().to_str().unwrap(),
+        "--infer",
+        "--prove",
+        "--jobs",
+        "2",
+        "--function",
+        "realtime_getres",
+        "--function",
+        "esp_system_get_time_resolution",
+        "--function",
+        "nc_qmul",
+        "--function",
+        "esp_mspi_pin_init",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert_eq!(report["counts"]["proved"], 3, "{report}");
+    assert_eq!(report["counts"]["not_proved"], 1, "{report}");
+    let rows = report["rows"].as_array().unwrap();
+    let caller = rows
+        .iter()
+        .find(|r| r["function"] == "realtime_getres")
+        .unwrap();
+    assert!(caller["annotations"]["esp_system_get_time_resolution"].is_string());
+    assert_eq!(
+        caller["proof"]["axioms"],
+        serde_json::json!(["propext", "Classical.choice", "Quot.sound"])
+    );
+}
+
 fn proof_project_ready(test: &str, dir: &Scratch) -> bool {
     let Some(lake) = common::lake_or_skip(test) else {
         return false;
