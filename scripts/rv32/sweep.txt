@@ -88,6 +88,7 @@ intr_handler_set proved
 is_partition_encrypted proved_may_loop esp_efuse_is_flash_encryption_enabled efuse_hal_flash_encryption_enabled
 lseek proved _lseek_r __errno
 main_flash_op_status proved spi_flash_set_erasing_flag
+memcpy.variant proved
 memspi_host_read_data_slicer proved
 memspi_host_write_data_slicer proved
 mmu_hal_ctx_init proved

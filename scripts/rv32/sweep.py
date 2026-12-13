@@ -29,6 +29,8 @@ def digest(files):
 
 
 def symbol(stem):
+    if stem == "memcpy.variant":
+        return "memcpy"
     if stem.endswith(".rom"):
         return "rom:" + stem[:-4]
     return stem.partition(".timg")[0]
@@ -44,9 +46,7 @@ def cases():
             raise ValueError(f"unknown verdict for {root}: {expected}")
         sets[root] = (expected, deps)
     files = {p.stem for p in FX.glob("*.ann")} - {
-        "__udivdi3", "__umoddi3", "nc_sum_contradiction",
-        # Separate alignment experiment, checked explicitly in CI (U52).
-        "memcpy.variant",
+        "__udivdi3", "__umoddi3", "nc_sum_contradiction"
     }
     roots = {name.removeprefix("rom:") for name in sets}
     if files != roots:
