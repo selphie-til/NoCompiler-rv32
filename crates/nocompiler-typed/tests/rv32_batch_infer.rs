@@ -2,7 +2,10 @@
 mod elfbuild;
 
 use nocompiler_rv::elf::{EM_RISCV, ET_EXEC, STT_FUNC};
-use nocompiler_typed::rv32::{batch_infer::infer, check_function};
+use nocompiler_typed::rv32::{
+    batch_infer::{infer, proposals},
+    check_function,
+};
 
 const FIRMWARE: &[u8] = include_bytes!("../../../tests/rv32/fixtures/esp32c61.elf");
 
@@ -72,6 +75,69 @@ fn stack_and_join_from_a_branching_leaf() {
         0x0000_8067,
     ]);
     accepted(&elf, "f", &["stack 16", "[at .Lf_c]\n#: join"]);
+}
+
+#[test]
+fn backward_jump_into_a_shared_tail_gets_a_join() {
+    // beqz a0,tail; j alternate; tail: ret; alternate: j tail
+    let elf = fixture(&[0x0005_0463, 0x0080_006f, 0x0000_8067, 0xffdf_f06f]);
+    accepted(&elf, "f", &["[at .Lf_8]\n#: join"]);
+}
+
+#[test]
+fn join_preserves_a_constant_range_without_restricting_inputs() {
+    // a1 = a0 == 0 ? 2 : 1; if (a1 == 0) load from zero; ret
+    let elf = fixture(&[
+        0x0005_0663,
+        0x0010_0593,
+        0x0080_006f,
+        0x0020_0593,
+        0x0005_8463,
+        0x0000_8067,
+        0x0000_2503,
+        0x0000_8067,
+    ]);
+    accepted(
+        &elf,
+        "f",
+        &["fn f [] stack 0", "#: join [", "1 <= j4r11 <= 2"],
+    );
+}
+
+#[test]
+fn firmware_backward_joins_keep_mmio_field_proposals_separate() {
+    for (symbol, offset) in [
+        ("spi_flash_hal_gpspi_configure_host_io_mode", "78"),
+        ("spi_flash_hal_configure_host_io_mode", "a2"),
+    ] {
+        let (candidates, field) = proposals(FIRMWARE, symbol).unwrap();
+        let field = field.unwrap();
+        let join = format!("[at .L{symbol}_{offset}]\n#: join");
+        assert!(field.contains(&join));
+        assert!(field.contains("{0: int(field0)}"));
+        assert!(candidates.iter().any(|s| s.contains(&join) && s != &field));
+        assert!(
+            candidates
+                .iter()
+                .filter(|&s| s != &field)
+                .all(|s| !s.contains("field0"))
+        );
+    }
+}
+
+#[test]
+fn firmware_shared_tail_preserves_the_flash_size_store() {
+    for (symbol, offset) in [
+        ("spi_flash_chip_gd_detect_size", "1a"),
+        ("spi_flash_chip_generic_detect_size", "26"),
+    ] {
+        let join = format!("[at .L{symbol}_{offset}]\n#: join");
+        accepted(
+            FIRMWARE,
+            symbol,
+            &["arg0 + 24 ↦ bytes[4] ro", "arg1 ↦ bytes[4] rw", &join],
+        );
+    }
 }
 
 #[test]
@@ -147,6 +213,95 @@ fn bottom_test_bounds_a_fixed_size_buffer() {
         0x0000_8067,
     ]);
     accepted(&elf, "f", &["arg0 ↦ bytes[16] ro", "decreases 4 - i"]);
+}
+
+#[test]
+fn countdown_bounds_a_fixed_size_buffer() {
+    // i = 4; do { --i; load arg0[4*i]; } while (i != 0).
+    let elf = fixture(&[
+        0x0040_0593,
+        0xfff5_8593,
+        0x0025_9693,
+        0x00a6_86b3,
+        0x0006_a703,
+        0xfe05_98e3,
+        0x0000_8067,
+    ]);
+    accepted(&elf, "f", &["arg0 ↦ bytes[16] ro", "decreases i - 0"]);
+}
+
+#[test]
+fn countdown_accepts_zero_length_at_entry() {
+    // while (a1 != 0) { --a1; load arg0[4*a1]; }
+    let elf = fixture(&[
+        0x0005_8c63,
+        0xfff5_8593,
+        0x0025_9693,
+        0x00a6_86b3,
+        0x0006_a703,
+        0xfedf_f06f,
+        0x0000_8067,
+    ]);
+    accepted(
+        &elf,
+        "f",
+        &[
+            "arg0 ↦ bytes[4*arg1] ro",
+            "0 <= arg1 < 2^32",
+            "decreases i - 0",
+        ],
+    );
+}
+
+#[test]
+fn guarded_bottom_test_needs_no_nonzero_input_requirement() {
+    // if (a1 == 0) return; do { --a1; load arg0[4*a1]; } while (a1 != 0).
+    let elf = fixture(&[
+        0x0005_8c63,
+        0xfff5_8593,
+        0x0025_9693,
+        0x00a6_86b3,
+        0x0006_a703,
+        0xfe05_98e3,
+        0x0000_8067,
+    ]);
+    accepted(
+        &elf,
+        "f",
+        &[
+            "arg0 ↦ bytes[4*arg1] ro",
+            "0 <= arg1 < 2^32",
+            "0 < i <= arg1",
+        ],
+    );
+}
+
+#[test]
+fn path_that_skips_the_update_has_no_inferred_measure() {
+    // i = 4; do { if (arg0 != 0) --i; } while (i != 0).
+    let elf = fixture(&[
+        0x0040_0593,
+        0x0005_0463,
+        0xfff5_8593,
+        0xfe05_9ce3,
+        0x0000_8067,
+    ]);
+    assert!(
+        infer(&elf, "f")
+            .unwrap()
+            .iter()
+            .all(|candidate| !candidate.contains("decreases"))
+    );
+}
+
+#[test]
+fn firmware_loop_infers_the_pointer_recurrence_and_early_exit_store() {
+    let candidate = accepted(
+        FIRMWARE,
+        "esp_register_shutdown_handler",
+        &["global shutdown_handlers rw", "a4: int(", "decreases 5 - i"],
+    );
+    assert!(!candidate.contains("borrow"), "{candidate}");
 }
 
 #[test]

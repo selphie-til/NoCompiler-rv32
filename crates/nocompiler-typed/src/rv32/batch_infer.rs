@@ -53,11 +53,6 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
     } else {
         first
     };
-    let render = |contract: &Contract, names: &Names| {
-        contract.render(name, &graph, &flow, &args, loop_spec.as_ref(), names)
-    };
-    push_candidate(&mut candidates, render(&Contract::default(), &names));
-
     let mut uses_gp = false;
     let mut uses_objects = false;
     for (node, state) in graph.nodes.iter().zip(&flow.at) {
@@ -66,12 +61,17 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
                 .as_ref()
                 .and_then(|s| s.address(access.base, access.offset))
         {
-            uses_gp |= offset_of(&address, gp).is_some();
+            uses_gp |= address.terms.contains_key(&gp);
             uses_objects |= address.terms.is_empty()
                 || (address.terms.len() == 1 && address.terms.contains_key(&iteration));
         }
     }
-    let gp_addr = if uses_gp {
+    let gp_addr = if uses_gp
+        || loop_spec.as_ref().is_some_and(|spec| {
+            spec.affine
+                .values()
+                .any(|expr| expr.terms.contains_key(&gp))
+        }) {
         rv32_elf::symbol_addr(elf, GP_SYM).ok()
     } else {
         None
@@ -85,6 +85,7 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
         elf,
         graph: &graph,
         flow: &flow,
+        entry: &entry,
         args: &args,
         sp,
         gp,
@@ -92,12 +93,18 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
         objects: &objects,
         loop_spec: loop_spec.as_ref(),
     };
+    let render = |contract: &Contract, names: &Names, typed_joins| {
+        memory.render(name, contract, names, typed_joins)
+    };
+    push_candidate(&mut candidates, render(&Contract::default(), &names, false));
+    push_candidate(&mut candidates, render(&Contract::default(), &names, true));
     if let Some(contract) = memory.contract(false, &mut names) {
-        push_candidate(&mut candidates, render(&contract, &names));
+        push_candidate(&mut candidates, render(&contract, &names, false));
+        push_candidate(&mut candidates, render(&contract, &names, true));
     }
     let field = memory
         .contract(true, &mut names)
-        .map(|c| render(&c, &names));
+        .map(|c| render(&c, &names, false));
     if let Some(s) = &field {
         push_candidate(&mut candidates, s.clone());
     }
@@ -133,6 +140,8 @@ impl Node {
 
 struct Graph {
     nodes: Vec<Node>,
+    back_edges: BTreeSet<(usize, usize)>,
+    order: Vec<usize>,
 }
 
 impl Graph {
@@ -160,7 +169,52 @@ impl Graph {
                 node.next = (i + 1 < size).then_some(i + 1);
             }
         }
-        Self { nodes }
+        // Backward jumps into shared tails participate in the forward analysis.
+        // Only edges whose destination can reach their source close a cycle.
+        let mut reachable = BTreeMap::new();
+        let mut back_edges = BTreeSet::new();
+        for (i, node) in nodes.iter().enumerate() {
+            for j in node.successors().filter(|&j| j <= i) {
+                let from_target = reachable.entry(j).or_insert_with(|| {
+                    let mut seen = BTreeSet::new();
+                    let mut pending = vec![j];
+                    while let Some(k) = pending.pop() {
+                        if seen.insert(k) {
+                            pending.extend(nodes[k].successors());
+                        }
+                    }
+                    seen
+                });
+                if from_target.contains(&i) {
+                    back_edges.insert((i, j));
+                }
+            }
+        }
+        let mut indegree = vec![0; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            for j in node.successors().filter(|&j| !back_edges.contains(&(i, j))) {
+                indegree[j] += 1;
+            }
+        }
+        let mut ready: BTreeSet<_> = (0..nodes.len()).filter(|&i| indegree[i] == 0).collect();
+        let mut order = Vec::with_capacity(nodes.len());
+        while let Some(i) = ready.pop_first() {
+            order.push(i);
+            for j in nodes[i]
+                .successors()
+                .filter(|&j| !back_edges.contains(&(i, j)))
+            {
+                indegree[j] -= 1;
+                if indegree[j] == 0 {
+                    ready.insert(j);
+                }
+            }
+        }
+        Self {
+            nodes,
+            back_edges,
+            order,
+        }
     }
 
     fn walk(&self, entry: &State, sp: Var, loop_spec: Option<&Loop>) -> Flow {
@@ -182,13 +236,15 @@ impl Graph {
         if let Some(first) = flow.at.first_mut() {
             *first = Some(entry.clone());
         }
-        for (i, node) in self.nodes.iter().enumerate() {
+        for &i in &self.order {
+            let node = &self.nodes[i];
             let Some(state) = &mut flow.at[i] else {
                 continue;
             };
             if let Some(spec) = loop_spec.filter(|spec| spec.head == i) {
+                state.ranges.clear();
                 for &r in &spec.written {
-                    state.set(r, None);
+                    state.set(r, spec.affine.get(&r).cloned());
                 }
                 state.set(spec.counter, Some(Lin::var(spec.iteration)));
             }
@@ -199,7 +255,10 @@ impl Graph {
             {
                 flow.stack = flow.stack.max(-offset);
             }
-            for j in node.successors().filter(|&j| j > i) {
+            for j in node
+                .successors()
+                .filter(|&j| !self.back_edges.contains(&(i, j)))
+            {
                 flow.add_edge(j, &after);
             }
         }
@@ -207,39 +266,58 @@ impl Graph {
     }
 
     fn simple_loop(&self, flow: &Flow, args: &BTreeMap<Var, u8>, iteration: Var) -> Option<Loop> {
-        let mut backs = self.nodes.iter().enumerate().flat_map(|(i, n)| {
-            n.successors()
-                .filter(move |&j| j <= i && flow.at[i].is_some())
-                .map(move |j| (i, j))
-        });
-        let (latch, head) = backs.next()?;
-        if backs.next().is_some() {
+        let [(latch, head)] = self
+            .back_edges
+            .iter()
+            .copied()
+            .filter(|&(i, _)| flow.at[i].is_some())
+            .collect::<Vec<_>>()[..]
+        else {
             return None;
-        }
+        };
         let mut body = BTreeSet::from([latch]);
         for i in (head..latch).rev() {
             if self.nodes[i].successors().any(|j| body.contains(&j)) {
                 body.insert(i);
             }
         }
-        // A single path to the latch, with any loop exit at the head or latch.
+        // Updates must occur on every path from the head to the latch.
         if !body.contains(&head)
-            || body.iter().any(|&i| {
-                (i != head && i != latch && self.nodes[i].successors().count() != 1)
-                    || matches!(self.nodes[i].effect, Effect::Call | Effect::Reject)
-            })
+            || body
+                .iter()
+                .any(|&i| matches!(self.nodes[i].effect, Effect::Call | Effect::Reject))
         {
             return None;
         }
-        let mut writers = BTreeMap::<u8, Vec<Effect>>::new();
+        let mut writers = BTreeMap::<u8, Vec<(usize, Effect)>>::new();
         for &i in &body {
             let effect = self.nodes[i].effect;
             if let Effect::Write(r, _) | Effect::Auipc(r, _) | Effect::Load(_, r, _, _) = effect
                 && r != 0
             {
-                writers.entry(r).or_default().push(effect);
+                writers.entry(r).or_default().push((i, effect));
             }
         }
+        let update = |reg| {
+            let [(site, Effect::Write(_, Form::Addi(src, step)))] = writers.get(&reg)?.as_slice()
+            else {
+                return None;
+            };
+            if *src != reg {
+                return None;
+            }
+            let mut seen = BTreeSet::new();
+            let mut pending = vec![head];
+            while let Some(i) = pending.pop() {
+                if i != *site && body.contains(&i) && seen.insert(i) {
+                    if i == latch {
+                        return None;
+                    }
+                    pending.extend(self.nodes[i].successors());
+                }
+            }
+            Some(*step)
+        };
         let before = flow.at[head].as_ref()?;
         let heads_into_body = |edge: Option<usize>| edge.is_some_and(|j| body.contains(&j));
         let guard = |i: usize, continues_if_taken: bool| {
@@ -260,51 +338,136 @@ impl Graph {
         } else {
             guard(latch, self.nodes[latch].target == Some(head))?
         };
-        let mut choices = vec![(left, right)];
-        if !ordered {
-            choices.push((right, left));
-        }
-        for (counter, bound_reg) in choices {
-            if KEPT.contains(&counter)
-                || writers.contains_key(&bound_reg)
-                || !matches!(writers.get(&counter).map(Vec::as_slice),
-                    Some([Effect::Write(_, Form::Addi(r, 1))]) if *r == counter)
-            {
+        for (counter, bound_reg, reversed) in [(left, right, false), (right, left, true)] {
+            if KEPT.contains(&counter) || writers.contains_key(&bound_reg) {
                 continue;
             }
-            let Some(start) = before.reg(counter).and_then(Lin::as_const) else {
+            let Some(step @ (-1 | 1)) = update(counter) else {
                 continue;
             };
-            let Some(bound) = before.reg(bound_reg).cloned() else {
+            let down = step == -1;
+            if ordered && reversed != down {
+                continue;
+            }
+            let Some(counter_start) = before.reg(counter).cloned() else {
                 continue;
             };
-            let start = start.rem_euclid(WORD_LIMIT);
-            let bound = if let Some(n) = bound.as_const() {
+            let Some(stop) = before.reg(bound_reg).cloned() else {
+                continue;
+            };
+            let mut affine = BTreeMap::new();
+            if let Some(initial) = counter_start.as_const() {
+                let initial = initial.rem_euclid(WORD_LIMIT);
+                for &r in writers
+                    .keys()
+                    .filter(|&&r| r != counter && !KEPT.contains(&r) && r != 1)
+                {
+                    if let Some(delta) = update(r)
+                        && let Some(base) = before.reg(r)
+                        && let Some(expr) = Lin::var(iteration)
+                            .add_const(-initial)
+                            .and_then(|relative| {
+                                relative.scale(i128::from(delta) * i128::from(step))
+                            })
+                            .and_then(|shift| base.add(&shift))
+                    {
+                        affine.insert(r, expr);
+                    }
+                }
+            }
+            let (low, high) = if down {
+                (stop, counter_start)
+            } else {
+                (counter_start, stop)
+            };
+            let Some(low) = low.as_const().map(|n| n.rem_euclid(WORD_LIMIT)) else {
+                continue;
+            };
+            let high = if let Some(n) = high.as_const() {
                 let n = n.rem_euclid(WORD_LIMIT);
-                if n < start || (!top_test && n == start) {
+                if n < low || (!top_test && n == low) {
                     continue;
                 }
                 Lin::konst(n)
-            } else if top_test
-                && start == 0
-                && bound.as_var().is_some_and(|v| args.contains_key(&v))
+            } else if low == 0
+                && high.as_var().is_some_and(|v| args.contains_key(&v))
+                && (top_test
+                    || self.nonzero_entry(flow, head, if down { counter } else { bound_reg }))
             {
-                bound
+                high
             } else {
                 continue;
             };
+            let mut access_body = BTreeSet::new();
+            let mut pending = vec![head];
+            while let Some(i) = pending.pop() {
+                if access_body.insert(i) && i != latch {
+                    pending.extend(
+                        self.nodes[i]
+                            .successors()
+                            .filter(|j| i != head || !top_test || body.contains(j)),
+                    );
+                }
+            }
+            let mut written = BTreeSet::new();
+            for node in &self.nodes[head..=latch] {
+                match node.effect {
+                    Effect::Write(r, _) | Effect::Auipc(r, _) | Effect::Load(_, r, _, _) => {
+                        written.insert(r);
+                    }
+                    Effect::Call => {
+                        written.extend((1..32).filter(|r| *r == 1 || !KEPT.contains(r)))
+                    }
+                    _ => {}
+                }
+            }
+            // The checker forgets registers written anywhere in the loop's interval.
+            // A write on an exit path leaves the register unchanged at the head.
+            for &r in &written {
+                if r != 0
+                    && r != 1
+                    && !KEPT.contains(&r)
+                    && !writers.contains_key(&r)
+                    && let Some(expr) = before.reg(r)
+                {
+                    affine.insert(r, expr.clone());
+                }
+            }
             return Some(Loop {
                 head,
-                body,
+                body: access_body,
                 counter,
                 iteration,
-                written: writers.into_keys().collect(),
-                start,
-                bound,
+                written,
+                affine,
+                low,
+                high,
+                down,
                 top_test,
             });
         }
         None
+    }
+
+    fn nonzero_entry(&self, flow: &Flow, head: usize, reg: u8) -> bool {
+        // A bottom-tested loop must exclude zero through control flow, since
+        // an unsigned zero entry can wrap on the first update.
+        if head == 0 || flow.incoming[head] != 1 {
+            return false;
+        }
+        self.nodes.iter().enumerate().any(|(i, node)| {
+            let Effect::Branch(op, a, b, _) = node.effect else {
+                return false;
+            };
+            flow.at[i].is_some()
+                && !self.back_edges.contains(&(i, head))
+                && [(a, b), (b, a)].contains(&(reg, 0))
+                && match op {
+                    BrOp::Beq => node.next == Some(head),
+                    BrOp::Bne => node.target == Some(head),
+                    _ => false,
+                }
+        })
     }
 }
 
@@ -313,10 +476,21 @@ struct Loop {
     body: BTreeSet<usize>,
     counter: u8,
     iteration: Var,
-    written: Vec<u8>,
-    start: i128,
-    bound: Lin,
+    written: BTreeSet<u8>,
+    affine: BTreeMap<u8, Lin>,
+    low: i128,
+    high: Lin,
+    down: bool,
     top_test: bool,
+}
+
+impl Loop {
+    /// The iteration variable at the head on a path that enters the body.
+    fn access_bounds(&self) -> Option<(i128, i128)> {
+        let high = self.high.as_const()?;
+        let shift = i128::from(self.down);
+        Some((self.low + shift, high + shift))
+    }
 }
 
 struct Flow {
@@ -339,6 +513,7 @@ impl Flow {
 struct State {
     regs: [Option<Lin>; 32],
     slots: BTreeMap<i128, Lin>,
+    ranges: BTreeMap<u8, (i128, i128)>,
 }
 
 impl State {
@@ -346,6 +521,7 @@ impl State {
         let mut state = Self {
             regs: Default::default(),
             slots: BTreeMap::new(),
+            ranges: BTreeMap::new(),
         };
         state.regs[0] = Some(Lin::konst(0));
         for (&v, &r) in args {
@@ -362,17 +538,31 @@ impl State {
 
     fn set(&mut self, r: u8, word: Option<Lin>) {
         if r != 0 {
+            self.ranges.remove(&r);
             self.regs[usize::from(r)] = word;
         }
     }
 
     fn merge(&mut self, other: &Self) {
-        for (a, b) in self.regs.iter_mut().zip(&other.regs) {
-            if a != b {
-                *a = None;
+        for r in 1..32 {
+            if self.reg(r).is_some() && self.reg(r) == other.reg(r) {
+                continue;
+            }
+            let range = self.constant_range(r).zip(other.constant_range(r));
+            self.set(r, None);
+            if let Some(((a, b), (c, d))) = range {
+                self.ranges.insert(r, (a.min(c), b.max(d)));
             }
         }
         self.slots.retain(|k, v| other.slots.get(k) == Some(v));
+    }
+
+    fn constant_range(&self, r: u8) -> Option<(i128, i128)> {
+        self.reg(r)
+            .and_then(Lin::as_const)
+            .map(|value| value.rem_euclid(WORD_LIMIT))
+            .map(|value| (value, value))
+            .or_else(|| self.ranges.get(&r).copied())
     }
 
     fn address(&self, r: u8, offset: i32) -> Option<Lin> {
@@ -549,6 +739,7 @@ struct Memory<'a> {
     elf: &'a [u8],
     graph: &'a Graph,
     flow: &'a Flow,
+    entry: &'a State,
     args: &'a BTreeMap<Var, u8>,
     sp: Var,
     gp: Var,
@@ -571,12 +762,9 @@ impl Memory<'_> {
         let flow = if fields.is_empty() {
             self.flow
         } else {
-            extended = self.graph.walk_with_fields(
-                self.flow.at.first()?.as_ref()?,
-                self.sp,
-                self.loop_spec,
-                &fields,
-            );
+            extended = self
+                .graph
+                .walk_with_fields(self.entry, self.sp, self.loop_spec, &fields);
             &extended
         };
         let mut contract = Contract::default();
@@ -616,6 +804,11 @@ impl Memory<'_> {
             let mut address = address;
             let stride =
                 loop_spec.map_or(0, |spec| address.terms.remove(&spec.iteration).unwrap_or(0));
+            if let Some(offset) = offset_of(&address, self.gp) {
+                let Some(gp) = self.gp_addr else { continue };
+                address = Lin::konst((i128::from(gp) + offset).rem_euclid(WORD_LIMIT));
+                contract.needs_gp = true;
+            }
             if let Some(constant) = address.as_const() {
                 if stride == 0 {
                     self.add_global(
@@ -623,10 +816,9 @@ impl Memory<'_> {
                         constant.rem_euclid(WORD_LIMIT),
                         access,
                     );
-                } else if let Some(spec) = loop_spec
-                    && let Some(bound) = spec.bound.as_const()
+                } else if let Some((low, high)) = loop_spec.and_then(Loop::access_bounds)
                     && let Some((low, high)) =
-                        access_interval(constant, stride, spec.start, bound, access.width)
+                        access_interval(constant, stride, low, high, access.width)
                 {
                     self.add_global_range(&mut contract.globals, low, high, access.write);
                 }
@@ -744,22 +936,54 @@ struct Contract {
     borrows: BTreeMap<Var, Borrow>,
 }
 
-impl Contract {
+impl Memory<'_> {
     fn render(
         &self,
         function: &str,
-        graph: &Graph,
-        flow: &Flow,
-        args: &BTreeMap<Var, u8>,
-        loop_spec: Option<&Loop>,
+        contract: &Contract,
         names: &Names,
+        typed_joins: bool,
     ) -> String {
+        let Self {
+            graph,
+            flow,
+            args,
+            loop_spec,
+            gp,
+            gp_addr,
+            ..
+        } = *self;
         let mut vars = BTreeSet::new();
-        let bound = loop_spec.and_then(|spec| spec.bound.as_var());
+        let bound = loop_spec.and_then(|spec| spec.high.as_var());
         vars.extend(bound);
-        for (&base, range) in &self.borrows {
+        for (&base, range) in &contract.borrows {
             vars.insert(base);
             vars.extend(range.fields.values().copied());
+        }
+        let mut affine = Vec::new();
+        let mut needs_gp = contract.needs_gp;
+        if let Some(spec) = loop_spec {
+            for (&r, expr) in &spec.affine {
+                let uses_gp = expr.terms.contains_key(&gp);
+                if !expr
+                    .vars()
+                    .all(|v| v == spec.iteration || v == gp || args.contains_key(&v))
+                {
+                    continue;
+                }
+                let expr = if uses_gp {
+                    let Some(addr) = gp_addr else { continue };
+                    let Some(resolved) = expr.subst(gp, &Lin::konst(i128::from(addr))) else {
+                        continue;
+                    };
+                    needs_gp = true;
+                    resolved
+                } else {
+                    expr.clone()
+                };
+                vars.extend(expr.vars().filter(|&v| v != spec.iteration));
+                affine.push((r, expr));
+            }
         }
         let params = vars
             .iter()
@@ -772,7 +996,7 @@ impl Contract {
             .filter(|(v, _)| vars.contains(v))
             .map(|(&v, &r)| format!("{}: int({})", Reg(r), names.name(v)))
             .collect();
-        if self.needs_gp {
+        if needs_gp {
             inputs.push(format!("gp: int({GP_SYM})"));
         }
         if !inputs.is_empty() {
@@ -784,11 +1008,11 @@ impl Contract {
             // Every input word has this unsigned representative.
             facts.push(format!("0 <= {} < 2^32", names.name(v)));
         }
-        for (global, &write) in &self.globals {
+        for (global, &write) in &contract.globals {
             writeln!(out, "#:   global {global} {}", mode(write)).unwrap();
         }
         let mut borrows = Vec::new();
-        for (&base, range) in &self.borrows {
+        for (&base, range) in &contract.borrows {
             let Some(low) = range.low else { continue };
             let start = Lin::var(base).add_const(low).unwrap();
             let size = range.length(low);
@@ -823,18 +1047,54 @@ impl Contract {
         }
         for (i, node) in graph.nodes.iter().enumerate() {
             if let Some(spec) = loop_spec.filter(|spec| spec.head == i) {
-                let bound = spec.bound.display(names);
-                let test = if spec.top_test { "<=" } else { "<" };
+                let high = spec.high.display(names);
                 let counter = Reg(spec.counter);
                 let var = names.name(spec.iteration);
+                let low = spec.low;
+                let (compare_low, compare_high, measure) = if spec.down {
+                    let compare_low = if spec.top_test { "<=" } else { "<" };
+                    (compare_low, "<=", format!("{var} - {low}"))
+                } else {
+                    let compare_high = if spec.top_test { "<=" } else { "<" };
+                    ("<=", compare_high, format!("{high} - {var}"))
+                };
+                let mut regs = format!("{counter}: int({var})");
+                for (r, expr) in &affine {
+                    write!(regs, ", {}: int({})", Reg(*r), expr.display(names)).unwrap();
+                }
                 writeln!(
                     out,
-                    "[at .L{function}_{:x}]\n#: inv [{var}] {counter}: int({var}) where {} <= {var} {test} {bound} decreases {bound} - {var}",
-                    node.offset, spec.start,
+                    "[at .L{function}_{:x}]\n#: inv [{var}] {regs} where {low} {compare_low} {var} {compare_high} {high} decreases {measure}",
+                    node.offset,
                 )
                 .unwrap();
             } else if flow.incoming[i] > 1 {
-                writeln!(out, "[at .L{function}_{:x}]\n#: join", node.offset).unwrap();
+                write!(out, "[at .L{function}_{:x}]\n#: join", node.offset).unwrap();
+                if typed_joins && let Some(state) = &flow.at[i] {
+                    let mut vars = Vec::new();
+                    let mut regs = Vec::new();
+                    let mut facts = Vec::new();
+                    for (&r, &(low, high)) in &state.ranges {
+                        if low == high {
+                            regs.push(format!("{}: int({low})", Reg(r)));
+                        } else if (low, high) != (0, WORD_LIMIT - 1) {
+                            let v = format!("j{i}r{r}");
+                            regs.push(format!("{}: int({v})", Reg(r)));
+                            facts.push(format!("{low} <= {v} <= {high}"));
+                            vars.push(v);
+                        }
+                    }
+                    if !vars.is_empty() {
+                        write!(out, " [{}]", vars.join(", ")).unwrap();
+                    }
+                    if !regs.is_empty() {
+                        write!(out, " {}", regs.join(", ")).unwrap();
+                    }
+                    if !facts.is_empty() {
+                        write!(out, " where {}", facts.join(", ")).unwrap();
+                    }
+                }
+                out.push('\n');
             }
         }
         out
@@ -875,15 +1135,20 @@ impl Borrow {
             if stride % access.width != 0 {
                 return None;
             }
-            if let Some(bound) = spec.bound.as_const() {
-                let (low, high) = access_interval(offset, stride, spec.start, bound, access.width)?;
+            if let Some((low, high)) = spec.access_bounds() {
+                let (low, high) = access_interval(offset, stride, low, high, access.width)?;
                 (low, Some(high))
             } else {
-                if stride < 0 || spec.start != 0 {
+                if stride < 0 || spec.low != 0 || (spec.down && stride != access.width) {
                     return None;
                 }
-                let bound = spec.bound.as_var()?;
-                let end = offset.checked_add(access.width)?.checked_sub(stride)?;
+                let bound = spec.high.as_var()?;
+                let start = if spec.down {
+                    offset.checked_add(stride)?
+                } else {
+                    offset
+                };
+                let end = start.checked_add(access.width)?.checked_sub(stride)?;
                 self.dynamic_high = Some(match self.dynamic_high {
                     Some((old_bound, old_stride, old_end))
                         if (old_bound, old_stride) == (bound, stride) =>
@@ -893,7 +1158,7 @@ impl Borrow {
                     None => (bound, stride, end),
                     _ => return None,
                 });
-                (offset, None)
+                (start, None)
             }
         };
         self.low = Some(self.low.map_or(low, |old| old.min(low)));
