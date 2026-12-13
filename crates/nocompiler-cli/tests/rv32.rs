@@ -5030,6 +5030,55 @@ fn safe_prove_u27_rom_frame() {
 }
 
 #[test]
+fn safe_prove_u31_shared_rom_frames() {
+    // Both pollers use the same two ROM segments. Their helper bytes occur
+    // once in the image and their internal edges are checked independently.
+    prove_fixtures(
+        "safe_prove_u31_shared_rom_frames",
+        &[ProofFixture {
+            members: &[
+                ("rom:uart_serial_tx_one_char", "proved_may_loop"),
+                ("rom:uart_serial_tx_flush", "proved_may_loop"),
+                ("rom:uart_hal_get_txfifo_count", "proved"),
+                ("rom:uart_hal_write_fifo", "proved"),
+                ("rom:ets_get_printf_channel", "proved"),
+                ("rom:usb_serial_device_tx_flush", "proved"),
+            ],
+            with_rom: true,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
+fn u31_uart_index_two_cannot_write_mspi0() {
+    let dir = Scratch::new("uart-index");
+    let path = dir.path("fifo.ann");
+    std::fs::write(
+        &path,
+        "#: fn uart_hal_write_fifo [] in a0: int(2) stack 0\n",
+    )
+    .unwrap();
+    let out = nc(&[
+        "safe",
+        "check",
+        &fixture_elf(),
+        "--rom",
+        &rom_elf(),
+        "--function",
+        "rom:uart_hal_write_fifo",
+        "--ann",
+        &path,
+    ]);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    for want in ["uart_hal_write_fifo+0x8 ", "[store]", "MSPI0"] {
+        assert!(text.contains(want), "{text}");
+    }
+}
+
+#[test]
 fn safe_prove_u28_rom_buffers() {
     prove_fixtures(
         "safe_prove_u28_rom_buffers",
@@ -5249,6 +5298,30 @@ fn prove_fixtures(test: &str, fixtures: &[ProofFixture], mem: &str) {
             assert_eq!(row["target"], "riscv32", "{label}: {row}");
             assert_eq!(row["result"], status, "{label}: {row}");
             assert_eq!(row["axioms"], axioms, "{label}: {row}");
+            match name {
+                "rom:uart_serial_tx_one_char" | "rom:uart_serial_tx_flush" => {
+                    let (offset, address) = if name.ends_with("flush") {
+                        ("0x6", "0x4002536e")
+                    } else {
+                        ("0xc", "0x4002534c")
+                    };
+                    assert_eq!(
+                        row["loops"],
+                        serde_json::json!([{
+                            "function": name, "offset": offset, "address": address
+                        }])
+                    );
+                }
+                "rom:uart_hal_write_fifo" => assert_eq!(
+                    row["peripherals"]["writes"],
+                    serde_json::json!(["UART0", "UART1", "UART2"])
+                ),
+                "rom:usb_serial_device_tx_flush" => assert_eq!(
+                    row["peripherals"]["writes"],
+                    serde_json::json!(["USB_SERIAL_JTAG"])
+                ),
+                _ => {}
+            }
             if matches!(
                 name,
                 "pmu_lp_system_init" | "pmu_hp_system_init" | "rtc_clk_cpu_freq_to_pll_160_mhz"

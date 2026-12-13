@@ -2450,6 +2450,85 @@ fn a_rom_frame_is_checked_on_its_three_segments() {
 }
 
 #[test]
+fn a_uart_sender_cannot_forward_index_two_to_the_fifo_writer() {
+    let tx = mutate(
+        &ann("uart_serial_tx_one_char"),
+        "0 <= n <= 1",
+        "0 <= n <= 2",
+    );
+    let set = with_rom(
+        &elf(),
+        &[
+            ("rom:uart_serial_tx_one_char", &tx),
+            (
+                "rom:uart_hal_get_txfifo_count",
+                &ann("uart_hal_get_txfifo_count"),
+            ),
+            ("rom:uart_hal_write_fifo", &ann("uart_hal_write_fifo")),
+        ],
+        &[],
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    let rejects = &set.members[0].outcome.rejects;
+    assert_eq!(rejects.len(), 1, "{rejects:?}");
+    assert_eq!(
+        (rejects[0].rule, rejects[0].offset),
+        (Rule::Call, Some(0x1c))
+    );
+    assert!(rejects[0].msg.contains("uart_hal_write_fifo"));
+}
+
+#[test]
+fn uart_rom_frames_share_only_the_two_verified_segments() {
+    let rom = rom();
+    let tx = ann("uart_serial_tx_one_char");
+    let flush = ann("uart_serial_tx_flush");
+    let count = ann("uart_hal_get_txfifo_count");
+    let write = ann("uart_hal_write_fifo");
+    let fns = [
+        ("rom:uart_serial_tx_one_char", tx.as_str()),
+        ("rom:uart_serial_tx_flush", flush.as_str()),
+        ("rom:uart_hal_get_txfifo_count", count.as_str()),
+        ("rom:uart_hal_write_fifo", write.as_str()),
+    ];
+    let check = |r| nocompiler_typed::rv32::check_set_rom(&elf(), Some(r), &fns, &[]);
+    let set = check(&rom).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    assert_eq!(set.image.segs.len(), 6);
+    for (name, size, ra) in [(fns[0].0, 40, 0x4002_54a6), (fns[1].0, 18, 0x4002_552e)] {
+        let f = &set
+            .members
+            .iter()
+            .find(|m| m.record.name == name)
+            .unwrap()
+            .record;
+        assert_eq!(
+            f.dom(),
+            [(f.entry, size), (0x4003_4f22, 12), (0x4003_4f46, 12)]
+        );
+        assert_eq!(
+            nocompiler_typed::rv32::witness::find_in(f, &set.image)
+                .unwrap()
+                .ra,
+            ra
+        );
+        if size == 40 {
+            assert!(!nocompiler_typed::rv32::check::dom_mem(
+                &f.full_dom(),
+                0x4002_54e8
+            ));
+        }
+    }
+    // Mutate only the second body. The first body's matching helpers cannot
+    // stand in for verification of the second body's instruction stream.
+    let bad = nocompiler_typed::rv32::rom::Rom {
+        path: rom.path.clone(),
+        bytes: patched(&rom.bytes, 0x4002_536c, 0x8522_0001),
+    };
+    assert!(matches!(check(&bad), Err((name, Failure::Elf(_))) if name == fns[1].0));
+}
+
+#[test]
 fn a_rom_frame_refuses_changes_to_any_segment() {
     let rom = rom();
     for (part, addr, changed) in [

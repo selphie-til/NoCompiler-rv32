@@ -1,0 +1,10 @@
+# UART0/1/2 use 0, 1 and 6. The ROM callers allow 0..2, but 2 would write MSPI0.
+# The FIFO count may stay above 127, so the wait is partial.
+#: partial fn uart_serial_tx_one_char [n, c]
+#:   in a0: int(n), a1: int(c)
+#:   where 0 <= n <= 1 || n = 6
+#:   out a0: int(0)
+#:   stack 32
+
+[at .Luart_serial_tx_one_char_c]
+#: inv [] a1: int(c)

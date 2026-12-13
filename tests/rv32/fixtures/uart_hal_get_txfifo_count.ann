@@ -1,0 +1,7 @@
+# uart_tx_one_char can pass indices 0 through 2 via uart_serial_tx_one_char.
+# Index 2 reads MSPI0, which the model permits. Index 6 reads UART2.
+#: fn uart_hal_get_txfifo_count [n]
+#:   in a0: int(n)
+#:   where 0 <= n <= 2 || n = 6
+#:   out a0: int
+#:   stack 0
