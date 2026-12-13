@@ -2602,6 +2602,79 @@ fn rom_receive_leaves_reject_read_only_outputs_and_out_of_window_ports() {
 }
 
 #[test]
+fn nested_flush_shares_only_complete_helpers() {
+    use nocompiler_typed::rv32::{check::dom_mem, witness};
+    let outer = ann("uart_tx_flush");
+    let serial = ann("uart_serial_tx_flush");
+    let usb = ann("usb_serial_device_tx_flush");
+    let count = ann("uart_hal_get_txfifo_count");
+    let check = |contract: &str| {
+        with_rom(
+            &elf(),
+            &[
+                ("rom:uart_tx_flush", contract),
+                ("rom:usb_serial_device_tx_flush", &usb),
+                ("rom:uart_serial_tx_flush", &serial),
+                ("rom:uart_hal_get_txfifo_count", &count),
+            ],
+            &[],
+        )
+        .unwrap()
+    };
+    let set = check(&outer);
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    assert_eq!(set.image.segs.len(), 6);
+    let root = set
+        .members
+        .iter()
+        .find(|m| m.record.entry == 0x4002_5512)
+        .unwrap();
+    let f = &root.record;
+    assert_eq!(witness::find_in(f, &set.image).unwrap().ra, 0x4001_d2b8);
+    let site = 0x18 / 2;
+    assert!(!f.dead(f.ty_at(site).unwrap()));
+    let idx = f
+        .callees
+        .iter()
+        .position(|c| c.entry == 0x4002_5368)
+        .unwrap();
+    assert!(!dom_mem(&f.callees[idx].dom, 0x4002_552e));
+    assert!(dom_mem(&f.dom(), 0x4002_552e));
+    for extra in [
+        (0x4002_552e, 2),
+        (0x4002_5512, 2),
+        (0x4003_4f22, 10),
+        (0x4003_4f48, 12),
+    ] {
+        let mut changed = f.clone();
+        changed.callees[idx].dom.push(extra);
+        assert_eq!(
+            changed.instr(&root.code, site).unwrap_err().rule,
+            Rule::Call
+        );
+    }
+    for bad in [
+        mutate(&outer, "stack 32", "stack 16"),
+        mutate(&outer, "partial fn", "fn"),
+    ] {
+        let set = check(&bad);
+        let rejects = &set
+            .members
+            .iter()
+            .find(|m| m.record.entry == f.entry)
+            .unwrap()
+            .outcome
+            .rejects;
+        assert!(
+            rejects
+                .iter()
+                .any(|r| r.rule == Rule::Call && r.offset == Some(0x18)),
+            "{rejects:?}"
+        );
+    }
+}
+
+#[test]
 fn uart_rom_frames_share_only_the_two_verified_segments() {
     let rom = rom();
     let tx = ann("uart_serial_tx_one_char");

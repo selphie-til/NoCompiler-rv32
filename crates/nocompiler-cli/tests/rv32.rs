@@ -5030,6 +5030,24 @@ fn safe_prove_u27_rom_frame() {
 }
 
 #[test]
+fn safe_prove_u35_nested_rom_flush() {
+    prove_fixtures(
+        "safe_prove_u35_nested_rom_flush",
+        &[ProofFixture {
+            members: &[
+                ("rom:uart_tx_flush", "proved_may_loop"),
+                ("rom:usb_serial_device_tx_flush", "proved"),
+                ("rom:uart_serial_tx_flush", "proved_may_loop"),
+                ("rom:uart_hal_get_txfifo_count", "proved"),
+            ],
+            with_rom: true,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
 fn safe_prove_u31_shared_rom_frames() {
     // Both pollers use the same two ROM segments. Their helper bytes occur
     // once in the image and their internal edges are checked independently.
@@ -5357,6 +5375,13 @@ fn prove_fixtures(test: &str, fixtures: &[ProofFixture], mem: &str) {
                     row["peripherals"]["reads"],
                     serde_json::json!(["UART0", "UART1", "MSPI0", "UART2"])
                 ),
+                "rom:uart_tx_flush" => {
+                    assert_eq!(row["loops"], serde_json::json!([]));
+                    assert_eq!(
+                        row["partial_callees"],
+                        serde_json::json!(["rom:uart_serial_tx_flush"])
+                    );
+                }
                 "rom:uart_serial_tx_one_char" | "rom:uart_serial_tx_flush" => {
                     let (offset, address) = if name.ends_with("flush") {
                         ("0x6", "0x4002536e")
