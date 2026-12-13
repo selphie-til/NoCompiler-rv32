@@ -37,6 +37,11 @@ fn pack(mut jobs: Vec<Job>, limit: usize) -> Vec<Vec<Job>> {
             bins.push((job.contracts.clone(), vec![job]));
         }
     }
+    // Start the most annotation-heavy groups first to reduce the last
+    // worker's tail. Identical contracts in a union are only charged once.
+    bins.sort_by_cached_key(|(set, _)| {
+        std::cmp::Reverse(set.values().map(String::len).sum::<usize>())
+    });
     bins.into_iter().map(|(_, v)| v).collect()
 }
 
