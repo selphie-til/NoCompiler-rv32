@@ -110,7 +110,7 @@ JSON も残すときは `--report FILE.json --html FILE.html` とする。
 AI に委ねない。カーネルの検査には `--prove` を指定する。
 
 [batch-repair.py](../../scripts/rv32/batch-repair.py) は選択した関数を検査し、診断が示す起点または依存先の
-注釈を得られた場合に、指定したモデルアダプターに 1 回だけ修復を依頼して再証明する。
+注釈を得られた場合に、指定したモデルアダプターに既定で 1 回修復を依頼して再証明する。[U58 の反復設定](u48-u60-batch.md) も参照。
 
 ```sh
 python3 scripts/rv32/batch-repair.py tests/rv32/fixtures/esp32c61.elf \

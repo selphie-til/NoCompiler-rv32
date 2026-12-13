@@ -26,7 +26,10 @@ nocompiler safe batch esp32c61.elf --infer --function nc_sum --prove \
 Without `--report`, JSON goes to stdout. Output files must be new. A partial run writes
 its report and exits with status 1. `--previous OLD.json` compares runs. Adding
 `--changed-only` skips unchanged proof requests and marks them `skipped_unchanged`,
-which does not count as a proof. See [batch verification](../rv32/u37-u47-batch.md).
+which does not count as a proof. The JSON report groups first failures in `blockers`
+and lists static call cycles in `static_cycles`. Individual `blocker` records can include
+the failing member, rule and byte offset. See [batch verification](../rv32/u37-u47-batch.md)
+and [diagnostics and iterative repair](../rv32/u48-u60-batch.md).
 
 ### `safe check ELF --function SYM --ann FILE.ann` (riscv32)
 
