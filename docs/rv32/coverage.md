@@ -1177,6 +1177,7 @@ PowerShell では最初の 2 行を `Push-Location lean; lake build NoCompiler; 
 [U31](u31-rom-uart.md) で ROM の 6 関数を追加した。送信と送信待ちは `proved_may_loop`、
 残る 4 関数は `proved` である。U30 の 252 集合から 258 集合に増えた。
 [U32〜U36](u32-u36-rom.md) で受信・周辺読み出し・送信チャネル切り替えの 12 集合を加えた。
+U35 追補で同じ保存・復元を使う `uart_tx_flush` を起点とする 1 集合を加えた。
 
 U30 の [一覧](../../scripts/rv32/sweep.txt) は、各行の先頭の注釈を起点にして
 必要な関数を一緒に検査する。2 列目がその起点の期待判定、残りは依存先である。
@@ -1189,10 +1190,10 @@ U30 の [一覧](../../scripts/rv32/sweep.txt) は、各行の先頭の注釈を
 | --- | ---: |
 | `proved` | 214 |
 | `proved_may_stop` | 27 |
-| `proved_may_loop` | 28 |
+| `proved_may_loop` | 29 |
 | `proved_assuming` | 1 |
 
-合計 270 は注釈ごとの集合数で、同じ関数の別契約を含む。上の模型が数える入口数と直接比較できない。
+合計 271 は注釈ごとの集合数で、同じ関数の別契約を含む。上の模型が数える入口数と直接比較できない。
 停止先とループの両方がある場合は `proved_may_loop` に数えた。
 
 リポジトリ直下で release バイナリを作る。証明にはさらに `lean/` での `lake build NoCompiler` が必要。
