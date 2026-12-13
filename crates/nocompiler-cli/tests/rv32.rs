@@ -5052,6 +5052,46 @@ fn safe_prove_u31_shared_rom_frames() {
 }
 
 #[test]
+fn safe_prove_u33_uart_receive() {
+    prove_fixtures(
+        "safe_prove_u33_uart_receive",
+        &[ProofFixture {
+            members: &[
+                ("rom:uart_serial_rx_one_char", "proved"),
+                ("rom:uart_serial_rx_one_char_block", "proved_may_loop"),
+                ("rom:uart_hal_get_rxfifo_count", "proved"),
+                ("rom:uart_hal_read_fifo", "proved"),
+            ],
+            with_rom: true,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
+fn safe_prove_u34_u35_rom_inputs_and_channel() {
+    prove_fixtures(
+        "safe_prove_u34_u35_rom_inputs_and_channel",
+        &[ProofFixture {
+            members: &[
+                ("rom:uart_tx_switch", "proved"),
+                ("rom:ets_set_printf_channel", "proved"),
+                ("rom:usb_serial_device_rx_one_char", "proved"),
+                ("rom:uart_hal_get_rxd_edge_cnt", "proved"),
+                ("rom:uart_hal_get_autobaud_sts", "proved"),
+                ("rom:uart_hal_get_low_pulse_cnt", "proved"),
+                ("rom:uart_hal_get_high_pulse_cnt", "proved"),
+                ("rom:uart_hal_get_intsts_mask", "proved"),
+            ],
+            with_rom: true,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
 fn u31_uart_index_two_cannot_write_mspi0() {
     let dir = Scratch::new("uart-index");
     let path = dir.path("fifo.ann");
@@ -5299,6 +5339,24 @@ fn prove_fixtures(test: &str, fixtures: &[ProofFixture], mem: &str) {
             assert_eq!(row["result"], status, "{label}: {row}");
             assert_eq!(row["axioms"], axioms, "{label}: {row}");
             match name {
+                "rom:ets_set_printf_channel" => assert_eq!(
+                    row["globals"]["writes"],
+                    serde_json::json!(["ets_printf_uart"])
+                ),
+                "rom:usb_serial_device_rx_one_char" => assert_eq!(
+                    row["peripherals"]["reads"],
+                    serde_json::json!(["USB_SERIAL_JTAG"])
+                ),
+                "rom:uart_serial_rx_one_char_block" => assert_eq!(
+                    row["loops"],
+                    serde_json::json!([{
+                        "function": name, "offset": "0x6", "address": "0x4002539a"
+                    }])
+                ),
+                "rom:uart_hal_get_rxfifo_count" | "rom:uart_hal_read_fifo" => assert_eq!(
+                    row["peripherals"]["reads"],
+                    serde_json::json!(["UART0", "UART1", "MSPI0", "UART2"])
+                ),
                 "rom:uart_serial_tx_one_char" | "rom:uart_serial_tx_flush" => {
                     let (offset, address) = if name.ends_with("flush") {
                         ("0x6", "0x4002536e")

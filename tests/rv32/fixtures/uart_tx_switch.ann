@@ -1,0 +1,5 @@
+# ESP32-C61 ROM 0x4002542c. save_0 holds the caller's ra while the
+# setter stores the low byte of a0. No assumption on the previous channel.
+#: fn uart_tx_switch []
+#:   global ets_printf_uart rw
+#:   stack 16

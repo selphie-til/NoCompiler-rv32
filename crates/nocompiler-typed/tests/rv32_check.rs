@@ -2450,6 +2450,40 @@ fn a_rom_frame_is_checked_on_its_three_segments() {
 }
 
 #[test]
+fn rom_channel_setter_needs_writable_global_and_saved_frame() {
+    let switch = ann("uart_tx_switch");
+    let setter = ann("ets_set_printf_channel");
+    let check = |contract: &str| {
+        with_rom(
+            &elf(),
+            &[
+                ("rom:uart_tx_switch", contract),
+                ("rom:ets_set_printf_channel", &setter),
+            ],
+            &[],
+        )
+        .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    let set = check(&switch);
+    let f = &set.members[0].record;
+    assert_eq!(f.entry, 0x4002_542c);
+    assert_eq!(
+        nocompiler_typed::rv32::witness::find_in(f, &set.image)
+            .unwrap()
+            .ra,
+        0x4001_cf32
+    );
+    let bad = check(&mutate(&switch, "ets_printf_uart rw", "ets_printf_uart ro"));
+    let rejects = &bad.members[0].outcome.rejects;
+    assert!(
+        rejects
+            .iter()
+            .any(|r| r.rule == Rule::Call && r.offset == Some(4)),
+        "{rejects:?}"
+    );
+}
+
+#[test]
 fn a_uart_sender_cannot_forward_index_two_to_the_fifo_writer() {
     let tx = mutate(
         &ann("uart_serial_tx_one_char"),
@@ -2476,6 +2510,95 @@ fn a_uart_sender_cannot_forward_index_two_to_the_fifo_writer() {
         (Rule::Call, Some(0x1c))
     );
     assert!(rejects[0].msg.contains("uart_hal_write_fifo"));
+}
+
+#[test]
+fn uart_receive_requires_a_writable_byte_and_live_return_addresses() {
+    let rx = ann("uart_serial_rx_one_char");
+    let wait = ann("uart_serial_rx_one_char_block");
+    let count = ann("uart_hal_get_rxfifo_count");
+    let fifo = ann("uart_hal_read_fifo");
+    let check = |contract: &str| {
+        with_rom(
+            &elf(),
+            &[
+                ("rom:uart_serial_rx_one_char", contract),
+                ("rom:uart_serial_rx_one_char_block", &wait),
+                ("rom:uart_hal_get_rxfifo_count", &count),
+                ("rom:uart_hal_read_fifo", &fifo),
+            ],
+            &[],
+        )
+        .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    let set = check(&rx);
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    for (entry, ra) in [(0x4002_53ac, 0x4002_559a), (0x4002_5394, 0x4002_5576)] {
+        let f = &set
+            .members
+            .iter()
+            .find(|m| m.record.entry == entry)
+            .unwrap()
+            .record;
+        assert_eq!(
+            nocompiler_typed::rv32::witness::find_in(f, &set.image)
+                .unwrap()
+                .ra,
+            ra
+        );
+    }
+    let bad = check(&mutate(&rx, "bytes[1] rw", "bytes[1] ro"));
+    let rejects = &bad
+        .members
+        .iter()
+        .find(|m| m.record.entry == 0x4002_53ac)
+        .unwrap()
+        .outcome
+        .rejects;
+    assert!(
+        rejects
+            .iter()
+            .any(|r| r.rule == Rule::Store && r.offset == Some(0x14)),
+        "{rejects:?}"
+    );
+}
+
+#[test]
+fn rom_receive_leaves_reject_read_only_outputs_and_out_of_window_ports() {
+    let usb = "usb_serial_device_rx_one_char";
+    for replacement in ["bytes[1] ro", "bytes[0] rw"] {
+        let contract = mutate(&ann(usb), "bytes[1] rw", replacement);
+        let bad = with_rom(
+            &elf(),
+            &[("rom:usb_serial_device_rx_one_char", &contract)],
+            &[],
+        )
+        .unwrap();
+        let rejects = &bad.members[0].outcome.rejects;
+        assert!(
+            rejects
+                .iter()
+                .any(|r| r.rule == Rule::Store && r.offset == Some(0xc)),
+            "{rejects:?}"
+        );
+    }
+    for name in [
+        "uart_hal_get_rxd_edge_cnt",
+        "uart_hal_get_autobaud_sts",
+        "uart_hal_get_high_pulse_cnt",
+        "uart_hal_get_low_pulse_cnt",
+        "uart_hal_get_intsts_mask",
+    ] {
+        let contract = mutate(&ann(name), "0 <= n <= 2 || n = 6", "n = 208");
+        let bad = with_rom(&elf(), &[(&format!("rom:{name}"), &contract)], &[]).unwrap();
+        let rejects = &bad.members[0].outcome.rejects;
+        assert!(
+            rejects
+                .iter()
+                .any(|r| r.rule == Rule::Load && r.offset == Some(8)),
+            "{name}: {rejects:?}"
+        );
+    }
 }
 
 #[test]
