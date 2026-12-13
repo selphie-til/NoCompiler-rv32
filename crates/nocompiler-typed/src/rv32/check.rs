@@ -2793,8 +2793,8 @@ impl Fn {
 
     /// The type after the call instruction `i` at point `k` of type `s`, if the call is allowed
     /// (`callAfter`): the target is a callee of the table, at an even address, in a region apart
-    /// from this function's, its signature has the shape of `calleeSigOk`, its `in` registers
-    /// have the types it asks for, its entry constraint follows, and the stack fits. With `side`
+    /// from this function's except for the fixed flush helpers. Its signature passes `calleeSigOk`,
+    /// its `in` registers have the requested types, its entry constraint follows, and the stack fits. With `side`
     /// false only what the type after the call needs is looked for (the record builder).
     fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
         let bad = |m: String| Reject::at(Rule::Call, k, m);
@@ -2828,8 +2828,19 @@ impl Fn {
         if t % 2 != 0 {
             return Err(bad(format!("the call target {t:#010x} is odd")));
         }
+        // Check both possible link PCs, as in Lean's width-independent Fn.callDomOk.
+        // Only identical, complete save_0 and restore_0 segments may coincide.
+        let shared = self.entry == 0x4002_5512
+            && self.rom_frame().is_some()
+            && t == 0x4002_5368
+            && !dom_mem(&c.dom, self.pc_of(k + 1))
+            && !dom_mem(&c.dom, self.pc_of(k + 2));
         let apart = self.dom().iter().all(|&(b, n)| {
             c.dom.iter().all(|&(b2, n2)| {
+                if shared && (b, n) == (b2, n2) && matches!((b, n), (0x4003_4f22 | 0x4003_4f46, 12))
+                {
+                    return true;
+                }
                 u64::from(b) + n <= 1 << 32
                     && u64::from(b2) + n2 <= 1 << 32
                     && (u64::from(b) + n <= u64::from(b2) || u64::from(b2) + n2 <= u64::from(b))

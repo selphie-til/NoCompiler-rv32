@@ -77,4 +77,24 @@ example : switchTx.pointsOk ⟨[⟨switchTx.entry, switchTx.romBody.set! 2 0x000
     false := by decide +kernel
 example : ¬ switchTx.dom.mem 0x4001cf32 := by decide +kernel
 
+-- U35: at +0x18 the serial call resumes at +0x1c in the outer body.
+private def outerFlush := uart 0x40025512 [0,2,3,5,7,9,10,12,14]
+private def serialDom := flush.dom ++ [(0x4003883e, 18)]
+example : outerFlush.pointsOk ⟨[⟨outerFlush.entry, outerFlush.romBody⟩, save, restore]⟩ :=
+  by decide +kernel
+example : outerFlush.callDomOk 12 flush.entry serialDom := by decide +kernel
+example : outerFlush.callDomOk 12 tx.entry serialDom = false := by decide +kernel
+example : outerFlush.callDomOk 12 flush.entry ((0x4002552e, 2) :: serialDom) = false :=
+  by decide +kernel
+example : outerFlush.callDomOk 12 flush.entry ((save.base, 10) :: serialDom) = false :=
+  by decide +kernel
+example : outerFlush.callDomOk 12 flush.entry ((restore.base + 2, 12) :: serialDom) = false :=
+  by decide +kernel
+-- Even with just the shared fragments overlapping, a link into save_0 must fail.
+example : outerFlush.callDomOk ((0x40034f22 - 0x40025512) / 2 - 2) flush.entry serialDom =
+    false := by decide +kernel
+-- Only the two-byte link is in restore_0. The four-byte link is just past it.
+example : outerFlush.callDomOk ((0x40034f50 - 0x40025512) / 2 - 1) flush.entry serialDom =
+    false := by decide +kernel
+
 end TypedTests.RV32U27

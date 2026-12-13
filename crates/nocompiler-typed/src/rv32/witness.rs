@@ -511,6 +511,7 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
             0x4002_5394 => ras.push(0x4002_5576),
             0x4002_53ac => ras.push(0x4002_559a),
             0x4002_542c => ras.push(0x4001_cf32),
+            0x4002_5512 => ras.push(0x4001_d2b8),
             _ => {}
         }
     }

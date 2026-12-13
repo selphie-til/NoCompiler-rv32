@@ -22,6 +22,7 @@ SYMBOLS = (
     "uart_serial_rx_one_char_block",
     "uart_serial_rx_one_char",
     "uart_tx_switch",
+    "uart_tx_flush",
 )
 
 SEGMENT = re.compile(

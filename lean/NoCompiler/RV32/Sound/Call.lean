@@ -933,6 +933,17 @@ theorem Dom.apart_spec {D E : Dom} (h : Dom.apart D E = true) : ∀ x, D.mem x �
   simp only at a1 a2
   omega
 
+private theorem callDomOk_sound {f : Fn} {k len : Nat} {t : Word} {Dg : Dom}
+    (h : f.callDomOk k t Dg = true) (hlen : len = 2 ∨ len = 4)
+    (hdom : f.dom.mem (f.pcOf (k + len / 2))) : ¬ Dg.mem (f.pcOf (k + len / 2)) := by
+  unfold Fn.callDomOk at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with h | ⟨⟨_, h2⟩, h4⟩
+  · exact Dom.apart_spec h _ hdom
+  · rcases hlen with rfl | rfl
+    · exact h2
+    · exact h4
+
 /-- After the call, the callee's variables as the caller names them: the parameters by their
     instantiation, the `out` variables by the fresh ones, which `setFrom` sets to the callee's. -/
 theorem upd_rename {θ : Subst} {m : Nat} {g : Typed.Sig} (hok : CalleeSpec g)
@@ -1337,7 +1348,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   simp only [Option.some.injEq] at hs
   subst hs
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcond
-  obtain ⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hap⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
+  obtain ⟨⟨⟨⟨⟨⟨hsig, hcov⟩, ht⟩, hcallDom⟩, hinr⟩, hpre⟩, hstkok⟩ := hcond
   have hok := calleeSigOk_spec hsig
   obtain ⟨hθ1, hθ2⟩ := Fn.callInst_spec hs hpf hI
   obtain ⟨⟨Sg, hrun, hSg⟩, -⟩ := hcalls t g Dg hL
@@ -1356,7 +1367,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨cs1, cs2, cs3⟩ := callStack_sound h hsp hal hstkle hstkok
   have hin1 : InstrOk P d.instr s := by
     rcases effect_call hc with ⟨off, hi⟩ | ⟨rs1, off, hi⟩ <;> rw [hi] <;> trivial
-  have hnd : ¬ Dg.mem (f.pcOf (k + d.len / 2)) := Dom.apart_spec hap _ hdom
+  have hnd : ¬ Dg.mem (f.pcOf (k + d.len / 2)) := callDomOk_sound hcallDom hlen hdom
   refine ⟨hd, ⟨s1, .exec hf hin1 hex hspok
     (Perm.Havoc.refl _ _ _)⟩, fun s1' hst' => ?_⟩
   obtain ⟨s1'', hx1, -, hh⟩ := Step.inv hf hst'
