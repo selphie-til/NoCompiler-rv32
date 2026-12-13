@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One optional local model pass over failed RV32 annotations, followed by safe batch."""
+"""Bounded local model passes over failed RV32 annotations, followed by safe batch."""
 import argparse
 import json
 import os
@@ -21,6 +21,7 @@ def propose(command, row, name, asm, timeout):
         "function": name,
         "annotation": row["annotations"][name],
         "diagnostic": row["reason"],
+        "blocker": row.get("blocker"),
         "instructions": asm,
     }
     result = subprocess.run(command, input=json.dumps(request).encode(), stdout=subprocess.PIPE,
@@ -43,6 +44,8 @@ def main():
     p.add_argument("--ann-dir", type=Path)
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--report", type=Path, required=True)
+    p.add_argument("--rounds", type=int, default=1, choices=range(1, 11),
+                   help="maximum repair rounds before the final kernel run")
     p.add_argument("--model", nargs=argparse.REMAINDER, required=True,
                    help="trusted local adapter command, last option, JSON on stdin/stdout")
     args = p.parse_args()
@@ -62,19 +65,48 @@ def main():
         if result.returncode not in (0, 1) or not before.exists():
             return result.returncode or 3
         repairs = {}
-        for row in json.loads(before.read_bytes())["rows"]:
-            if row["result"] != "blocked":
-                continue
-            name = row["reason"].partition(": ")[0]
-            if name not in row["annotations"] or name in repairs:
-                continue
-            image = args.rom if name.startswith("rom:") else args.elf
-            asm = subprocess.check_output([nc, "safe", "disasm", image, "--function",
-                                           name.removeprefix("rom:")]).decode()
-            annotation = propose(args.model, row, name, asm, args.timeout)
-            if annotation is not None:
-                repairs[name] = annotation
+        tried = set()
         path = Path(tmp) / "repairs.json"
+        rows = json.loads(before.read_bytes())["rows"]
+        for turn in range(args.rounds):
+            updates = {}
+            for row in rows:
+                if row["result"] != "blocked":
+                    continue
+                name = row.get("blocker", {}).get("member") or row["reason"].partition(": ")[0]
+                if name not in row["annotations"] or name in updates:
+                    continue
+                image = args.rom if name.startswith("rom:") else args.elf
+                asm = subprocess.check_output([nc, "safe", "disasm", image, "--function",
+                                               name.removeprefix("rom:")]).decode()
+                try:
+                    annotation = propose(args.model, row, name, asm, args.timeout)
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    print(f"{name}: adapter failure: {exc}", file=sys.stderr)
+                    continue
+                if annotation is None or annotation == row["annotations"][name]:
+                    continue
+                if (name, annotation) not in tried:
+                    tried.add((name, annotation))
+                    updates[name] = annotation
+            if not updates:
+                break
+            trial = repairs | updates
+            path.write_text(json.dumps(trial), encoding="utf8")
+            after = Path(tmp) / f"round-{turn}.json"
+            result = subprocess.run([*cmd, "--repairs", path, "--report", after])
+            if result.returncode not in (0, 1) or not after.exists():
+                return result.returncode or 3
+            current = json.loads(after.read_bytes())["rows"]
+            # A shared callee repair must not lose another successful root.
+            def retained(report):
+                return {r["function"] for r in report if r["result"] in ("checked", "needs_review")}
+            if not retained(rows) <= retained(current) or any(
+                    a["result"] == "checked" and b["result"] != "checked"
+                    for a, b in zip(rows, current)):
+                print("discarding a repair that regressed another root", file=sys.stderr)
+                break
+            rows, repairs = current, trial
         path.write_text(json.dumps(repairs), encoding="utf8")
         return subprocess.run([*cmd, "--repairs", path, "--prove", "--report", args.report,
                                "--timeout", str(args.timeout)]).returncode
