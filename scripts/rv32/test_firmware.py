@@ -75,7 +75,14 @@ class FirmwareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already counted"):
             plan(["strcmp.empty"], sets, names, seen)
 
-        self.assertEqual(run.call_count, 45)
+        with (sweep.ROOT / "docs/rv32/u123-firmware.tsv").open(encoding="utf8", newline="") as f:
+            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
+        include_ledger(sets, names, seen, 123, 7, "nc")
+        self.assertEqual(len(seen), 52)
+        with self.assertRaisesRegex(ValueError, "already counted"):
+            plan(["uxListRemove.task"], sets, names, seen)
+
+        self.assertEqual(run.call_count, 52)
         run.return_value = ("FAIL", "rejected")
         with self.assertRaisesRegex(ValueError, "U116 regression"):
             include_ledger(sets, names, {}, 116, 11, "nc")

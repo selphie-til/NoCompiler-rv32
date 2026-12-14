@@ -516,3 +516,4 @@ vListInsertEnd.task proved
 psa_remove_key_data_from_memory.empty proved
 xQueueGiveMutexRecursive.task proved xTaskGetCurrentTaskHandle.task
 __bufio_get.slice proved __bufio_setdir_locked.slice
+vListInsert.task proved
