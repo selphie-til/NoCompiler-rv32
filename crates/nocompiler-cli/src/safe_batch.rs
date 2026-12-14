@@ -516,10 +516,47 @@ fn execute(args: &Args) -> Result<bool> {
             .is_err_and(|e| e.starts_with("call cycle: "))
             && !node.deps.is_empty()
         {
+            // A supplied stack-neutral tail component can be checked as a
+            // multi-entry loop. Do not infer partial contracts to break cycles.
+            if let Some(group) = cycles
+                .iter()
+                .find(|g| g.len() > 1 && g.contains(&node.name))
+                && let Some(component) = group
+                    .iter()
+                    .map(|n| {
+                        if input.repairs.contains_key(n) {
+                            return None;
+                        }
+                        let text = input.candidates(&node.name, n).ok()?.into_iter().next()?;
+                        input
+                            .catalog
+                            .lock()
+                            .unwrap()
+                            .get(&(input.family(&node.name), n.clone()))?
+                            .supplied
+                            .as_ref()?;
+                        Some((n.clone(), text))
+                    })
+                    .collect::<Option<Contracts>>()
+                && rv32::check_set_rom(
+                    input.elf,
+                    input.rom,
+                    &component
+                        .iter()
+                        .map(|(n, t)| (n.as_str(), t.as_str()))
+                        .collect::<Vec<_>>(),
+                    &[],
+                )
+                .is_ok_and(|set| set.members.iter().all(|m| m.outcome.accepted()))
+            {
+                selected = component;
+                result = Ok(());
+            }
             let mut trial = Contracts::new();
-            if fallback
-                .check(&node.name, &mut trial, &mut Value::Null)
-                .is_ok()
+            if result.is_err()
+                && fallback
+                    .check(&node.name, &mut trial, &mut Value::Null)
+                    .is_ok()
             {
                 selected = trial;
                 result = Ok(());

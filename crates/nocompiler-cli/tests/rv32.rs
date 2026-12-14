@@ -5031,6 +5031,7 @@ fn safe_prove_u27_rom_frame() {
 
 #[test]
 fn safe_prove_u35_nested_rom_flush() {
+    // The U53 interrupt routine is an independent root using the same fixed helpers.
     prove_fixtures(
         "safe_prove_u35_nested_rom_flush",
         &[ProofFixture {
@@ -6021,4 +6022,113 @@ fn safe_prove_checks_single_indirect_targets() {
         assert_eq!(out.status.code(), Some(1), "{msg}");
         assert!(msg.contains(caller) && msg.contains("0x42000000"), "{msg}");
     }
+}
+
+#[test]
+fn batch_u57_closed_partial_tail_cycle() {
+    use nocompiler_rv::elf::{EM_RISCV, ET_EXEC, STT_FUNC};
+    let tmp = tempfile::tempdir().unwrap();
+    let elf = tmp.path().join("cycle.elf");
+    // f branches to ret when a0=0, otherwise tail-calls g. g branches to ret or jumps back to f.
+    let words = [
+        0x00050463u32,
+        0x0080006f,
+        0x00008067,
+        0x00050463,
+        0xff1ff06f,
+        0x00008067,
+    ];
+    let start = 0x42000000;
+    let data = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    std::fs::write(
+        &elf,
+        elfbuild::build(
+            false,
+            ET_EXEC,
+            EM_RISCV,
+            1,
+            &[elfbuild::Sec {
+                name: ".text",
+                kind: elfbuild::PROGBITS,
+                flags: elfbuild::AX,
+                addr: start,
+                data,
+            }],
+            &[
+                elfbuild::Sym {
+                    name: "f",
+                    value: start,
+                    size: 12,
+                    kind: STT_FUNC,
+                    shndx: 1,
+                },
+                elfbuild::Sym {
+                    name: "g",
+                    value: start + 12,
+                    size: 12,
+                    kind: STT_FUNC,
+                    shndx: 1,
+                },
+            ],
+        ),
+    )
+    .unwrap();
+
+    let dir = Scratch::new("u57");
+    if !proof_project_ready("u57", &dir) {
+        return;
+    }
+    std::fs::write(tmp.path().join("f.ann"), "#: partial fn f [] stack 0\n").unwrap();
+    for (header, want) in [
+        ("fn g [] stack 0", "blocked"),
+        ("partial fn g [] stack 16", "blocked"),
+        ("partial fn g [] stack 0", "proved_may_loop"),
+    ] {
+        std::fs::write(tmp.path().join("g.ann"), format!("#: {header}\n")).unwrap();
+        let out = nc(&[
+            "safe",
+            "batch",
+            elf.to_str().unwrap(),
+            "--function",
+            "f",
+            "--function",
+            "g",
+            "--ann-dir",
+            tmp.path().to_str().unwrap(),
+            "--prove",
+        ]);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", stderr(&out)));
+        assert_eq!(doc["rows"].as_array().unwrap().len(), 2);
+        for row in doc["rows"].as_array().unwrap() {
+            assert_eq!(row["result"], want, "{doc}");
+            if want == "proved_may_loop" {
+                assert_eq!(
+                    row["proof"]["loops"],
+                    serde_json::json!([{"function":"f","offset":"0x0","address":"0x42000000"}])
+                );
+            }
+            assert_eq!(row["omitted_cyclic_dependencies"], false);
+        }
+    }
+}
+
+#[test]
+fn safe_prove_u55_short_rom_memset() {
+    prove_fixtures(
+        "safe_prove_u55_short_rom_memset",
+        &[
+            ProofFixture {
+                members: &[("rom:memset", "proved")],
+                with_rom: true,
+                ann_suffix: ".short.rom",
+            },
+            ProofFixture {
+                members: &[("rom:esprv_intc_int_enable", "proved")],
+                with_rom: true,
+                ann_suffix: ".zero.rom",
+            },
+        ],
+        "4G",
+    );
 }
