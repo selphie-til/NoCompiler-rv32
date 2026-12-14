@@ -387,3 +387,22 @@ calls. Batch can reuse such a cut when discovering a caller's dependencies.
 It checks the original instructions again for the whole candidate set.
 `omitted_cyclic_dependencies` marks successful cuts. On failure, `after_cycle_cut`
 can show the next rejection while the primary diagnostic preserves the cycle.
+
+### RV32 ROM roots and contract families (U81–89)
+
+With `--rom ROM.elf --rom-roots`, batch selects the ROM implementation
+entries instead of the firmware roots. This conflicts with `--function`.
+The firmware ELF remains a positional argument. The JSON field `roots`
+and the HTML heading distinguish `firmware`, `rom`, and `selected`.
+In ROM-root mode a bare `NAME.ann` belonging to a firmware namesake is
+skipped. Use `NAME.rom.ann` to select a ROM contract explicitly.
+Supplying contracts can still change which callers pass, since their
+arguments must match the supplied register types.
+
+A family can have multiple nonempty components of ASCII letters, digits,
+underscores or hyphens. For example, `--variant fstat=all-fd.tail8` tries
+`all-fd.tail8`, then `tail8`, then the ordinary contract, in that order
+for each member. If the static closure fails, a variant can also try
+the supplied root and its supplied direct callees. The checker must
+establish that every omitted call is unreachable under these contracts.
+See [the firmware and ROM runs](../rv32/u81-u89.md).

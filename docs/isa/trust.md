@@ -90,6 +90,15 @@ What is proved, with no trust in a reader: `Fn.check_sound` (`RV32/Sound/`: the 
 | The environment | assumed | See below. |
 | The hardware implements RV32I, M, C and Zicsr | | Outside nocompiler. |
 
+### RV32 variable shifts in the ROM division routines (U87)
+
+The rule derives a byte index from a register holding `d` and a shift
+amount `k`. The point must establish one of four windows with
+`k ∈ {0, 8, 16, 24}` and `0 ≤ d < 256 * 2^k`. The RV32 soundness proof
+uses the existing unsigned comparison and logical shift semantics.
+The byte load still needs a readable range. No values in the ROM
+lookup table are assumed. [Contracts and limits](../rv32/u81-u89.md).
+
 ### A closed set of functions (unit U9b, 2026-12-04)
 
 `safe prove ELF --function A --ann A.ann --function B --ann B.ann ...` proves several functions of one image together when every function that one of them calls is another of them. No callee is assumed: each is proved in the same module, by the same checker, and the ledger says `callees_assumed: []` (and lists the callees proved with it in `callees_proved`). The module (`RV32Prove.set_<first function>`) has one `Fn` record per function, `prog : List Fn` with the callers first, and

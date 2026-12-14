@@ -586,3 +586,8 @@ Lean の検査器と定理は、セグメントがどのファイルから来た
 - ROM：`https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz`（sha256 は上記）の `esp32c61_rev100_rom.elf`。リリースの一覧とライセンスは GitHub API
 - ファームウェア：`tests/rv32/fixtures/esp32c61.elf`（ESP-IDF v6.1.1、GCC 15.2.0、`-Os`）、`llvm-nm`、`llvm-readelf`、`llvm-objdump`（`/opt/homebrew/opt/llvm/bin`）、`nocompiler safe disasm`、`scripts/rv32/coverage.py`
 - 実行（2026-12-06、手元、macOS arm64）：ROM の ELF に対して `safe check` を 9 関数に（6 つ `checked`、2 つ `global` で拒否、`__udivdi3` は `join` を求めて拒否）、`safe prove` を 4 関数に（すべて `proved`）、表の項の閉じた集合に（シンボルの型で拒否）
+
+## U87 での再検査
+
+U17c の仮定付き署名は比較用に残した。可変シフト後の添字を検査する
+[U87 の本体用契約](u81-u89.md) は `.rom.ann` を使う。
