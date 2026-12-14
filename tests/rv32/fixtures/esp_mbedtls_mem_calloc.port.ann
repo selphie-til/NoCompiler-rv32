@@ -1,0 +1,2 @@
+# Zero element size. The actual wrapper requests flags 0x804.
+#: fn esp_mbedtls_mem_calloc [n] in a0: int(n), a1: int(0) stack 144

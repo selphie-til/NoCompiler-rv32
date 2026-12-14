@@ -1,0 +1,6 @@
+# Statically allocated TCB and stack (+93 = 2); no TLS deletion callback.
+# The surrounding bytes at +92, +94 and +95 must be zero.
+#: fn prvDeleteTCB [t] in a0: int(t)
+#:   borrow t ↦ bytes[96] ro {84: int(0), 92: int(512)}
+#:   where 4 | t, 0 < t < 4294967296
+#:   stack 32

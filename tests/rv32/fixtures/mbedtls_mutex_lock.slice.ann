@@ -1,0 +1,6 @@
+# An invalid mutex with a zero validity byte and zero padding.
+#: fn mbedtls_mutex_lock [p] in a0: int(p)
+#:   borrow p+4 ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p
+#:   out a0: int(-30)
+#:   stack 0

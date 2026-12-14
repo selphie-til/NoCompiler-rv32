@@ -73,6 +73,58 @@ fn rejected(name: &str, ann_text: &str) -> (First, Vec<(Rule, Option<u32>)>, Str
 }
 
 #[test]
+fn constant_field_guards_must_match_the_loaded_slice() {
+    for (name, suffix, from, to, rule, offset) in [
+        (
+            "vQueueDelete",
+            "slice",
+            "0x0001ffff",
+            "0x0000ffff",
+            Rule::Call,
+            0x1a,
+        ),
+        (
+            "mbedtls_mutex_lock",
+            "slice",
+            "int(0)",
+            "int(1)",
+            Rule::Load,
+            6,
+        ),
+        (
+            "spi_flash_chip_generic_get_caps",
+            "slice",
+            "int(0xc22018)",
+            "int(0x204018)",
+            Rule::Call,
+            0x2e,
+        ),
+        (
+            "regdma_link_get_instance",
+            "mode",
+            "p - 4",
+            "p - 8",
+            Rule::Ret,
+            0x50,
+        ),
+    ] {
+        let text = ann(&format!("{name}.{suffix}"));
+        assert!(run(name, &text).unwrap().outcome.accepted(), "{name}");
+        let rejects = match run(name, &mutate(&text, from, to)) {
+            Ok(c) => c.outcome.rejects,
+            Err(Failure::Record { rejects, .. }) => rejects,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        assert!(
+            rejects
+                .iter()
+                .any(|r| r.rule == rule && r.offset == Some(offset)),
+            "{name}: {rejects:?}"
+        );
+    }
+}
+
+#[test]
 fn the_three_functions_are_checked() {
     for name in ["nc_sum", "nc_qmul", "nc_pixel_index"] {
         let c = accepted(name);

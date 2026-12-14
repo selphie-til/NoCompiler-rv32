@@ -36,7 +36,7 @@ def symbol(stem):
     base, _, suffix = stem.removesuffix(".rom").rpartition(".")
     if suffix in {"variant", "short", "zero", "aligned16", "blocks16", "tail8",
                   "bytes3", "elf-sha256", "empty", "full", "mspi", "no-yield-hook", "rtos", "device",
-                  "slot", "guard", "flash", "sched", "digit", "pin", "hw", "libc", "task"}:
+                  "slot", "guard", "flash", "sched", "digit", "slice", "port", "default", "mode", "pin", "hw", "libc", "task"}:
         return base
     if stem.endswith(".rom"):
         return "rom:" + stem[:-4]

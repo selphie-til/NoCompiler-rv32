@@ -1,0 +1,13 @@
+# Read mode 6, with the config callback used by the linked driver.
+# The callback reports 0x6003; no transfer takes place.
+#: fn spi_flash_chip_winbond_read [p,t] in a0: int(p)
+#:   borrow p ↦ bytes[20] ro {4: int(t), 16: int(6)}, t ↦ bytes[124] ro {120: int(0x40806440)}
+#:   where 4 | p, 4 | t
+#:   out a0: int(0x6003)
+#:   stack 128
+[at .Lspi_flash_chip_winbond_read_32]
+#: target spi_flash_chip_generic_config_host_io_mode
+[at .Lspi_flash_chip_winbond_read_58]
+#: join
+[at .Lspi_flash_chip_winbond_read_72]
+#: inv [] where false decreases 0

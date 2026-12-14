@@ -1,0 +1,2 @@
+# A zero-sized request with the port's actual flags.
+#: fn pvPortMalloc [] in a0: int(0) out a0: int(0) stack 128

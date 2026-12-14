@@ -1,0 +1,7 @@
+# Source 0 selects the internal RC slow clock. After the ROM delay,
+# the function tail-calls esp_sleep_pd_config(2, 2).
+#: partial fn rtc_clk_slow_src_set [] in a0: int(0) stack 128
+#:   global s_ticks_per_us ro
+#:   global s_config rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw

@@ -1,0 +1,6 @@
+# Unsupported read mode 6. Return 0x6003 before consulting the timing tables.
+#: fn spi_flash_chip_generic_config_host_io_mode [p] in a0: int(p)
+#:   borrow p+16 ↦ bytes[4] ro {0: int(6)}
+#:   where 4 | p
+#:   out a0: int(0x6003)
+#:   stack 0

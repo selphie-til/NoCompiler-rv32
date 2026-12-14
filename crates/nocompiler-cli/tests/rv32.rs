@@ -5014,6 +5014,29 @@ impl ProofFixture {
 }
 
 #[test]
+fn safe_prove_u107_constant_fields_and_index() {
+    prove_fixtures(
+        "safe_prove_u107_constant_fields_and_index",
+        &[
+            ProofFixture {
+                members: &[
+                    ("vQueueDelete", "proved"),
+                    ("spi_flash_chip_generic_get_caps", "proved"),
+                ],
+                with_rom: false,
+                ann_suffix: ".slice",
+            },
+            ProofFixture {
+                members: &[("regdma_link_get_instance", "proved")],
+                with_rom: false,
+                ann_suffix: ".mode",
+            },
+        ],
+        "4G",
+    );
+}
+
+#[test]
 fn safe_prove_u27_rom_frame() {
     prove_fixtures(
         "safe_prove_u27_rom_frame",

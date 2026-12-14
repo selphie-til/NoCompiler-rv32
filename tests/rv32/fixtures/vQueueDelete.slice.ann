@@ -1,0 +1,5 @@
+# Static queue (+70 = 1), both lock bytes -1, +71 zero. No free.
+#: fn vQueueDelete [q] in a0: int(q)
+#:   borrow q+68 ↦ bytes[4] ro {0: int(0x0001ffff)}
+#:   where 4 | q, 0 < q < 4294967296
+#:   stack 16

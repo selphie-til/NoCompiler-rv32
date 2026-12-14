@@ -1,0 +1,4 @@
+# Zero element size; capability flags 0x804.
+#: fn heap_caps_calloc_base [n] in a0: int(n), a1: int(0), a2: int(2052) stack 112
+[at .Lheap_caps_calloc_base_2a]
+#: join

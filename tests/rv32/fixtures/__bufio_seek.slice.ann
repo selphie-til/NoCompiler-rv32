@@ -1,0 +1,6 @@
+# SEEK_SET to a position in the initial read buffer; end = buffered size.
+#: fn __bufio_seek [p,n,i] in a0: int(p), a1: int(i), a2: int(0)
+#:   borrow p+40 ↦ bytes[20] ro {0: int(1), 4: int(n), 16: int(n)}, p+60 ↦ bytes[4] rw
+#:   where 4 | p, 0 ≤ i ≤ n, n < 2147483648
+#:   out a0: int(i)
+#:   stack 64
