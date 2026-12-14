@@ -11,11 +11,12 @@ import subprocess
 import sweep
 
 
-def index(report, baseline):
+def index(report, baseline, cli_sha):
     if (report["roots"] != "firmware" or report["mode"] != "check"
+            or report.get("cli_sha256") != cli_sha
             or report["firmware_sha256"] != sweep.digest([sweep.FIRMWARE])
             or report["rom_sha256"] != sweep.digest([sweep.ROM])):
-        raise ValueError("expected a full firmware check with the fixture ROM")
+        raise ValueError("expected a full firmware check with the same CLI and fixture ROM")
     entries = {}
     names = defaultdict(list)
     for row in report["rows"]:
@@ -44,6 +45,8 @@ def index(report, baseline):
 def plan(roots, sets, names, seen):
     pending = {}
     for root in roots:
+        if root == "prvNotifyQueueSetContainer.sched":
+            raise ValueError("zero-sized queue-set items are a reference case only")
         result, deps = sets[root]
         name = sweep.symbol(root)
         if (len(names.get(name, [])) != 1 or name.startswith("rom:")
@@ -72,21 +75,25 @@ def main():
     if os.name == "nt" and not args.nc.suffix:
         args.nc = args.nc.with_suffix(".exe")
     report = json.loads(args.report.read_text(encoding="utf8"))
+    cli_sha = sweep.digest([args.nc])
     with (sweep.ROOT / "docs/rv32/u100-firmware.tsv").open(encoding="utf8", newline="") as f:
-        entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"))
+        entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"), cli_sha)
     if args.roots:
         sets = sweep.cases()
         pending = plan(args.roots, sets, names, seen)
         if args.ledger and args.ledger.exists():
             parser.error("ledger already exists")
-        print("CLI sha256", sweep.digest([args.nc]))
+        print("CLI sha256", cli_sha)
         print("Lean source sha256", sweep.digest(sorted((sweep.ROOT / "lean/NoCompiler").rglob("*.lean"))))
         print("Firmware sha256", report["firmware_sha256"])
         print("ROM sha256", report["rom_sha256"])
-        records = []
+        if args.ledger:
+            with args.ledger.open("x", encoding="utf8", newline="") as f:
+                csv.writer(f, delimiter="\t", lineterminator="\n").writerow(
+                    ["entry", "function", "result", "root", "root_contract"])
         args.prove = True
         args.rom_sha = report["rom_sha256"]
-        for addr, root in pending.items():
+        for addr, root in sorted(pending.items()):
             # Resolve the selector on the actual firmware before attributing a proof
             # to a report row. A ROM fallback or an edited report cannot add an entry.
             name = sweep.symbol(root)
@@ -101,12 +108,10 @@ def main():
             print(f"{addr:#010x}\t{root}\t{status}", flush=True)
             seen[addr] = status
             ann = (sweep.FX / (root + ".ann")).read_text(encoding="utf8")
-            records.append([f"{addr:#010x}", name, status, root, json.dumps(ann, ensure_ascii=False)])
-        if args.ledger:
-            with args.ledger.open("x", encoding="utf8", newline="") as f:
-                writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-                writer.writerow(["entry", "function", "result", "root", "root_contract"])
-                writer.writerows(sorted(records))
+            if args.ledger:
+                with args.ledger.open("a", encoding="utf8", newline="") as f:
+                    csv.writer(f, delimiter="\t", lineterminator="\n").writerow(
+                        [f"{addr:#010x}", name, status, root, json.dumps(ann, ensure_ascii=False)])
     rest = [r for addr, r in entries.items() if addr not in seen]
     print("Cumulative including U100:", len(seen), dict(Counter(seen.values())))
     print("Remaining by first diagnostic in input report:",

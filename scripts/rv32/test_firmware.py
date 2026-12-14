@@ -12,17 +12,17 @@ class FirmwareTests(unittest.TestCase):
     def test_baseline_requires_same_images_and_contracts(self):
         rows = [{"entry": hex(i * 2), "function": str(i), "result": "checked",
                  "annotations": {str(i): "contract\r\n"}} for i in range(851)]
-        report = {"roots": "firmware", "mode": "check", "rows": rows,
+        report = {"roots": "firmware", "mode": "check", "cli_sha256": "cli", "rows": rows,
                   "firmware_sha256": sweep.digest([sweep.FIRMWARE]),
                   "rom_sha256": sweep.digest([sweep.ROM])}
         old = [dict(row, result="proved", root_contract='"contract\\n"') for row in rows[:401]]
-        self.assertEqual(len(index(report, old)[2]), 401)
-        for key in ("firmware_sha256", "rom_sha256", "mode", "roots"):
+        self.assertEqual(len(index(report, old, "cli")[2]), 401)
+        for key in ("cli_sha256", "firmware_sha256", "rom_sha256", "mode", "roots"):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                index({**report, key: "wrong"}, old)
+                index({**report, key: "wrong"}, old, "cli")
         for change in ({"result": "proved_assuming"}, {"root_contract": '"other"'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                index(report, [dict(old[0], **change), *old[1:]])
+                index(report, [dict(old[0], **change), *old[1:]], "cli")
 
     def test_unique_closed_entry(self):
         sets = {"foo.guard": ("proved_may_stop", ["rom:helper"])}
@@ -35,6 +35,11 @@ class FirmwareTests(unittest.TestCase):
         for root in sets:
             with self.subTest(root=root), self.assertRaises(ValueError):
                 plan(["foo", root], sets, self.names, {})
+
+    def test_reference_only(self):
+        root = "prvNotifyQueueSetContainer.sched"
+        with self.assertRaisesRegex(ValueError, "reference case"):
+            plan([root], {root: ("proved_may_loop", [])}, {"prvNotifyQueueSetContainer": [4]}, {})
 
     def test_excluded(self):
         for root, result, deps in [
