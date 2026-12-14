@@ -1,0 +1,2 @@
+# NULL a1 returns the invalid argument code before any memory access.
+#: fn esp_mmu_paddr_find_caps [] in a1: int(0) out a0: int(258) stack 0

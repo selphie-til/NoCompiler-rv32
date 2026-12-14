@@ -1,0 +1,8 @@
+# NULL a0. Only the error return is covered.
+#: fn esp_task_wdt_impl_timer_allocate [] in a0: int(0) out a0: int(259) stack 32
+[at .Lesp_task_wdt_impl_timer_allocate_6a]
+#: join
+[at .Lesp_task_wdt_impl_timer_allocate_da]
+#: join
+[at .Lesp_task_wdt_impl_timer_allocate_ea]
+#: join

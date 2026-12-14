@@ -1,0 +1,16 @@
+# Sleep configuration of GPIO0.
+#: fn gpio_sleep_set_pull_mode [m] in a0: int(0), a1: int(m) where 0 ≤ m ≤ 3 stack 32
+#: global port_uxCriticalNesting rw
+#: global port_uxOldInterruptState rw
+[at .Lgpio_sleep_set_pull_mode_28]
+#: join
+[at .Lgpio_sleep_set_pull_mode_3e]
+#: join
+[at .Lgpio_sleep_set_pull_mode_66]
+#: join
+[at .Lgpio_sleep_set_pull_mode_a4]
+#: join
+[at .Lgpio_sleep_set_pull_mode_aa]
+#: join
+[at .Lgpio_sleep_set_pull_mode_b2]
+#: join

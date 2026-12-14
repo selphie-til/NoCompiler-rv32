@@ -374,3 +374,75 @@ crc16_le.rom proved
 crc32_le.rom proved_may_loop
 esp_crc8.rom proved_may_loop
 memspi_host_read_data_slicer.rom proved
+__wrap___bufio_setvbuf.libc proved __bufio_setvbuf
+_lock_close.libc proved_may_stop vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+_write_r.libc proved
+cfree.libc proved heap_caps_free.libc
+esp_mbedtls_mem_free.libc proved heap_caps_free.libc
+esp_partition_iterator_release.libc proved cfree.libc heap_caps_free.libc
+fflush.libc proved
+heap_caps_free.libc proved
+lock_init_generic.libc proved_may_stop vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+mbedtls_platform_zeroize.libc proved
+release_buffer_malloc.libc proved cfree.libc heap_caps_free.libc
+skip_to_arg.libc proved
+strncpy.libc proved
+vPortFree.libc proved heap_caps_free.libc
+write.libc proved _write_r.libc
+prvCopyDataFromQueue.task proved
+vPortTCBPreDeleteHook.task proved
+xTaskPriorityInherit.task proved
+esp_sleep_pd_config.hw proved_may_stop esp_sleep_pd_config.part.0.hw vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+esp_sleep_pd_config.part.0.hw proved_may_stop vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+memspi_host_flush_cache.hw proved
+rtc_clk_cpu_freq_set_config.hw proved_may_loop rtc_clk_cpu_freq_to_xtal rtc_clk_bbpll_disable ets_update_cpu_frequency __call_ets_update_cpu_frequency
+rom:__lshrdi3.pin.rom proved
+_gettimeofday_r.guard proved
+cache_hal_invalidate_addr.guard proved
+esp_cpu_set_breakpoint.guard proved
+esp_flash_init_main.guard proved
+esp_intr_alloc_info.guard proved
+esp_intr_disable.guard proved
+esp_libc_timekeeping_adjtime_apply.guard proved __errno
+esp_log_is_tag_loggable.guard proved esp_log_level_get_timeout.guard log_level_get.guard
+esp_log_level_get_timeout.guard proved log_level_get.guard
+esp_mmu_paddr_find_caps.guard proved
+esp_partition_find_err.guard proved
+esp_partition_main_flash_region_safe.guard proved
+esp_task_wdt_impl_timer_allocate.guard proved
+gettimeofday.guard proved _gettimeofday_r.guard
+gpio_sleep_pulldown_dis.isra.0.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+gpio_sleep_pulldown_en.isra.0.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+gpio_sleep_pullup_dis.isra.0.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+gpio_sleep_pullup_en.isra.0.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+gpio_sleep_sel_dis.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+gpio_sleep_sel_en.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+gpio_sleep_set_direction.pin proved rom:__lshrdi3.pin.rom __call___lshrdi3
+gpio_sleep_set_pull_mode.pin proved_may_stop rom:__lshrdi3.pin.rom __call___lshrdi3 vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR gpio_sleep_pulldown_dis.isra.0.pin gpio_sleep_pulldown_en.isra.0.pin gpio_sleep_pullup_dis.isra.0.pin gpio_sleep_pullup_en.isra.0.pin
+heap_caps_aligned_alloc.guard proved
+log_level_get.guard proved
+pthread_mutex_init.guard proved
+pthread_mutex_init_if_static.guard proved
+pthread_mutex_lock.guard proved
+pthread_mutex_lock_internal.guard proved
+pthread_mutex_unlock.guard proved
+regdma_link_destroy.guard proved_may_stop regdma_link_recursive_impl.guard
+regdma_link_destroy_wrapper.guard proved
+regdma_link_get_next.guard proved
+regdma_link_recursive_impl.guard proved_may_stop
+regdma_link_update_stats_wrapper.guard proved
+regi2c_enable_block.guard proved_may_stop
+settimeofday.guard proved
+sleep_retention_entries_create.guard proved
+sleep_retention_module_init.guard proved
+spi_flash_cache2phys.guard proved
+spi_flash_chip_generic_write.guard proved
+subscribe_idle.guard proved
+threading_mutex_lock_pthread.guard proved pthread_mutex_lock.guard
+threading_mutex_unlock_pthread.guard proved pthread_mutex_unlock.guard
+_lock_release.slot proved_may_stop lock_release_generic.slot xTaskGetSchedulerState
+_lock_release_recursive.slot proved_may_stop lock_release_generic.slot xTaskGetSchedulerState
+lock_release_generic.slot proved_may_stop xTaskGetSchedulerState
+_read_r.guard proved __errno
+read.guard proved _read_r.guard __errno
+memspi_host_init_pointers.guard proved

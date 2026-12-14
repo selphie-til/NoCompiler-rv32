@@ -1,0 +1,4 @@
+# FreeRTOS-compatible null free, before any heap lookup.
+#: fn heap_caps_free []
+#:   in a0: int(0)
+#:   stack 0

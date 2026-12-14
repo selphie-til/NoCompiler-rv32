@@ -1,0 +1,5 @@
+# Missing output pointer. The error path writes EINVAL into the thread-local errno word.
+#: fn esp_libc_timekeeping_adjtime_apply [e] in a2: int(0), tp: int(e)
+#: borrow e ↦ bytes[4] rw
+#: where 4 | e
+#: out a0: int(-1) stack 48

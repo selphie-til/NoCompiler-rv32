@@ -1,0 +1,8 @@
+# Close an already empty lock slot under the firmware critical section.
+#: fn _lock_close [p]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p, p + 4 ≤ 0x4080904c ∨ 0x40809054 ≤ p
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack 32

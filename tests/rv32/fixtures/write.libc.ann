@@ -1,0 +1,6 @@
+# Empty writes to stdout or stderr return zero.
+#: fn write [fd, b]
+#:   in a0: int(fd), a1: int(b), a2: int(0)
+#:   where 1 ≤ fd ≤ 2
+#:   out a0: int(0)
+#:   stack 32

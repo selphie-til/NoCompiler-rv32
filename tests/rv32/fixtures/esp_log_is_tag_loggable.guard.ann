@@ -1,0 +1,3 @@
+# NULL tag selects the default log level.
+#: fn esp_log_is_tag_loggable [] in a1: int(0), gp: int(__global_pointer$) stack 48
+#:   global esp_log_default_level ro

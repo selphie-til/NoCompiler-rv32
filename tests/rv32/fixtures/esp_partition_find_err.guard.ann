@@ -1,0 +1,8 @@
+# NULL a3. Only the invalid argument return is covered.
+#: fn esp_partition_find_err [] in a3: int(0) out a0: int(258) stack 32
+[at .Lesp_partition_find_err_2c]
+#: join
+[at .Lesp_partition_find_err_3c]
+#: join
+[at .Lesp_partition_find_err_54]
+#: join

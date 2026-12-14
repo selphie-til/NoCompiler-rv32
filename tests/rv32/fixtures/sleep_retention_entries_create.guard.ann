@@ -1,0 +1,12 @@
+# NULL a0. Only the invalid argument return is covered.
+#: fn sleep_retention_entries_create [] in a0: int(0) out a0: int(258) stack 32
+[at .Lsleep_retention_entries_create_70]
+#: join
+[at .Lsleep_retention_entries_create_94]
+#: join
+[at .Lsleep_retention_entries_create_98]
+#: join
+[at .Lsleep_retention_entries_create_a4]
+#: join
+[at .Lsleep_retention_entries_create_f8]
+#: join

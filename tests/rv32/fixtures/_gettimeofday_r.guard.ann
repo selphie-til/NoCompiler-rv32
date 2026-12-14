@@ -1,0 +1,2 @@
+# The NULL timeval path returns zero without accessing the clock.
+#: fn _gettimeofday_r [] in a1: int(0) out a0: int(0) stack 0

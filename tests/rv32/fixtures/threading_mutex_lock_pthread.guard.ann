@@ -1,0 +1,4 @@
+# NULL mutex. The wrapper maps the error to -30.
+#: fn threading_mutex_lock_pthread [] in a0: int(0) out a0: int(-30) stack 48
+[at .Lthreading_mutex_lock_pthread_c]
+#: join a0: int(-30)

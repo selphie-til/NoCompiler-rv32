@@ -1,0 +1,9 @@
+# An empty slot is ignored before the scheduler starts and is checked by
+# __assert_func otherwise.
+#: fn _lock_release_recursive [p]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p, p + 4 ≤ 0x40809000 ∨ 0x40809020 ≤ p
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   stack 48

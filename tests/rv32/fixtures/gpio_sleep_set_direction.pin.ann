@@ -1,0 +1,10 @@
+# Sleep configuration of GPIO0.
+#: fn gpio_sleep_set_direction [] in a0: int(0) stack 32
+[at .Lgpio_sleep_set_direction_28]
+#: join
+[at .Lgpio_sleep_set_direction_66]
+#: join
+[at .Lgpio_sleep_set_direction_88]
+#: join
+[at .Lgpio_sleep_set_direction_96]
+#: join

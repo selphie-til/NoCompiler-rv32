@@ -1,0 +1,2 @@
+# Empty chain only. The recursive walker has no node to release.
+#: fn regdma_link_destroy [] in a0: int(0) stack 32

@@ -1,0 +1,4 @@
+# Release a null pointer through the ESP mbedTLS allocator hook.
+#: fn esp_mbedtls_mem_free []
+#:   in a0: int(0)
+#:   stack 0

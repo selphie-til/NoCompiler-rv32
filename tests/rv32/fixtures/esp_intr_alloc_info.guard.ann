@@ -1,0 +1,2 @@
+# NULL a0 returns the invalid argument code before any memory access.
+#: fn esp_intr_alloc_info [] in a0: int(0) out a0: int(258) stack 0

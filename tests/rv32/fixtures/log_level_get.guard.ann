@@ -1,0 +1,9 @@
+# NULL tag requests the default level.
+#: fn log_level_get [] in a0: int(0), gp: int(__global_pointer$) stack 32
+#:   global esp_log_default_level ro
+[at .Llog_level_get_1e]
+#: join
+[at .Llog_level_get_38]
+#: join
+[at .Llog_level_get_42]
+#: join

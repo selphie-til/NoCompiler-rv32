@@ -1,0 +1,8 @@
+# The explicit NULL check returns EINVAL.
+#: fn pthread_mutex_init [] in a0: int(0) out a0: int(22) stack 16
+[at .Lpthread_mutex_init_1e]
+#: join
+[at .Lpthread_mutex_init_2e]
+#: join
+[at .Lpthread_mutex_init_4c]
+#: join

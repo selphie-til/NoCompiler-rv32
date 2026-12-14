@@ -1,0 +1,4 @@
+# Release a null partition iterator through the firmware allocator.
+#: fn esp_partition_iterator_release []
+#:   in a0: int(0)
+#:   stack 0

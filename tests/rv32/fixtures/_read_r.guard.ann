@@ -1,0 +1,14 @@
+# Non-stdin descriptors only. The EBADF path returns -1 and uses the TLS errno word.
+#: fn _read_r [p,fd] in tp: int(p), a1: int(fd)
+#:   borrow p ↦ bytes[4] rw
+#:   where 4 | p, 0 < fd < 4294967296
+#:   out a0: int(-1)
+#:   stack 48
+[at .L_read_r_2c]
+#: join
+[at .L_read_r_3a]
+#: join
+[at .L_read_r_3e]
+#: join
+[at .L_read_r_58]
+#: join

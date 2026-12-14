@@ -1,0 +1,2 @@
+# NULL address takes the failure sentinel.
+#: fn spi_flash_cache2phys [] in a0: int(0) out a0: int(-1) stack 0

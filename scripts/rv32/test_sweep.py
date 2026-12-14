@@ -11,6 +11,9 @@ class ImageTests(unittest.TestCase):
             ("rom:memset.tail8.rom", "rom:memset"),
             ("systimer_hal_init.rom", "rom:systimer_hal_init"),
             ("esp_app_format_init_elf_sha256.part.0", "esp_app_format_init_elf_sha256.part.0"),
+            ("rom:__lshrdi3.pin.rom", "rom:__lshrdi3"),
+            ("gpio_sleep_pullup_en.isra.0.pin", "gpio_sleep_pullup_en.isra.0"),
+            ("esp_sleep_pd_config.part.0.hw", "esp_sleep_pd_config.part.0"),
             ("memcpy.elf-sha256", "memcpy"),
         ]:
             self.assertEqual(symbol(case), expected)

@@ -1,0 +1,4 @@
+# NULL a1. Only the invalid argument return is covered.
+#: fn sleep_retention_module_init [] in a1: int(0) out a0: int(258) stack 0
+[at .Lsleep_retention_module_init_10]
+#: join

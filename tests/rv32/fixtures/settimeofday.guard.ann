@@ -1,0 +1,2 @@
+# The NULL timeval path returns zero without accessing the clock.
+#: fn settimeofday [] in a0: int(0) out a0: int(0) stack 0

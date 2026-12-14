@@ -1,0 +1,9 @@
+# Reject a NULL host with the configuration flag clear.
+#: fn memspi_host_init_pointers [q] in a0: int(0), a1: int(q) stack 0
+#:   borrow q + 28 ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | q
+#:   out a0: int(258)
+[at .Lmemspi_host_init_pointers_12]
+#: join
+[at .Lmemspi_host_init_pointers_16]
+#: join

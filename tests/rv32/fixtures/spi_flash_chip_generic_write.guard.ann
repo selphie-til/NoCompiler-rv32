@@ -1,0 +1,8 @@
+# Zero length. The chip still supplies its driver and the word at driver + 76.
+#: fn spi_flash_chip_generic_write [arg0, field0] in a3: int(0), a0: int(arg0) stack 144
+#:   borrow arg0 ↦ bytes[8] ro {4: int(field0)}, field0 + 76 ↦ bytes[4] ro
+#:   where 4 | (arg0), 4 | (field0)
+[at .Lspi_flash_chip_generic_write_2a]
+#: join
+[at .Lspi_flash_chip_generic_write_74]
+#: join

@@ -1,0 +1,4 @@
+# Free an optional RTOS allocation when the handle is null.
+#: fn vPortFree []
+#:   in a0: int(0)
+#:   stack 0

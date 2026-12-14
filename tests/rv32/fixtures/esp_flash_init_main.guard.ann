@@ -1,0 +1,18 @@
+# NULL a0. Only the invalid argument return is covered.
+#: fn esp_flash_init_main [] in a0: int(0) out a0: int(258) stack 64
+[at .Lesp_flash_init_main_3e]
+#: join
+[at .Lesp_flash_init_main_4c]
+#: join
+[at .Lesp_flash_init_main_98]
+#: join
+[at .Lesp_flash_init_main_de]
+#: join
+[at .Lesp_flash_init_main_e6]
+#: join
+[at .Lesp_flash_init_main_11e]
+#: join
+[at .Lesp_flash_init_main_132]
+#: join
+[at .Lesp_flash_init_main_134]
+#: join
