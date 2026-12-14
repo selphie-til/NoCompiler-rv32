@@ -273,3 +273,5 @@ xTaskGetTickCount proved
 xTaskGetTickCountFromISR proved
 rom:memset.short.rom proved
 rom:esprv_intc_int_enable.zero.rom proved
+memcmp proved_may_loop
+module_runtime_attach proved
