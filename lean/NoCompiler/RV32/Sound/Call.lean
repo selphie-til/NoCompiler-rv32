@@ -342,6 +342,62 @@ theorem stackRegion_base {s : State} {n : Nat} (h : n ≤ (s.reg Reg.sp).toNat) 
   rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
   omega
 
+theorem stackGlobalFacts_holds {f : Fn} {P : Perm} {ι ιp : Val} {s0 : State}
+    (hcp : CallerPerm f P ιp s0)
+    (hsp : ∀ v, f.spVar = some v → ι v = (s0.reg Reg.sp).toNat)
+    (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat) :
+    ∀ ψ ∈ f.stackGlobalFacts, ψ.holds ι := by
+  intro ψ hψ
+  unfold Fn.stackGlobalFacts at hψ
+  split at hψ
+  case h_2 => simp at hψ
+  rename_i v hv
+  split at hψ
+  · simp at hψ
+  rename_i hn
+  obtain ⟨b, hb, hm⟩ := List.mem_filterMap.1 hψ
+  cases hg : globCap b with
+  | none => simp [hg] at hm
+  | some x =>
+    simp only [hg, Option.map_some, Option.some.injEq] at hm
+    subst ψ
+    obtain ⟨-, hk, -, -, hbt, hlt, hbase, hlen, hend, -⟩ := globCap_spec hg
+    have eb : ∀ ρ, x.base.eval ρ = x.base.const := by intro ρ; simp [IExpr.eval, hbt]
+    have el : ∀ ρ, x.len.eval ρ = x.len.const := by intro ρ; simp [IExpr.eval, hlt]
+    have hs := hsp v hv
+    have hu := (s0.reg Reg.sp).isLt
+    simp only [Fn.apart, Constr.holds, Constr.eval, IExpr.eval_add, IExpr.eval_lit,
+      IExpr.eval_var, Bool.or_eq_true, decide_eq_true_eq]
+    by_cases hleft : ι v ≤ x.base.const
+    · exact Or.inl (by omega)
+    by_cases hright : x.base.const + x.len.const ≤ ι v - f.sig.stack
+    · exact Or.inr (by omega)
+    exfalso
+    let k : Int := max (ι v - f.sig.stack) x.base.const
+    have hk0 : 0 ≤ k := by omega
+    have hk32 : k < 2 ^ 32 := by omega
+    let w : Word := BitVec.ofInt 32 k
+    have hw : (w.toNat : Int) = k := by
+      rw [BitVec.toNat_ofInt]
+      omega
+    have hbStack := stackRegion_base hstk
+    have hsStack : (Spec.stackRegion s0 f.sig.stack).size = f.sig.stack := rfl
+    have hwStack : (Spec.stackRegion s0 f.sig.stack).mem w := by
+      rw [Region.mem_iff (by rw [hbStack, hsStack]; omega), hbStack, hsStack]
+      omega
+    have hbGlobal : ((BytesCap.region ιp x).base.toNat : Int) = x.base.const := by
+      change ((BitVec.ofInt 32 (x.base.eval ιp)).toNat : Int) = _
+      rw [eb, BitVec.toNat_ofInt]
+      omega
+    have hsGlobal : ((BytesCap.region ιp x).size : Int) = x.len.const := by
+      change ((x.len.eval ιp).toNat : Int) = _
+      rw [el]
+      omega
+    have hwGlobal : (BytesCap.region ιp x).mem w := by
+      rw [Region.mem_iff (by omega)]
+      omega
+    exact ((hcp.caps b hb x hk).2.2 w hwGlobal).1 hwStack
+
 /-- (unit U22c) What `stackRange` checked: `B` is `sp₀ + c`, `L` the number `n`, and sp at the point
     is `sp₀ + d` with `-stack ≤ d ≤ c`, `0 ≤ n` and `c + n ≤ 0`. -/
 theorem stackRange_spec {f : Fn} {S : Ty} {B L : IExpr} {c n : Int}
@@ -637,8 +693,47 @@ theorem range_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {T : TokEnv} {F : T
     · obtain ⟨h1, h2, -⟩ := h y hm
       exact .inr (.inr ⟨h1, h2⟩)
 
-theorem lendSep_pairwise {S : Ty} {θ : Subst} : ∀ {bs : List Typed.Borrow}, f.lendSep S θ bs = true →
-    bs.Pairwise fun b b' => f.lendApart S θ b b' = true
+/-- Covered globals inherit the caller's entry separation from the stack and the I/O window. -/
+theorem glob_off_stack (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow}
+    (hb : b ∈ g.borrow) {x : Typed.BytesCap} (hx : globCap b = some x)
+    {F : TokFp} {w : Word} (hfp : Cap.fp (IExpr.upd ι θ) F b.cap w) :
+    ¬ (Spec.stackRegion s0 f.sig.stack).mem w ∧ ¬ ioMem w := by
+  obtain ⟨b', hb', hcv⟩ := C.globl hb hx
+  obtain ⟨x', x2, hx', hx2, -, hw⟩ := coversCap_spec hcv
+  rw [hx] at hx2
+  cases hx2
+  obtain ⟨-, hk, -⟩ := globCap_spec hx
+  obtain ⟨-, hk', -⟩ := globCap_spec hx'
+  obtain ⟨r, hr, hm⟩ := hfp
+  rw [callee_regions C.callee hb hk, List.mem_singleton] at hr
+  subst hr
+  exact (C.perm.caps b' hb' x' hk').2.2 w (Region.mem_of_within hm (hw _ ιp))
+
+/-- The footprint of a live stack borrow lies inside the caller's stack. -/
+theorem stackBorrow_mem (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow}
+    (hb : b ∈ g.borrow) (hs : f.stackBorrow S θ stk b = true)
+    {F : TokFp} {w : Word} (hfp : Cap.fp (IExpr.upd ι θ) F b.cap w) :
+    (Spec.stackRegion s0 f.sig.stack).mem w := by
+  unfold Fn.stackBorrow at hs
+  split at hs
+  · rename_i x hx
+    obtain ⟨hs, hr⟩ := Bool.and_eq_true_iff.mp hs
+    cases he : f.stackRange S (x.base.subst θ) (x.len.subst θ) with
+    | none => simp [he] at hr
+    | some p =>
+      obtain ⟨c, n⟩ := p
+      obtain ⟨-, hk, -⟩ := lendCap_spec hx
+      obtain ⟨r, hm, hw⟩ := hfp
+      rw [callee_regions C.callee hb hk, List.mem_singleton] at hm
+      subst hm
+      obtain ⟨-, -, -, -, -, -, v1, v2, v3, hmem⟩ := stackRange_sound (C.stack hs) he
+      simp only [IExpr.eval_subst] at v1 v2 v3 hmem
+      obtain ⟨lo, hi⟩ := mem_int v1 v2 v3 hw
+      exact (hmem w lo hi).1
+  · cases hs
+
+theorem lendSep_pairwise {S : Ty} {θ : Subst} {stk : Bool} : ∀ {bs : List Typed.Borrow}, f.lendSep S θ stk bs = true →
+    bs.Pairwise fun b b' => f.lendApart S θ stk b b' = true
   | [], _ => List.Pairwise.nil
   | b :: bs, h => by
     simp only [Fn.lendSep, Bool.and_eq_true, List.all_eq_true] at h
@@ -647,7 +742,7 @@ theorem lendSep_pairwise {S : Ty} {θ : Subst} : ∀ {bs : List Typed.Borrow}, f
 /-- Two borrows of the callee that `lendApart` lets be lent together, one of them exclusive, have no
     byte in common. -/
 theorem apart_sound (C : LendCtx f S θ g ι ιp P s0 stk e) {F : TokFp} {b b' : Typed.Borrow}
-    (hb : b ∈ g.borrow) (hb' : b' ∈ g.borrow) (hap : f.lendApart S θ b b' = true)
+    (hb : b ∈ g.borrow) (hb' : b' ∈ g.borrow) (hap : f.lendApart S θ stk b b' = true)
     (hex : b.cap.exclusive = true ∨ b'.cap.exclusive = true) {w : Word}
     (h1 : Cap.fp (IExpr.upd ι θ) F b.cap w) (h2 : Cap.fp (IExpr.upd ι θ) F b'.cap w) : False := by
   obtain ⟨-, x, hk, -⟩ := callee_shape C.callee hb
@@ -684,8 +779,16 @@ theorem apart_sound (C : LendCtx f S θ g ι ιp P s0 stk e) {F : TokFp} {b b' :
     · omega
     · omega
   · rw [hk, hk'] at hap
-    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hap
-    rcases hap with ⟨h, h'⟩ | h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, or_assoc] at hap
+    have fp1 : Cap.fp (IExpr.upd ι θ) F b.cap w :=
+      ⟨_, by rw [callee_regions C.callee hb hk]; exact List.mem_singleton_self _, hm1⟩
+    have fp2 : Cap.fp (IExpr.upd ι θ) F b'.cap w :=
+      ⟨_, by rw [callee_regions C.callee hb' hk']; exact List.mem_singleton_self _, hm2⟩
+    rcases hap with ⟨hg, hs⟩ | ⟨hg, hs⟩ | ⟨h, h'⟩ | h
+    · obtain ⟨z, hz⟩ := Option.isSome_iff_exists.mp hg
+      exact (C.glob_off_stack hb hz fp1).1 (C.stackBorrow_mem hb' hs fp2)
+    · obtain ⟨z, hz⟩ := Option.isSome_iff_exists.mp hg
+      exact (C.glob_off_stack hb' hz fp2).1 (C.stackBorrow_mem hb hs fp1)
     · rcases hrw with e | e
       · rw [e] at h; cases h
       · rw [e] at h'; cases h'
@@ -1240,8 +1343,13 @@ theorem LendCtx.enter {f : Fn} {S : Ty} {θ : Subst} {g : Typed.Sig} {ι ιp : V
       intro c hc x ⟨r, hrc, hm⟩
       cases hcr : Cap.constRange c with
       | true =>
-        have hsh := hN.sh x (callee_fp_sh (T := T) (s1 := s1) hc hcr ⟨r, hrc, hm⟩)
-        exact ⟨fun hm' => hstksh x (hin0 x hm') hsh, hshio x hsh⟩
+        rw [callee_entryCaps C.callee] at hc
+        obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hc
+        rcases C.callee.borrow b hb with ⟨z, hz⟩ | ⟨z, hz⟩
+        · obtain ⟨hoff, hio⟩ := C.glob_off_stack hb hz ⟨r, hrc, hm⟩
+          exact ⟨fun hm' => hoff (hin0 x hm'), hio⟩
+        · rw [(lendCap_spec hz).2.2.2.2] at hcr
+          cases hcr
       | false =>
         rcases C.cover hc hrc with ⟨-, -, -, -, -, h⟩ | ⟨-, h⟩
         · obtain ⟨-, h2, h3⟩ := h hcr x hm
@@ -1397,7 +1505,10 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       rw [IExpr.eval_subst] at hv
       exact hv
   have hprec : g.pre.holds ιc := by
-    have := (h.addFacts (ps := f.spFacts) (spFacts_holds hsp hal hstkle)).ent hpre
+    have := (h.addFacts (ps := f.spFacts ++ f.stackGlobalFacts) (fun ψ hψ => by
+      rcases List.mem_append.1 hψ with hm | hm
+      · exact spFacts_holds hsp hal hstkle ψ hm
+      · exact stackGlobalFacts_holds hcp hsp hstkle ψ hm)).ent hpre
     unfold Constr.holds at this ⊢
     rw [Typed.Constr.eval_subst] at this
     exact this

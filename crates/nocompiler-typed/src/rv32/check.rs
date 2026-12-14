@@ -2033,6 +2033,27 @@ impl Fn {
         }
     }
 
+    fn stack_global_facts(&self) -> Vec<Formula> {
+        let Some(sp) = self.sp_var().filter(|_| self.sig.stack > 0) else {
+            return Vec::new();
+        };
+        let mut base = Lin::var(sp);
+        base.konst = -self.sig.stack;
+        self.sig
+            .borrow
+            .iter()
+            .filter_map(|b| glob_cap(b).ok())
+            .filter_map(|g| {
+                apart(
+                    &base,
+                    &Lin::konst(self.sig.stack),
+                    &Lin::konst(g.base),
+                    &Lin::konst(g.len),
+                )
+            })
+            .collect()
+    }
+
     /// `e` is `sp0 + c`, syntactically (`offOf`): the only variable is sp0's, with coefficient 1.
     fn off_of(&self, e: &Lin) -> Option<i128> {
         let x = self.sp_var()?;
@@ -2532,7 +2553,7 @@ impl Fn {
             }
             lent.push((bb, ll, rw, None));
         }
-        self.lend_sep_msg(s, &lent)
+        self.lend_sep_msg(s, stk, &lent)
     }
 
     /// (Unit U22a, U22b) The range `[bb, bb + ll)` is lent from an argument borrow (`lendsFrom`,
@@ -2625,6 +2646,7 @@ impl Fn {
     fn lend_sep_msg(
         &self,
         s: &Ty,
+        stk: bool,
         lent: &[(Lin, Lin, bool, Option<Glob>)],
     ) -> R<Result<(), String>> {
         for (i, x) in lent.iter().enumerate() {
@@ -2639,7 +2661,12 @@ impl Fn {
                     }
                     continue;
                 }
-                if (!x.2 && !y.2) || apart(&x.0, &x.1, &y.0, &y.1).is_some_and(|f| self.ent(s, &f))
+                let stack_and_global = stk
+                    && ((x.3.is_some() && self.stack_range(s, &y.0, &y.1).is_some())
+                        || (y.3.is_some() && self.stack_range(s, &x.0, &x.1).is_some()));
+                if (!x.2 && !y.2)
+                    || stack_and_global
+                    || apart(&x.0, &x.1, &y.0, &y.1).is_some_and(|f| self.ent(s, &f))
                 {
                     continue;
                 }
@@ -3082,7 +3109,9 @@ impl Fn {
             }
         }
         let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
-        if !self.ent(&s.add_facts(self.sp_facts()), &pre) {
+        let mut call_facts = self.sp_facts();
+        call_facts.extend(self.stack_global_facts());
+        if !self.ent(&s.add_facts(call_facts), &pre) {
             return Err(bad(format!(
                 "the callee `{}`'s entry constraint {} does not follow at the call",
                 c.name,

@@ -1214,23 +1214,6 @@ def missesGlobs (S : Ty) (B L : IExpr) : Bool :=
     | .bytes z => f.ent S (apart B L z.base z.len)
     | .token _ => false
 
-/-- (unit U22a) Two borrows of a callee's signature may be lent together (its `Separated`): two
-    global variables as `globApart` decides; any other two both read-only, or with ranges,
-    instantiated by θ, apart by the facts. -/
-def lendApart (S : Ty) (θ : Subst) (b b' : Borrow) : Bool :=
-  match globCap b, globCap b' with
-  | some _, some _ => globApart b b'
-  | _, _ =>
-    match b.cap.kind, b'.cap.kind with
-    | .bytes x, .bytes y => (x.mode == .ro && y.mode == .ro) ||
-        f.ent S (apart (x.base.subst θ) (x.len.subst θ) (y.base.subst θ) (y.len.subst θ))
-    | _, _ => false
-
-/-- Every two borrows of the list may be lent together (`lendApart`). -/
-def lendSep (S : Ty) (θ : Subst) : List Borrow → Bool
-  | [] => true
-  | b :: bs => bs.all (f.lendApart S θ b) && lendSep S θ bs
-
 /-- (unit U22b) The range `[B, B + L)` misses the 4 bytes of every word field of this function's
     borrows, by the facts: a callee that may write it leaves the fields as they are. -/
 def missesFields (S : Ty) (B L : IExpr) : Bool :=
@@ -1280,6 +1263,30 @@ def lendsStack (S : Ty) (θ : Subst) (x : BytesCap) : Bool :=
   | some (c, n) => f.stackFieldsLent S θ x c n
   | none => false
 
+/-- A borrow whose instantiated range lies in the caller's live stack at a normal call. -/
+def stackBorrow (S : Ty) (θ : Subst) (stk : Bool) (b : Borrow) : Bool :=
+  match lendCap b with
+  | some x => stk && (f.stackRange S (x.base.subst θ) (x.len.subst θ)).isSome
+  | none => false
+
+/-- Two borrows may be lent together if their modes or ranges allow it. A covered global
+    and a range on the caller's live stack are separated by the caller's entry contract. -/
+def lendApart (S : Ty) (θ : Subst) (stk : Bool) (b b' : Borrow) : Bool :=
+  match globCap b, globCap b' with
+  | some _, some _ => globApart b b'
+  | _, _ =>
+    (globCap b).isSome && f.stackBorrow S θ stk b' ||
+    (globCap b').isSome && f.stackBorrow S θ stk b ||
+    match b.cap.kind, b'.cap.kind with
+    | .bytes x, .bytes y => (x.mode == .ro && y.mode == .ro) ||
+        f.ent S (apart (x.base.subst θ) (x.len.subst θ) (y.base.subst θ) (y.len.subst θ))
+    | _, _ => false
+
+/-- Every two borrows of the list may be lent together (`lendApart`). -/
+def lendSep (S : Ty) (θ : Subst) (stk : Bool) : List Borrow → Bool
+  | [] => true
+  | b :: bs => bs.all (f.lendApart S θ stk b) && lendSep S θ stk bs
+
 /-- What a call at a point of type `S` lends the callee `g`, whose parameters θ instantiates: each
     global variable it borrows is covered by one this function borrows (`coversCap`, unit U15b: the
     callee touches only bytes this function already treats as shared); (unit U22a) each range it
@@ -1300,7 +1307,17 @@ def lendOk (S : Ty) (θ : Subst) (g : Sig) (stk : Bool) : Bool :=
         f.fieldsLent S θ x) ||
       (stk && f.lendsStack S θ x)
     | none, none => false) &&
-  f.lendSep S θ g.borrow
+  f.lendSep S θ stk g.borrow
+
+/-- The entry stack and each global range are disjoint, as required by the caller's signature. -/
+def stackGlobalFacts : List Constr :=
+  match f.spVar with
+  | some v =>
+    if f.sig.stack = 0 then [] else
+      f.sig.borrow.filterMap fun b => (globCap b).map fun x =>
+        apart ((IExpr.var v).add (.lit (-(f.sig.stack : Int)))) (.lit f.sig.stack)
+          (.lit x.base.const) (.lit x.len.const)
+  | none => []
 
 /-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
     `jal`'s, or `jalr`'s when the register is a known constant. -/
@@ -1378,7 +1395,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
-            f.ent (S.addFacts f.spFacts) (g.pre.subst θ) && f.callStackOk S g then
+            f.ent (S.addFacts (f.spFacts ++ f.stackGlobalFacts)) (g.pre.subst θ) && f.callStackOk S g then
           some (f.afterCall S g θ)
         else none
 

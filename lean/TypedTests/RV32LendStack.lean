@@ -146,6 +146,15 @@ example : callerA.stackRange SA m16 (.lit 4) = some (-16, 4) := by decide +kerne
 example : callerA.lendOk SA [(0, m16)] zeroBSig true = true := by decide +kernel
 example : callerA.lendOk SA [(0, m16)] zeroBSig false = false := by decide +kernel
 
+-- U117: only the live frame can use the stack/global separation at a normal call.
+private def sharedWord := bw (.lit 0x40809050) 4 .rw
+
+example : callerA.lendApart SA [(0, m16)] true (bw p 4 .ro) sharedWord = true := by decide +kernel
+example : callerA.lendApart SA [(0, m16)] true sharedWord (bw p 4 .ro) = true := by decide +kernel
+example : callerA.lendApart SA [(0, m16)] false (bw p 4 .ro) sharedWord = false := by decide +kernel
+example : callerA.lendApart SA [(0, ⟨-20, [(1, 3)]⟩)] true (bw p 4 .ro) sharedWord = false := by
+  decide +kernel
+
 /-- The slot of ra lent read-write (`addi a0, sp, 12`, so `[sp₀ - 4, sp₀ - 3)`): the call drops the
     slot, so `c.lwsp ra` gives ra no type and `ret` is refused. -/
 def callerC : Fn :=
