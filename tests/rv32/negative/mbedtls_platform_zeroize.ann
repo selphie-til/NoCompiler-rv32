@@ -1,0 +1,11 @@
+# esp32c61.elf, 0x42008ce8, 34 bytes.
+# The nonempty path loads the indirect callee from memset_func.
+# This candidate contract describes writable storage of arbitrary length.
+# The checker currently rejects the call at +0x16 because the loaded
+# value does not identify a constant callee.
+#: fn mbedtls_platform_zeroize [p,n]
+#:   in a0: int(p), a1: int(n)
+#:   borrow p ↦ bytes[n] rw
+#:   global memset_func ro
+#:   where n < 4294967296
+#:   stack 16

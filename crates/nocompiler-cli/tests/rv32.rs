@@ -6132,3 +6132,145 @@ fn safe_prove_u55_short_rom_memset() {
         "4G",
     );
 }
+
+#[test]
+fn u64_batch_infers_terminal_stops() {
+    let dir = Scratch::new("u64-stops");
+    if !proof_project_ready("u64-stops", &dir) {
+        return;
+    }
+    let elf = fixture_elf();
+    let names = [
+        "spi_timing_get_flash_timing_param",
+        "prvDeleteTCB.part.0",
+        "intr_get_item.part.0",
+        "memspi_host_erase_block.part.0",
+        "regdma_find_module_link_head.part.0",
+    ];
+    let mut args = vec!["safe", "batch", &elf, "--infer", "--prove", "--mem", "4G"];
+    for name in names {
+        args.extend(["--function", name]);
+    }
+    let out = nc(&args);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = doc["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), names.len());
+    for name in names {
+        let row = rows.iter().find(|row| row["function"] == name).unwrap();
+        let (stop, address) = if name == names[0] {
+            ("abort", "0x40803fc0")
+        } else {
+            ("__assert_func", "0x40804036")
+        };
+        assert_eq!(row["result"], "proved_may_stop", "{row}");
+        assert_eq!(
+            row["proof"]["stops"],
+            serde_json::json!([{"name":stop,"address":address}])
+        );
+        assert!(
+            row["annotations"][name]
+                .as_str()
+                .unwrap()
+                .contains("ensures false")
+        );
+    }
+}
+
+#[test]
+fn u64_proves_buffer_and_module_contracts() {
+    prove_fixtures(
+        "u64-contracts",
+        &[ProofFixture {
+            members: &[
+                ("memcmp", "proved_may_loop"),
+                ("module_runtime_attach", "proved"),
+            ],
+            with_rom: false,
+            ann_suffix: "",
+        }],
+        "4G",
+    );
+}
+
+#[test]
+fn u64_rejects_missing_permissions_and_a_mutable_callback() {
+    let dir = Scratch::new("u64-refusals");
+    let bad = dir.path("bad.ann");
+    for (name, from, to, why) in [
+        ("memcmp", "4 ∣ p ∧ 4 ∣ q", "4 ∣ q", "+0x6"),
+        ("module_runtime_attach", "n = 4", "n = 3", "+0x2"),
+    ] {
+        let source = std::fs::read_to_string(fixture_ann(name)).unwrap();
+        assert!(source.contains(from));
+        std::fs::write(&bad, source.replace(from, to)).unwrap();
+        let out = nc(&[
+            "safe",
+            "check",
+            &fixture_elf(),
+            "--function",
+            name,
+            "--ann",
+            &bad,
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stdout(&out).contains(why) && stdout(&out).contains("[load]"),
+            "{}",
+            stdout(&out)
+        );
+    }
+    let ann = root().join("tests/rv32/negative/mbedtls_platform_zeroize.ann");
+    let out = nc(&[
+        "safe",
+        "check",
+        &fixture_elf(),
+        "--function",
+        "mbedtls_platform_zeroize",
+        "--ann",
+        ann.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("+0x16") && stdout(&out).contains("[call]"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn u64_batch_does_not_propagate_an_unreachable_assertion() {
+    let dir = Scratch::new("u64-dead-assert");
+    if !proof_project_ready("u64-dead-assert", &dir) {
+        return;
+    }
+    let out = nc(&[
+        "safe",
+        "batch",
+        &fixture_elf(),
+        "--ann-dir",
+        root().join("tests/rv32/fixtures").to_str().unwrap(),
+        "--infer",
+        "--prove",
+        "--batch-size",
+        "6",
+        "--function",
+        "intr_handler_get",
+        "--function",
+        "intr_handler_set",
+        "--function",
+        "intr_get_item.part.0",
+    ]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = doc["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        if row["function"] == "intr_get_item.part.0" {
+            assert_eq!(row["result"], "proved_may_stop");
+        } else {
+            assert_eq!(row["result"], "proved", "{row}");
+            assert!(row["proof"].get("stops").is_none());
+        }
+    }
+}
