@@ -3,7 +3,7 @@
 import unittest
 
 import sweep
-from firmware import include_u106, index, plan
+from firmware import include_ledger, index, plan
 
 
 class FirmwareTests(unittest.TestCase):
@@ -47,10 +47,17 @@ class FirmwareTests(unittest.TestCase):
             names = {r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")}
         seen = {}
         sets = sweep.cases()
-        include_u106(sets, names, seen)
+        include_ledger(sets, names, seen, 106, 10)
         self.assertEqual(len(seen), 10)
         with self.assertRaisesRegex(ValueError, "already counted"):
             plan(["heap_caps_malloc.port"], sets, names, seen)
+
+        with (sweep.ROOT / "docs/rv32/u113-firmware.tsv").open(encoding="utf8", newline="") as f:
+            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
+        include_ledger(sets, names, seen, 113, 19)
+        self.assertEqual(len(seen), 29)
+        with self.assertRaisesRegex(ValueError, "already counted"):
+            plan(["regdma_link_get_instance.mode"], sets, names, seen)
 
     def test_excluded(self):
         for root, result, deps in [

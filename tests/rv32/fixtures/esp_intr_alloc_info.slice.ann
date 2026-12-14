@@ -1,0 +1,7 @@
+# Flags 0x300 set both bits tested by esp_intr_alloc_info at +0x26.
+# The invalid combination returns 258 before allocating an interrupt.
+#: fn esp_intr_alloc_info [p] in a0: int(p)
+#:   borrow p ↦ bytes[8] ro {4: int(768)}
+#:   where 4 | p
+#:   out a0: int(258)
+#:   stack 128

@@ -61,20 +61,20 @@ def plan(roots, sets, names, seen):
     return pending
 
 
-def include_u106(sets, names, seen):
-    """Carry forward the ten published proofs and exclude aliases of their addresses."""
-    with (sweep.ROOT / "docs/rv32/u106-firmware.tsv").open(encoding="utf8", newline="") as f:
+def include_ledger(sets, names, seen, unit, count):
+    """Carry forward the published proofs and exclude aliases of their addresses."""
+    with (sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv").open(encoding="utf8", newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
     pending = plan([row["root"] for row in rows], sets, names, seen)
-    if len(pending) != 10:
-        raise ValueError("incomplete U106 baseline")
+    if len(pending) != count:
+        raise ValueError(f"incomplete U{unit} baseline")
     for row in rows:
         root = row["root"]
         entry = int(row["entry"], 16)
         if (pending.pop(entry, None) != root or sweep.symbol(root) != row["function"]
                 or sets[root][0] != row["result"]
                 or (sweep.FX / (root + ".ann")).read_text(encoding="utf8") != json.loads(row["root_contract"])):
-            raise ValueError(f"U106 baseline mismatch at {root}")
+            raise ValueError(f"U{unit} baseline mismatch at {root}")
         seen[entry] = row["result"]
 
 
@@ -86,6 +86,7 @@ def main():
     parser.add_argument("--mem", default="24G")
     parser.add_argument("--jobs", type=int, default=1, help="parallel proofs; --mem applies per job")
     parser.add_argument("--include-u106", action="store_true", help="count the published U106 ledger before new roots")
+    parser.add_argument("--include-u113", action="store_true", help="count both U106 and U113 before new roots")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--ledger", type=Path, help="write new proofs as TSV; must not exist")
     args = parser.parse_args()
@@ -100,10 +101,12 @@ def main():
     cli_sha = sweep.digest([args.nc])
     with (sweep.ROOT / "docs/rv32/u100-firmware.tsv").open(encoding="utf8", newline="") as f:
         entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"), cli_sha)
-    if args.roots or args.include_u106:
+    if args.roots or args.include_u106 or args.include_u113:
         sets = sweep.cases()
-    if args.include_u106:
-        include_u106(sets, names, seen)
+    if args.include_u106 or args.include_u113:
+        include_ledger(sets, names, seen, 106, 10)
+    if args.include_u113:
+        include_ledger(sets, names, seen, 113, 19)
     if args.roots:
         pending = plan(args.roots, sets, names, seen)
         if args.ledger and args.ledger.exists():

@@ -1,0 +1,6 @@
+# Non-quad mode 0. No device callback or status register update is needed.
+#: fn esp_flash_is_quad_mode [p] in a0: int(p)
+#:   borrow p ↦ bytes[20] ro {16: int(0)}
+#:   where 4 | p, p ≠ 0
+#:   out a0: int(0)
+#:   stack 0

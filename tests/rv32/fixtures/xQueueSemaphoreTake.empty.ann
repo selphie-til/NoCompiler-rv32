@@ -1,0 +1,12 @@
+# Empty semaphore with a zero wait. The queue object is exclusively borrowed.
+#: fn xQueueSemaphoreTake [q] in a0: int(q), a1: int(0)
+#:   borrow q ↦ bytes[68] ro {56: int(0), 64: int(0)}
+#:   where 4 | q, 0x40809054 <= q
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out a0: int(0)
+#:   stack 80
+[at .LxQueueSemaphoreTake_3a]
+#: join

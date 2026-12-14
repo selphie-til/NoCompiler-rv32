@@ -1,0 +1,6 @@
+# Non-quad mode 0. No device callback or status register update is needed.
+#: fn spi_flash_common_set_io_mode [p] in a0: int(p)
+#:   borrow p ↦ bytes[20] ro {16: int(0)}
+#:   where 4 | p, p ≠ 0
+#:   out a0: int(0)
+#:   stack 48
