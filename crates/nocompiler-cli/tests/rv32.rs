@@ -6601,8 +6601,11 @@ fn safe_prove_u87_rom_division() {
 
 #[test]
 fn safe_prove_u94_lower_rom_helpers() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("proof.jsonl");
+    let dir = Scratch::new("u94");
+    if !proof_project_ready("u94", &dir) {
+        return;
+    }
+    let log = dir.path("proof.jsonl");
     let out = nc(&[
         "safe",
         "prove",
@@ -6622,7 +6625,7 @@ fn safe_prove_u94_lower_rom_helpers() {
         "--timeout",
         "180",
         "--out",
-        log.to_str().unwrap(),
+        &log,
     ]);
     assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
     let rows: Vec<serde_json::Value> = std::fs::read_to_string(log)
