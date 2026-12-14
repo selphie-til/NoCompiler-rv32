@@ -12,6 +12,12 @@ fn html(doc: &Value) -> String {
     let mut page = String::from(
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>RV32 verification</title><style>body{font:16px/1.5 system-ui;color:#142e43;background:#f5f8fa;margin:4%}h1{letter-spacing:-.04em}table{background:white;border-collapse:collapse;width:100%}td,th{text-align:left;padding:10px;border-bottom:1px solid #dde5ec;vertical-align:top}th{background:#18354b;color:white}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}b{display:inline-block;background:#dcece8;padding:8px;margin:4px}input{padding:10px;margin:12px 0}</style><h1>RV32 verification</h1>",
     );
+    write!(
+        page,
+        "<p>Roots: {}</p>",
+        escape(doc["roots"].as_str().unwrap())
+    )
+    .unwrap();
     for (status, count) in doc["counts"].as_object().unwrap() {
         write!(page, "<b>{} · {count}</b>", escape(status)).unwrap();
     }
@@ -125,6 +131,13 @@ pub(super) fn write(
     }
     doc["static_cycles"] = json!(analysis::cycles(&input.nodes));
     doc["blockers"] = analysis::summary(&rows);
+    doc["roots"] = json!(if input.args.rom_roots {
+        "rom"
+    } else if input.args.function.is_empty() {
+        "firmware"
+    } else {
+        "selected"
+    });
     doc["schema"] = json!(1);
     doc["mode"] = json!(if input.args.prove { "prove" } else { "check" });
     doc["counts"] = json!(counts);

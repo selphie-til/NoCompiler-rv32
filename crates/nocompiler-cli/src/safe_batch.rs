@@ -33,6 +33,9 @@ pub struct Args {
     /// Select a root by name (repeatable). Defaults to every firmware entry.
     #[arg(long)]
     function: Vec<String>,
+    /// Select only the pinned ROM implementation entries as roots.
+    #[arg(long, requires = "rom", conflicts_with = "function")]
+    rom_roots: bool,
     /// Synthesize missing annotations and resolve uniquely typed indirect calls.
     #[arg(long)]
     infer: bool,
@@ -78,9 +81,12 @@ fn variant(s: &str) -> Result<(String, String)> {
     let (root, family) = s.split_once('=').ok_or("expected ROOT=SUFFIX")?;
     if root.is_empty()
         || family.is_empty()
-        || !family
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        || family.split('.').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        })
     {
         return Err("invalid variant".into());
     }
@@ -161,15 +167,37 @@ impl Input<'_> {
         }
         let rom = name.starts_with("rom:");
         if let Some(dir) = &self.args.ann_dir {
-            let mut paths = vec![dir.join(format!("{bare}.ann"))];
+            let mut paths = Vec::new();
+            // A firmware contract is not a fallback for a namesake in ROM.
+            if !rom
+                || !self.args.rom_roots
+                || !self
+                    .nodes
+                    .iter()
+                    .any(|n| n.name == bare || n.aliases.iter().any(|a| a == bare))
+            {
+                paths.push(dir.join(format!("{bare}.ann")));
+            }
             if rom {
                 paths.insert(0, dir.join(format!("{bare}.rom.ann")));
             }
             if let Some((_, suffix)) = self.args.variant.iter().find(|(n, _)| n == root) {
-                paths.insert(0, dir.join(format!("{bare}.{suffix}.ann")));
-                if rom {
-                    paths.insert(0, dir.join(format!("{bare}.{suffix}.rom.ann")));
+                // For "all-fd.tail8", try the most specific family first,
+                // then the common tail8 contract of the ROM dependency.
+                let mut variants = Vec::new();
+                let mut family = suffix.as_str();
+                loop {
+                    if rom {
+                        variants.push(dir.join(format!("{bare}.{family}.rom.ann")));
+                    }
+                    variants.push(dir.join(format!("{bare}.{family}.ann")));
+                    let Some((_, tail)) = family.split_once('.') else {
+                        break;
+                    };
+                    family = tail;
                 }
+                variants.extend(paths);
+                paths = variants;
             }
             for path in paths {
                 match fs::read_to_string(&path) {
@@ -543,7 +571,7 @@ fn execute(args: &Args) -> Result<bool> {
     }
     for (id, node) in input.nodes.iter().enumerate() {
         let skip = if args.function.is_empty() {
-            node.name.starts_with("rom:")
+            node.name.starts_with("rom:") != args.rom_roots
         } else {
             !roots.contains(&id)
         };
@@ -637,6 +665,45 @@ fn execute(args: &Args) -> Result<bool> {
             selected = Contracts::from([(node.name.clone(), text)]);
             result = Ok(());
         }
+        // A variant can make only some callees dead. Try the root and
+        // explicitly annotated direct calls before reporting a missing
+        // transitive dependency. Recheck their original code as a closed set.
+        if result.is_err()
+            && !input.family(&node.name).is_empty()
+            && node.issue.is_none()
+            && input.repairs.is_empty()
+        {
+            let mut trial = Contracts::new();
+            for name in std::iter::once(&node.name).chain(&node.deps) {
+                if let Ok(options) = input.candidates(&node.name, name)
+                    && let Some(text) = options.first()
+                    && input
+                        .catalog
+                        .lock()
+                        .unwrap()
+                        .get(&(input.family(&node.name), name.clone()))
+                        .is_some_and(|source| source.supplied.is_some())
+                {
+                    trial.insert(name.clone(), text.clone());
+                }
+            }
+            if trial.contains_key(&node.name)
+                && trial.len() > 1
+                && rv32::check_set_rom(
+                    input.elf,
+                    input.rom,
+                    &trial
+                        .iter()
+                        .map(|(n, t)| (n.as_str(), t.as_str()))
+                        .collect::<Vec<_>>(),
+                    &[],
+                )
+                .is_ok_and(|set| set.members.iter().all(|m| m.outcome.accepted()))
+            {
+                selected = trial;
+                result = Ok(());
+            }
+        }
         let mut row = json!({"function":node.name,"entry":format!("{:#010x}",node.entry),"aliases":node.aliases,
             "direct":node.deps,"omitted_cyclic_dependencies":cut_input.is_some(),"annotations":selected,"result":"checked"});
         let family = input.family(&node.name);
@@ -713,7 +780,7 @@ fn execute(args: &Args) -> Result<bool> {
         rows.push(row);
     }
     if rows.is_empty() {
-        return Err("no firmware entries".into());
+        return Err("no matching entries".into());
     }
     for n in input.repairs.keys().filter(|n| !used_repairs.contains(*n)) {
         eprintln!("safe batch: unused repair for {n}");

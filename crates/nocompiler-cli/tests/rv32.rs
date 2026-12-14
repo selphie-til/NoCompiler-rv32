@@ -6399,3 +6399,143 @@ fn batch_u71_selects_a_rom_variant_for_the_caller() {
         std::fs::read_to_string(fixture_ann("memset.tail8.rom")).unwrap()
     );
 }
+
+#[test]
+fn batch_rom_roots_are_separate_from_firmware() {
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    std::fs::copy(fixture_ann("__ashrdi3"), tmp.path().join("__ashrdi3.ann")).unwrap();
+    let args = ["safe", "batch", &elf, "--ann-dir", dir, "--rom-roots"];
+    assert!(!nc(&args).status.success());
+    let mut cmd = args.to_vec();
+    cmd.extend(["--rom", &rom]);
+    let out = nc(&cmd);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["roots"], "rom");
+    let rows = doc["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|r| r["function"].as_str().unwrap().starts_with("rom:"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["function"] == "rom:__ashrdi3" && r["result"] == "checked")
+    );
+    cmd.extend(["--function", "nc_sum"]);
+    assert!(!nc(&cmd).status.success());
+}
+
+#[test]
+fn batch_rechecks_variant_closures() {
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let dir = std::path::Path::new(&elf)
+        .parent()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let args = [
+        "safe",
+        "batch",
+        &elf,
+        "--rom",
+        &rom,
+        "--ann-dir",
+        dir,
+        "--function",
+        "fstat",
+        "--variant",
+    ];
+    let mut cmd = args.to_vec();
+    cmd.extend([
+        "fstat=all-fd.tail8",
+        "--function",
+        "xQueueReceiveFromISR",
+        "--variant",
+        "xQueueReceiveFromISR=empty",
+    ]);
+    let out = nc(&cmd);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["roots"], "selected");
+    for (name, ann) in [
+        ("_fstat_r", "_fstat_r.all-fd.tail8"),
+        ("rom:memset", "memset.tail8.rom"),
+        ("xQueueReceiveFromISR", "xQueueReceiveFromISR.empty"),
+    ] {
+        let text = std::fs::read_to_string(fixture_ann(ann)).unwrap();
+        assert!(
+            doc["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["annotations"][name] == text)
+        );
+    }
+    for invalid in ["fstat=..", "fstat=tail8.", "fstat=a..b", "fstat=../tail8"] {
+        let mut cmd = args.to_vec();
+        cmd.push(invalid);
+        assert!(stderr(&nc(&cmd)).contains("invalid variant"));
+    }
+}
+
+#[test]
+#[ignore = "kernel check of both ROM division routines requires a large memory budget"]
+fn safe_prove_u87_rom_division() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("proof.jsonl");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &fixture_elf(),
+        "--rom",
+        &rom_elf(),
+        "--function",
+        "rtc_time_us_to_slowclk",
+        "--ann",
+        &fixture_ann("rtc_time_us_to_slowclk"),
+        "--function",
+        "rom:__udivdi3",
+        "--ann",
+        &fixture_ann("__udivdi3.rom"),
+        "--function",
+        "rom:__umoddi3",
+        "--ann",
+        &fixture_ann("__umoddi3.rom"),
+        "--mem",
+        "64G",
+        "--timeout",
+        "600",
+        "--out",
+        log.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let mut names = Vec::new();
+    for line in std::fs::read_to_string(log).unwrap().lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["result"], "proved");
+        assert_eq!(
+            row["axioms"],
+            serde_json::json!(["propext", "Classical.choice", "Quot.sound"])
+        );
+        assert!(
+            row.get("assumes")
+                .is_none_or(|v| v.as_array().unwrap().is_empty())
+        );
+        names.push(row["function"].as_str().unwrap().to_owned());
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "__call___udivdi3",
+            "__call___umoddi3",
+            "rom:__udivdi3",
+            "rom:__umoddi3",
+            "rtc_time_us_to_slowclk"
+        ]
+    );
+}
