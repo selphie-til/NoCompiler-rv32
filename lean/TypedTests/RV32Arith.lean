@@ -51,7 +51,7 @@ def ruleTable : List (Instr × Effect) :=
    (.rop .sub 10 11 12, .write 10 (.sub 11 12)),
    (.rop .sll 10 11 12, .write 10 (.sll 11 12)),
    (.rop .slt 10 11 12, .write 10 .bool),
-   (.rop .sltu 10 11 12, .write 10 .bool),
+   (.rop .sltu 10 11 12, .write 10 (.sltu 11 12)),
    (.rop .srl 10 11 12, .write 10 (.srl 11 12)),
    (.rop .and 10 11 12, .write 10 (.and 11 12)),
    (.rop .mul 10 11 12, .write 10 (.mul 11 12)),
@@ -106,6 +106,14 @@ example : (Form.and 10 15).tyx (withA5 100) 30 = (v30, [.le (.lit 0) v30, .le v3
   decide +kernel
 -- ... with no constant: an unknown word
 example : (Form.and 10 11).tyx T0 30 = (v30, wordFacts 30) := by decide +kernel
+
+-- The window must describe this operand pair in this order.
+def byteShift : Ty := { T0 with facts := [srlByteFact x y] }
+example : (Form.srl 10 11).tyx byteShift 30 = (v30, below v30 256) := by decide +kernel
+example : (Form.srl 11 10).tyx byteShift 30 = (v30, wordFacts 30) := by decide +kernel
+example : (Form.sltu 15 10).tyx (withA5 255) 30 =
+    (v30, sltu255Fact 30 x :: boolFacts 30) := by decide +kernel
+example : (Form.sltu 15 10).tyx (withA5 254) 30 = (v30, boolFacts 30) := by decide +kernel
 
 -- `srli` and `srl`: below 2^(32 - amount)
 example : (Form.srli 10 4#5).tyx T0 30 = (v30, below v30 (2 ^ 28)) := by decide +kernel

@@ -314,8 +314,21 @@ fn regs(rs: &[(u8, Lin)]) -> String {
     format!("[{}]", v.join(", "))
 }
 
+// Formula stores normalized differences. Restore the syntactic shape that
+// Form.tyx recognizes, but only for an exact match of the full disjunction.
+fn point_fact(f: &Formula) -> String {
+    if let Formula::Or(rows) = f
+        && let [Formula::And(first), _, _, _] = rows.as_slice()
+        && let [Formula::Eq(k), Formula::Ge(d), _] = first.as_slice()
+        && super::check::srl_byte_fact(d, k).as_ref() == Some(f)
+    {
+        return format!("(NoCompiler.RV32.srlByteFact {} {})", iexpr(d), iexpr(k));
+    }
+    format!("({})", constr(f))
+}
+
 fn ty(t: &Ty) -> String {
-    let facts: Vec<String> = t.facts.iter().map(|f| format!("({})", constr(f))).collect();
+    let facts: Vec<String> = t.facts.iter().map(point_fact).collect();
     let slots: Vec<String> = t
         .slots
         .iter()

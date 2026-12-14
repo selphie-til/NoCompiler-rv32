@@ -509,6 +509,7 @@ pub enum Form {
     Remu(u8, u8),
     /// 0 or 1: the signed and unsigned comparisons.
     Bool,
+    Sltu(u8, u8),
     /// No linear form: an unknown word.
     Any,
 }
@@ -590,7 +591,8 @@ pub fn effect(i: &Instr) -> Effect {
         Instr::ROp(ROp::Add, rd, rs1, rs2) => w(rd, F::Add(rs1.0, rs2.0)),
         Instr::ROp(ROp::Sub, rd, rs1, rs2) => w(rd, F::Sub(rs1.0, rs2.0)),
         Instr::ROp(ROp::Sll, rd, rs1, rs2) => w(rd, F::Sll(rs1.0, rs2.0)),
-        Instr::ROp(ROp::Slt | ROp::Sltu, rd, _, _) => w(rd, F::Bool),
+        Instr::ROp(ROp::Slt, rd, _, _) => w(rd, F::Bool),
+        Instr::ROp(ROp::Sltu, rd, a, b) => w(rd, F::Sltu(a.0, b.0)),
         Instr::ROp(ROp::Xor | ROp::Sra | ROp::Or, rd, _, _) => w(rd, F::Any),
         Instr::ROp(ROp::Srl, rd, rs1, rs2) => w(rd, F::Srl(rs1.0, rs2.0)),
         Instr::ROp(ROp::And, rd, rs1, rs2) => w(rd, F::And(rs1.0, rs2.0)),
@@ -892,6 +894,20 @@ fn remu_ty(a: Option<Lin>, x: Var, c: i128) -> Typed {
     ))
 }
 
+/// The four unsigned windows used by RV32 libgcc to index its byte table.
+/// The Lean emitter reconstructs the same proposition before kernel checking.
+pub(super) fn srl_byte_fact(d: &Lin, k: &Lin) -> Option<Formula> {
+    let mut rows = Vec::new();
+    for shift in [0, 8, 16, 24] {
+        rows.push(Formula::and(vec![
+            Formula::eq(k, &Lin::konst(shift))?,
+            Formula::Ge(d.clone()),
+            Formula::lt(d, &Lin::konst(256 << shift))?,
+        ]));
+    }
+    Some(Formula::or(rows))
+}
+
 /// The type of the written value and the facts about the fresh variable `x` that it uses
 /// (`Form.tyx`). A linear form has no facts. `None` on arithmetic overflow.
 fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
@@ -900,8 +916,16 @@ fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
     }
     match form {
         Form::Srli(_, sh) => below_ty(x, 1i128 << (32 - sh)),
-        Form::Srl(_, rs2) => match lit_of(s.reg(rs2)) {
+        Form::Srl(rs1, rs2) => match lit_of(s.reg(rs2)) {
             Some(c) => below_ty(x, 1i128 << (32 - c.rem_euclid(32))),
+            None if s
+                .reg(rs1)
+                .zip(s.reg(rs2))
+                .and_then(|(d, k)| srl_byte_fact(&d, &k))
+                .is_some_and(|f| s.facts.contains(&f)) =>
+            {
+                below_ty(x, 256)
+            }
             None => any_ty(x),
         },
         Form::Andi(rs1, imm) => mask_ty(s.reg(rs1), x, i128::from(imm).rem_euclid(TWO32)),
@@ -914,12 +938,31 @@ fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
             Some(c) => remu_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
             None => any_ty(x),
         },
-        Form::Bool => {
+        Form::Bool | Form::Sltu(..) => {
             let v = Lin::var(x);
-            Some((
-                v.clone(),
-                vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(1))?],
-            ))
+            let mut facts = vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(1))?];
+            if let Form::Sltu(a, b) = form
+                && lit_of(s.reg(a)).is_some_and(|n| n.rem_euclid(TWO32) == 255)
+                && let Some(d) = s.reg(b)
+            {
+                let limit = Lin::konst(255);
+                let window = Formula::and(vec![
+                    Formula::Ge(d.clone()),
+                    Formula::lt(&d, &Lin::konst(TWO32))?,
+                ]);
+                facts.insert(
+                    0,
+                    Formula::or(vec![
+                        Formula::negate(window),
+                        Formula::and(vec![Formula::Eq(v.clone()), Formula::le(&d, &limit)?]),
+                        Formula::and(vec![
+                            Formula::eq(&v, &Lin::konst(1))?,
+                            Formula::lt(&limit, &d)?,
+                        ]),
+                    ]),
+                );
+            }
+            Some((v, facts))
         }
         _ => any_ty(x),
     }

@@ -196,6 +196,7 @@ inductive Form
   | srli (rs1 : Reg) (sh : BitVec 5)
   /-- `rs1 % rs2` unsigned (`rs1` when `rs2` is 0). -/
   | remu (rs1 rs2 : Reg)
+  | sltu (rs1 rs2 : Reg)
   /-- 0 or 1: the signed and unsigned comparisons. -/
   | bool
   /-- No linear form: an unknown word. -/
@@ -247,7 +248,7 @@ def Instr.effect : Instr → Effect
   | .rop .sub rd rs1 rs2 => .write rd (.sub rs1 rs2)
   | .rop .sll rd rs1 rs2 => .write rd (.sll rs1 rs2)
   | .rop .slt rd _ _ => .write rd .bool
-  | .rop .sltu rd _ _ => .write rd .bool
+  | .rop .sltu rd rs1 rs2 => .write rd (.sltu rs1 rs2)
   | .rop .xor rd _ _ => .write rd .any
   | .rop .srl rd rs1 rs2 => .write rd (.srl rs1 rs2)
   | .rop .sra rd _ _ => .write rd .any
@@ -341,6 +342,29 @@ def remuTy (a : Option IExpr) (x : Var) (c : Nat) : IExpr × List Constr :=
   | some k => lowTy a x k
   | none => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit (c - 1))])
 
+/-- The four cases for normalizing a divisor to an unsigned byte by a logical right shift. -/
+def srlByteFact (d k : IExpr) : Constr :=
+  -- This form avoids a product of cases when checking the bound on
+  -- incoming edges. Distributing the negation of four triples is costly.
+  let limit (shift bound : Int) :=
+    Constr.or (.not (.eq k (.lit shift))) (.lt d (.lit bound))
+  .and (.le (.lit 0) d) (.and
+    (.or (.eq k (.lit 0)) (.or (.eq k (.lit 8)) (.or (.eq k (.lit 16)) (.eq k (.lit 24)))))
+    (.and (limit 0 256) (.and (limit 8 65536) (.and (limit 16 16777216) (limit 24 4294967296)))))
+
+def hasSrlByteFact (S : Ty) (rs1 rs2 : Reg) : Bool :=
+  match S.reg rs1, S.reg rs2 with
+  | some d, some k => decide (srlByteFact d k ∈ S.facts)
+  | _, _ => false
+
+def boolFacts (x : Var) : List Constr := [.le (.lit 0) (.var x), .le (.var x) (.lit 1)]
+
+/-- The result of comparing 255 with the unsigned representative of `d`. -/
+def sltu255Fact (x : Var) (d : IExpr) : Constr :=
+  .or (.not (.and (.le (.lit 0) d) (.lt d (.lit (2 ^ 32)))))
+    (.or (.and (.eq (.var x) (.lit 0)) (.le d (.lit 255)))
+      (.and (.eq (.var x) (.lit 1)) (.lt (.lit 255) d)))
+
 /-- The type of the written value and the facts about the fresh variable `x` that it uses
     (`x` is not a variable of the point's type). A linear form has no facts. -/
 def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
@@ -349,10 +373,13 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
   | none =>
     match form with
     | .srli _ sh => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - sh.toNat)))])
-    | .srl _ rs2 =>
+    | .srl rs1 rs2 =>
       match litOf (S.reg rs2) with
       | some c => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - (c % 32).toNat)))])
-      | none => (.var x, wordFacts x)
+      | none =>
+        if hasSrlByteFact S rs1 rs2 then
+          (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit 256)])
+        else (.var x, wordFacts x)
     | .andi rs1 imm => maskTy (S.reg rs1) x (imm.toInt % 2 ^ 32).toNat
     | .and rs1 rs2 =>
       match litOf (S.reg rs2), litOf (S.reg rs1) with
@@ -363,7 +390,12 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
       match litOf (S.reg rs2) with
       | some c => remuTy (S.reg rs1) x (c % 2 ^ 32).toNat
       | none => (.var x, wordFacts x)
-    | .bool => (.var x, [.le (.lit 0) (.var x), .le (.var x) (.lit 1)])
+    | .sltu rs1 rs2 =>
+      match litOf (S.reg rs1), S.reg rs2 with
+      | some c, some d =>
+        (.var x, if c % 2 ^ 32 = 255 then sltu255Fact x d :: boolFacts x else boolFacts x)
+      | _, _ => (.var x, boolFacts x)
+    | .bool => (.var x, boolFacts x)
     | _ => (.var x, wordFacts x)
 
 /-- `lo ≤ e < lo + 2^32`: a register of type `e` reads as `e` itself in the window from `lo`
@@ -748,14 +780,23 @@ def edgeRename (S t : Ty) : Option Subst :=
     let x ← actual.asVar
     if x == y then none else some [(y, actual)]
 
+-- When two register parameters change, try the full substitution before
+-- asking arithmetic to prove facts with one parameter still unbound.
+def simpleRename (S t : Ty) (θ : Subst) : Bool :=
+  t.regs.all fun (r, e) =>
+    match e.asVar with
+    | none => true
+    | some y => θ.any (·.1 == y) || S.reg r == some e
+
 /-- Check the edge; heuristic substitutions are re-checked by the edge rules. -/
 def edge (k : Option Nat) (S : Ty) (k' : Nat) : Bool :=
   match f.tyAt k' with
   | none => false
   | some t =>
     f.edgeId k S t k' ||
-    (edgeRename S t).any (fun θ => f.edgeOk0 k S t k' θ) ||
-    f.edgeOk k S t k' (f.edgeSubst k S t k')
+    (edgeRename S t).any (fun θ => simpleRename S t θ && f.edgeOk0 k S t k' θ) ||
+    f.edgeOk k S t k' (f.edgeSubst k S t k') ||
+    (edgeRename S t).any (fun θ => f.edgeOk0 k S t k' θ)
 
 /-! ### The rules -/
 

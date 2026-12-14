@@ -240,7 +240,7 @@ theorem writeTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     ∃ ι', Holds f ι0 (f.writeTy S rd form) (s.setReg rd v) ι' ∧ ∀ x < f.fresh, ι' x = ι x := by
   have hx1 : S.maxVar < f.freshAt S := by unfold Fn.freshAt; omega
   have hx2 : f.fresh ≤ f.freshAt S := by unfold Fn.freshAt; omega
-  obtain ⟨t, hv', hf⟩ := Form.sound (regsFresh_of_holds h hx1) hv
+  obtain ⟨t, hv', hf⟩ := Form.sound (regsFresh_of_holds h hx1) h.facts hv
   have h' := h.fresh hx1 hx2 hpf hgv t
   unfold Fn.writeTy
   refine ⟨setVal ι (f.freshAt S) t, (h'.setReg rd hne hv').addFacts hf, fun y hy => ?_⟩

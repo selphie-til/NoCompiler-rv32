@@ -484,14 +484,15 @@ theorem edge_sound {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat}
   · cases he
   · rename_i S' hS'
     simp only [Bool.or_eq_true, Option.any_eq_true] at he
-    rcases he with (hid | ⟨θ, _, hθ⟩) | he
+    rcases he with ((hid | ⟨θ, _, hθ⟩) | he) | ⟨θ, _, hθ⟩
     · refine ⟨S', [], hS', ?_⟩
       apply (Bool.or_eq_true _ _).mpr
       left
       simp only [Fn.edgeId, Fn.edgeOkWith, Bool.and_eq_true] at hid
       simp only [Fn.edgeOk0, Fn.edgeOkWith, Bool.and_eq_true]
       exact ⟨⟨⟨⟨hid.1.1.1.1, hid.1.1.1.2⟩, by simp [Fn.sub, hid.1.1.2]⟩, hid.1.2⟩, hid.2⟩
-    · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl hθ)⟩
+    · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl (Bool.and_eq_true _ _ |>.mp hθ).2)⟩
     · exact ⟨S', _, hS', he⟩
+    · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl hθ)⟩
 
 end NoCompiler.RV32

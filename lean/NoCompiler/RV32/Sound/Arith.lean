@@ -127,6 +127,7 @@ def Form.Writes (form : Form) (s : State) (v : Word) : Prop :=
   | .and rs1 rs2 => v = s.reg rs1 &&& s.reg rs2
   | .srli rs1 sh => v = s.reg rs1 >>> sh.toNat
   | .remu rs1 rs2 => v = rvRemu (s.reg rs1) (s.reg rs2)
+  | .sltu rs1 rs2 => v = bool32 ((s.reg rs1).ult (s.reg rs2))
   | .bool => v.toNat ≤ 1
   | .any => True
 
@@ -242,6 +243,7 @@ theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
   | and rs1 rs2 => simp [Form.ty] at he
   | srli rs1 sh => simp [Form.ty] at he
   | remu rs1 rs2 => simp [Form.ty] at he
+  | sltu rs1 rs2 => simp [Form.ty] at he
   | bool => simp [Form.ty] at he
   | any => simp [Form.ty] at he
 
@@ -383,7 +385,53 @@ theorem remuTy_sound {ι : Val} {u w v : Word} {c : Nat} (hv : v = rvRemu u w) (
 
 /-- A form's type and facts describe the word it writes, for some value of the fresh variable `x`
     (which the type of no register mentions). -/
+private theorem srlByte_sound {ι : Val} {u n : Word} {d k : IExpr}
+    (hd : HasInt ι u d) (hk : HasInt ι n k) (hf : (srlByteFact d k).holds ι) :
+    (u >>> (n.toNat % 32)).toNat < 256 := by
+  simp only [srlByteFact, Constr.holds, Constr.eval, Constr.lt, IExpr.eval_add, IExpr.eval_lit,
+    Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hf
+  unfold HasInt at hd hk
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hu := u.isLt
+  obtain ⟨hlo, cases, h0, h8, h16, h24⟩ := hf
+  simp at h0 h8 h16 h24
+  have hn : n.toNat = (k.eval ι).toNat := by omega
+  rw [hn]
+  rcases cases with he | he | he | he <;> rw [he] <;>
+    first
+    | change u.toNat / 1 < 256; omega
+    | change u.toNat / 256 < 256; omega
+    | change u.toNat / 65536 < 256; omega
+    | change u.toNat / 16777216 < 256; omega
+
+private theorem boolFacts_sound {ι : Val} {x : Var} {v : Word} (hv : v.toNat ≤ 1) :
+    ∀ p ∈ boolFacts x, p.holds (setVal ι x v.toNat) := by
+  intro p hp
+  simp only [boolFacts, List.mem_cons, List.not_mem_nil, or_false] at hp
+  have hv' : (v.toNat : Int) ≤ 1 := by exact_mod_cast hv
+  rcases hp with rfl | rfl <;>
+    simp [Constr.holds, Constr.eval, setVal, IExpr.eval_var, IExpr.eval_lit, hv']
+
+private theorem sltu255_sound {ι : Val} {x : Var} {u n : Word} {d : IExpr}
+    (hu : u.toNat = 255)
+    (hd : HasInt (setVal ι x (bool32 (u.ult n)).toNat) n d) :
+    (sltu255Fact x d).holds (setVal ι x (bool32 (u.ult n)).toNat) := by
+  simp only [sltu255Fact, Constr.holds, Constr.eval, Constr.lt, IExpr.eval_add, IExpr.eval_lit,
+    IExpr.eval_var, Bool.or_eq_true, Bool.and_eq_true,
+    decide_eq_true_eq]
+  unfold HasInt at hd
+  by_cases h : u.toNat < n.toNat
+  · have hb : u.ult n = true := by simp [BitVec.ult, h]
+    simp [hb, bool32] at hd
+    simp [hb, bool32, setVal]
+    omega
+  · have hb : u.ult n = false := by simp [BitVec.ult, h]
+    simp [hb, bool32] at hd
+    simp [hb, bool32, setVal]
+    omega
+
 theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s ι x)
+    (hs : ∀ p ∈ S.facts, p.holds ι)
     {form : Form} {v : Word} (hv : form.Writes s v) :
     ∃ t : Int, HasInt (setVal ι x t) v (form.tyx S x).1 ∧
       ∀ p ∈ (form.tyx S x).2, p.holds (setVal ι x t) := by
@@ -407,7 +455,27 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
     | srl rs1 rs2 =>
       dsimp only
       cases hc : litOf (S.reg rs2) with
-      | none => exact ⟨_, any_sound ι x v⟩
+      | none =>
+        by_cases h : hasSrlByteFact S rs1 rs2 = true
+        · simp only [h, ite_true]
+          have hb : v.toNat < 256 := by
+            unfold hasSrlByteFact at h
+            split at h
+            · rename_i d k hd hk
+              have he : setVal ι x (ι x) = ι := by
+                funext y
+                by_cases hy : y = x <;> simp_all [setVal]
+              rw [hv]
+              exact srlByte_sound (by simpa only [he] using hr' (ι x) _ _ hd)
+                (by simpa only [he] using hr' (ι x) _ _ hk) (hs _ (of_decide_eq_true h))
+            · contradiction
+          refine ⟨v.toNat, setVal_hasInt ι x v, fun p hp => ?_⟩
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+          rcases hp with rfl | rfl <;>
+            simp [Constr.holds, Constr.eval, Constr.lt, setVal, IExpr.eval_var, IExpr.eval_lit,
+              IExpr.eval_add] <;> omega
+        · simp only [h, Bool.false_eq_true, ite_false]
+          exact ⟨_, any_sound ι x v⟩
       | some c =>
         have hl := hasInt_lit_toNat (hasInt_of_litOf (hr' 0) hc)
         have hm : (s.reg rs2).toNat % 32 = (c % 32).toNat := by omega
@@ -443,13 +511,22 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
       | some c =>
         have hl := hasInt_lit_toNat (hasInt_of_litOf (hr' 0) hc)
         exact remuTy_sound hv hl (fun e he t => hr' t _ e he)
-    | bool =>
+    | sltu rs1 rs2 =>
+      change v = bool32 ((s.reg rs1).ult (s.reg rs2)) at hv
+      subst v
       dsimp only
-      refine ⟨v.toNat, setVal_hasInt ι x v, fun p hp => ?_⟩
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-      have hv' : (v.toNat : Int) ≤ 1 := by exact_mod_cast hv
-      rcases hp with rfl | rfl <;>
-        simp [Constr.holds, Constr.eval, setVal, IExpr.eval, IExpr.var, IExpr.lit] <;> omega
+      split
+      · rename_i c d hc hd
+        split
+        · rename_i h255
+          refine ⟨_, setVal_hasInt ι x _, fun p hp => ?_⟩
+          rcases List.mem_cons.mp hp with rfl | hp
+          · have hl := hasInt_lit_toNat (hasInt_of_litOf (hr' 0) hc)
+            exact sltu255_sound (by rw [hl, h255]; decide) (hr' _ _ _ hd)
+          · exact boolFacts_sound (bool32_le _) p hp
+        · exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
+      · exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
+    | bool => exact ⟨_, setVal_hasInt ι x _, boolFacts_sound hv⟩
     | addi _ _ => exact ⟨_, any_sound ι x v⟩
     | add _ _ => exact ⟨_, any_sound ι x v⟩
     | slli _ _ => exact ⟨_, any_sound ι x v⟩
