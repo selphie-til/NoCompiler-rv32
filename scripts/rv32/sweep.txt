@@ -373,3 +373,4 @@ __ffsdi2.rom proved
 crc16_le.rom proved
 crc32_le.rom proved_may_loop
 esp_crc8.rom proved_may_loop
+memspi_host_read_data_slicer.rom proved
