@@ -1,0 +1,5 @@
+# ROM 0x400253e6. Indices 0, 1 and 6 select UART0, UART1 and UART2. No device progress assumed.
+#: fn uart_serial_rx_intr_enable [x]
+#:   in a0: int(x)
+#:   where (0 ≤ x ≤ 1) ∨ x = 6
+#:   stack 16

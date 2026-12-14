@@ -1,0 +1,5 @@
+# ROM 0x400387ee. Indices 0, 1 and 6 select UART0, UART1 and UART2. No device progress assumed.
+#: partial fn uart_hal_rxfifo_rst [x]
+#:   in a0: int(x)
+#:   where (0 ≤ x ≤ 1) ∨ x = 6
+#:   stack 16

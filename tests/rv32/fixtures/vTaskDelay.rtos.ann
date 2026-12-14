@@ -1,0 +1,14 @@
+# A zero-tick delay is a scheduler yield. Positive delays enqueue the
+# current task on a delayed list and use a different path.
+#: partial fn vTaskDelay []
+#:   in a0: int(0)
+#:   global port_uxInterruptNesting ro
+#:   global port_xSchedulerRunning rw
+#:   global xPortSwitchFlag rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global reason rw
+#:   stack 64
+
+[at .LvTaskDelay_a]
+#: join where false

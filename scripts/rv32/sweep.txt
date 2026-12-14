@@ -312,3 +312,61 @@ esp_mspi_pin_reserve proved_may_loop esp_gpio_reserve.mspi __atomic_fetch_or_8.m
 __udivdi3.rom proved
 __umoddi3.rom proved
 __fixdfdi.rom proved __ashldi3
+uart_serial_rx_intr_disable.rom proved uart_hal_clr_intsts_mask.rom uart_hal_disable_intr_mask.rom
+uart_serial_rx_intr_enable.rom proved uart_hal_clr_intsts_mask.rom uart_hal_enable_intr_mask.rom
+__ffssi2.rom proved
+__clzsi2.rom proved
+__ctzsi2.rom proved
+isalnum.rom proved
+isalpha.rom proved
+isblank.rom proved
+iscntrl.rom proved
+isdigit.rom proved
+islower.rom proved
+isgraph.rom proved
+isprint.rom proved
+ispunct.rom proved
+isspace.rom proved
+isupper.rom proved
+tolower.rom proved
+toupper.rom proved
+uart_ll_update.rom proved_may_loop
+uart_hal_clr_intsts_mask.rom proved
+uart_hal_enable_intr_mask.rom proved
+uart_hal_disable_intr_mask.rom proved
+uart_hal_enable_autobaud.rom proved_may_loop uart_ll_update.rom
+uart_hal_disable_autobaud.rom proved_may_loop uart_ll_update.rom
+uart_hal_enable_glitch_filter.rom proved
+uart_hal_set_glitch_filter.rom proved
+uart_hal_txfifo_rst.rom proved_may_loop uart_ll_update.rom
+uart_hal_rxfifo_rst.rom proved_may_loop uart_ll_update.rom
+uart_hal_set_rx_stop_err.rom proved_may_loop uart_ll_update.rom
+uart_hal_clk_set_div.rom proved_may_loop uart_ll_update.rom
+uart_hal_set_parity.rom proved_may_loop uart_ll_update.rom
+uart_hal_set_stop_bits_num.rom proved_may_loop uart_ll_update.rom
+uart_hal_set_data_bits_num.rom proved_may_loop uart_ll_update.rom
+uart_hal_set_rxfifo_trigger.rom proved
+uart_hal_get_fsm_status.rom proved
+prvCopyDataToQueue.rtos proved
+prvUnlockQueue.rtos proved_may_stop vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+vTaskDelay.rtos proved_may_loop vPortYield esp_crosscore_int_send_yield vPortYieldFromISR esp_crosscore_int_send vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+vTaskPriorityDisinheritAfterTimeout.rtos proved
+xQueueGenericReset.rtos proved_may_loop vListInitialise vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+xQueueGenericCreateStatic.rtos proved_may_loop xQueueGenericReset.rtos vListInitialise vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+xQueueGenericSend.rtos proved_may_stop xTaskGetSchedulerState vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+xTaskPriorityDisinherit.rtos proved_may_loop
+spiflash_end_default.device proved
+phy_read_sar_dout.rom proved
+tsf_hal_get_tbtt_interval.rom proved
+gpio_pad_select_gpio.rom proved
+gpio_pad_set_drv.rom proved
+gpio_pad_pullup.rom proved
+gpio_pad_pulldown.rom proved
+gpio_pad_input_enable.rom proved
+gpio_pad_input_disable.rom proved
+__mulsi3.rom proved_may_loop
+__muldi3.rom proved_may_loop
+__udivsi3.rom proved_may_loop
+__clzdi2.rom proved
+__ctzdi2.rom proved
+__ffsdi2.rom proved

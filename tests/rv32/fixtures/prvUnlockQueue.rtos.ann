@@ -1,0 +1,23 @@
+# Unlock a queue outside a queue set with no waiting senders or receivers.
+# Both lock counters may have pending activity. The caller keeps the
+# event-list counts and queue-set pointer stable throughout the call.
+#: fn prvUnlockQueue [q]
+#:   in a0: int(q)
+#:   borrow q ↦ bytes[76] rw {16: int(0), 36: int(0), 72: int(0)}
+#:   where 4 | q, 0 < q < 4294967296
+#:   where q + 76 ≤ 0x4080904c ∨ 0x40809054 ≤ q
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack 32
+
+[at .LprvUnlockQueue_18]
+#: inv [] decreases 0
+
+[at .LprvUnlockQueue_3c]
+#: join
+
+[at .LprvUnlockQueue_56]
+#: inv [] decreases 0
+
+[at .LprvUnlockQueue_62]
+#: join

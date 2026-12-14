@@ -1,0 +1,8 @@
+# ROM 0x400386b0. Indices 0, 1 and 6 select UART0, UART1 and UART2. No device progress assumed.
+#: partial fn uart_ll_update [x]
+#:   in a0: int(x)
+#:   where (0 ≤ x ≤ 1) ∨ x = 6
+#:   stack 0
+
+[at .Luart_ll_update_c]
+#: inv [] a0: int(1610612736 + 4096*x), a4: int(1610612888 + 4096*x)

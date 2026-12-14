@@ -1,0 +1,9 @@
+# ROM 0x4002f47e. All 32-bit inputs. Only the lookup bound is specified.
+#: fn __ffssi2 [x]
+#:   in a0: int(x)
+#:   global __clz_tab ro
+#:   where 0 ≤ x < 4294967296
+#:   stack 0
+
+[at .L__ffssi2_18]
+#: join [d,k] a0: int(d), a5: int(k) where (k = 0 ∧ 0 ≤ d ∧ d < 256) ∨ (k = 8 ∧ 0 ≤ d ∧ d < 65536) ∨ (k = 16 ∧ 0 ≤ d ∧ d < 16777216) ∨ (k = 24 ∧ 0 ≤ d ∧ d < 4294967296)

@@ -1,0 +1,11 @@
+# Optional output word. Supply four aligned writable bytes for a non-null destination.
+#: fn tsf_hal_get_tbtt_interval [p,n]
+#:   in a1: int(p)
+#:   borrow p ↦ bytes[n] rw
+#:   where (p = 0 ∧ n = 0) ∨ (p ≠ 0 ∧ n = 4 ∧ 4 | p)
+#:   stack 0
+
+[at .Ltsf_hal_get_tbtt_interval_24]
+#: join a1: int(p) where p ≠ 0
+[at .Ltsf_hal_get_tbtt_interval_2a]
+#: join

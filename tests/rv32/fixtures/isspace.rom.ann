@@ -1,0 +1,6 @@
+# ROM 0x4003641e. EOF (-1) and every unsigned byte index the 257-byte _ctype_ table.
+#: fn isspace [x]
+#:   in a0: int(x)
+#:   global _ctype_ ro
+#:   where -1 ≤ x ≤ 255
+#:   stack 0

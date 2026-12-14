@@ -1,0 +1,10 @@
+# ROM 0x40034f6a. All input words. No arithmetic result specified.
+#: partial fn __muldi3 [] stack 0
+[at .L__muldi3_a]
+#: inv []
+[at .L__muldi3_24]
+#: join
+[at .L__muldi3_3a]
+#: join
+[at .L__muldi3_42]
+#: join

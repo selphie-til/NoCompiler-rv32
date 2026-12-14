@@ -1,0 +1,12 @@
+# ROM 0x40034fc0. All input words. No arithmetic result specified.
+#: partial fn __udivsi3 [] stack 0
+[at .L__udivsi3_e]
+#: inv []
+[at .L__udivsi3_1c]
+#: inv []
+[at .L__udivsi3_1a]
+#: join
+[at .L__udivsi3_24]
+#: join
+[at .L__udivsi3_2a]
+#: join

@@ -1,0 +1,8 @@
+# Four peripheral word reads produce eight halfword stores. No device writes.
+#: fn phy_read_sar_dout [p] in a0: int(p)
+#:   borrow p ↦ bytes[16] rw
+#:   where 2 | p, p + 16 < 4294967296
+#:   stack 0
+
+[at .Lphy_read_sar_dout_10]
+#: inv [i] a3: int(0x600a081c + 4*i), a4: int(0x600a082c), a0: int(p + 4*i) where 0 ≤ i < 4 decreases 4-i

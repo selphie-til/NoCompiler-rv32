@@ -1,0 +1,12 @@
+# Enqueue one token for an ordinary semaphore. A non-null pcHead identifies
+# the semaphore path and a zero item size means there are no payload bytes.
+# The caller owns the queue header while updating the token count.
+#: fn prvCopyDataToQueue [q]
+#:   in a0: int(q)
+#:   borrow q ↦ bytes[68] rw {0: int(q), 64: int(0)}
+#:   where 4 | q, 0 < q < 4294967296
+#:   out a0: int(0)
+#:   stack 16
+
+[at .LprvCopyDataToQueue_1a]
+#: join

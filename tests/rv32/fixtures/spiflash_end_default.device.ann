@@ -1,0 +1,8 @@
+# The flash OS end hook is optional. For a handle with no OS hook table, the
+# function passes the operation result through unchanged.
+#: fn spiflash_end_default [p,r]
+#:   in a0: int(p), a1: int(r)
+#:   borrow p ↦ bytes[12] ro {8: int(0)}
+#:   where 4 ∣ p, 0 < p < 4294967296, 0 ≤ r < 4294967296
+#:   out a0: int(r)
+#:   stack 0

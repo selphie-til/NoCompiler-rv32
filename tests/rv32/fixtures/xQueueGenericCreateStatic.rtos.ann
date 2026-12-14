@@ -1,0 +1,22 @@
+# Create a static queue using caller-owned control storage. A zero item size
+# uses the control block as the head address. Positive sizes use the supplied
+# storage address. The function does not access payload storage during creation.
+#: partial fn xQueueGenericCreateStatic [q, n, w, p]
+#:   in a0: int(n), a1: int(w), a2: int(p), a3: int(q)
+#:   borrow q ↦ bytes[84] rw
+#:   where 4 | q, n ≠ 0
+#:   where q + 84 ≤ 0x4080904c ∨ 0x40809054 ≤ q
+#:   where (w = 0 ∧ p = 0) ∨ (w ≠ 0 ∧ p ≠ 0)
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out a0: int(q)
+#:   stack 96
+
+[at .LxQueueGenericCreateStatic_6]
+#: inv []
+
+[at .LxQueueGenericCreateStatic_1c]
+#: inv [] a0: int(n), a1: int(w), a2: int(p), a3: int(q)
+
+[at .LxQueueGenericCreateStatic_34]
+#: join a0: int(n), a1: int(w), a3: int(q)

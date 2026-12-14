@@ -1,0 +1,14 @@
+# Initialise a new, exclusively owned queue header, including both event lists.
+# a1 is the FreeRTOS xNewQueue flag. Reset of a live queue may wake a waiter.
+#: partial fn xQueueGenericReset [q]
+#:   in a0: int(q), a1: int(1)
+#:   borrow q ↦ bytes[76] rw
+#:   where 4 | q
+#:   where q + 76 ≤ 0x4080904c ∨ 0x40809054 ≤ q
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out a0: int(1)
+#:   stack 48
+
+[at .LxQueueGenericReset_8]
+#: inv []
