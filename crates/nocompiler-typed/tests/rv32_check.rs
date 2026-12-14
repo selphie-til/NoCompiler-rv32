@@ -763,6 +763,42 @@ fn the_slot_filter_alone_refuses_the_read_after_sp_is_lowered_again() {
 
 const CALLEE: &str = "esp_system_get_time_resolution";
 
+#[test]
+fn stack_slot_misses_globals_but_has_no_fixed_order_relative_to_them() {
+    let mut fns = vec![
+        ("__retarget_lock_close", ann("__retarget_lock_close.libc")),
+        ("_lock_close", ann("_lock_close.libc")),
+    ];
+    fns.extend(named(&[
+        "vPortEnterCritical",
+        "vPortExitCritical",
+        "vPortClearInterruptMaskFromISR",
+    ]));
+    assert!(
+        set_of(&fns)
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    fns[1].1 = mutate(&fns[1].1, " ∨ 0x40809054 ≤ p", "");
+    let (name, rule, offset, _) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule, offset),
+        ("__retarget_lock_close", Rule::Call, Some(8))
+    );
+}
+
+#[test]
+fn pow5_table_copy_needs_all_four_output_words() {
+    for name in ["__double_computePow5", "__double_computeInvPow5"] {
+        let text = ann(&format!("{name}.digit"));
+        assert!(run(name, &text).unwrap().outcome.accepted());
+        let (_, rejects, _) = rejected(name, &mutate(&text, "bytes[16]", "bytes[15]"));
+        assert!(rejects.iter().any(|(rule, _)| *rule == Rule::Store));
+    }
+}
+
 fn set_of(fns: &[(&str, String)]) -> Result<SetChecked, SetError> {
     let pairs: Vec<(&str, &str)> = fns.iter().map(|(n, a)| (*n, a.as_str())).collect();
     check_set(&elf(), &pairs)
