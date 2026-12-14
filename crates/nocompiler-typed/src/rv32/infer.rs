@@ -42,7 +42,7 @@ use crate::target::Target;
 use nocompiler_rv::rv32::Decoded;
 use nocompiler_rv::rv32_elf::Code;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Rejects = Vec<Reject>;
 
@@ -668,13 +668,17 @@ fn build_tails(
     // every edge `succs` gives, so no edge of the record leaves them (`tailsClosed`).
     let insn_at: BTreeMap<usize, &Decoded> = insns.iter().map(|(k, d)| (*k, d)).collect();
     let calls = super::scan_calls(code.body, size);
-    let reach = |j: usize| -> BTreeSet<usize> {
+    let reach = |j: usize, dead_edges: &BTreeSet<(usize, usize)>| -> BTreeSet<usize> {
         let mut seen = BTreeSet::new();
         let mut todo = vec![j];
         while let Some(x) = todo.pop() {
             let Some(d) = insn_at.get(&x) else { continue };
             if seen.insert(x) {
-                todo.extend(succ_all(x, d));
+                todo.extend(
+                    succ_all(x, d)
+                        .into_iter()
+                        .filter(|y| !dead_edges.contains(&(x, *y))),
+                );
                 // Include the fall-through chain of a forward jump table in the
                 // rank proposal. The checker validates every actual target.
                 if matches!(d.instr, nocompiler_rv::rv32::Instr::Jalr(rd,..) if rd.0==0)
@@ -689,31 +693,38 @@ fn build_tails(
         }
         seen
     };
-    let mut tails: Vec<Vec<usize>> = Vec::new();
-    for (k, d) in &insns {
-        for j in succ_targets(*k, d) {
-            if j > *k || loops.iter().any(|l| l.head == j) {
-                continue;
-            }
-            let c = reach(j);
-            let t: Vec<usize> = c.iter().copied().collect();
-            if !c.contains(k) && !tails.contains(&t) {
-                tails.push(t);
+    let propose_tails = |loops: &[Loop], dead_edges: &BTreeSet<(usize, usize)>| {
+        let mut tails: Vec<Vec<usize>> = Vec::new();
+        for (k, d) in &insns {
+            for j in succ_targets(*k, d) {
+                if j > *k || loops.iter().any(|l| l.head == j) || dead_edges.contains(&(*k, j)) {
+                    continue;
+                }
+                let c = reach(j, dead_edges);
+                let t: Vec<usize> = c.iter().copied().collect();
+                if !c.contains(k) && !tails.contains(&t) {
+                    tails.push(t);
+                }
             }
         }
-    }
-    // the order the types are made in: the rank's (`Fn.rk`), outside more tails first, then by
-    // index, so that every edge but a loop's goes to a later point
-    let mut order: Vec<usize> = insns.iter().map(|(k, _)| *k).collect();
-    order.sort_by_key(|k| {
-        let inside: Vec<bool> = tails.iter().map(|t| t.contains(k)).collect();
-        (inside, *k)
-    });
-    let pos: BTreeMap<usize, usize> = order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
-    let later = |k: usize, kp: usize| match (pos.get(&k), pos.get(&kp)) {
-        (Some(a), Some(b)) => b > a,
-        _ => kp > k,
+        tails
     };
+    let rank_order = |tails: &[Vec<usize>]| {
+        let mut order: Vec<usize> = insns.iter().map(|(k, _)| *k).collect();
+        order.sort_by_key(|k| {
+            let inside: Vec<bool> = tails.iter().map(|t| t.contains(k)).collect();
+            (inside, *k)
+        });
+        order
+    };
+    let tails = propose_tails(&loops, &BTreeSet::new());
+    let has_unranked_edge = insns.iter().any(|(k, d)| {
+        succ_targets(*k, d).into_iter().any(|j| {
+            j <= *k
+                && !loops.iter().any(|l| l.head == j)
+                && !tails.iter().any(|t| t.contains(&j) && !t.contains(k))
+        })
+    });
 
     let fresh = names.len() as u32;
     let f0 = Fn {
@@ -735,7 +746,7 @@ fn build_tails(
     };
     // (U20b) the stop the instruction at a live point `k` of type `ty` goes to, if any: the shape
     // and the conditions of `stopOk`, with the table for `stops`
-    let stop_of = |k: usize, ty: &Ty, d: &Decoded| -> Option<(u32, String)> {
+    let stop_of = |f0: &Fn, k: usize, ty: &Ty, d: &Decoded| -> Option<(u32, String)> {
         let linked = match d.instr {
             nocompiler_rv::rv32::Instr::Jal(rd, _) | nocompiler_rv::rv32::Instr::Jalr(rd, _, _) => {
                 rd.0 == 0 || rd.0 == 1
@@ -757,15 +768,40 @@ fn build_tails(
     // a join) a slot is kept when every forward edge agrees on it; a slot that a backward edge
     // does not bring back unchanged (the loop stores over it, or raises sp past it) is dropped
     // from the head, and the pass runs again.
-    let pass = |dropped: &BTreeMap<usize, BTreeSet<i128>>| {
+    let pass = |f0: &Fn,
+                dropped: &BTreeMap<usize, BTreeSet<i128>>,
+                assumed_dead: &BTreeSet<(usize, usize)>,
+                discover: bool| {
+        let order = rank_order(&f0.tails);
+        let mut pending: VecDeque<_> = order.into();
+        let mut visited = BTreeSet::new();
+        let mut deferred = 0;
+        let mut dead_edges = BTreeSet::new();
         let mut errs: Rejects = Vec::new();
         let mut incoming: BTreeMap<usize, Vec<Ty>> = BTreeMap::new();
         incoming.entry(0).or_default().push(f0.init_ty());
+        for &(_, target) in assumed_dead {
+            incoming.entry(target).or_default().push(Ty::bottom());
+        }
         let mut backs: Vec<(usize, Ty)> = Vec::new();
         let mut types: Vec<(usize, Ty)> = Vec::new();
         let mut stops: BTreeMap<u32, String> = BTreeMap::new();
         let mut failed_edges = BTreeMap::new();
-        for k in &order {
+        while let Some(k) = pending.pop_front() {
+            let k = &k;
+            if discover
+                && deferred < pending.len()
+                && !incoming
+                    .get(k)
+                    .is_some_and(|inc| inc.iter().any(|ty| !ty.is_bottom()))
+            {
+                pending.push_back(*k);
+                deferred += 1;
+                continue;
+            }
+            deferred = 0;
+            visited.insert(*k);
+            let later = |_: usize, kp: usize| !visited.contains(&kp);
             let d = insn_at[k];
             let inc = incoming.remove(k).unwrap_or_default();
             // the edges from dead types (U11) do not weaken the type here; a point that only
@@ -803,7 +839,7 @@ fn build_tails(
                         Some(l) => writes(l.head, l.last),
                         None => BTreeSet::new(),
                     };
-                    annotated_ty(&f0, r, &inc, &written, dropped.get(k))
+                    annotated_ty(f0, r, &inc, &written, dropped.get(k))
                 }
                 None => match inc.as_slice() {
                     [one] => one.clone(),
@@ -878,7 +914,7 @@ fn build_tails(
                 }
             }
             // (U20b) a stop ends the path: the instruction after a call is reached by no edge from it
-            if let Some((t, n)) = stop_of(*k, &ty, d) {
+            if let Some((t, n)) = stop_of(f0, *k, &ty, d) {
                 stops.insert(t, n);
                 let next = k + usize::from(d.len) / 2;
                 if matches!(effect(&d.instr), Effect::Call) && later(*k, next) {
@@ -896,10 +932,18 @@ fn build_tails(
                 match f0.succs_with_frame(*k, &ty, d, false, frame_target) {
                     Ok(outs) => {
                         let branch = matches!(effect(&d.instr), Effect::Branch(..));
+                        let mut live_targets = BTreeSet::new();
                         for (kp, sp) in outs {
                             // a branch whose facts contradict the type's: the edge is never
                             // taken (`edgeOk` accepts it, U11)
                             let dead = branch && f0.dead(&sp);
+                            if discover && branch {
+                                if dead {
+                                    dead_edges.insert((*k, kp));
+                                } else {
+                                    live_targets.insert(kp);
+                                }
+                            }
                             if later(*k, kp) {
                                 incoming.entry(kp).or_default().push(if dead {
                                     Ty::bottom()
@@ -909,6 +953,9 @@ fn build_tails(
                             } else if !dead {
                                 backs.push((kp, sp));
                             }
+                        }
+                        for kp in live_targets {
+                            dead_edges.remove(&(*k, kp));
                         }
                     }
                     // a call that has no type after it (no such callee, a parameter with no
@@ -925,30 +972,48 @@ fn build_tails(
             types.push((*k, ty));
         }
         types.sort_by_key(|(k, _)| *k);
-        (types, backs, errs, stops)
+        (types, backs, errs, stops, dead_edges)
     };
-    let mut dropped: BTreeMap<usize, BTreeSet<i128>> = BTreeMap::new();
-    let mut round = 0;
-    let (types, stops) = loop {
-        let (types, backs, errs, stops) = pass(&dropped);
-        if !errs.is_empty() {
-            return Err(errs);
-        }
-        let mut changed = false;
-        for (h, after) in &backs {
-            let Some((_, head)) = types.iter().find(|(k, _)| k == h) else {
-                continue;
-            };
-            for (c, e) in &head.slots {
-                if after.slots.iter().find(|(d, _)| d == c).map(|(_, x)| x) != Some(e) {
-                    changed |= dropped.entry(*h).or_default().insert(*c);
+    let infer = |f0: &Fn, assumed_dead: &BTreeSet<(usize, usize)>| {
+        let mut dropped: BTreeMap<usize, BTreeSet<i128>> = BTreeMap::new();
+        for round in 1..=8 {
+            let (types, backs, errs, stops, _) = pass(f0, &dropped, assumed_dead, false);
+            if !errs.is_empty() {
+                return Err(errs);
+            }
+            let mut changed = false;
+            for (h, after) in &backs {
+                let Some((_, head)) = types.iter().find(|(k, _)| k == h) else {
+                    continue;
+                };
+                for (c, e) in &head.slots {
+                    if after.slots.iter().find(|(d, _)| d == c).map(|(_, x)| x) != Some(e) {
+                        changed |= dropped.entry(*h).or_default().insert(*c);
+                    }
                 }
             }
+            if !changed || round == 8 {
+                return Ok((types, stops));
+            }
         }
-        round += 1;
-        if !changed || round >= 8 {
-            break (types, stops);
+        unreachable!()
+    };
+    // A branch contradicted by the entry contract can make a syntactic cycle
+    // acyclic. Probe by delaying points with no live input, then infer afresh
+    // in the proposed rank order. The checker validates every live edge.
+    let mut f0 = f0;
+    let empty = BTreeSet::new();
+    let (types, stops) = match infer(&f0, &empty) {
+        Err(original) if has_unranked_edge => {
+            let (_, _, _, _, dead_edges) = pass(&f0, &BTreeMap::new(), &empty, true);
+            let tails = propose_tails(&f0.loops, &dead_edges);
+            if tails == f0.tails {
+                return Err(original);
+            }
+            f0.tails = tails;
+            infer(&f0, &dead_edges)?
         }
+        result => result?,
     };
     Ok(Fn {
         types,
@@ -1136,6 +1201,32 @@ mod tests {
 
     fn var(n: u32) -> Lin {
         Lin::var(Var(n))
+    }
+
+    #[test]
+    fn a_dead_branch_exposes_a_backward_tail_with_saved_registers() {
+        let code = Code {
+            base: 0x4200_0000,
+            halves: vec![
+                0x0113, 0xff01, // addi sp, sp, -16
+                0x2623, 0x0081, // sw s0, 12(sp)
+                0x0413, 0x0005, // mv s0, a0
+                0x006f, 0x0100, // jump to +28
+                0x1663, 0x0004, // +16: bnez s0, +28
+                0x2403, 0x00c1, // lw s0, 12(sp)
+                0x006f, 0x0080, // jump to +32
+                0xf06f, 0xff5f, // +28: jump back to +16
+                0x0113, 0x0101, // +32: addi sp, sp, 16
+                0x8067, 0x0000, // ret
+            ],
+        };
+        let f = unpruned(&code, "f", "#: fn f [] in a0: int(0) stack 16");
+        let outcome = f.check(&code);
+        assert!(outcome.accepted(), "{:?}", outcome.rejects);
+
+        let ann = ann::parse("#: fn f [x] in a0: int(x) stack 16", "f").unwrap();
+        let accepted = build(&code, "f", &ann).is_ok_and(|f| f.check(&code).accepted());
+        assert!(!accepted);
     }
 
     #[test]
