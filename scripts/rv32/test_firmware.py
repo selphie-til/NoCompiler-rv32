@@ -3,7 +3,7 @@
 import unittest
 
 import sweep
-from firmware import index, plan
+from firmware import include_u106, index, plan
 
 
 class FirmwareTests(unittest.TestCase):
@@ -40,6 +40,17 @@ class FirmwareTests(unittest.TestCase):
         root = "prvNotifyQueueSetContainer.sched"
         with self.assertRaisesRegex(ValueError, "reference case"):
             plan([root], {root: ("proved_may_loop", [])}, {"prvNotifyQueueSetContainer": [4]}, {})
+
+    def test_new_heap_contract_does_not_add_a_second_entry(self):
+        import csv
+        with (sweep.ROOT / "docs/rv32/u106-firmware.tsv").open(encoding="utf8", newline="") as f:
+            names = {r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")}
+        seen = {}
+        sets = sweep.cases()
+        include_u106(sets, names, seen)
+        self.assertEqual(len(seen), 10)
+        with self.assertRaisesRegex(ValueError, "already counted"):
+            plan(["heap_caps_malloc.port"], sets, names, seen)
 
     def test_excluded(self):
         for root, result, deps in [

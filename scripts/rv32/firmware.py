@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import os
@@ -60,15 +61,36 @@ def plan(roots, sets, names, seen):
     return pending
 
 
+def include_u106(sets, names, seen):
+    """Carry forward the ten published proofs and exclude aliases of their addresses."""
+    with (sweep.ROOT / "docs/rv32/u106-firmware.tsv").open(encoding="utf8", newline="") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    pending = plan([row["root"] for row in rows], sets, names, seen)
+    if len(pending) != 10:
+        raise ValueError("incomplete U106 baseline")
+    for row in rows:
+        root = row["root"]
+        entry = int(row["entry"], 16)
+        if (pending.pop(entry, None) != root or sweep.symbol(root) != row["function"]
+                or sets[root][0] != row["result"]
+                or (sweep.FX / (root + ".ann")).read_text(encoding="utf8") != json.loads(row["root_contract"])):
+            raise ValueError(f"U106 baseline mismatch at {root}")
+        seen[entry] = row["result"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("roots", nargs="*", help="sweep.txt roots to prove beyond U100")
     parser.add_argument("--nc", type=Path, default=sweep.ROOT / "target/release/nocompiler")
     parser.add_argument("--mem", default="24G")
+    parser.add_argument("--jobs", type=int, default=1, help="parallel proofs; --mem applies per job")
+    parser.add_argument("--include-u106", action="store_true", help="count the published U106 ledger before new roots")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--ledger", type=Path, help="write new proofs as TSV; must not exist")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.ledger and not args.roots:
         parser.error("--ledger requires at least one additional root")
     args.nc = args.nc.resolve()
@@ -78,8 +100,11 @@ def main():
     cli_sha = sweep.digest([args.nc])
     with (sweep.ROOT / "docs/rv32/u100-firmware.tsv").open(encoding="utf8", newline="") as f:
         entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"), cli_sha)
-    if args.roots:
+    if args.roots or args.include_u106:
         sets = sweep.cases()
+    if args.include_u106:
+        include_u106(sets, names, seen)
+    if args.roots:
         pending = plan(args.roots, sets, names, seen)
         if args.ledger and args.ledger.exists():
             parser.error("ledger already exists")
@@ -93,7 +118,8 @@ def main():
                     ["entry", "function", "result", "root", "root_contract"])
         args.prove = True
         args.rom_sha = report["rom_sha256"]
-        for addr, root in sorted(pending.items()):
+        def prove(item):
+            addr, root = item
             # Resolve the selector on the actual firmware before attributing a proof
             # to a report row. A ROM fallback or an edited report cannot add an entry.
             name = sweep.symbol(root)
@@ -103,15 +129,25 @@ def main():
             if not listing.startswith(f"{name}: {addr:#010x},"):
                 raise ValueError(f"wrong firmware address for {name}")
             status, detail = sweep.run(args, sets, root)
-            if status != sets[root][0]:
-                raise SystemExit(f"{root}: {detail}")
-            print(f"{addr:#010x}\t{root}\t{status}", flush=True)
-            seen[addr] = status
-            ann = (sweep.FX / (root + ".ann")).read_text(encoding="utf8")
-            if args.ledger:
-                with args.ledger.open("a", encoding="utf8", newline="") as f:
-                    csv.writer(f, delimiter="\t", lineterminator="\n").writerow(
-                        [f"{addr:#010x}", name, status, root, json.dumps(ann, ensure_ascii=False)])
+            return addr, root, name, status, detail
+
+        # A single writer keeps the ledger ordered even when proofs finish out of order.
+        failed = []
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for addr, root, name, status, detail in pool.map(prove, sorted(pending.items())):
+                if status != sets[root][0]:
+                    failed.append(root)
+                    print(f"{root}: {detail}", flush=True)
+                    continue
+                print(f"{addr:#010x}\t{root}\t{status}", flush=True)
+                seen[addr] = status
+                ann = (sweep.FX / (root + ".ann")).read_text(encoding="utf8")
+                if args.ledger:
+                    with args.ledger.open("a", encoding="utf8", newline="") as f:
+                        csv.writer(f, delimiter="\t", lineterminator="\n").writerow(
+                            [f"{addr:#010x}", name, status, root, json.dumps(ann, ensure_ascii=False)])
+        if failed:
+            raise SystemExit(f"failed proofs: {', '.join(failed)}")
     rest = [r for addr, r in entries.items() if addr not in seen]
     print("Cumulative including U100:", len(seen), dict(Counter(seen.values())))
     print("Remaining by first diagnostic in input report:",
