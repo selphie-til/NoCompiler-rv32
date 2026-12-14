@@ -333,8 +333,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Rust frontend and integration-test dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends clang jq lld llvm python3 ripgrep z3
+          # These packages come from Ubuntu. Avoid unrelated runner feeds returning HTTP 403.
+          apt_args=(-o Acquire::Retries=2)
+          if [[ -s /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            apt_args+=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          fi
+          sudo apt-get "${apt_args[@]}" update -q
+          sudo apt-get "${apt_args[@]}" install -y --no-install-recommends clang jq lld llvm python3 ripgrep z3
           rustup toolchain install nightly-2026-09-17 --component rustc-dev,llvm-tools --target riscv64imac-unknown-none-elf
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
           sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
@@ -376,8 +381,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Rust frontend and integration-test dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends clang jq lld llvm python3 ripgrep z3
+          # These packages come from Ubuntu. Avoid unrelated runner feeds returning HTTP 403.
+          apt_args=(-o Acquire::Retries=2)
+          if [[ -s /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            apt_args+=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          fi
+          sudo apt-get "${apt_args[@]}" update -q
+          sudo apt-get "${apt_args[@]}" install -y --no-install-recommends clang jq lld llvm python3 ripgrep z3
           rustup toolchain install nightly-2026-09-17 --component rustc-dev,llvm-tools --target riscv64imac-unknown-none-elf
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.1.2/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
           sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
