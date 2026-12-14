@@ -1,6 +1,7 @@
 """A different contract or a second name for one entry is not a new proof."""
 
 import unittest
+from unittest.mock import patch
 
 import sweep
 from firmware import include_ledger, index, plan
@@ -41,23 +42,36 @@ class FirmwareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reference case"):
             plan([root], {root: ("proved_may_loop", [])}, {"prvNotifyQueueSetContainer": [4]}, {})
 
-    def test_new_heap_contract_does_not_add_a_second_entry(self):
+    @patch("sweep.run", return_value=("checked", ""))
+    def test_carried_contracts_are_rechecked_and_not_counted_twice(self, run):
         import csv
         with (sweep.ROOT / "docs/rv32/u106-firmware.tsv").open(encoding="utf8", newline="") as f:
             names = {r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")}
         seen = {}
         sets = sweep.cases()
-        include_ledger(sets, names, seen, 106, 10)
+        include_ledger(sets, names, seen, 106, 10, "nc")
         self.assertEqual(len(seen), 10)
         with self.assertRaisesRegex(ValueError, "already counted"):
             plan(["heap_caps_malloc.port"], sets, names, seen)
 
         with (sweep.ROOT / "docs/rv32/u113-firmware.tsv").open(encoding="utf8", newline="") as f:
             names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
-        include_ledger(sets, names, seen, 113, 19)
+        include_ledger(sets, names, seen, 113, 19, "nc")
         self.assertEqual(len(seen), 29)
         with self.assertRaisesRegex(ValueError, "already counted"):
             plan(["regdma_link_get_instance.mode"], sets, names, seen)
+
+        with (sweep.ROOT / "docs/rv32/u116-firmware.tsv").open(encoding="utf8", newline="") as f:
+            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
+        include_ledger(sets, names, seen, 116, 11, "nc")
+        self.assertEqual(len(seen), 40)
+        with self.assertRaisesRegex(ValueError, "already counted"):
+            plan(["xQueueSemaphoreTake.empty"], sets, names, seen)
+
+        self.assertEqual(run.call_count, 40)
+        run.return_value = ("FAIL", "rejected")
+        with self.assertRaisesRegex(ValueError, "U116 regression"):
+            include_ledger(sets, names, {}, 116, 11, "nc")
 
     def test_excluded(self):
         for root, result, deps in [

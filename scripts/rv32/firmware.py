@@ -61,7 +61,7 @@ def plan(roots, sets, names, seen):
     return pending
 
 
-def include_ledger(sets, names, seen, unit, count):
+def include_ledger(sets, names, seen, unit, count, nc):
     """Carry forward the published proofs and exclude aliases of their addresses."""
     with (sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv").open(encoding="utf8", newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
@@ -75,6 +75,11 @@ def include_ledger(sets, names, seen, unit, count):
                 or sets[root][0] != row["result"]
                 or (sweep.FX / (root + ".ann")).read_text(encoding="utf8") != json.loads(row["root_contract"])):
             raise ValueError(f"U{unit} baseline mismatch at {root}")
+        # Batch may have selected a different contract. Replay this exact closure
+        # with the current checker before carrying forward its historical proof.
+        status, detail = sweep.run(argparse.Namespace(nc=nc, prove=False), sets, root)
+        if status != "checked":
+            raise ValueError(f"U{unit} regression at {root}: {detail}")
         seen[entry] = row["result"]
 
 
@@ -87,6 +92,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=1, help="parallel proofs; --mem applies per job")
     parser.add_argument("--include-u106", action="store_true", help="count the published U106 ledger before new roots")
     parser.add_argument("--include-u113", action="store_true", help="count both U106 and U113 before new roots")
+    parser.add_argument("--include-u116", action="store_true", help="include all published ledgers through U116")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--ledger", type=Path, help="write new proofs as TSV; must not exist")
     args = parser.parse_args()
@@ -101,12 +107,12 @@ def main():
     cli_sha = sweep.digest([args.nc])
     with (sweep.ROOT / "docs/rv32/u100-firmware.tsv").open(encoding="utf8", newline="") as f:
         entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"), cli_sha)
-    if args.roots or args.include_u106 or args.include_u113:
+    through = 116 if args.include_u116 else 113 if args.include_u113 else 106 if args.include_u106 else 100
+    if args.roots or through > 100:
         sets = sweep.cases()
-    if args.include_u106 or args.include_u113:
-        include_ledger(sets, names, seen, 106, 10)
-    if args.include_u113:
-        include_ledger(sets, names, seen, 113, 19)
+        for unit, count in [(106, 10), (113, 19), (116, 11)]:
+            if unit <= through:
+                include_ledger(sets, names, seen, unit, count, args.nc)
     if args.roots:
         pending = plan(args.roots, sets, names, seen)
         if args.ledger and args.ledger.exists():
