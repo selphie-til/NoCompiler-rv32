@@ -65,6 +65,9 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
             uses_objects |= address.terms.is_empty()
                 || (address.terms.len() == 1 && address.terms.contains_key(&iteration));
         }
+        if let (Some(state), Some(access)) = (state, node.access()) {
+            uses_objects |= state.access_range(access).is_some();
+        }
     }
     let gp_addr = if uses_gp
         || loop_spec.as_ref().is_some_and(|spec| {
@@ -278,7 +281,13 @@ impl Graph {
                 .successors()
                 .filter(|&j| !self.back_edges.contains(&(i, j)))
             {
-                flow.add_edge(j, &after);
+                if node.target != node.next && matches!(node.effect, Effect::Branch(..)) {
+                    let mut edge = after.clone();
+                    edge.refine_branch(node.effect, node.target == Some(j));
+                    flow.add_edge(j, &edge);
+                } else {
+                    flow.add_edge(j, &after);
+                }
             }
         }
         flow
@@ -533,6 +542,7 @@ struct State {
     regs: [Option<Lin>; 32],
     slots: BTreeMap<i128, Lin>,
     ranges: BTreeMap<u8, (i128, i128)>,
+    nonzero: BTreeSet<Var>,
 }
 
 impl State {
@@ -541,6 +551,7 @@ impl State {
             regs: Default::default(),
             slots: BTreeMap::new(),
             ranges: BTreeMap::new(),
+            nonzero: BTreeSet::new(),
         };
         state.regs[0] = Some(Lin::konst(0));
         for (&v, &r) in args {
@@ -564,16 +575,20 @@ impl State {
 
     fn merge(&mut self, other: &Self) {
         for r in 1..32 {
-            if self.reg(r).is_some() && self.reg(r) == other.reg(r) {
-                continue;
-            }
             let range = self.constant_range(r).zip(other.constant_range(r));
-            self.set(r, None);
+            if self.reg(r) != other.reg(r) {
+                self.set(r, None);
+            }
+            self.ranges.remove(&r);
             if let Some(((a, b), (c, d))) = range {
-                self.ranges.insert(r, (a.min(c), b.max(d)));
+                let merged = (a.min(c), b.max(d));
+                if self.constant_range(r) != Some(merged) {
+                    self.ranges.insert(r, merged);
+                }
             }
         }
         self.slots.retain(|k, v| other.slots.get(k) == Some(v));
+        self.nonzero.retain(|v| other.nonzero.contains(v));
     }
 
     fn constant_range(&self, r: u8) -> Option<(i128, i128)> {
@@ -586,6 +601,75 @@ impl State {
 
     fn address(&self, r: u8, offset: i32) -> Option<Lin> {
         self.reg(r)?.add_const(i128::from(offset))
+    }
+
+    fn refine_branch(&mut self, effect: Effect, taken: bool) {
+        if let Some(var) = self.null_test(effect)
+            && matches!(effect, Effect::Branch(BrOp::Bne, ..)) == taken
+        {
+            self.nonzero.insert(var);
+        }
+        // The selected edge implies left + delta <= right in unsigned order.
+        let (left, right, delta) = match (effect, taken) {
+            (Effect::Branch(BrOp::Bltu, a, b, _), true)
+            | (Effect::Branch(BrOp::Bgeu, a, b, _), false) => (a, b, 1),
+            (Effect::Branch(BrOp::Bgeu, a, b, _), true)
+            | (Effect::Branch(BrOp::Bltu, a, b, _), false) => (b, a, 0),
+            _ => return,
+        };
+        let (lo_left, hi_left) = self.constant_range(left).unwrap_or((0, WORD_LIMIT - 1));
+        let (lo_right, hi_right) = self.constant_range(right).unwrap_or((0, WORD_LIMIT - 1));
+        let upper = hi_left.min(hi_right - delta);
+        let lower = lo_right.max(lo_left + delta);
+        if left != right && lo_left <= upper && lower <= hi_right {
+            if upper < hi_left {
+                self.ranges.insert(left, (lo_left, upper));
+            }
+            if lower > lo_right {
+                self.ranges.insert(right, (lower, hi_right));
+            }
+        }
+    }
+
+    fn null_test(&self, effect: Effect) -> Option<Var> {
+        let Effect::Branch(BrOp::Beq | BrOp::Bne, a, b, _) = effect else {
+            return None;
+        };
+        [(a, b), (b, a)].into_iter().find_map(|(value, zero)| {
+            if self.reg(zero).and_then(Lin::as_const) == Some(0) {
+                self.reg(value).and_then(Lin::as_var)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn access_range(&self, access: Access) -> Option<(i128, i128)> {
+        let (low, high) = self.constant_range(access.base)?;
+        let offset = i128::from(access.offset);
+        let low = low + offset;
+        let high = high + offset + access.width;
+        (0 <= low && high <= WORD_LIMIT).then_some((low, high))
+    }
+
+    fn form_range(&self, form: Form) -> Option<(i128, i128)> {
+        let (low, high) = match form {
+            Form::Addi(r, n) => {
+                let (low, high) = self.constant_range(r)?;
+                (low + i128::from(n), high + i128::from(n))
+            }
+            Form::Add(a, b) => {
+                let (a_low, a_high) = self.constant_range(a)?;
+                let (b_low, b_high) = self.constant_range(b)?;
+                (a_low + b_low, a_high + b_high)
+            }
+            Form::Slli(r, n) => {
+                let (low, high) = self.constant_range(r)?;
+                (low << n, high << n)
+            }
+            _ => return None,
+        };
+        (0 <= low && high < WORD_LIMIT).then_some((low, high))
     }
 
     fn form(&self, form: Form) -> Option<Lin> {
@@ -614,7 +698,14 @@ impl State {
     fn step(&mut self, node: &Node, sp: Var, fields: &Fields) {
         match node.effect {
             Effect::Write(rd, f) => {
+                let range = self.form_range(f);
                 self.set(rd, self.form(f));
+                if rd != 0
+                    && let Some(range) = range
+                    && self.constant_range(rd) != Some(range)
+                {
+                    self.ranges.insert(rd, range);
+                }
                 if rd == SP {
                     if let Some(top) = self.reg(SP).and_then(|e| offset_of(e, sp)) {
                         self.slots.retain(|addr, _| *addr >= top);
@@ -790,20 +881,21 @@ impl Memory<'_> {
         let field_vars: BTreeSet<_> = fields.values().copied().collect();
         let mut used_fields = BTreeSet::new();
         let mut null_tests = BTreeSet::new();
+        let mut unguarded = BTreeSet::new();
         for (i, (node, state)) in self.graph.nodes.iter().zip(&flow.at).enumerate() {
             let Some(state) = state else { continue };
-            if let Effect::Branch(BrOp::Beq | BrOp::Bne, a, b, _) = node.effect {
-                for (a, b) in [(a, b), (b, a)] {
-                    if state.reg(b).and_then(Lin::as_const) == Some(0)
-                        && let Some(v) = state.reg(a).and_then(Lin::as_var)
-                    {
-                        null_tests.insert(v);
-                    }
-                }
-            }
+            null_tests.extend(state.null_test(node.effect));
             let Some(access) = node.access() else {
                 continue;
             };
+            // Use a bounded address only when the whole access fits one ELF
+            // object. A numeric interval alone grants no RAM or MMIO permission.
+            if self.graph.back_edges.is_empty()
+                && let Some((low, high)) = state.access_range(access)
+                && self.add_global_range(&mut contract.globals, low, high, access.write)
+            {
+                continue;
+            }
             let Some(address) = state.address(access.base, access.offset) else {
                 continue;
             };
@@ -867,12 +959,26 @@ impl Memory<'_> {
             }
             let range = contract.borrows.entry(base).or_default();
             range.add(address.konst, stride, access, loop_spec)?;
+            if !state.nonzero.contains(&base) {
+                unguarded.insert(base);
+            }
             if field_vars.contains(&base) {
                 used_fields.insert(base);
             }
         }
-        if contract.borrows.keys().any(|v| null_tests.contains(v)) {
-            return None;
+        for (&base, range) in &mut contract.borrows {
+            if null_tests.contains(&base) {
+                // Even an empty capability must have a valid start at NULL.
+                if with_fields
+                    || !self.graph.back_edges.is_empty()
+                    || unguarded.contains(&base)
+                    || range.low.is_some_and(|low| low < 0)
+                {
+                    return None;
+                }
+                let arg = self.args[&base] - 10;
+                range.nullable_size = Some(names.fresh(&format!("size{arg}")));
+            }
         }
         if with_fields && used_fields.is_empty() {
             return None;
@@ -978,6 +1084,7 @@ impl Memory<'_> {
         for (&base, range) in &contract.borrows {
             vars.insert(base);
             vars.extend(range.fields.values().copied());
+            vars.extend(range.nullable_size);
         }
         let mut affine = Vec::new();
         let mut needs_gp = contract.needs_gp;
@@ -1035,10 +1142,29 @@ impl Memory<'_> {
             let Some(low) = range.low else { continue };
             let start = Lin::var(base).add_const(low).unwrap();
             let size = range.length(low);
+            let alignment = range.alignment.map(|(width, offset)| {
+                let expr = Lin::var(base).add_const(offset).unwrap();
+                format!("{width} | ({})", expr.display(names))
+            });
+            let cap_size = if let Some(v) = range.nullable_size {
+                let v = names.name(v);
+                let base = names.name(base);
+                let size = size.display(names);
+                let aligned = alignment
+                    .as_ref()
+                    .map_or(String::new(), |fact| format!(" ∧ {fact}"));
+                facts.push(format!(
+                    "({base} = 0 ∧ {v} = 0) ∨ ({base} ≠ 0 ∧ {v} = {size}{aligned})"
+                ));
+                v.to_owned()
+            } else {
+                facts.extend(alignment);
+                size.display(names).to_string()
+            };
             let mut cap = format!(
                 "{} ↦ bytes[{}] {}",
                 start.display(names),
-                size.display(names),
+                cap_size,
                 mode(range.write),
             );
             if !range.fields.is_empty() {
@@ -1053,10 +1179,6 @@ impl Memory<'_> {
                 write!(cap, " {{{fields}}}").unwrap();
             }
             borrows.push(cap);
-            if let Some((width, offset)) = range.alignment {
-                let expr = Lin::var(base).add_const(offset).unwrap();
-                facts.push(format!("{width} | ({})", expr.display(names)));
-            }
         }
         if !borrows.is_empty() {
             writeln!(out, "#:   borrow {}", borrows.join(", ")).unwrap();
@@ -1132,6 +1254,7 @@ struct Borrow {
     write: bool,
     alignment: Option<(i128, i128)>,
     fields: BTreeMap<i128, Var>,
+    nullable_size: Option<Var>,
 }
 
 impl Borrow {

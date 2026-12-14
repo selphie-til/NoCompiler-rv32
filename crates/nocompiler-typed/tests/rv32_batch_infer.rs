@@ -151,6 +151,19 @@ fn named_globals_and_gp_from_the_image() {
 }
 
 #[test]
+fn branch_bounded_table_index_uses_the_named_object() {
+    accepted(
+        FIRMWARE,
+        "panic_arch_fill_info",
+        &[
+            "global reason.0 ro",
+            "arg0 ↦ bytes[140] ro",
+            "arg1 ↦ bytes[28] rw",
+        ],
+    );
+}
+
+#[test]
 fn borrow_covers_the_accessed_subrange() {
     let candidate = accepted(
         FIRMWARE,
@@ -318,11 +331,37 @@ fn polling_is_not_turned_into_a_partial_contract() {
 fn null_test_does_not_get_an_unconditional_borrow() {
     // beqz a0,+8; lw a0,0(a0); ret
     let elf = fixture(&[0x0005_0463, 0x0005_2503, 0x0000_8067]);
+    accepted(
+        &elf,
+        "f",
+        &["arg0 ↦ bytes[size0] ro", "arg0 = 0 ∧ size0 = 0"],
+    );
+    assert!(
+        infer(&elf, "f")
+            .unwrap()
+            .iter()
+            .all(|s| !s.contains("borrow") || s.contains("size0 = 0"))
+    );
+}
+
+#[test]
+fn null_guard_does_not_survive_a_join_with_the_null_path() {
+    // beqz a0,+8; nop; lw a0,0(a0); ret
+    let elf = fixture(&[0x0005_0463, 0x0000_0013, 0x0005_2503, 0x0000_8067]);
     assert!(
         infer(&elf, "f")
             .unwrap()
             .iter()
             .all(|s| !s.contains("borrow"))
+    );
+}
+
+#[test]
+fn firmware_null_pointer_uses_an_empty_borrow() {
+    accepted(
+        FIRMWARE,
+        "module_runtime_attach",
+        &["arg0 + 20 ↦ bytes[size0] ro", "arg0 = 0 ∧ size0 = 0"],
     );
 }
 
