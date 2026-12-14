@@ -1,0 +1,5 @@
+# Global GPIO-mask specialization of the interrupt-masked two-word OR.
+#: fn __atomic_fetch_or_8 []
+#:   in a0: int(0x40807338)
+#:   global s_reserved_pin_mask rw
+#:   stack 32

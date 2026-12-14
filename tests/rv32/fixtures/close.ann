@@ -1,0 +1,8 @@
+# In this ELF _close_r and _lseek_r alias the same syscall stub.
+# Every descriptor follows this path and needs the calling thread's errno word.
+#: fn close [p]
+#:   in tp: int(p)
+#:   borrow p |-> bytes[4] rw
+#:   where 4 | p
+#:   stack 48
+#:   out a0: int(-1)

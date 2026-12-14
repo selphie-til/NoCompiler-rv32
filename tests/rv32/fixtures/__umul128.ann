@@ -1,0 +1,7 @@
+# The four input words are unrestricted. The fifth argument points to the
+# aligned two-word output slot used for one half of the 128-bit product.
+#: fn __umul128 [p]
+#:   in a4: int(p)
+#:   borrow p |-> bytes[8] rw
+#:   where 4 | p
+#:   out a0: int, a1: int

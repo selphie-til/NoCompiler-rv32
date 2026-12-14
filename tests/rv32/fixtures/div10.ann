@@ -1,0 +1,6 @@
+# The input occupies a1:a0. The firmware reads the 64-bit multiplication
+# constant in .rodata at 0x42012b10 and gives __umul128 a stack output slot.
+#: fn div10 []
+#:   borrow 0x42012b10 |-> bytes[8] ro
+#:   stack 32
+#:   out a0: int, a1: int

@@ -8,7 +8,7 @@
 #             p := __udivdi3((hi:lo), period); (a1:a0) := (p << 19) + q    -- with the carry
 #       J: restore; sp += 32; ret
 #
-# Safety only. Both callees are ROM functions that the checker cannot check (see `__udivdi3.ann`),
+# Safety only. The U17 regression uses the assumption-only signatures for the two ROM callees,
 # so they are assumed: `--assume __udivdi3=__udivdi3.ann --assume __umoddi3=__umoddi3.ann`, which
 # makes the result `proved_assuming`. They read `__clz_tab`, an object of the ROM image, which this
 # function names too (unit U15b). Two edges reach J (offset 0x36).

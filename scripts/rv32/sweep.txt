@@ -205,7 +205,7 @@ rtc_dig_clk8m_disable proved_may_loop ets_delay_us __call_ets_delay_us
 rtc_dig_clk8m_enable proved_may_loop ets_delay_us __call_ets_delay_us
 rtc_get_reset_reason proved
 rtc_time_get proved
-rtc_time_us_to_slowclk proved_assuming ?__udivdi3 ?__umoddi3 __call___udivdi3 __call___umoddi3
+rtc_time_us_to_slowclk proved __udivdi3.rom __umoddi3.rom __call___udivdi3 __call___umoddi3
 rv_utils_dbgr_is_attached proved
 s_compare_reserved_regions proved
 s_get_cache_state proved
@@ -285,3 +285,30 @@ memcpy.bytes3 proved
 memcpy.elf-sha256 proved
 _fstat_r.tail8 proved rom:memset.tail8.rom __call_memset
 esp_app_get_elf_sha256.elf-sha256 proved esp_app_format_init_elf_sha256.part.0 memcpy.elf-sha256
+__ashrdi3 proved
+__umul128 proved
+heap_bubble_down proved
+div10 proved __umul128
+close proved _lseek_r __errno
+mulShiftAll64 proved __shiftright128 __umul128 __ashldi3 __lshrdi3 __call___ashldi3 __call___lshrdi3
+_fstat_r.all-fd.tail8 proved __errno rom:memset.tail8.rom __call_memset
+fstat proved _fstat_r.all-fd.tail8 __errno rom:memset.tail8.rom __call_memset
+esp_flash_is_quad_mode proved
+uart_hal_write_txfifo proved
+spi_flash_chip_generic_yield.no-yield-hook proved
+regdma_find_module_link_head.empty proved
+regdma_find_module_link_tail.empty proved
+regdma_find_next_module_link_head.empty proved regdma_find_module_link_tail.empty
+regdma_find_prev_module_link_tail.empty proved regdma_find_module_link_head.empty
+regdma_link_get_owner_bitmap.empty proved
+regdma_link_stats.empty proved
+xQueueGiveFromISR.full proved vPortClearInterruptMaskFromISR xPortSetInterruptMaskFromISR
+xQueueReceiveFromISR.empty proved vPortClearInterruptMaskFromISR xPortSetInterruptMaskFromISR
+shared_intr_isr.empty proved_may_stop vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
+__atomic_fetch_or_8.mspi proved vPortClearInterruptMaskFromISR xPortSetInterruptMaskFromISR
+esp_gpio_reserve.mspi proved __atomic_fetch_or_8.mspi vPortClearInterruptMaskFromISR xPortSetInterruptMaskFromISR
+esp_mspi_get_io.mspi proved_may_stop
+esp_mspi_pin_reserve proved_may_loop esp_gpio_reserve.mspi __atomic_fetch_or_8.mspi vPortClearInterruptMaskFromISR xPortSetInterruptMaskFromISR esp_mspi_get_io.mspi __ashldi3 __call___ashldi3
+__udivdi3.rom proved
+__umoddi3.rom proved
+__fixdfdi.rom proved __ashldi3

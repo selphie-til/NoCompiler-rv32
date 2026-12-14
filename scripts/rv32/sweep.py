@@ -31,9 +31,11 @@ def digest(files):
 def symbol(stem):
     # Variant suffixes are part of the fixture name, not the ELF symbol.
     # Keep dotted ELF names intact (including GCC's .part.0).
+    if stem.endswith(".all-fd.tail8"):
+        return stem.removesuffix(".all-fd.tail8")
     base, _, suffix = stem.removesuffix(".rom").rpartition(".")
     if suffix in {"variant", "short", "zero", "aligned16", "blocks16", "tail8",
-                  "bytes3", "elf-sha256"}:
+                  "bytes3", "elf-sha256", "empty", "full", "mspi", "no-yield-hook"}:
         return base
     if stem.endswith(".rom"):
         return "rom:" + stem[:-4]

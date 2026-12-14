@@ -1,0 +1,8 @@
+# Empty-queue receive in an ISR. The queue is borrowed exclusively with respect
+# to concurrent mutation. This specialization requires a non-null output pointer
+# but never accesses the destination or the optional wake flag.
+#: fn xQueueReceiveFromISR [q, b]
+#:   in a0: int(q), a1: int(b)
+#:   borrow q ↦ bytes[60] ro {56: int(0)}
+#:   where 4 ∣ q, q ≠ 0, 0 < b < 4294967296
+#:   stack 48

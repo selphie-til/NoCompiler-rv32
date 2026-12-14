@@ -1,0 +1,12 @@
+# ESP32-C61 rev 1.0 ROM at 0x4002f1cc. No memory access and no shift
+# count restriction. The contract does not specify the arithmetic result.
+#: fn __ashrdi3 [lo, hi, n]
+#:   in     a0: int(lo), a1: int(hi), a2: int(n)
+#:   out    a0: int, a1: int
+#:   stack  0
+
+[at .L__ashrdi3_18]
+#: join a0: int, a4: int
+
+[at .L__ashrdi3_1a]
+#: join a0: int, a1: int

@@ -1,0 +1,72 @@
+# ESP32-C61 rev 1.0 ROM. All divisor words, including zero. The four
+# shift windows bound each index into the 256-byte __clz_tab. No table
+# contents or arithmetic result assumed. Safety and return only.
+#: fn __udivdi3 [lo, hi, dlo, dhi]
+#:   in     a0: int(lo), a1: int(hi), a2: int(dlo), a3: int(dhi)
+#:   where 0 ≤ dlo < 4294967296, 0 ≤ dhi < 4294967296
+#:   global __clz_tab ro
+#:   out    a0: int, a1: int
+#:   stack  0
+
+[at .L__udivdi3_28]
+#: join [d,k] a2: int(d), a3: int(k), a4: int(0x4003b140) where (k = 0 ∧ 0 ≤ d ∧ d < 256) ∨ (k = 8 ∧ 0 ≤ d ∧ d < 65536) ∨ (k = 16 ∧ 0 ≤ d ∧ d < 16777216) ∨ (k = 24 ∧ 0 ≤ d ∧ d < 4294967296)
+
+[at .L__udivdi3_32]
+#: join
+
+[at .L__udivdi3_50]
+#: join
+
+[at .L__udivdi3_88]
+#: join
+
+[at .L__udivdi3_ba]
+#: join
+
+[at .L__udivdi3_be]
+#: join
+
+[at .L__udivdi3_d8]
+#: join [d] a6: int(d), a4: int(0x4003b140), a7: int(0) where 0 ≤ d < 4294967296
+
+[at .L__udivdi3_e8]
+#: join [d,k] a6: int(d), a7: int(k), a4: int(0x4003b140) where (k = 0 ∧ 0 ≤ d ∧ d < 256) ∨ (k = 8 ∧ 0 ≤ d ∧ d < 65536) ∨ (k = 16 ∧ 0 ≤ d ∧ d < 16777216) ∨ (k = 24 ∧ 0 ≤ d ∧ d < 4294967296)
+
+[at .L__udivdi3_f2]
+#: join
+
+[at .L__udivdi3_102]
+#: join a1: int
+
+[at .L__udivdi3_13c]
+#: join a1: int
+
+[at .L__udivdi3_16e]
+#: join a1: int
+
+[at .L__udivdi3_172]
+#: join a1: int
+
+[at .L__udivdi3_1d4]
+#: join
+
+[at .L__udivdi3_20a]
+#: join
+
+[at .L__udivdi3_228]
+#: join [d,k] a3: int(d), a4: int(k) where (k = 0 ∧ 0 ≤ d ∧ d < 256) ∨ (k = 8 ∧ 0 ≤ d ∧ d < 65536) ∨ (k = 16 ∧ 0 ≤ d ∧ d < 16777216) ∨ (k = 24 ∧ 0 ≤ d ∧ d < 4294967296)
+
+[at .L__udivdi3_23a]
+#: join
+
+[at .L__udivdi3_2bc]
+#: join
+
+[at .L__udivdi3_2f2]
+#: join
+
+[at .L__udivdi3_32e]
+#: join
+
+[at .L__udivdi3_354]
+#: join

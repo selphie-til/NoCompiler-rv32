@@ -3188,6 +3188,46 @@ fn the_screen_holds_an_assumed_rom_function_to_its_rom_globals() {
 // ---- unit U17c: libgcc's 64-bit division in the ROM ----
 
 #[test]
+fn rom_division_checks_all_shift_windows_without_assumptions() {
+    let caller = ann("rtc_time_us_to_slowclk");
+    let div = ann("__udivdi3.rom");
+    let rem = ann("__umoddi3.rom");
+    let set = with_rom(
+        &elf(),
+        &[
+            ("rtc_time_us_to_slowclk", &caller),
+            ("rom:__udivdi3", &div),
+            ("rom:__umoddi3", &rem),
+        ],
+        &[],
+    )
+    .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert!(set.assumed.is_empty());
+    assert_eq!(set.members.len(), 5);
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    for (name, contract) in [("rom:__udivdi3", div), ("rom:__umoddi3", rem)] {
+        for (old, new) in [
+            ("d < 256)", "d < 257)"),
+            ("d < 65536)", "d < 65537)"),
+            ("d < 16777216)", "d < 16777217)"),
+            ("k = 24", "k = 23"),
+            ("#:   global __clz_tab ro", ""),
+        ] {
+            let bad = mutate(&contract, old, new);
+            let set = with_rom(&elf(), &[(name, &bad)], &[])
+                .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+            let errors = &set.members[0].outcome.rejects;
+            assert!(
+                errors
+                    .iter()
+                    .any(|r| r.offset == Some(0x2e) && matches!(r.rule, Rule::Load)),
+                "{name} {old}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_roms_division_is_assumed_for_its_caller() {
     let caller = ann("rtc_time_us_to_slowclk");
     let (div, rem) = (ann("__udivdi3"), ann("__umoddi3"));

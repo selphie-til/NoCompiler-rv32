@@ -1,0 +1,66 @@
+# Compute the three Ryu bounds with a 16-byte multiplier and two disjoint
+# aligned 64-bit output slots. All mantissas, shift words and flags are
+# unrestricted for the memory-safety theorem.
+#: fn mulShiftAll64 [m, shift, upper, lower]
+#:   in a2: int(m), a3: int(shift), a4: int(upper), a5: int(lower)
+#:   borrow m |-> bytes[16] ro, upper |-> bytes[8] rw, lower |-> bytes[8] rw
+#:   where 4 | m, 4 | upper, 4 | lower
+#:   out a0: int, a1: int
+#:   stack 112
+
+[at .LmulShiftAll64_76]
+#: join
+
+[at .LmulShiftAll64_78]
+#: join
+
+[at .LmulShiftAll64_aa]
+#: join
+
+[at .LmulShiftAll64_ac]
+#: join
+
+[at .LmulShiftAll64_d4]
+#: join
+
+[at .LmulShiftAll64_d6]
+#: join
+
+[at .LmulShiftAll64_122]
+#: join
+
+[at .LmulShiftAll64_124]
+#: join
+
+[at .LmulShiftAll64_13c]
+#: join
+
+[at .LmulShiftAll64_13e]
+#: join
+
+[at .LmulShiftAll64_14e]
+#: join a0: int, a1: int, a2: int, a3: int, a4: int
+
+[at .LmulShiftAll64_1ac]
+#: join
+
+[at .LmulShiftAll64_1ae]
+#: join
+
+[at .LmulShiftAll64_1c4]
+#: join
+
+[at .LmulShiftAll64_1c6]
+#: join
+
+[at .LmulShiftAll64_1fa]
+#: join
+
+[at .LmulShiftAll64_1fc]
+#: join
+
+[at .LmulShiftAll64_212]
+#: join
+
+[at .LmulShiftAll64_214]
+#: join

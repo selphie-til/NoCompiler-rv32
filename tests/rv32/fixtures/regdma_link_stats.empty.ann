@@ -1,0 +1,6 @@
+# An empty REGDMA chain. The hardware entry selector can be any of its four indices.
+#: fn regdma_link_stats [i]
+#:   in a0: int(0), a1: int(i)
+#:   where 0 ≤ i ≤ 3
+#:   out a0: int(0)
+#:   stack 32

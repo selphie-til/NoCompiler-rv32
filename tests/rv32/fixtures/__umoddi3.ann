@@ -2,9 +2,8 @@
 # remainder, (hi:lo) % (dhi:dlo). Firmware calls it through the ROM's jump-table entry
 # `__call___umoddi3` (0x40000980). Unit U17c.
 #
-# This signature is for `--assume __umoddi3=__umoddi3.ann`: the checker cannot check the body, for
-# the reason given in `__udivdi3.ann`. The three `lbu` from `__clz_tab` are at +0x2e, +0xe2 and
-# +0x1fa, each at `__clz_tab + (d >> k)` with `k` not a constant where the paths meet.
+# U17 assumption-only regression. For the U87 body with the variable shift
+# invariant, use __umoddi3.rom.ann instead.
 #
 # Safety only. A caller names `global __clz_tab ro` too (unit U15b).
 #: fn __umoddi3 [lo, hi, dlo, dhi]

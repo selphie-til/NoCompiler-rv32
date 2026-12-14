@@ -1,0 +1,11 @@
+# Descriptors 1 and 2 fill the struct stat; all other descriptors set
+# the thread-local errno to EBADF. The ROM memset requires 16-byte alignment.
+#: fn _fstat_r [st, p]
+#:   in a2: int(st), tp: int(p)
+#:   borrow st |-> bytes[88] rw, p |-> bytes[4] rw
+#:   where 16 | st, 4 | p, st + 88 < 4294967296
+#:   stack 16
+#:   out a0: int
+
+[at .L_fstat_r_22]
+#: join a0: int

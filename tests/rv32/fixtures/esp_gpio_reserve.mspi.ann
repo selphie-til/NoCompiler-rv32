@@ -1,0 +1,5 @@
+# Reserve GPIOs in the firmware's shared mask. The mask's contents are unconstrained.
+#: fn esp_gpio_reserve []
+#:   in gp: int(__global_pointer$)
+#:   global s_reserved_pin_mask rw
+#:   stack 32

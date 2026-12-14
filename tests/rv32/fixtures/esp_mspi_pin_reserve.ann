@@ -1,0 +1,12 @@
+# Reserve the six default MSPI pins using the shared GPIO reservation mask.
+#: partial fn esp_mspi_pin_reserve []
+#:   in gp: int(__global_pointer$)
+#:   global s_mspi_io_num_default ro
+#:   global s_reserved_pin_mask rw
+#:   stack 48
+
+[at .Lesp_mspi_pin_reserve_1a]
+#: inv []
+
+[at .Lesp_mspi_pin_reserve_36]
+#: join

@@ -1,0 +1,7 @@
+# A caller-owned chip descriptor with an OS hook table that provides no check_yield.
+# The two RAM objects remain readable for the call. No global hook value is assumed.
+#: fn spi_flash_chip_generic_yield [chip, hooks]
+#:   in a0: int(chip)
+#:   borrow chip ↦ bytes[12] ro {8: int(hooks)}, hooks ↦ bytes[28] ro {24: int(0)}
+#:   where 4 ∣ chip, 4 ∣ hooks
+#:   stack 0

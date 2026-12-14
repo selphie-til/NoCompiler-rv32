@@ -1,0 +1,9 @@
+# An empty REGDMA chain. The hardware entry selector can be any of its four indices.
+#: fn regdma_find_next_module_link_head [i]
+#:   in a0: int(0), a2: int(i), a1: int
+#:   where 0 ≤ i ≤ 3
+#:   out a0: int(0)
+#:   stack 48
+
+[at .Lregdma_find_next_module_link_head_38]
+#: join
