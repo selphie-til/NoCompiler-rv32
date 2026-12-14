@@ -12,6 +12,7 @@ const BASE: u32 = 0x4200_0000;
 
 /// The programs, in the order they are listed in the test files.
 pub const NAMES: &[&str] = &[
+    "folded_high",
     "lui_const",
     "sub_neg",
     "neg",
@@ -35,6 +36,12 @@ pub const NAMES: &[&str] = &[
 /// The parcels of a hand-written function, by name.
 pub fn code(name: &str) -> Option<Code> {
     let halves: &[u16] = match name {
+        // ori a0, x0, -16; srai a1, a0, 4; mulhu a0, a1, a1; sltu a2, a0, a1;
+        // slt a3, a0, a2; slti a4, a0, -1; add a0, a2, a3; add a0, a0, a4; ret
+        "folded_high" => &[
+            0x6513, 0xff00, 0x5593, 0x4045, 0xb533, 0x02b5, 0x3633, 0x00b5, 0x26b3, 0x00c5, 0x2713,
+            0xfff5, 0x0533, 0x00d6, 0x0533, 0x00e5, 0x8082,
+        ],
         // lui a0, 0x12345; addi a0, a0, 0x678; ret
         "lui_const" => &[0x5537, 0x1234, 0x0513, 0x6785, 0x8082],
         // sub a0, a1, a0; ret
@@ -88,6 +95,7 @@ pub fn code(name: &str) -> Option<Code> {
 /// function.
 pub fn ann(name: &str) -> String {
     let (post, extra) = match name {
+        "folded_high" => ("out    a0: int(3)", ""),
         "lui_const" => ("out    a0: int(305419896)", ""),
         "sub_neg" => ("out    a0: int(y - x)", ""),
         "neg" => ("out    a0: int(0 - x)", ""),
@@ -124,6 +132,7 @@ pub fn ann(name: &str) -> String {
 /// (name, the text of its `.ann` to replace, the replacement): a variant that claims what the code
 /// does not give. Each is refused, and the unchanged text is accepted.
 pub const REFUSED: &[(&str, &str, &str)] = &[
+    ("folded_high", "int(3)", "int(2)"),
     ("lui_const", "int(305419896)", "int(305419897)"),
     ("sub_neg", "int(y - x)", "int(x - y)"),
     ("neg", "int(0 - x)", "int(x)"),

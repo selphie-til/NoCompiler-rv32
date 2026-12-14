@@ -506,14 +506,17 @@ pub enum Form {
     /// `rs1 & rs2`.
     And(u8, u8),
     Or(u8, u8),
+    Ori(u8, i32),
     /// `rs1 >> sh`.
     Srli(u8, u32),
+    Srai(u8, u32),
+    Mulhu(u8, u8),
     Sltiu(u8, i32),
+    Slti(u8, i32),
     /// `rs1 % rs2`, unsigned.
     Remu(u8, u8),
-    /// 0 or 1: the signed and unsigned comparisons.
-    Bool,
     Sltu(u8, u8),
+    Slt(u8, u8),
     /// No linear form: an unknown word.
     Any,
 }
@@ -585,25 +588,26 @@ pub fn effect(i: &Instr) -> Effect {
     match *i {
         Instr::Lui(rd, imm) => w(rd, F::Const(imm.value << 12)),
         Instr::IOp(IOp::Addi, rd, rs1, imm) => w(rd, F::Addi(rs1.0, imm.signed())),
-        Instr::IOp(IOp::Slti, rd, _, _) => w(rd, F::Bool),
+        Instr::IOp(IOp::Slti, rd, rs1, imm) => w(rd, F::Slti(rs1.0, imm.signed())),
         Instr::IOp(IOp::Sltiu, rd, rs1, imm) => w(rd, F::Sltiu(rs1.0, imm.signed())),
         Instr::IOp(IOp::Xori, rd, rs1, imm) => w(rd, F::Xori(rs1.0, imm.signed())),
-        Instr::IOp(IOp::Ori, rd, _, _) => w(rd, F::Any),
+        Instr::IOp(IOp::Ori, rd, rs1, imm) => w(rd, F::Ori(rs1.0, imm.signed())),
         Instr::IOp(IOp::Andi, rd, rs1, imm) => w(rd, F::Andi(rs1.0, imm.signed())),
         Instr::Shift(ShOp::Slli, rd, rs1, sh) => w(rd, F::Slli(rs1.0, sh.value & 31)),
         Instr::Shift(ShOp::Srli, rd, rs1, sh) => w(rd, F::Srli(rs1.0, sh.value & 31)),
-        Instr::Shift(ShOp::Srai, rd, _, _) => w(rd, F::Any),
+        Instr::Shift(ShOp::Srai, rd, rs1, sh) => w(rd, F::Srai(rs1.0, sh.value & 31)),
         Instr::ROp(ROp::Add, rd, rs1, rs2) => w(rd, F::Add(rs1.0, rs2.0)),
         Instr::ROp(ROp::Sub, rd, rs1, rs2) => w(rd, F::Sub(rs1.0, rs2.0)),
         Instr::ROp(ROp::Sll, rd, rs1, rs2) => w(rd, F::Sll(rs1.0, rs2.0)),
-        Instr::ROp(ROp::Slt, rd, _, _) => w(rd, F::Bool),
+        Instr::ROp(ROp::Slt, rd, a, b) => w(rd, F::Slt(a.0, b.0)),
         Instr::ROp(ROp::Sltu, rd, a, b) => w(rd, F::Sltu(a.0, b.0)),
         Instr::ROp(ROp::Xor | ROp::Sra, rd, _, _) => w(rd, F::Any),
         Instr::ROp(ROp::Or, rd, rs1, rs2) => w(rd, F::Or(rs1.0, rs2.0)),
         Instr::ROp(ROp::Srl, rd, rs1, rs2) => w(rd, F::Srl(rs1.0, rs2.0)),
         Instr::ROp(ROp::And, rd, rs1, rs2) => w(rd, F::And(rs1.0, rs2.0)),
         Instr::ROp(ROp::Mul, rd, rs1, rs2) => w(rd, F::Mul(rs1.0, rs2.0)),
-        Instr::ROp(ROp::Mulh | ROp::Mulhsu | ROp::Mulhu, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Mulh | ROp::Mulhsu, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Mulhu, rd, a, b) => w(rd, F::Mulhu(a.0, b.0)),
         Instr::ROp(ROp::Div | ROp::Divu | ROp::Rem, rd, _, _) => w(rd, F::Any),
         Instr::ROp(ROp::Remu, rd, rs1, rs2) => w(rd, F::Remu(rs1.0, rs2.0)),
         Instr::Branch(op, rs1, rs2, off) => Effect::Branch(op, rs1.0, rs2.0, off.signed()),
@@ -817,7 +821,18 @@ fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
             }
         }
         Form::Srli(rs1, sh) => Some(Lin::konst(i128::from(word_lit(s, rs1)? >> sh))),
+        Form::Srai(rs1, sh) => Some(Lin::konst(i128::from(
+            ((word_lit(s, rs1)? as i32) >> sh) as u32,
+        ))),
         Form::Sltiu(rs1, imm) => Some(Lin::konst(i128::from(word_lit(s, rs1)? < imm as u32))),
+        Form::Slti(rs1, imm) => Some(Lin::konst(i128::from((word_lit(s, rs1)? as i32) < imm))),
+        Form::Sltu(a, b) => Some(Lin::konst(i128::from(word_lit(s, a)? < word_lit(s, b)?))),
+        Form::Slt(a, b) => Some(Lin::konst(i128::from(
+            (word_lit(s, a)? as i32) < (word_lit(s, b)? as i32),
+        ))),
+        Form::Mulhu(a, b) => Some(Lin::konst(i128::from(
+            (u64::from(word_lit(s, a)?) * u64::from(word_lit(s, b)?)) >> 32,
+        ))),
         Form::Andi(rs1, imm) => {
             // Keep the mask facts for a known zero, which can supply divisibility witnesses.
             let word = word_lit(s, rs1)?;
@@ -833,6 +848,7 @@ fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
         Form::Or(rs1, rs2) => Some(Lin::konst(i128::from(
             word_lit(s, rs1)? | word_lit(s, rs2)?,
         ))),
+        Form::Ori(rs1, imm) => Some(Lin::konst(i128::from(word_lit(s, rs1)? | imm as u32))),
         Form::Const(w) => Some(Lin::konst(i128::from(w))),
         Form::Sub(rs1, rs2) => s.reg(rs1)?.sub(&s.reg(rs2)?),
         Form::Sll(rs1, rs2) => {
@@ -973,7 +989,7 @@ fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
             Some(c) => remu_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
             None => any_ty(x),
         },
-        Form::Bool | Form::Sltiu(..) | Form::Sltu(..) => {
+        Form::Slti(..) | Form::Sltiu(..) | Form::Slt(..) | Form::Sltu(..) => {
             let v = Lin::var(x);
             let mut facts = vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(1))?];
             if let Form::Sltu(a, b) = form
@@ -4220,6 +4236,8 @@ mod tests {
                 (10, Lin::konst(-1)),
                 (11, Lin::konst(-2)),
                 (12, Lin::konst(3)),
+                (13, Lin::konst(0x8000_0000)),
+                (14, Lin::konst(0x1_ffff_fffe)),
             ],
             facts: vec![],
             slots: vec![],
@@ -4229,6 +4247,13 @@ mod tests {
             (Form::Slli(12, 31), 0x8000_0000),
             (Form::Sltiu(11, -1), 1),
             (Form::Sltiu(10, -1), 0),
+            (Form::Slti(14, -1), 1),
+            (Form::Slti(10, -1), 0),
+            (Form::Slt(13, 0), 1),
+            (Form::Sltu(13, 0), 0),
+            (Form::Srai(13, 31), 0xffff_ffff),
+            (Form::Ori(12, -16), 0xffff_fff3),
+            (Form::Mulhu(10, 10), 0xffff_fffe),
             (Form::Andi(10, -16), 0xffff_fff0),
             (Form::And(11, 12), 2),
             (Form::Or(11, 12), 0xffff_ffff),
@@ -4237,6 +4262,34 @@ mod tests {
                 form_tyx(&ty, form, Var(30)),
                 Some((Lin::konst(expected), vec![]))
             );
+        }
+    }
+
+    #[test]
+    fn literal_folding_preserves_nonconstant_facts() {
+        let x = Var(30);
+        let ty = Ty {
+            regs: vec![(10, Lin::konst(255)), (11, Lin::var(Var(1)))],
+            facts: vec![],
+            slots: vec![],
+        };
+        let v = Lin::var(x);
+        let bool_facts = vec![
+            Formula::Ge(v.clone()),
+            Formula::le(&v, &Lin::konst(1)).unwrap(),
+        ];
+        for form in [Form::Slt(10, 11), Form::Slti(11, -1)] {
+            assert_eq!(
+                form_tyx(&ty, form, x),
+                Some((v.clone(), bool_facts.clone()))
+            );
+        }
+        let (expr, facts) = form_tyx(&ty, Form::Sltu(10, 11), x).unwrap();
+        assert_eq!(expr, v);
+        assert_eq!(facts.len(), 3);
+        assert_eq!(facts[1..], bool_facts);
+        for form in [Form::Mulhu(10, 11), Form::Srai(11, 4), Form::Ori(11, -16)] {
+            assert_eq!(form_tyx(&ty, form, x), any_ty(x));
         }
     }
 

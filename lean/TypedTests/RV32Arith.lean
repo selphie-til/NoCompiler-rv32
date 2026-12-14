@@ -34,8 +34,8 @@ def v30 : IExpr := .var 30
 
 /-- The instructions that write an unknown word: no rule gives their result a relation. -/
 def anyWord : List Instr :=
-  [.iop .ori 10 11 5, .shift .srai 10 11 3, .rop .xor 10 11 12, .rop .sra 10 11 12,
-   .rop .mulh 10 11 12, .rop .mulhsu 10 11 12, .rop .mulhu 10 11 12, .rop .div 10 11 12,
+  [.rop .xor 10 11 12, .rop .sra 10 11 12,
+   .rop .mulh 10 11 12, .rop .mulhsu 10 11 12, .rop .div 10 11 12,
    .rop .divu 10 11 12, .rop .rem 10 11 12]
 
 example : anyWord.all (fun i => decide (∃ rd, i.effect = .write rd .any)) = true := by decide
@@ -45,17 +45,20 @@ def ruleTable : List (Instr × Effect) :=
   [(.lui 15 0x12345#20, .write 15 (.const 0x12345000#32)),
    (.iop .xori 10 11 (-1#12), .write 10 (.xori 11 (-1#12))),
    (.iop .andi 10 11 7#12, .write 10 (.andi 11 7#12)),
-   (.iop .slti 10 11 5#12, .write 10 .bool),
+   (.iop .slti 10 11 5#12, .write 10 (.slti 11 5#12)),
    (.iop .sltiu 10 11 5#12, .write 10 (.sltiu 11 5#12)),
+   (.iop .ori 10 11 5#12, .write 10 (.ori 11 5#12)),
    (.shift .srli 10 11 4#5, .write 10 (.srli 11 4#5)),
+   (.shift .srai 10 11 3#5, .write 10 (.srai 11 3#5)),
    (.rop .sub 10 11 12, .write 10 (.sub 11 12)),
    (.rop .sll 10 11 12, .write 10 (.sll 11 12)),
-   (.rop .slt 10 11 12, .write 10 .bool),
+   (.rop .slt 10 11 12, .write 10 (.slt 11 12)),
    (.rop .sltu 10 11 12, .write 10 (.sltu 11 12)),
    (.rop .srl 10 11 12, .write 10 (.srl 11 12)),
    (.rop .and 10 11 12, .write 10 (.and 11 12)),
    (.rop .or 10 11 12, .write 10 (.or 11 12)),
    (.rop .mul 10 11 12, .write 10 (.mul 11 12)),
+   (.rop .mulhu 10 11 12, .write 10 (.mulhu 11 12)),
    (.rop .remu 10 11 12, .write 10 (.remu 11 12))]
 
 example : ruleTable.all (fun p => decide (p.1.effect = p.2)) = true := by decide
@@ -89,6 +92,18 @@ example : (Form.srli 15 31#5).tyx (withA5 (-1)) 30 = (.lit 1, []) := by decide +
 example : (Form.slli 15 31#5).tyx (withA5 3) 30 = (.lit 0x80000000, []) := by decide +kernel
 example : (Form.sltiu 15 (-1#12)).tyx (withA5 (-2)) 30 = (.lit 1, []) := by decide +kernel
 example : (Form.sltiu 15 (-1#12)).tyx (withA5 (-1)) 30 = (.lit 0, []) := by decide +kernel
+example : (Form.slti 15 (-1#12)).tyx (withA5 0x1fffffffe) 30 = (.lit 1, []) := by decide +kernel
+example : (Form.slti 15 (-1#12)).tyx (withA5 (-1)) 30 = (.lit 0, []) := by decide +kernel
+example : (Form.slt 15 0).tyx (withA5 0x80000000) 30 = (.lit 1, []) := by decide +kernel
+example : (Form.sltu 15 0).tyx (withA5 0x80000000) 30 = (.lit 0, []) := by decide +kernel
+example : (Form.srai 15 31#5).tyx (withA5 0x80000000) 30 = (.lit 0xffffffff, []) := by
+  decide +kernel
+example : (Form.ori 15 (-16#12)).tyx (withA5 3) 30 = (.lit 0xfffffff3, []) := by decide +kernel
+example : (Form.mulhu 15 15).tyx (withA5 (-1)) 30 = (.lit 0xfffffffe, []) := by decide +kernel
+example : (Form.slt 15 10).tyx (withA5 (-1)) 30 = (v30, boolFacts 30) := by decide +kernel
+example : (Form.sltu 15 10).tyx (withA5 255) 30 = (v30, sltu255Fact 30 x :: boolFacts 30) := by
+  decide +kernel
+example : (Form.mulhu 15 10).tyx (withA5 (-1)) 30 = (v30, wordFacts 30) := by decide +kernel
 example : (Form.andi 15 (-16#12)).tyx (withA5 (-1)) 30 = (.lit 0xfffffff0, []) := by decide +kernel
 example : (Form.and 15 10).tyx ((withA5 (-2)).setReg 10 (.lit 3)) 30 = (.lit 2, []) := by
   decide +kernel
@@ -144,7 +159,8 @@ example : (Form.remu 10 15).tyx (withA5 0) 30 = (v30, wordFacts 30) := by decide
 example : (Form.remu 10 11).tyx T0 30 = (v30, wordFacts 30) := by decide +kernel
 
 -- the comparisons: 0 or 1; every other result: an unknown word
-example : Form.bool.tyx T0 30 = (v30, [.le (.lit 0) v30, .le v30 (.lit 1)]) := by decide +kernel
+example : (Form.slt 10 11).tyx T0 30 = (v30, [.le (.lit 0) v30, .le v30 (.lit 1)]) := by
+  decide +kernel
 example : Form.any.tyx T0 30 = (v30, wordFacts 30) := by decide +kernel
 
 /-! ## Part 3: functions -/
@@ -190,6 +206,22 @@ theorem folded_meets (T : TokEnv) : Meets foldedCode [(base, 30)] base T foldedS
   folded.check_sound foldedCode T folded_check rfl
 
 example : (mk foldedCode 15 (sigOf (.lit 0x80000000) Constr.tt [])).check foldedCode = false := by
+  decide +kernel
+
+-- ori a0, x0, -16; srai a1, a0, 4; mulhu a0, a1, a1; sltu a2, a0, a1;
+-- slt a3, a0, a2; slti a4, a0, -1; add a0, a2, a3; add a0, a0, a4; ret
+def foldedHighCode : Code := Code.single base
+  #[0x6513, 0xff00, 0x5593, 0x4045, 0xb533, 0x02b5, 0x3633, 0x00b5,
+    0x26b3, 0x00c5, 0x2713, 0xfff5, 0x0533, 0x00d6, 0x0533, 0x00e5, 0x8082]
+
+def foldedHighSig : Sig := sigOf (.lit 3) Constr.tt []
+def foldedHigh : Fn := mk foldedHighCode 17 foldedHighSig
+
+theorem foldedHigh_check : foldedHigh.check foldedHighCode = true := by decide +kernel
+theorem foldedHigh_meets (T : TokEnv) : Meets foldedHighCode [(base, 34)] base T foldedHighSig :=
+  foldedHigh.check_sound foldedHighCode T foldedHigh_check rfl
+
+example : (mk foldedHighCode 17 (sigOf (.lit 2) Constr.tt [])).check foldedHighCode = false := by
   decide +kernel
 
 /-! ### lui_const: lui a0, 0x12345; addi a0, a0, 0x678; ret -/

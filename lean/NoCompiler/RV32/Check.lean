@@ -197,14 +197,17 @@ inductive Form
   /-- `rs1 & rs2`. -/
   | and (rs1 rs2 : Reg)
   | or (rs1 rs2 : Reg)
+  | ori (rs1 : Reg) (imm : BitVec 12)
   /-- `rs1 >> sh`. -/
   | srli (rs1 : Reg) (sh : BitVec 5)
+  | srai (rs1 : Reg) (sh : BitVec 5)
+  | mulhu (rs1 rs2 : Reg)
   /-- `rs1 % rs2` unsigned (`rs1` when `rs2` is 0). -/
   | remu (rs1 rs2 : Reg)
   | sltiu (rs1 : Reg) (imm : BitVec 12)
+  | slti (rs1 : Reg) (imm : BitVec 12)
   | sltu (rs1 rs2 : Reg)
-  /-- 0 or 1: the signed and unsigned comparisons. -/
-  | bool
+  | slt (rs1 rs2 : Reg)
   /-- No linear form: an unknown word. -/
   | any
   deriving DecidableEq, Repr
@@ -242,18 +245,18 @@ def csrOk (op : CsrOp) (rd : Reg) (src : CsrSrc) (c : BitVec 12) : Bool :=
 def Instr.effect : Instr → Effect
   | .lui rd imm => .write rd (.const (imm.setWidth 32 <<< 12))
   | .iop .addi rd rs1 imm => .write rd (.addi rs1 imm)
-  | .iop .slti rd _ _ => .write rd .bool
+  | .iop .slti rd rs1 imm => .write rd (.slti rs1 imm)
   | .iop .sltiu rd rs1 imm => .write rd (.sltiu rs1 imm)
   | .iop .xori rd rs1 imm => .write rd (.xori rs1 imm)
-  | .iop .ori rd _ _ => .write rd .any
+  | .iop .ori rd rs1 imm => .write rd (.ori rs1 imm)
   | .iop .andi rd rs1 imm => .write rd (.andi rs1 imm)
   | .shift .slli rd rs1 sh => .write rd (.slli rs1 sh)
   | .shift .srli rd rs1 sh => .write rd (.srli rs1 sh)
-  | .shift .srai rd _ _ => .write rd .any
+  | .shift .srai rd rs1 sh => .write rd (.srai rs1 sh)
   | .rop .add rd rs1 rs2 => .write rd (.add rs1 rs2)
   | .rop .sub rd rs1 rs2 => .write rd (.sub rs1 rs2)
   | .rop .sll rd rs1 rs2 => .write rd (.sll rs1 rs2)
-  | .rop .slt rd _ _ => .write rd .bool
+  | .rop .slt rd rs1 rs2 => .write rd (.slt rs1 rs2)
   | .rop .sltu rd rs1 rs2 => .write rd (.sltu rs1 rs2)
   | .rop .xor rd _ _ => .write rd .any
   | .rop .srl rd rs1 rs2 => .write rd (.srl rs1 rs2)
@@ -263,7 +266,7 @@ def Instr.effect : Instr → Effect
   | .rop .mul rd rs1 rs2 => .write rd (.mul rs1 rs2)
   | .rop .mulh rd _ _ => .write rd .any
   | .rop .mulhsu rd _ _ => .write rd .any
-  | .rop .mulhu rd _ _ => .write rd .any
+  | .rop .mulhu rd rs1 rs2 => .write rd (.mulhu rs1 rs2)
   | .rop .div rd _ _ => .write rd .any
   | .rop .divu rd _ _ => .write rd .any
   | .rop .rem rd _ _ => .write rd .any
@@ -313,8 +316,26 @@ def Form.ty (S : Ty) : Form → Option IExpr
     | none => (S.reg rs1).map fun a => a.smul (2 ^ sh.toNat)
   | .srli rs1 sh =>
     (litOf (S.reg rs1)).map fun c => .lit ((BitVec.ofInt 32 c) >>> sh.toNat).toNat
+  | .srai rs1 sh =>
+    (litOf (S.reg rs1)).map fun c => .lit (evalSh .srai (BitVec.ofInt 32 c) sh.toNat).toNat
+  | .ori rs1 imm =>
+    (litOf (S.reg rs1)).map fun c => .lit (evalI .ori (BitVec.ofInt 32 c) (imm.signExtend 32)).toNat
   | .sltiu rs1 imm =>
     (litOf (S.reg rs1)).map fun c => .lit (bool32 ((BitVec.ofInt 32 c).ult (imm.signExtend 32))).toNat
+  | .slti rs1 imm =>
+    (litOf (S.reg rs1)).map fun c => .lit (evalI .slti (BitVec.ofInt 32 c) (imm.signExtend 32)).toNat
+  | .sltu rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (evalR .sltu (BitVec.ofInt 32 a) (BitVec.ofInt 32 b)).toNat)
+    | _, _ => none
+  | .slt rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (evalR .slt (BitVec.ofInt 32 a) (BitVec.ofInt 32 b)).toNat)
+    | _, _ => none
+  | .mulhu rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (evalR .mulhu (BitVec.ofInt 32 a) (BitVec.ofInt 32 b)).toNat)
+    | _, _ => none
   | .andi rs1 imm =>
     -- Keep the mask facts for a known zero, which can supply divisibility witnesses.
     (litOf (S.reg rs1)).bind fun c =>
@@ -425,7 +446,7 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
       | some c, some d =>
         (.var x, if c % 2 ^ 32 = 255 then sltu255Fact x d :: boolFacts x else boolFacts x)
       | _, _ => (.var x, boolFacts x)
-    | .sltiu .. | .bool => (.var x, boolFacts x)
+    | .sltiu .. | .slti .. | .slt .. => (.var x, boolFacts x)
     | _ => (.var x, wordFacts x)
 
 /-- `lo ≤ e < lo + 2^32`: a register of type `e` reads as `e` itself in the window from `lo`

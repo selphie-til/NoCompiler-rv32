@@ -190,7 +190,6 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
       first
       | exact ⟨trivial, _, _, rfl, rfl⟩
       | exact ⟨trivial, _, _, rfl, trivial⟩
-      | exact ⟨trivial, _, _, rfl, bool32_le _⟩
   | shift op rd' rs1 sh =>
     cases op <;> simp only [Instr.effect, Effect.write.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he <;>
       first
@@ -201,7 +200,6 @@ theorem write_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} {P : Pe
       first
       | exact ⟨trivial, _, _, rfl, rfl⟩
       | exact ⟨trivial, _, _, rfl, trivial⟩
-      | exact ⟨trivial, _, _, rfl, bool32_le _⟩
   | auipc rd imm => simp [Instr.effect] at he
   | jal rd off => rw [effect_jal] at he; split at he <;> (try split at he) <;> cases he
   | jalr rd rs1 off => rw [effect_jalr] at he; split at he <;> (try split at he) <;> cases he

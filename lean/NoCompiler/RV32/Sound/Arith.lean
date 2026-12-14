@@ -126,11 +126,15 @@ def Form.Writes (form : Form) (s : State) (v : Word) : Prop :=
   | .andi rs1 imm => v = s.reg rs1 &&& imm.signExtend 32
   | .and rs1 rs2 => v = s.reg rs1 &&& s.reg rs2
   | .or rs1 rs2 => v = s.reg rs1 ||| s.reg rs2
+  | .ori rs1 imm => v = evalI .ori (s.reg rs1) (imm.signExtend 32)
   | .srli rs1 sh => v = s.reg rs1 >>> sh.toNat
+  | .srai rs1 sh => v = evalSh .srai (s.reg rs1) sh.toNat
+  | .mulhu rs1 rs2 => v = evalR .mulhu (s.reg rs1) (s.reg rs2)
   | .remu rs1 rs2 => v = rvRemu (s.reg rs1) (s.reg rs2)
   | .sltiu rs1 imm => v = bool32 ((s.reg rs1).ult (imm.signExtend 32))
-  | .sltu rs1 rs2 => v = bool32 ((s.reg rs1).ult (s.reg rs2))
-  | .bool => v.toNat ≤ 1
+  | .slti rs1 imm => v = evalI .slti (s.reg rs1) (imm.signExtend 32)
+  | .sltu rs1 rs2 => v = evalR .sltu (s.reg rs1) (s.reg rs2)
+  | .slt rs1 rs2 => v = evalR .slt (s.reg rs1) (s.reg rs2)
   | .any => True
 
 /-- The registers' types hold whatever value the fresh variable `x` has. -/
@@ -263,17 +267,17 @@ theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
     · cases he
       rw [hv, reg_eq_of_litOf hr hc]
       simp only [HasInt, IExpr.eval_lit]
-  | srli rs1 sh =>
+  | srli rs1 sh | srai rs1 sh =>
     simp only [Form.ty, Option.map_eq_some_iff] at he
     obtain ⟨c, hc, rfl⟩ := he
     rw [hv, reg_eq_of_litOf hr hc]
     simp only [HasInt, IExpr.eval_lit]
-  | sltiu rs1 imm =>
+  | sltiu rs1 imm | slti rs1 imm | ori rs1 imm =>
     simp only [Form.ty, Option.map_eq_some_iff] at he
     obtain ⟨c, hc, rfl⟩ := he
     rw [hv, reg_eq_of_litOf hr hc]
     simp only [HasInt, IExpr.eval_lit]
-  | and rs1 rs2 | or rs1 rs2 =>
+  | and rs1 rs2 | or rs1 rs2 | sltu rs1 rs2 | slt rs1 rs2 | mulhu rs1 rs2 =>
     simp only [Form.ty] at he
     split at he
     · rename_i a b ha hb
@@ -282,8 +286,6 @@ theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
       simp only [HasInt, IExpr.eval_lit]
     · cases he
   | remu rs1 rs2 => simp [Form.ty] at he
-  | sltu rs1 rs2 => simp [Form.ty] at he
-  | bool => simp [Form.ty] at he
   | any => simp [Form.ty] at he
 
 /-! ### The fresh variable -/
@@ -569,7 +571,14 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
       change v = bool32 ((s.reg rs1).ult (imm.signExtend 32)) at hv
       subst v
       exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
-    | bool => exact ⟨_, setVal_hasInt ι x _, boolFacts_sound hv⟩
+    | slti rs1 imm =>
+      change v = bool32 ((s.reg rs1).slt (imm.signExtend 32)) at hv
+      subst v
+      exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
+    | slt rs1 rs2 =>
+      change v = bool32 ((s.reg rs1).slt (s.reg rs2)) at hv
+      subst v
+      exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
     | addi _ _ => exact ⟨_, any_sound ι x v⟩
     | add _ _ => exact ⟨_, any_sound ι x v⟩
     | slli _ _ => exact ⟨_, any_sound ι x v⟩
@@ -578,6 +587,6 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
     | sll _ _ => exact ⟨_, any_sound ι x v⟩
     | mul _ _ => exact ⟨_, any_sound ι x v⟩
     | xori _ _ => exact ⟨_, any_sound ι x v⟩
-    | or _ _ | any => exact ⟨_, any_sound ι x v⟩
+    | or _ _ | ori _ _ | srai _ _ | mulhu _ _ | any => exact ⟨_, any_sound ι x v⟩
 
 end NoCompiler.RV32
