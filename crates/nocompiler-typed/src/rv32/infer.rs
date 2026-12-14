@@ -770,7 +770,10 @@ fn build_tails(
             let inc = incoming.remove(k).unwrap_or_default();
             // the edges from dead types (U11) do not weaken the type here; a point that only
             // they reach is dead itself, and so are the points after it
-            let all_dead = !inc.is_empty() && inc.iter().all(Ty::is_bottom);
+            // The wider fixed ROM save helpers jump over alternate entry prologues.
+            // Retain those instruction points and check any incoming edge against bottom.
+            let all_dead = (!inc.is_empty() && inc.iter().all(Ty::is_bottom))
+                || (inc.is_empty() && code.in_frame_save(*k) && !failed_edges.contains_key(k));
             let inc: Vec<Ty> = inc.into_iter().filter(|t| !t.is_bottom()).collect();
             let target = targets.get(k);
             let dead_target =

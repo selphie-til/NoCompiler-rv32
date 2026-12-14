@@ -345,8 +345,9 @@ enum Impl {
 }
 
 /// [`check_set_assuming`] with the ROM image (unit U17a, [`rom`]). A name the firmware has no
-/// function of is looked up in the ROM image, and its bytes there are a segment of the image like
-/// any other. A call from a function of the set to a jump-table entry of the ROM
+/// function of is looked up in the ROM image. Overlapping ROM segments can share matching bytes
+/// in the proof image, while every function keeps its own domain.
+/// A call from a function of the set to a jump-table entry of the ROM
 /// (`rv32_elf::stub`) whose implementation is in the set, or assumed, adds the entry to the set: a
 /// 4-byte function with the implementation's `.ann` (its header; the entry has one instruction),
 /// whose `jal zero` is a tail call to the implementation. The functions that reset the chip
@@ -609,40 +610,47 @@ pub fn check_set_rom(
         frames.resize_with(codes.len(), || None);
     }
     let stubs: Vec<String> = mnames[fns.len()..].to_vec();
-    // Each per-function frame keeps its own entry points. The proof image keeps
-    // only the longest byte-matching suffix at each physical helper end.
-    let mut helpers: Vec<(&str, &Code)> = Vec::new();
-    for (body, frame) in codes.iter().zip(&frames) {
-        let Some(frame) = frame else { continue };
-        let expected = rom::frame_helpers(body.base).expect("validated ROM frame");
-        for (spec, segment) in expected.into_iter().zip(&frame.segs) {
-            if helpers
-                .iter()
-                .any(|&(_, old)| rom::helper_suffix(segment, old))
-            {
-                continue;
-            }
-            helpers.retain(|&(_, old)| !rom::helper_suffix(old, segment));
-            helpers.push((spec.name, segment));
-        }
-    }
-    let all: Vec<(&str, &Code)> = mnames
+    // Check each selected function with its own bytes. Only the physical ROM image
+    // combines overlapping fragments, including the shared frame helper suffixes.
+    let mut rom_parts = Vec::new();
+    let mut rom_entries = BTreeMap::new();
+    let mut all = Vec::new();
+    for ((name, code), &is_rom) in mnames
         .iter()
         .map(String::as_str)
         .chain(assumed.iter().map(|(n, _)| *n))
         .zip(codes.iter().chain(&acodes))
-        .chain(helpers.iter().copied())
-        .collect();
-    let image = Image {
-        segs: all.iter().map(|(_, code)| (*code).clone()).collect(),
-    };
+        .zip(in_rom.iter().chain(&a_in_rom))
+    {
+        if is_rom {
+            if let Some(old) = rom_entries.insert(code.base, name) {
+                return Err(set(format!(
+                    "ROM functions `{old}` and `{name}` have the same entry ({:#010x})",
+                    code.base
+                )));
+            }
+            rom_parts.push((name, code));
+        } else {
+            all.push((name, code.clone()));
+        }
+    }
+    for (body, frame) in codes.iter().zip(&frames) {
+        let Some(frame) = frame else { continue };
+        let expected = rom::frame_helpers(body.base).expect("validated ROM frame");
+        for (spec, segment) in expected.into_iter().zip(&frame.segs) {
+            rom_parts.push((spec.name, segment));
+        }
+    }
+    all.extend(rom::merge_segments(rom_parts).map_err(set)?);
+    let (image_names, segs): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    let mut image = Image { segs };
     if let Some((i, j)) = image.overlap() {
         return Err(set(if i == j {
-            format!("`{}` wraps around the address space", all[i].0)
+            format!("`{}` wraps around the address space", image_names[i])
         } else {
             format!(
                 "the code of `{}` ({:#010x}) and of `{}` ({:#010x}) overlaps; the segments of a proof's image must be apart",
-                all[i].0, all[i].1.base, all[j].0, all[j].1.base
+                image_names[i], image.segs[i].base, image_names[j], image.segs[j].base
             )
         }));
     }
@@ -879,15 +887,18 @@ pub fn check_set_rom(
             stops,
         })
         .collect();
-    let image = Image {
-        segs: members
+    image.segs.sort_by_key(|segment| {
+        members
             .iter()
-            .map(|m| &m.code)
-            .chain(assumed.iter().map(|a| &a.code))
-            .chain(helpers.into_iter().map(|(_, code)| code))
-            .cloned()
-            .collect(),
-    };
+            .map(|m| m.code.base)
+            .chain(assumed.iter().map(|a| a.code.base))
+            .position(|entry| {
+                entry
+                    .checked_sub(segment.base)
+                    .is_some_and(|offset| (offset as usize) / 2 < segment.halves.len())
+            })
+            .unwrap_or(usize::MAX)
+    });
     Ok(SetChecked {
         image,
         members,

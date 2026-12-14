@@ -705,6 +705,14 @@ impl<'a> FunctionCode<'a> {
             _ => None,
         }
     }
+
+    pub fn in_frame_save(self, k: usize) -> bool {
+        self.frame.is_some_and(|f| {
+            let save = &f.segs[0];
+            let start = self.index(save.base);
+            (start..start + save.halves.len()).contains(&k)
+        })
+    }
 }
 
 /// The index of the parcel at `pc_of k + off`, if it is one of the function's (`Fn.target`).
@@ -1149,9 +1157,10 @@ impl Fn {
 
     /// As in Lean's `Fn.romFrame`, size spans the gaps for PC arithmetic only.
     pub(super) fn rom_frame(&self) -> Option<&'static [u16]> {
-        super::rom::frame_helpers(self.entry)?;
-        super::rom::frame_body(self.entry)
-            .filter(|_| self.size == (0x4003_4f52 - self.entry) as usize / 2)
+        let [_, restore] = super::rom::frame_helpers(self.entry)?;
+        super::rom::frame_body(self.entry).filter(|_| {
+            self.size == (restore.base - self.entry) as usize / 2 + restore.halves.len()
+        })
     }
 
     /// The code region: the function's own parcels (`Fn.dom`).

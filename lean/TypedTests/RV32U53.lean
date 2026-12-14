@@ -68,4 +68,30 @@ example : smallFn.callDomOk ((0x40034f38 - smallFn.entry.toNat) / 2)
     largeFn.entry largeFn.dom = false := by decide +kernel
 example : smallFn.callDomOk 2 0x40034f46 [(0x40034f46, 12)] = false := by decide +kernel
 
+private def wideSave : Seg := ⟨0x40034ef2, Fn.romHelper 0x40034ef2⟩
+
+private def wideFn (entry : Word) : Fn :=
+  let f := frameFn entry []
+  let points := [⟨entry, f.romBody⟩, ⟨f.romSave, Fn.romHelper f.romSave⟩,
+    ⟨f.romRestore, Fn.romHelper f.romRestore⟩].flatMap fun (s : Seg) =>
+      let first := (s.base.toNat - entry.toNat) / 2
+      ({ f with size := first + s.halves.size }).starts ⟨[s]⟩ s.halves.size first |>.getD []
+  frameFn entry points
+
+private def writeFlash : Fn := wideFn 0x40029994
+private def tlsf : Fn := wideFn 0x4002c2f2
+private def writePadded : Seg := ⟨writeFlash.entry - 2, #[1] ++ writeFlash.romBody ++ #[1]⟩
+private def wideImage (body save : Seg) : Code :=
+  ⟨[body, ⟨tlsf.entry, tlsf.romBody⟩, save, shared]⟩
+
+example : writeFlash.romSave = 0x40034efa ∧ writeFlash.romRestore = 0x40034f32 := by decide +kernel
+example : tlsf.romSave = 0x40034ef2 ∧ tlsf.romRestore = 0x40034f2e := by decide +kernel
+example : writeFlash.pointsOk (wideImage writePadded wideSave) = true := by decide +kernel
+example : tlsf.pointsOk (wideImage writePadded wideSave) = true := by decide +kernel
+example : writeFlash.pointsOk (wideImage (⟨writePadded.base, writePadded.halves.set! 2 1⟩) wideSave) =
+    false := by decide +kernel
+example : writeFlash.pointsOk (wideImage writePadded (⟨wideSave.base, wideSave.halves.set! 8 1⟩)) =
+    false := by decide +kernel
+example : writeFlash.callDomOk 2 tlsf.entry tlsf.dom = true := by decide +kernel
+
 end TypedTests.RV32U53
