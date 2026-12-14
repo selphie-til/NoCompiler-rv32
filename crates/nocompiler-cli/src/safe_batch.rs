@@ -305,6 +305,25 @@ impl Input<'_> {
                 }
                 Ok(set) => {
                     let Some(m) = set.members.iter().rev().find(|m| !m.outcome.accepted()) else {
+                        // Adding a proved assertion helper can propagate its stop through
+                        // a dead call. Prefer the same contract without the dependency
+                        // only if checking the original bytes proves that it is unused.
+                        if selected.len() > 1
+                            && set
+                                .members
+                                .iter()
+                                .any(|m| m.record.name == root && !m.record.stops.is_empty())
+                            && let Some(text) = selected.get(root)
+                            && rv32::check_set_rom(self.elf, self.rom, &[(root, text)], &[])
+                                .is_ok_and(|single| {
+                                    single
+                                        .members
+                                        .iter()
+                                        .all(|m| m.outcome.accepted() && m.record.stops.is_empty())
+                                })
+                        {
+                            selected.retain(|name, _| name == root);
+                        }
                         return Ok(());
                     };
                     *blocker = analysis::rejection(&m.record.name, &m.outcome.rejects[0]);
@@ -476,7 +495,7 @@ fn execute(args: &Args) -> Result<bool> {
         .transpose()?;
     let cli_hash = hash(&read(&std::env::current_exe().map_err(|e| e.to_string())?)?);
     let identity = json!({"firmware_sha256":hash(&elf),"rom_sha256":input.rom.map(|_|rv32::rom::SHA256),"cli_sha256":cli_hash});
-    let mut prior = BTreeMap::new();
+    let mut prior = report::Previous::default();
     if let Some(doc) = previous {
         if doc["schema"] != 1 {
             return Err("unsupported previous report".into());
@@ -486,17 +505,11 @@ fn execute(args: &Args) -> Result<bool> {
             .unwrap()
             .iter()
             .all(|(k, v)| doc[k] == *v);
-        for r in doc["rows"].as_array().ok_or("missing previous rows")? {
-            let mut old = r.clone();
-            old["same_inputs"] = json!(same);
-            prior.insert(
-                r["function"]
-                    .as_str()
-                    .ok_or("missing previous function")?
-                    .to_owned(),
-                old,
-            );
-        }
+        prior = report::Previous::load(
+            &input.nodes,
+            doc["rows"].as_array().ok_or("missing previous rows")?,
+            same,
+        )?;
     }
     for (id, node) in input.nodes.iter().enumerate() {
         let skip = if args.function.is_empty() {
@@ -632,7 +645,7 @@ fn execute(args: &Args) -> Result<bool> {
                 review.into_iter().cloned().collect::<Vec<_>>().join(", ")
             ));
         } else if args.changed_only
-            && prior.get(&node.name).is_some_and(|p| {
+            && prior.exact(&row).is_some_and(|p| {
                 p["same_inputs"] == true
                     && p["entry"] == row["entry"]
                     && p["annotations"] == row["annotations"]
@@ -643,7 +656,7 @@ fn execute(args: &Args) -> Result<bool> {
             })
         {
             row["result"] = json!("skipped_unchanged");
-            let p = &prior[&node.name];
+            let p = prior.exact(&row).unwrap();
             row["prior_proof"] = p.get("prior_proof").unwrap_or(&p["result"]).clone();
         } else if args.prove {
             jobs.push(proofs::Job {

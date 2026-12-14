@@ -31,10 +31,73 @@ fn html(doc: &Value) -> String {
     page
 }
 
+// A unique function can move between builds. For repeated local names
+// (e.g. delay_us), only an exact entry can identify the previous row.
+#[derive(Default)]
+pub(super) struct Previous {
+    rows: BTreeMap<(String, String), Value>,
+    ambiguous: BTreeSet<String>,
+}
+
+impl Previous {
+    pub(super) fn load(nodes: &[Node], rows: &[Value], same: bool) -> Result<Self> {
+        let mut prev = Self::default();
+        let mut seen = BTreeSet::new();
+        for n in nodes {
+            if !seen.insert(&n.name) {
+                prev.ambiguous.insert(n.name.clone());
+            }
+        }
+        let mut old_names = BTreeSet::new();
+        for row in rows {
+            let name = row["function"]
+                .as_str()
+                .ok_or("missing previous function")?;
+            let entry = row["entry"].as_str().ok_or("missing previous entry")?;
+            if !old_names.insert(name) {
+                prev.ambiguous.insert(name.to_owned());
+            }
+            let mut old = row.clone();
+            old["same_inputs"] = json!(same);
+            if prev
+                .rows
+                .insert((name.to_owned(), entry.to_owned()), old)
+                .is_some()
+            {
+                return Err(format!("duplicate previous row for {name} at {entry}"));
+            }
+        }
+        Ok(prev)
+    }
+
+    fn key(row: &Value) -> (String, String) {
+        (
+            row["function"].as_str().unwrap().to_owned(),
+            row["entry"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    pub(super) fn exact(&self, row: &Value) -> Option<&Value> {
+        self.rows.get(&Self::key(row))
+    }
+
+    fn take(&mut self, row: &Value) -> Option<Value> {
+        let key = Self::key(row);
+        if self.ambiguous.contains(&key.0) {
+            return self.rows.remove(&key);
+        }
+        let old = self.rows.range((key.0.clone(), String::new())..).next()?.0;
+        if old.0 != key.0 {
+            return None;
+        }
+        self.rows.remove(&old.clone())
+    }
+}
+
 pub(super) fn write(
     input: &Input<'_>,
     mut rows: Vec<Value>,
-    mut old: BTreeMap<String, Value>,
+    mut old: Previous,
     mut doc: Value,
 ) -> Result<bool> {
     let mut counts = BTreeMap::new();
@@ -51,7 +114,7 @@ pub(super) fn write(
         };
         *counts.entry(status).or_insert(0usize) += 1;
         if input.args.previous.is_some() {
-            r["change"] = match old.remove(r["function"].as_str().unwrap()) {
+            r["change"] = match old.take(r) {
                 None => json!("added"),
                 Some(p) => {
                     json!({"previous_result":p["result"],"result_changed":p["result"]!=r["result"],
@@ -65,7 +128,8 @@ pub(super) fn write(
     doc["schema"] = json!(1);
     doc["mode"] = json!(if input.args.prove { "prove" } else { "check" });
     doc["counts"] = json!(counts);
-    doc["not_selected_from_previous"] = json!(old.keys().collect::<Vec<_>>());
+    doc["not_selected_from_previous"] =
+        json!(old.rows.keys().map(|(name, _)| name).collect::<Vec<_>>());
     doc["rows"] = Value::Array(rows);
     if let Some(p) = &input.args.report {
         let mut f = fs::File::create_new(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -85,4 +149,28 @@ pub(super) fn write(
             .map_err(|e| e.to_string())?;
     }
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_rows_disambiguate_local_symbols_and_track_unique_moves() {
+        let a = json!({"function":"delay_us","entry":"0x40807148","result":"blocked"});
+        let b = json!({"function":"delay_us","entry":"0x40807286","result":"proved"});
+        let c = json!({"function":"unique","entry":"0x1000"});
+        let mut old = Previous::load(&[], &[a.clone(), b.clone(), c], true).unwrap();
+        assert_eq!(old.exact(&b).unwrap()["result"], "proved");
+        assert_eq!(old.take(&b).unwrap()["result"], "proved");
+        assert!(
+            old.take(&json!({"function":"delay_us","entry":"0x40000000"}))
+                .is_none()
+        );
+        assert_eq!(old.take(&a).unwrap()["result"], "blocked");
+        let moved = json!({"function":"unique","entry":"0x2000"});
+        assert!(old.exact(&moved).is_none());
+        assert_eq!(old.take(&moved).unwrap()["entry"], "0x1000");
+        assert!(Previous::load(&[], &[a.clone(), a], true).is_err());
+    }
 }

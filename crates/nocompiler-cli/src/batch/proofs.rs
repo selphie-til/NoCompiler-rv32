@@ -165,7 +165,16 @@ impl Runner<'_> {
 }
 
 pub(super) fn run(input: &Input<'_>, jobs: Vec<Job>, rows: &mut [Value]) -> Result<()> {
-    let bins = pack(jobs, input.args.batch_size as usize);
+    // Keep a rechecked singleton separate: packing its syntactic callee back
+    // into the set would also restore the unreachable stop in its theorem.
+    let (isolated, rest): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| {
+        j.contracts.len() == 1
+            && rows[j.index]["direct"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+    });
+    let mut bins = pack(rest, input.args.batch_size as usize);
+    bins.extend(isolated.into_iter().map(|j| vec![j]));
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     // The child reads the exact bytes used for discovery, even if the original path changes.
     let elf = tmp.path().join("firmware.elf");
