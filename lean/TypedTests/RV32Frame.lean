@@ -60,7 +60,7 @@ def sigOf (stack : Nat) : Sig :=
   { params := [0, 1], inRegs := [(a0, p), (a1, q)], stack := stack }
 
 /-- The type at the entry. -/
-def T0 : Ty := ⟨[(a0, p), (a1, q)] ++ keptTy, [], .search, []⟩
+def T0 : Ty := ⟨[(a0, p), (a1, q)] ++ keptTy, [], .search, [], false⟩
 
 def entry : Word := 0x42000000
 

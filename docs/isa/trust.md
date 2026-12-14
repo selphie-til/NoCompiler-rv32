@@ -801,19 +801,26 @@ every step; unit U18a); a value of a global is never a known one.
 
 ### Word fields (units U18a and U18b, decided 2026-12-06)
 
-A borrowed range over parameters may carry word fields, the same at every point of the function: the
+U122 allows an exclusive read-write borrow to overwrite an entry field when all exit field
+lists are empty. At the first store whose separation from fields is unproved, the checker
+sets `Ty.fieldsDropped`. Every successor retains that flag. Further loads cannot recover any
+entry field value, even for a byte or half-word, and calls using callee contracts are refused.
+Registers loaded before the store retain their values. FIELD-1 still excludes interference.
+The preservation argument below applies before the flag is set.
+
+A borrowed range over parameters may carry word fields, preserved by default. The
 design and the choices are docs/rv32/u18-loaded-ptr-design.md (questions 1 to 10, the recommended
 answers, approved 2026-12-06; (a1) "frozen fields"). `borrow p ↦ bytes[4] ro {0: int(0x600B0000)}`
 says that the 4-byte word at `p` is `0x600B0000` on entry; the definitions of `Meets`, `Cap.valid`
 and `Cap.Field.holds` (`RV32/Sem.lean`, `Typed/Lang.lean`) are unchanged, and the precondition now
 reads memory through them. The checker (`RV32/Check.lean`, mirrored in Rust) adds where each field
 lies to the global facts (`off + 4 ≤ len`, `4 ∣ base + off`), gives a `lw` at a field's address the
-field's value (`fieldTy`), refuses a store that may touch a field's bytes (`storeOk`), a field whose
+field's value (`fieldTy`), by default refuses a store that may touch a field's bytes (`storeOk`), a field whose
 bytes may meet a constant range (`fieldsOk`), a field on a constant range, exit fields other than
 the entry ones (`borrowOk`), and, until unit U22b, any call or tail call from a function whose
 signature has fields (`fieldless`; since U22b a call lends no `rw` range that meets a field, and a
 callee's `ro` range may have fields, "Lending fields" above). The soundness proof carries the
-fields through every step (`Holds.fields`, `RV32/Sound/Field.lean`): the function's own stores miss
+fields through every step that preserves them (`Holds.fields`, `RV32/Sound/Field.lean`): the function's own stores miss
 them, the window, the stack region and the constant ranges, the only bytes that change otherwise,
 do not hold them (`Sig.Pre` and `fieldsOk`).
 
@@ -1273,5 +1280,5 @@ behavior and fidelity to physical hardware remain outside the theorem.
 - AArch64: no exceptions, interrupts or MMIO. The checker does not check natural alignment of
   `ldr`/`str` (see [environment.md](environment.md)).
 - There is no automated axiom audit over every declaration. `safe prove` for RV32 audits the one theorem it reports, `proved`, transitively (`Lean.collectAxioms`); it uses `meets` and `pre_sat`.
-- RV32: the profile is a function with loads from borrowed byte ranges and stores into borrowed read-write byte ranges (docs/rv32/phase4-design.md, docs/rv32/phase5-widening-design.md, unit U7), the ranges over parameters with word fields that hold at every point and that no store touches, a `lw` at a field getting its value (units U18a and U18b, "Word fields"; a call lends no read-write range meeting a field, unit U22b), and a stack frame: sp moved by `addi sp, sp, d` to the entry sp plus an offset in `[-stack, 0]`, 4-byte slots saved at an offset from the entry sp and read back, accesses in the stack region at or above the current sp (unit U8); calls inside a closed set (unit U9b: `jal ra`, `c.jal`, `auipc` + `jalr ra`; every callee proved in the same run; see "A closed set of functions"; a callee may borrow the caller's globals, unit U15b, and ranges the call lends from the caller's argument borrows, unit U22a, or from its stack at a call, unit U22c), and tail calls to a callee of the set (unit U12: `jal x0`, `c.j`, `auipc` + `jalr x0`, the frame torn down); byte fields, fields on a constant range or on a callee's read-write range, heap borrows, tokens, calls through a register of unknown value, calls to the ROM other than to a function of the set read from the ROM image (`--rom`, unit U17a, "The ROM"), calls to a function outside the set, and recursion through the callee table are rejected. The model has `lw` and `sw` steps for the peripheral window since unit U14a, and the checker accepts a `lw` of a word of the window (U14b) and a `sw` of a word outside the blocks of `ioDeny` (U14c); any other access to the window is rejected. The Lean `Meets` has no memory frame; `VerifiedImg.frame` proves it separately and no `proved` result states it yet (see the table above).
+- RV32: the profile is a function with loads from borrowed byte ranges and stores into borrowed read-write byte ranges (docs/rv32/phase4-design.md, docs/rv32/phase5-widening-design.md, unit U7), the ranges over parameters with word fields preserved until explicitly discarded (U122), a `lw` at a field getting its value (units U18a and U18b, "Word fields"; a call lends no read-write range meeting a field, unit U22b), and a stack frame: sp moved by `addi sp, sp, d` to the entry sp plus an offset in `[-stack, 0]`, 4-byte slots saved at an offset from the entry sp and read back, accesses in the stack region at or above the current sp (unit U8); calls inside a closed set (unit U9b: `jal ra`, `c.jal`, `auipc` + `jalr ra`; every callee proved in the same run; see "A closed set of functions"; a callee may borrow the caller's globals, unit U15b, and ranges the call lends from the caller's argument borrows, unit U22a, or from its stack at a call, unit U22c), and tail calls to a callee of the set (unit U12: `jal x0`, `c.j`, `auipc` + `jalr x0`, the frame torn down); byte fields, fields on a constant range or on a callee's read-write range, heap borrows, tokens, calls through a register of unknown value, calls to the ROM other than to a function of the set read from the ROM image (`--rom`, unit U17a, "The ROM"), calls to a function outside the set, and recursion through the callee table are rejected. The model has `lw` and `sw` steps for the peripheral window since unit U14a, and the checker accepts a `lw` of a word of the window (U14b) and a `sw` of a word outside the blocks of `ioDeny` (U14c); any other access to the window is rejected. The Lean `Meets` has no memory frame; `VerifiedImg.frame` proves it separately and no `proved` result states it yet (see the table above).
 - RV32: that a `proved` function is the code the board runs is the assumption `Code.Loaded` and the environment assumptions above; neither is checked against the ESP32-C61 TRM or by running on the board.

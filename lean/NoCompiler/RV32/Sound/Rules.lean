@@ -421,10 +421,11 @@ theorem Holds.setPc {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
 /-- A type with the same registers and facts and some of the slots. -/
 theorem Holds.slots_sub {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) (hr : S'.regs = S.regs) (hf : S'.facts = S.facts)
+    (hd : S'.fieldsDropped = S.fieldsDropped)
     (hs : ∀ p ∈ S'.slots, p ∈ S.slots) : Holds f ι0 S' s ι :=
   ⟨fun p hp => h.regs p (hr ▸ hp), fun p hp => h.facts p (hf ▸ hp), h.glob, h.prot,
     fun p hp x hx => h.slots p (hs p hp) x hx, h.spLe, fun p hp x hx => h.slotsAbove p (hs p hp) x hx,
-    h.fields⟩
+    fun hk => h.fields (hd ▸ hk)⟩
 
 /-- The type after a load whose word, when `ov` gives a type, is known to have it (a stack slot, or
     (unit U18a) a field) describes the state after it. -/
@@ -664,7 +665,7 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
           · simp only [hc, and_self, decide_true, ↓reduceIte, Option.map_some, Option.some.injEq] at hs
             subst hs
             have h1 := h.slots_sub (S' := { S with
-              slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl (fun p hp =>
+              slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl rfl (fun p hp =>
                 (List.mem_filter.1 hp).1)
             -- the new sp is `sp₀ + c`, not above `sp₀`, and not above any kept slot
             have hnew : ∀ x, f.spVar = some x →
@@ -864,7 +865,8 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
             exact hwclear r hr _ hrm hm
           have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
               (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
-              (v := (s.reg rs2).toNat) (w := op.width) rfl hout (store_fields_of_access hsig h hsep hι hra hm')
+              (v := (s.reg rs2).toNat) (w := op.width) rfl hout _ (fun hd =>
+                store_fields_of_access hsig h hsep hι hra (hd ▸ hm'))
           rw [hi]
           refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
             (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
@@ -893,8 +895,9 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
             fun j hj hm => (hstkio _ hm).1 (hwin j hj)
           have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
               (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
-              (v := (s.reg rs2).toNat) (w := op.width) rfl hout
-              (fun j hj hy => (hfc _ hy).2.1 (hwin j hj))
+              (v := (s.reg rs2).toNat) (w := op.width) rfl hout false
+              (fun _ j hj hy => (hfc _ hy).2.1 (hwin j hj))
+          rw [Bool.or_false] at hH
           rw [hi]
           refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
             (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
@@ -973,7 +976,7 @@ theorem borrowChoice_field {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {
     {accept : Nat × Ty → Bool}
     (hv : f.borrowChoice (f.bounds S) S next op rd e accept = some (some v)) {a : Word}
     (ha : HasInt ι a e) : HasInt ι (loadVal op s.mem a) v := by
-  have fast (hf : f.fieldTyFast (f.bounds S) e = some v) := fieldTyFast_sound hs h hf ha
+  have fast (hf : f.fieldTyFast (f.bounds S) S e = some v) := fieldTyFast_sound hs h hf ha
   have slow (hf : f.fieldTy S e = some v) := fieldTy_sound hs h hf ha
   have narrow (hf : f.narrowFieldTy S op e = some v) := narrowFieldTy_sound hs h hf ha
   unfold Fn.borrowChoice at hv

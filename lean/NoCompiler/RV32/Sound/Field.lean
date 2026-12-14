@@ -208,7 +208,7 @@ theorem store_fields_of_access {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : T
     subst hnn
     rw [hk] at hk'
     cases hk'
-    have c3 := hfa rfl fl hfl
+    have c3 := hfa rfl rfl fl hfl
     simp only [Fn.apart, Fn.fieldAt, Constr.holds, Constr.eval, Bool.or_eq_true, decide_eq_true_eq,
       IExpr.eval_lit, IExpr.eval_add] at c3
     omega
@@ -232,7 +232,7 @@ theorem store_fields {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : St
 /-- **A load at a field reads the field.** When `fieldTy` gives the load at `e` the type `v`, the word
     of 4 bytes at an address of type `e` is `int(v)`. -/
 private theorem fieldTy_sound_of_eq {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
-    (h : Holds f ι0 S s ι) {e : IExpr} {a : Word}
+    (h : Holds f ι0 S s ι) (hkeep : S.fieldsDropped = false) {e : IExpr} {a : Word}
     (ha : HasInt ι a e) {b : Typed.Borrow} (hb : b ∈ f.sig.borrow) {x : Typed.BytesCap}
     (hk : b.cap.kind = .bytes x) {fl : Typed.Field} (hfl : fl ∈ x.fields)
     (hd : (e.eval ι - (Fn.fieldAt x fl).eval ι) % 2 ^ 32 = 0) : HasInt ι (read32 s.mem a) fl.ty := by
@@ -249,12 +249,16 @@ private theorem fieldTy_sound_of_eq {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {
     have := a.isLt
     omega
   rw [hae]
-  exact (h.fields b hb x hk fl hfl).of_eq (eval_params (hf fl hfl).2 hpar)
+  exact (h.fields hkeep b hb x hk fl hfl).of_eq (eval_params (hf fl hfl).2 hpar)
 
 theorem fieldTy_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTy S e = some v) {a : Word}
     (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
   unfold Fn.fieldTy at hv
+  split at hv
+  · cases hv
+  rename_i hkeep
+  have hkeep : S.fieldsDropped = false := by simpa using hkeep
   obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
   obtain ⟨_, x, hk, _, _, _, _, _⟩ := cap_shape hs hb
   rw [hk] at hv
@@ -262,13 +266,17 @@ theorem fieldTy_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : S
   split at hv
   · rename_i heq
     cases hv
-    exact fieldTy_sound_of_eq hs h ha hb hk hfl (h.entEq heq)
+    exact fieldTy_sound_of_eq hs h hkeep ha hb hk hfl (h.entEq heq)
   · cases hv
 
 theorem fieldTyFast_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
-    (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTyFast (f.bounds S) e = some v) {a : Word}
+    (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTyFast (f.bounds S) S e = some v) {a : Word}
     (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
   unfold Fn.fieldTyFast at hv
+  split at hv
+  · cases hv
+  rename_i hkeep
+  have hkeep : S.fieldsDropped = false := by simpa using hkeep
   obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
   obtain ⟨_, x, hk, _, _, _, _, _⟩ := cap_shape hs hb
   rw [hk] at hv
@@ -277,7 +285,7 @@ theorem fieldTyFast_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s
   split at hv
   · rename_i heq
     cases hv
-    apply fieldTy_sound_of_eq hs h ha hb hk hfl
+    apply fieldTy_sound_of_eq hs h hkeep ha hb hk hfl
     simp only [Bool.or_eq_true, beq_iff_eq] at heq
     have hd : e.eval ι = (Fn.fieldAt x fl).eval ι := by
       rcases heq with heq | heq
@@ -346,7 +354,7 @@ theorem fieldLoadTy_sound {f : Fn} (hs : f.sigOk = true)
 /-- **The fields hold as `Sig.Post` reads them**, under any valuation that agrees with the entry one on
     the parameters: where they lie (`globFacts`) and the word there (`Holds.fields`). -/
 theorem Holds.field_holds {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
-    (h : Holds f ι0 S s ι) {ι' : Val} (hpar : ∀ y ∈ f.sig.params, ι0 y = ι' y) {b : Typed.Borrow}
+    (h : Holds f ι0 S s ι) (hkeep : S.fieldsDropped = false) {ι' : Val} (hpar : ∀ y ∈ f.sig.params, ι0 y = ι' y) {b : Typed.Borrow}
     (hb : b ∈ f.sig.borrow) {x : Typed.BytesCap} (hk : b.cap.kind = .bytes x) {fl : Typed.Field}
     (hfl : fl ∈ x.fields) : Cap.Field.holds ι' s.mem x fl := by
   obtain ⟨-, x', hk', -, hf, -, hbv, hlv⟩ := cap_shape hs hb
@@ -359,7 +367,7 @@ theorem Holds.field_holds {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s
   simp only [(hf fl hfl).1, Bool.false_eq_true, ↓reduceIte]
   rw [← eval_params hbv hpar', ← eval_params hlv hpar']
   refine ⟨w1, w2, ?_⟩
-  have := h.fields b hb x hk fl hfl
+  have := h.fields hkeep b hb x hk fl hfl
   unfold fieldAddr at this
   rw [eval_params hbv (fun y hy => h.prot y (param_protected hy))]
   exact this.of_eq (eval_params (hf fl hfl).2 hpar)

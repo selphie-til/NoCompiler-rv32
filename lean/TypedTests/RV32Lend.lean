@@ -59,7 +59,7 @@ def zeroSig : Sig := calleeSig [bw p 4 .rw]
 def peekSig : Sig := calleeSig [bw p 4 .ro]
 
 /-- The entry type of a function with `in a0: int(p)`. -/
-def E0 : Ty := ⟨(a0, p) :: keptTy, [], .search, []⟩
+def E0 : Ty := ⟨(a0, p) :: keptTy, [], .search, [], false⟩
 
 def zero4 : Fn :=
   { sig := zeroSig, entry := 0x42000040, size := 3, regVar := keptVars, types := [(0, E0), (2, E0)],

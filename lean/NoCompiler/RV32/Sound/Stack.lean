@@ -197,10 +197,11 @@ theorem access_spec {f : Fn} {ι0 ι : Val} {S : Ty} {s s0 : State} {e : IExpr} 
     (hw : 0 < w) {store : Bool} {a : Fn.Access}
     (hc : f.access (f.bounds S) S e w store = some a) :
     match a with
-    | .borrow => BorrowAccess f ι e w store
+    | .borrow => BorrowAccess f ι e w store (f.dropsFields (f.bounds S) S e w store)
     | .stack => StackAccess f ι s e w
     | .io => IoAccess ι e w store := by
   unfold Fn.access Option.orElse at hc
+  dsimp only at hc
   split at hc
   · rename_i v hv
     cases hc
@@ -349,7 +350,7 @@ theorem Holds.havoc {f : Fn} {ι0 : Val} {S : Ty} {s s₁ s' : State} {ι : Val}
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
     fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx,
     fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx,
-    h.fields.frame fun y hy => hh.mem y (hf y hy).1 (hf y hy).2.1 (hf y hy).2.2.1 (hf y hy).2.2.2⟩
+    fun hd => (h.fields hd).frame fun y hy => hh.mem y (hf y hy).1 (hf y hy).2.1 (hf y hy).2.2.1 (hf y hy).2.2.2⟩
   obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
   refine ⟨r1, r2, ?_⟩
   have : read32 s'.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s₁.mem (BitVec.ofInt 32 (ι x + p.1)) := by
@@ -385,11 +386,12 @@ theorem Holds.store_out {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : Va
     (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat) (hr : ∀ r, s'.reg r = s.reg r)
     {a : Word} {v w : Nat} (hm : s'.mem = writeLE s.mem a v w)
     (hw : ∀ j, j < w → ¬ (Spec.stackRegion s0 f.sig.stack).mem (a + BitVec.ofNat 32 j))
-    (hwf : ∀ j, j < w → ¬ f.FieldByte ι0 (a + BitVec.ofNat 32 j)) :
-    Holds f ι0 S s' ι := by
+    (drop : Bool)
+    (hwf : drop = false → ∀ j, j < w → ¬ f.FieldByte ι0 (a + BitVec.ofNat 32 j)) :
+    Holds f ι0 { S with fieldsDropped := S.fieldsDropped || drop } s' ι := by
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
     fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx,
-    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx, by rw [hm]; exact h.fields.write hwf⟩
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx, by rw [hm]; intro hd; exact (h.fields (by simpa using (Bool.or_eq_false_iff.mp hd).1)).write (hwf (Bool.or_eq_false_iff.mp hd).2)⟩
   obtain ⟨r1, r2, r3⟩ := h.slots p hp x hx
   refine ⟨r1, r2, ?_⟩
   rw [hm, read32_writeLE_of_apart]
@@ -443,7 +445,7 @@ theorem Holds.store_stack {f : Fn} {ι0 : Val} {S : Ty} {s s' s0 : State} {ι : 
           exact hkeep p (List.mem_filter.1 hp).1
   refine ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot,
     fun p hp x hx => ?_, fun x hx => by rw [hr]; exact h.spLe x hx, habove,
-    by rw [hm]; exact h.fields.write hwf⟩
+    by rw [hm]; exact fun hd => (h.fields hd).write hwf⟩
   have hxx : x = x0 := by rw [hx0] at hx; exact (Option.some.inj hx).symm
   subst hxx
   have hsp0 := hsp x hx

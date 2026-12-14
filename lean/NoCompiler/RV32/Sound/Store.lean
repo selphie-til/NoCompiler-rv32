@@ -6,9 +6,9 @@ writes only bytes the permission lets it write, at an aligned address, so that t
 get stuck on it.
 
 What a store does to the invariant: the memory `Holds` reads is the words of the stack slots and
-(unit U18a) the words of the fields of the borrowed ranges. A store into a borrowed range is clear of
-the stack region (`Sig.Pre`) and of every field (`storeOk`, `store_fields`, RV32/Sound/Field.lean), so
-both carry over (`Holds.store_out`, RV32/Sound/Stack.lean).
+the available field values. A store into a borrowed range is clear of the stack region (`Sig.Pre`).
+Field values carry over when the store misses every field (`store_fields`). The relaxed rule
+forgets field values on the outgoing path (`Holds.store_out`).
 
 Stores to the peripheral window (unit U14c): an instruction accepted through `ioStoreOk` is a `sw` of
 a word of the window in no block of `ioDeny`, which `InstrOk` allows whatever the permission.
@@ -24,7 +24,8 @@ theorem store_sound_of_access {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι ιp 
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x → x.mode = .rw →
       BytesCap.region ιp x ∈ P.wr)
     {op : StOp} {rs1 : Reg} {off : BitVec 12} {a : IExpr}
-    (ha : S.reg rs1 = some a) (hl : BorrowAccess f ι (a.add (.lit off.toInt)) op.width true) :
+    {drop : Bool}
+    (ha : S.reg rs1 = some a) (hl : BorrowAccess f ι (a.add (.lit off.toInt)) op.width true drop) :
     (∀ i, i < op.width → ∃ r ∈ P.wr, r.mem (ea s rs1 off + BitVec.ofNat 32 i)) ∧
       aligned (ea s rs1 off) op.width := by
   obtain ⟨⟨b, hb, x, hk, hm, c1, c2, _⟩, halign⟩ := hl

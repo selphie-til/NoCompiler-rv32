@@ -41,7 +41,7 @@ example : waitCode.fetch 0x40800002 = some ⟨.jalr 0 1 0, 2⟩ := by decide
 
 def waitSig : Sig := { params := [0], inRegs := [(a0, p)], isPartial := true }
 
-def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, []⟩
+def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, [], false⟩
 
 def waitFn : Fn :=
   { sig := waitSig, entry := 0x40800000, size := 2, regVar := keptVars,

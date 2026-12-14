@@ -35,7 +35,7 @@ def a4 : Reg := 14
 def sig0 : Sig := { params := [], inRegs := [], outVars := [], outRegs := [] }
 
 /-- The type at the entry of a function without parameters. -/
-def E0 : Ty := ⟨keptTy, [], .search, []⟩
+def E0 : Ty := ⟨keptTy, [], .search, [], false⟩
 
 /-! ## spi_flash_encryption_hal_disable -/
 
@@ -175,7 +175,7 @@ def paramSig (lo hi : Int) : Sig :=
       (.and (.le ((IExpr.var 0).add (.lit 4)) (.lit hi)) (.dvd 4 (.var 0))) }
 
 def paramFn (lo hi : Int) : Fn :=
-  let T : Ty := ⟨[(a0, .var 0), (a1, .var 1)] ++ keptTy, [], .search, []⟩
+  let T : Ty := ⟨[(a0, .var 0), (a1, .var 1)] ++ keptTy, [], .search, [], false⟩
   { sig := paramSig lo hi, entry := 0x42000000, size := 2, regVar := keptVars, fresh := 30,
     types := [(0, T), (1, T)] }
 

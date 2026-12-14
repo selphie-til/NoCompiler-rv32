@@ -334,8 +334,13 @@ fn ty(t: &Ty) -> String {
         .iter()
         .map(|(c, e)| format!("({c}, {})", iexpr(e)))
         .collect();
+    let dropped = if t.fields_dropped {
+        ", fieldsDropped := true"
+    } else {
+        ""
+    };
     format!(
-        "{{ regs := {}, facts := [{}], slots := [{}] }}",
+        "{{ regs := {}, facts := [{}], slots := [{}]{dropped} }}",
         regs(&t.regs),
         facts.join(", "),
         slots.join(", ")

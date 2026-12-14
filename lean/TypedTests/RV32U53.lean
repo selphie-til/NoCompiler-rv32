@@ -28,7 +28,7 @@ example : suffixOk { small with base := 0x40034f44 } = false := by decide +kerne
 private def frameFn (entry : Word) (points : List Nat) : Fn :=
   { entry, sig := { params := [], inRegs := [] },
     size := (0x40034f52 - entry.toNat) / 2, regVar := [], fresh := 0,
-    types := points.map fun k => (k, ⟨[], [], .search, []⟩) }
+    types := points.map fun k => (k, ⟨[], [], .search, [], false⟩) }
 
 private def smallFn : Fn :=
   let entry : Word := 0x400250d6
@@ -50,7 +50,7 @@ private def codeWithRestore (s : Seg) : Code :=
     ⟨0x40034f08, Fn.romHelper 0x40034f08⟩, ⟨0x40034f22, Fn.romHelper 0x40034f22⟩, s]⟩
 
 example : largeFn.pointsOk (codeWithRestore restore4) = true := by decide +kernel
-example : ({ largeFn with types := largeFn.types ++ [(1, (⟨[], [], .search, []⟩ : Ty))] }).pointsOk
+example : ({ largeFn with types := largeFn.types ++ [(1, (⟨[], [], .search, [], false⟩ : Ty))] }).pointsOk
     (codeWithRestore restore4) = false := by decide +kernel
 example : smallFn.pointsOk (codeWithRestore restore4) = true := by decide +kernel
 example : smallFn.pointsOk (codeWithRestore { restore4 with

@@ -344,6 +344,8 @@ impl Outcome {
 /// The type of a program point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ty {
+    /// A conflicting store invalidated the entry field values on this path.
+    pub fields_dropped: bool,
     pub regs: Vec<(u8, Lin)>,
     pub facts: Vec<Formula>,
     /// The stack slots: the 4-byte word at `sp0 + c` (the entry sp plus `c`) is `int(e)`.
@@ -363,6 +365,7 @@ impl Ty {
         Ty {
             regs: vec![],
             facts: vec![Formula::False],
+            fields_dropped: false,
             slots: vec![],
         }
     }
@@ -393,6 +396,7 @@ impl Ty {
         Ty {
             regs,
             facts: self.facts.clone(),
+            fields_dropped: self.fields_dropped,
             slots: self.slots.clone(),
         }
     }
@@ -402,6 +406,7 @@ impl Ty {
         Ty {
             regs: self.regs.clone(),
             facts: ps,
+            fields_dropped: self.fields_dropped,
             slots: self.slots.clone(),
         }
     }
@@ -1672,6 +1677,9 @@ impl Fn {
             Some(k) => Reject::at(Rule::Edge, k, m),
             None => Reject::plain(Rule::Edge, m),
         };
+        if s.fields_dropped && !sp.fields_dropped {
+            return Err(at("an edge cannot recover forgotten entry fields".into()));
+        }
         let back = k.is_some_and(|k| kp <= k);
         if kp >= self.size {
             return Err(at(format!("the edge leaves the function (parcel {kp})")));
@@ -1887,6 +1895,10 @@ impl Fn {
     /// bytes of each of that capability's word fields (unit U18b), and is aligned to its width
     /// (`storeOk`). Err names what failed.
     fn store_ok(&self, s: &Ty, e: &Lin, w: u32) -> Result<(), String> {
+        self.borrowed_store(s, e, w, false)
+    }
+
+    fn borrowed_store(&self, s: &Ty, e: &Lin, w: u32, forget: bool) -> Result<(), String> {
         let mut why = String::from("there is no borrowed read-write byte range");
         let mut inside = false;
         for b in &self.sig.borrow {
@@ -1924,12 +1936,16 @@ impl Fn {
                             self.show_lin(base),
                             self.show_lin(len)
                         );
-                    } else if let Some(off) = fields.keys().find(|off| {
-                        !base
-                            .add_const(**off)
-                            .and_then(|a| apart(e, &Lin::konst(i128::from(w)), &a, &Lin::konst(4)))
-                            .is_some_and(|f| self.ent(s, &f))
-                    }) {
+                    } else if !forget
+                        && let Some(off) = fields.keys().find(|off| {
+                            !base
+                                .add_const(**off)
+                                .and_then(|a| {
+                                    apart(e, &Lin::konst(i128::from(w)), &a, &Lin::konst(4))
+                                })
+                                .is_some_and(|f| self.ent(s, &f))
+                        })
+                    {
                         why = format!(
                             "the {w}-byte store at {} is not known to miss the word field at {} + {off}; a field holds at every point, so no store may change it",
                             self.show_lin(e),
@@ -2164,6 +2180,9 @@ impl Fn {
     /// is, modulo 2^32, the address of a word field of a borrowed capability (`fieldTy`): the
     /// field's expression, from the first such field (borrows in order, fields by offset).
     pub fn field_ty(&self, s: &Ty, e: &Lin) -> Option<Lin> {
+        if s.fields_dropped {
+            return None;
+        }
         self.sig.borrow.iter().find_map(|b| match &b.kind {
             CapKind::Bytes { base, fields, .. } => fields.iter().find_map(|(off, ty)| {
                 base.add_const(*off)
@@ -3034,7 +3053,12 @@ impl Fn {
                 slots.push(p.clone());
             }
         }
-        Ok(Ty { regs, facts, slots })
+        Ok(Ty {
+            regs,
+            facts,
+            slots,
+            fields_dropped: false,
+        })
     }
 
     /// The type after the call instruction `i` at point `k` of type `s`, if the call is allowed
@@ -3043,6 +3067,13 @@ impl Fn {
     /// its `in` registers have the requested types, its entry constraint follows, and the stack fits. With `side`
     /// false only what the type after the call needs is looked for (the record builder).
     fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
+        if s.fields_dropped {
+            return Err(Reject::at(
+                Rule::Call,
+                k,
+                "call after entry fields were forgotten",
+            ));
+        }
         let bad = |m: String| Reject::at(Rule::Call, k, m);
         let t = self
             .call_target(k, s, i)
@@ -3301,6 +3332,13 @@ impl Fn {
                 if heap.is_ok() {
                     return Ok(vec![(next, s.clone())]);
                 }
+                if self.sig.borrow.iter().all(|b| b.exit_fields().is_empty())
+                    && self.borrowed_store(s, &e, op.width(), true).is_ok()
+                {
+                    let mut t = s.clone();
+                    t.fields_dropped = true;
+                    return Ok(vec![(next, t)]);
+                }
                 // `storeOk`, then `stackOk`, then `ioStoreOk` (U14c), in Lean's order
                 let why = match self.stack_ok(s, &e, op.width()) {
                     Ok(()) => {
@@ -3405,6 +3443,7 @@ impl Fn {
                 .map(|(r, e)| (r.0, e.clone()))
                 .collect(),
             facts: vec![post.clone()],
+            fields_dropped: false,
             slots: vec![],
         };
         let theta = Self::instantiate(s, &out, &self.sig.out_vars);
@@ -3441,6 +3480,13 @@ impl Fn {
 
     /// The return check (`retOk`): the kept registers hold their entry values, and the exit holds.
     fn ret_ok(&self, k: usize, s: &Ty) -> R<()> {
+        if s.fields_dropped && self.sig.borrow.iter().any(|b| !b.exit_fields().is_empty()) {
+            return Err(Reject::at(
+                Rule::Ret,
+                k,
+                "exit requires forgotten entry fields",
+            ));
+        }
         self.kept_ok(k, s, Rule::Ret, "the return")?;
         self.exit_ok(k, s, Rule::Ret, "the return")
     }
@@ -3464,6 +3510,13 @@ impl Fn {
     /// call, but (unit U22c) not from the stack, its stack fits in this function's, and this
     /// function's exit follows from the type after the callee returns (without the slots).
     fn tail_ok(&self, k: usize, s: &Ty, i: &Instr) -> R<()> {
+        if s.fields_dropped {
+            return Err(Reject::at(
+                Rule::Call,
+                k,
+                "tail call after entry fields were forgotten",
+            ));
+        }
         let bad = |m: String| {
             Reject::at(
                 Rule::Call,
@@ -3859,6 +3912,7 @@ impl Fn {
         let empty = Ty {
             regs: vec![],
             facts: vec![],
+            fields_dropped: false,
             slots: vec![],
         };
         for b in &self.sig.borrow {
@@ -4076,6 +4130,7 @@ impl Fn {
         Ty {
             regs,
             facts: vec![],
+            fields_dropped: false,
             slots: vec![],
         }
     }
@@ -4282,6 +4337,7 @@ mod tests {
                 (14, Lin::konst(0x1_ffff_fffe)),
             ],
             facts: vec![],
+            fields_dropped: false,
             slots: vec![],
         };
         for (form, expected) in [
@@ -4317,6 +4373,7 @@ mod tests {
         let ty = Ty {
             regs: vec![(10, Lin::konst(255)), (11, Lin::var(Var(1)))],
             facts: vec![],
+            fields_dropped: false,
             slots: vec![],
         };
         let v = Lin::var(x);

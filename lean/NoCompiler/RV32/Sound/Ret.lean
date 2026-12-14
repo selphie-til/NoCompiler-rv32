@@ -60,7 +60,7 @@ theorem exit_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {
   obtain ⟨-, -, -, -, -, hor, hpv, hov⟩ := sigOk_spec hs
   unfold Fn.exitOk at hx
   simp only [Bool.and_eq_true, List.all_eq_true, and_assoc] at hx
-  obtain ⟨hθ, ho, hpost⟩ := hx
+  obtain ⟨hθ, ho, hpost, hd⟩ := hx
   -- the exit conditions, under the entry valuation extended at the `out` variables
   generalize hθdef : (Fn.heur S).instantiate f.outHeur f.sig.outVars = θ at hθ ho hpost
   have hθo : ∀ p ∈ θ, p.1 ∈ f.sig.outVars := fun p hp => by simpa using hθ p hp
@@ -119,7 +119,13 @@ theorem exit_sound {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val} {
     rcases ho with ho | ho
     · simp [ho] at hfl
     · simp only [ho] at hfl
-      exact h.field_holds hs (fun y hy => (entryVal_param hn ιp s0 hy).trans (hpar' y hy).symm)
+      have hkeep : S.fieldsDropped = false := by
+        rcases (Bool.or_eq_true _ _).mp hd with hk | hk
+        · simpa using hk
+        · have hbempty := List.all_eq_true.mp hk b hb
+          have hempty : b.outFields = [] := by simpa using hbempty
+          simp only [← ho, hempty, List.not_mem_nil] at hfl
+      exact h.field_holds hs hkeep (fun y hy => (entryVal_param hn ιp s0 hy).trans (hpar' y hy).symm)
         hb hk hfl
   · rw [exitCaps_eq hs]
     exact separated_exit (by

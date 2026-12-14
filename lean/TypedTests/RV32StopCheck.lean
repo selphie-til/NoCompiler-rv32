@@ -50,7 +50,7 @@ def sigLock : Sig := { params := [0], inRegs := [(a0, .var 0)], stack := 16 }
 /-- `sp₀ + d`: the entry sp is variable 3 (`keptVars`). -/
 def sp0 (d : Int) : IExpr := (IExpr.var 3).add (.lit d)
 
-def T0 : Ty := ⟨(a0, .var 0) :: keptTy, [], .search, []⟩
+def T0 : Ty := ⟨(a0, .var 0) :: keptTy, [], .search, [], false⟩
 def T1 : Ty := T0.setReg Reg.sp (sp0 (-16))
 
 def lockFn : Fn :=
@@ -99,7 +99,7 @@ example : { lockFn with sig := { sigLock with stack := 0 } }.check code = false 
 def sigNz : Sig :=
   { sigLock with pre := .and (.lt (.lit 0) (.var 0)) (.lt (.var 0) (.lit (2 ^ 32))) }
 
-def deadTy : Ty := ⟨[], [.ff], .search, []⟩
+def deadTy : Ty := ⟨[], [.ff], .search, [], false⟩
 
 def deadFn : Fn :=
   { sig := sigNz, entry := entry, size := 9, regVar := keptVars,

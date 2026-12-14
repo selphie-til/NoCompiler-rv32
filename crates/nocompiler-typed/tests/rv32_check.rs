@@ -4062,6 +4062,33 @@ fn a_call_lends_word_fields() {
     assert!(msg.contains("LP_WDT"), "{msg}");
 }
 
+#[test]
+fn overwritten_entry_words_are_not_load_facts() {
+    let run = |store: u16, load: u16, exit: &str, out: &str| {
+        // sw/sb zero, 0(a0); lw/lbu/lhu a0, 0(a0); ret
+        let code = nocompiler_rv::rv32_elf::Code {
+            base: 0x42000000,
+            halves: vec![store, 0x0005, load, 0x0005, 0x8082],
+        };
+        let text = format!(
+            "#: fn clear [p] in a0: int(p) borrow p ↦ bytes[4] rw {{0: int(7)}}{exit} where 4 | p out a0: {out} stack 0"
+        );
+        check_code(code, "clear", &text).unwrap().outcome
+    };
+    for store in [0x2023, 0x0023] {
+        for load in [0x2503, 0x4503, 0x5503] {
+            let ok = run(store, load, " -> {}", "int");
+            assert!(ok.accepted(), "{:?}", ok.rejects);
+            let stale = run(store, load, " -> {}", "int(7)");
+            assert!(stale.rejects.iter().any(|r| r.rule == Rule::Ret));
+        }
+    }
+    for preserved in ["", " -> {0: int(7)}"] {
+        let bad = run(0x2023, 0x2503, preserved, "int");
+        assert!(bad.rejects.iter().any(|r| r.rule == Rule::Store));
+    }
+}
+
 // ---- loops that may not end (unit U23b) ----
 
 fn partial_fn(name: &str, is_partial: bool, extra: &str) -> Result<Checked, Failure> {

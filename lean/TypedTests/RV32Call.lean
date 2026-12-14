@@ -60,7 +60,7 @@ def callTy (S : Ty) (outs : List (Reg × IExpr)) (post : Constr) : Ty :=
 def leaf5Sig : Sig := { params := [], inRegs := [], outRegs := [(a0, .lit 5)] }
 
 def leaf5Types : List (Nat × Ty) :=
-  let L0 : Ty := ⟨keptTy, [], .search, []⟩
+  let L0 : Ty := ⟨keptTy, [], .search, [], false⟩
   [(0, L0), (1, L0.setReg a0 (.lit 5))]
 
 def leaf5 : Fn :=
@@ -79,7 +79,7 @@ example : imgJal.fetch 0x42000004 = some ⟨.jal Reg.ra 60, 2⟩ := by decide
 example : imgJal.fetch 0x42000040 = some ⟨.iop .addi a0 0 5, 2⟩ := by decide
 
 def callerTypes : List (Nat × Ty) :=
-  let T0 : Ty := ⟨keptTy, [], .search, []⟩
+  let T0 : Ty := ⟨keptTy, [], .search, [], false⟩
   let F1 := T0.setReg Reg.sp m16
   let F2 := { F1 with slots := [(-4, raV)] }
   let F3 := callTy F2 [(a0, .lit 5)] .tt
@@ -154,7 +154,7 @@ def imgBadLeaf : Code :=
     ⟨0x42000040, #[0x4415, 0x8082]⟩]⟩
 
 def badLeafTypes : List (Nat × Ty) :=
-  let L0 : Ty := ⟨keptTy, [], .search, []⟩
+  let L0 : Ty := ⟨keptTy, [], .search, [], false⟩
   [(0, L0), (1, L0.setReg s0r (.lit 5))]
 
 def badLeaf : Fn :=
@@ -172,7 +172,7 @@ example : Prog.ok imgBadLeaf
     `addi sp, n`, `ret`. With `n = 32` sp is 16-aligned at the call and the function is accepted; with
     `n = 24` it is not, and the call is refused (nothing else differs). -/
 def frameTypes (n : Int) (first : List Nat) : List (Nat × Ty) :=
-  let T0 : Ty := ⟨keptTy, [], .search, []⟩
+  let T0 : Ty := ⟨keptTy, [], .search, [], false⟩
   let F1 := T0.setReg Reg.sp ⟨-n, [(1, 3)]⟩
   let F2 := { F1 with slots := [(-4, raV)] }
   let F3 := callTy F2 [(a0, .lit 5)] .tt
@@ -225,7 +225,7 @@ example : espImg.fetch 0x408002c4 = some ⟨.iop .addi a0 0 1000, 4⟩ := by dec
 def resSig : Sig := { params := [], inRegs := [], outRegs := [(a0, .lit 1000)] }
 
 def resTypes : List (Nat × Ty) :=
-  let L0 : Ty := ⟨keptTy, [], .search, []⟩
+  let L0 : Ty := ⟨keptTy, [], .search, [], false⟩
   [(0, L0), (2, L0.setReg a0 (.lit 1000))]
 
 def timeRes : Fn :=
@@ -239,7 +239,7 @@ def getresSig : Sig :=
 /-- The record. The two words of the `timespec` are zeroed (`a5`, `a6`), `s0` keeps `p` across the
     call, `ra` is the constant the `auipc` made, and the callee's `a0` is `1000`. -/
 def getresTypes : List (Nat × Ty) :=
-  let T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, []⟩
+  let T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, [], false⟩
   let F1 := T0.setReg Reg.sp m16
   let F2 := { F1 with slots := [(-8, s0V)] }
   let F3 := { F2 with slots := [(-4, raV), (-8, s0V)] }

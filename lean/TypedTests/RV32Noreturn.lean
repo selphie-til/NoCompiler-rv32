@@ -50,10 +50,10 @@ def nonzero : Constr := .and (.lt (.lit 0) p) (.lt p (.lit (2 ^ 32)))
 
 def sigWith (pre : Constr) : Sig := { params := [0], inRegs := [(a0, p)], pre := pre }
 
-def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, []⟩
+def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, [], false⟩
 
 /-- The type of a dead point. -/
-def bot : Ty := ⟨[], [.ff], .search, []⟩
+def bot : Ty := ⟨[], [.ff], .search, [], false⟩
 
 /-- The record: the entry type at the branch and at the return (the taken edge adds a fact that
     the return does not need), the dead type on the path to `__assert_func`. -/

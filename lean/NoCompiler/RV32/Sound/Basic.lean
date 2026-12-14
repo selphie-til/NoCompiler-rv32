@@ -82,7 +82,7 @@ structure Holds (f : Fn) (ι0 : Val) (S : Ty) (s : State) (ι : Val) : Prop wher
   slotsAbove : ∀ p ∈ S.slots, ∀ x, f.spVar = some x → ((s.reg Reg.sp).toNat : Int) ≤ ι x + p.1
   /-- (unit U18a) The fields of the borrowed ranges hold, under the entry valuation (they mention
       parameters only). -/
-  fields : f.FieldsHold ι0 s.mem
+  fields : S.fieldsDropped = false → f.FieldsHold ι0 s.mem
 
 theorem spVar_protected {f : Fn} {x : Var} (h : f.spVar = some x) : x ∈ f.protectedVars := by
   unfold Fn.spVar at h
@@ -225,7 +225,7 @@ theorem setReg_gen (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (h
   by_cases h0 : rd = 0
   · subst h0; simpa [Ty.setReg, State.setReg] using h
   refine ⟨fun p hp => ?_, ?_, h.glob, ?_, ?_, fun x hx => (hsp x hx).1, fun p hp x hx => ?_,
-    by rw [State.mem_setReg]; exact h.fields⟩
+    by rw [State.mem_setReg]; unfold Ty.setReg; split <;> exact h.fields⟩
   · simp only [Ty.setReg, h0, ↓reduceIte, List.mem_cons, List.mem_filter, bne_iff_ne, ne_eq] at hp
     rcases hp with rfl | ⟨hp, hne⟩
     · rw [State.reg_setReg_self s h0]; exact hv
@@ -308,7 +308,7 @@ theorem sharedFacts_sound {ι : Val} {need facts : List Constr} (h : Fn.sharedFa
 private theorem subId_sound {f : Fn} {ι0 ι : Val} {S t : Ty} {s : State}
     (h : Holds f ι0 S s ι) (hid : Fn.subId S t = true) : Holds f ι0 t s ι := by
   simp only [Fn.subId, Bool.and_eq_true] at hid
-  obtain ⟨⟨hr, hs⟩, hf⟩ := hid
+  obtain ⟨⟨⟨hr, hs⟩, hf⟩, hd⟩ := hid
   have hregs : ∀ p ∈ t.regs, HasInt ι (s.reg p.1) p.2 := by
     simp only [Fn.sameRegs, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true] at hr
     rcases hr with he | hr
@@ -335,7 +335,7 @@ private theorem subId_sound {f : Fn} {ι0 ι : Val} {S t : Ty} {s : State}
         simp only [hv, Bool.or_eq_true, decide_eq_true_eq] at hpair
         exact ⟨(p.1, v), Typed.lookup_mem hv, rfl, hpair.elim
           (fun e => congrArg (fun a : IExpr => a.eval ι) e) (fun e => IExpr.eval_of_same e ι)⟩
-  refine ⟨hregs, sharedFacts_sound hf h.facts, h.glob, h.prot, ?_, h.spLe, ?_, h.fields⟩
+  refine ⟨hregs, sharedFacts_sound hf h.facts, h.glob, h.prot, ?_, h.spLe, ?_, fun ht => h.fields (by simpa [ht] using hd)⟩
   · intro p hp x hx
     obtain ⟨q, hq, he, hev⟩ := hslot p hp
     obtain ⟨hl, hu, hw⟩ := h.slots q hq x hx
@@ -350,6 +350,7 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (hsub : f.sub S θ S' = true) : Holds f ι0 S' s (IExpr.upd ι θ) := by
   simp only [Fn.sub, Bool.or_eq_true, Bool.and_eq_true] at hsub
+  obtain ⟨hd, hsub⟩ := hsub
   rcases hsub with ⟨hempty, hid⟩ | hsub
   · have hnil : θ = [] := by simpa using hempty
     subst θ
@@ -359,7 +360,7 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
   have hupd : ∀ y ∈ f.protectedVars, IExpr.upd ι θ y = ι y := fun y hy =>
     Typed.upd_of_not_mem (fun p hp e => hθ p hp (e ▸ hy))
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun x hx => ?_, fun p hp y hy => ?_,
-    fun y hy => ?_, fun p hp y hy => ?_, h.fields⟩
+    fun y hy => ?_, fun p hp y hy => ?_, fun ht => h.fields (by simpa [ht] using hd)⟩
   · have := hr p hp
     split at this
     · rename_i e he
@@ -490,7 +491,7 @@ theorem edge_sound {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat}
       left
       simp only [Fn.edgeId, Fn.edgeOkWith, Bool.and_eq_true] at hid
       simp only [Fn.edgeOk0, Fn.edgeOkWith, Bool.and_eq_true]
-      exact ⟨⟨⟨⟨hid.1.1.1.1, hid.1.1.1.2⟩, by simp [Fn.sub, hid.1.1.2]⟩, hid.1.2⟩, hid.2⟩
+      exact ⟨⟨⟨⟨hid.1.1.1.1, hid.1.1.1.2⟩, by have hd : (!S.fieldsDropped || S'.fieldsDropped) = true := ((Bool.and_eq_true _ _).mp (by simpa only [Fn.subId] using hid.1.1.2)).2; simp [Fn.sub, hid.1.1.2, hd]⟩, hid.1.2⟩, hid.2⟩
     · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl (Bool.and_eq_true _ _ |>.mp hθ).2)⟩
     · exact ⟨S', _, hS', he⟩
     · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl hθ)⟩

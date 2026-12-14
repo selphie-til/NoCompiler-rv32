@@ -56,14 +56,14 @@ example : cmpRead 0 (.lit (-1)) = (.lit 0xffffffff, none) := by decide
 example : cmpRead 0 x = (x, some (inWindow 0 x)) := by decide
 
 /-- Two constants: the facts have no condition. -/
-example : brFacts ⟨[(a5, .lit 1), (a0, .lit (-1))], [], .search, []⟩ .bgeu a5 a0 =
+example : brFacts ⟨[(a5, .lit 1), (a0, .lit (-1))], [], .search, [], false⟩ .bgeu a5 a0 =
     ([.le (.lit 0xffffffff) (.lit 1)], [.lt (.lit 1) (.lit 0xffffffff)]) := by decide
 /-- A constant and a variable: the variable's window is the condition. -/
-example : brFacts ⟨[(a5, .lit 1), (a0, x)], [], .search, []⟩ .bgeu a5 a0 =
+example : brFacts ⟨[(a5, .lit 1), (a0, x)], [], .search, [], false⟩ .bgeu a5 a0 =
     ([.or (.not (inWindow 0 x)) (.le x (.lit 1))], [.or (.not (inWindow 0 x)) (.lt (.lit 1) x)]) := by
   decide
 /-- An untyped register (any word): no fact. -/
-example : brFacts ⟨[(a0, x)], [], .search, []⟩ .bltu a5 a0 = ([], []) := by decide
+example : brFacts ⟨[(a0, x)], [], .search, [], false⟩ .bltu a5 a0 = ([], []) := by decide
 
 /-! ## pmu_lp_system_analog_param_default -/
 
@@ -80,12 +80,12 @@ def sigWith (pre : Constr) : Sig := { params := [0], inRegs := [(a0, x)], pre :=
 /-- `0 ≤ x ∧ x ≤ 1`. -/
 def inRange : Constr := .and (.le (.lit 0) x) (.le x (.lit 1))
 
-def T0 : Ty := ⟨[(a0, x)] ++ keptTy, [], .search, []⟩
+def T0 : Ty := ⟨[(a0, x)] ++ keptTy, [], .search, [], false⟩
 /-- After `li a5, 1`. -/
 def T1 : Ty := T0.setReg a5 (.lit 1)
 /-- From the `mul` on: a0 is any word. -/
-def Tk : Ty := ⟨keptTy, [], .search, []⟩
-def bot : Ty := ⟨[], [.ff], .search, []⟩
+def Tk : Ty := ⟨keptTy, [], .search, [], false⟩
+def bot : Ty := ⟨[], [.ff], .search, [], false⟩
 
 def types : List (Nat × Ty) :=
   [(0, T0), (1, T1), (3, bot), (4, bot), (5, bot), (6, bot), (7, bot), (8, bot), (9, bot),
@@ -134,13 +134,13 @@ def fnPre (pre : Constr) : Fn := { pmu with sig := sigWith pre }
 /-- `lui a5, 0xfffff; blt a0, a5`: a5 is -4096 signed. For `0 ≤ p ≤ 5` the taken arm (`p < -4096`)
     is dead and the fall-through live; read as the unsigned `0xfffff000` it would be the other way
     round. -/
-def W : Ty := ⟨[(a0, x), (a5, .lit 0xfffff000)], [], .search, []⟩
+def W : Ty := ⟨[(a0, x), (a5, .lit 0xfffff000)], [], .search, [], false⟩
 example : (fnPre small).dead (W.addFacts (brFacts W .blt a0 a5).1) = true := by decide +kernel
 example : (fnPre small).dead (W.addFacts (brFacts W .blt a0 a5).2) = false := by decide +kernel
 
 /-- `li a5, -1; blt a5, a0`: the fall-through (`p ≤ -1`) is dead for `0 ≤ p < 2^31`, and not for the
     unsigned range `0 ≤ p < 2^32` (p = 2^31 reads as -2^31). -/
-def M : Ty := ⟨[(a0, x), (a5, .lit (-1))], [], .search, []⟩
+def M : Ty := ⟨[(a0, x), (a5, .lit (-1))], [], .search, [], false⟩
 example : (fnPre (inWindow (-2 ^ 31) x |>.and (.le (.lit 0) x))).dead
     (M.addFacts (brFacts M .blt a5 a0).2) = true := by decide +kernel
 example : (fnPre (inWindow 0 x)).dead (M.addFacts (brFacts M .blt a5 a0).2) = false := by

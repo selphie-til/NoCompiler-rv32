@@ -43,13 +43,13 @@ example : code.fetch 0x40800008 = some ⟨.jal 0 (-4), 2⟩ := by decide
 
 def btSig : Sig := { params := [0], inRegs := [(a0, p)], outVars := [20], outRegs := [(a0, .var 20)] }
 
-def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, []⟩
+def T0 : Ty := ⟨[(a0, p)] ++ keptTy, [], .search, [], false⟩
 
 /-- The tail's type: `a0` is any value `y` (30); both edges into it bind `y`. -/
-def J : Ty := ⟨[(a0, .var 30)] ++ keptTy, [], .search, []⟩
+def J : Ty := ⟨[(a0, .var 30)] ++ keptTy, [], .search, [], false⟩
 
 def types : List (Nat × Ty) :=
-  [(0, T0), (1, T0), (2, J), (3, T0), (4, ⟨[(a0, .lit 2)] ++ keptTy, [], .search, []⟩)]
+  [(0, T0), (1, T0), (2, J), (3, T0), (4, ⟨[(a0, .lit 2)] ++ keptTy, [], .search, [], false⟩)]
 
 def fnWith (tails : List (List Nat)) : Fn :=
   { sig := btSig, entry := 0x40800000, size := 5, regVar := keptVars, types := types, fresh := 31,
@@ -84,7 +84,7 @@ example : loopCode.fetch 0x40800002 = some ⟨.jal 0 (-2), 2⟩ := by decide
 
 def loopWith (tails : List (List Nat)) : Fn :=
   { sig := btSig, entry := 0x40800000, size := 2, regVar := keptVars,
-    types := [(0, ⟨keptTy, [], .search, []⟩), (1, ⟨keptTy, [], .search, []⟩)], fresh := 31,
+    types := [(0, ⟨keptTy, [], .search, [], false⟩), (1, ⟨keptTy, [], .search, [], false⟩)], fresh := 31,
     tails := tails }
 
 /-- No tails: the backward edge needs a loop head. -/

@@ -145,6 +145,8 @@ structure Ty where
   certs : CertMode := .search
   /-- The stack slots: the 4-byte word at `sp₀ + c` (the entry sp plus `c`) is `int(e)`. -/
   slots : List (Int × IExpr) := []
+  /-- Memory loads may no longer use the values of the entry fields. -/
+  fieldsDropped : Bool := false
   deriving DecidableEq, Repr
 
 namespace Ty
@@ -776,11 +778,13 @@ def sameSlots (S t : Ty) : Bool :=
     | none => false
 
 def subId (S t : Ty) : Bool :=
-  sameRegs S t && sameSlots S t && sharedFacts t.facts S.facts
+  sameRegs S t && sameSlots S t && sharedFacts t.facts S.facts &&
+    (!S.fieldsDropped || t.fieldsDropped)
 
 /-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
 def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
-  (θ.isEmpty && subId S S') ||
+  (!S.fieldsDropped || S'.fieldsDropped) &&
+  ((θ.isEmpty && subId S S') ||
   (sharedFacts (if θ.isEmpty then S'.facts else S'.facts.map (·.subst θ)) S.facts ||
     S'.facts.all (fun p => f.ent S (p.subst θ))) &&
   S'.regs.all (fun (r, e') => match S.reg r with
@@ -788,7 +792,7 @@ def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
     | none => false) &&
   S'.slots.all (fun (c, e') => match S.slots.lookup c with
     | some e => f.entEq S e (e'.subst θ)
-    | none => false)
+    | none => false))
 
 /-- The type at the entry, from the signature: the `in` registers other than the kept ones, and each
     kept register its entry value's variable (the `in` clause of a kept register is a fact,
@@ -918,17 +922,14 @@ def loadOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
-/-- A store of `w` bytes at `e` stays inside a borrowed read-write byte capability, misses the 4
-    bytes of each of that capability's word fields (unit U18a: a field holds at every point, so no
-    store may change it), and is aligned to its width (the machine gets stuck on a misaligned one).
-    The capability's range lies in the address space by `globFacts`; the fields of the other
-    capabilities lie in their own ranges, which a read-write range does not meet (`Separated`).
-    Nothing is recorded of the stored value. -/
-def storeOk (S : Ty) (e : IExpr) (w : Nat) : Bool :=
+/-- A store of `w` bytes at `e` stays inside a borrowed read-write byte capability and is aligned
+    to its width. If `drop` is false, it also misses the capability's word fields. Separation
+    keeps a store in this read-write capability away from fields of the other capabilities. -/
+def storeOk (S : Ty) (e : IExpr) (w : Nat) (drop : Bool := false) : Bool :=
   (f.sig.borrow.any fun b => match b.cap.kind with
     | .bytes x => x.mode == .rw && f.ent S (.le x.base e) &&
         f.ent S (.le (e.add (.lit w)) (x.base.add x.len)) &&
-        x.fields.all fun fl => f.ent S (apart e (.lit w) (fieldAt x fl) (.lit 4))
+        (drop || x.fields.all fun fl => f.ent S (apart e (.lit w) (fieldAt x fl) (.lit 4)))
     | .token _ => false) &&
   (w == 1 || f.ent S (.dvd w e))
 
@@ -994,12 +995,12 @@ def affineLe (bs : List Bound) (a b : IExpr) : Bool :=
 def apartFast (bs : List Bound) (a la b lb : IExpr) : Bool :=
   affineLe bs (a.add la) b || affineLe bs (b.add lb) a
 
-def borrowFast (bs : List Bound) (e : IExpr) (w : Nat) (store : Bool) : Bool :=
+def borrowFast (bs : List Bound) (e : IExpr) (w : Nat) (store : Bool) (drop : Bool := false) : Bool :=
   (f.sig.borrow.any fun b => match b.cap.kind with
     | .bytes x =>
       (!store || x.mode == .rw) && affineLe bs x.base e &&
         affineLe bs (e.add (.lit w)) (x.base.add x.len) &&
-        (!store || x.fields.all fun fl => apartFast bs e (.lit w) (fieldAt x fl) (.lit 4))
+        (!store || drop || x.fields.all fun fl => apartFast bs e (.lit w) (fieldAt x fl) (.lit 4))
     | .token _ => false) && (w == 1 || dvdFast bs w e)
 
 def stackFast (S : Ty) (e : IExpr) (w : Nat) : Bool :=
@@ -1031,10 +1032,18 @@ def firstAccess (borrow stack io : Unit → Bool) : Option Access :=
   else if io () then some .io
   else none
 
+/-- Keep field values whenever the original store checks suffice. A borrowed store may use the
+    relaxed rule when the signature has no exit fields, after which field inference is disabled. -/
+def dropsFields (bs : List Interval.Bound) (S : Ty) (e : IExpr) (w : Nat) (store : Bool) : Bool :=
+  store && (S.fieldsDropped ||
+    (f.sig.borrow.all (fun b => b.outFields.isEmpty) &&
+      !f.borrowFast bs e w true && !f.storeOk S e w))
+
 def access (bs : List Interval.Bound) (S : Ty) (e : IExpr) (w : Nat) (store : Bool) : Option Access :=
-  (firstAccess (fun _ => f.borrowFast bs e w store) (fun _ => f.stackFast S e w)
+  let drop := f.dropsFields bs S e w store
+  (firstAccess (fun _ => f.borrowFast bs e w store drop) (fun _ => f.stackFast S e w)
     (fun _ => ioFast bs e w store)).orElse fun _ =>
-      firstAccess (fun _ => if store then f.storeOk S e w else f.loadOk S e w)
+      firstAccess (fun _ => if store then f.storeOk S e w drop else f.loadOk S e w)
         (fun _ => f.stackOk S e w)
         (fun _ => if store then f.ioStoreOk S e w else f.ioLoadOk S e w)
 
@@ -1059,10 +1068,10 @@ def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
   (S.setReg rd r.1).addFacts r.2
 
 /-- (unit U18a) The type of the word a 4-byte load at `e` reads from a borrowed range, if `e` is,
-    modulo 2^32, the address of a word field of a borrowed capability: the field's expression. The
-    fields hold at every point (no store touches their bytes, and nothing else writes a borrowed
-    range), so the word there is the field. -/
+    modulo 2^32, the address of a word field of a borrowed capability: the field's expression.
+    The entry values are available until a store may overwrite a field. -/
 def fieldTy (S : Ty) (e : IExpr) : Option IExpr :=
+  if S.fieldsDropped then none else
   f.sig.borrow.findSome? fun b => match b.cap.kind with
     | .bytes x => x.fields.findSome? fun fl => if f.entEq S e (fieldAt x fl) then some fl.ty else none
     | .token _ => none
@@ -1391,6 +1400,7 @@ def callDomOk (k : Nat) (t : Word) (Dg : Dom) : Bool :=
     (`lendOk`), its `in` registers have the types it asks for, its entry constraint follows, and
     the stack fits (`callStackOk`). -/
 def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
+  if S.fieldsDropped then none else
   match f.callTarget k S i with
   | none => none
   | some t =>
@@ -1414,7 +1424,8 @@ namespace Fn
 variable (f : Fn)
 
 open Interval in
-def fieldTyFast (bs : List Bound) (e : IExpr) : Option IExpr :=
+def fieldTyFast (bs : List Bound) (S : Ty) (e : IExpr) : Option IExpr :=
+  if S.fieldsDropped then none else
   f.sig.borrow.findSome? fun b => match b.cap.kind with
     | .bytes x => x.fields.findSome? fun fl =>
       let field := fieldAt x fl
@@ -1425,7 +1436,7 @@ def borrowChoice (bs : List Interval.Bound) (S : Ty) (next : Nat)
     (op : LdOp) (rd : Reg) (e : IExpr) (accept : Nat × Ty → Bool) : Option (Option IExpr) :=
   let ok := fun v => accept (next, f.loadTyOf S op rd v)
   if op == .lw then
-    let fast := f.fieldTyFast bs e
+    let fast := f.fieldTyFast bs S e
     if fast.isSome && ok fast then some fast
     else if ok none then some none
     else
@@ -1520,7 +1531,8 @@ def plan (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded) : Option Pl
       let e := a.add (.lit off.toInt)
       let next := k + d.len / 2
       match f.access bs S e op.width true with
-      | some .borrow | some .io => some (.plain [(next, S)])
+      | some .borrow => some (.plain [(next, { S with fieldsDropped := S.fieldsDropped || f.dropsFields bs S e op.width true })])
+      | some .io => some (.plain [(next, S)])
       | some .stack => some (.plain [(next, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })])
       | none => none
     | none => none
@@ -1570,7 +1582,7 @@ def exitOk (S : Ty) : Bool :=
   f.sig.outRegs.all (fun (r, e) => match S.reg r with
     | some v => f.entEq S v (e.subst θ)
     | none => false) &&
-  f.ent S (f.sig.post.subst θ)
+  f.ent S (f.sig.post.subst θ) && (!S.fieldsDropped || f.sig.borrow.all (fun b => b.outFields.isEmpty))
 
 /-- The return check: the kept registers hold their entry values, and the exit holds. -/
 def retOk (S : Ty) : Bool := f.keptOk S && f.exitOk S
@@ -1587,6 +1599,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
    | .jal rd _ => decide (rd = 0)
    | .jalr rd _ _ => decide (rd = 0)
    | _ => false) &&
+  !S.fieldsDropped &&
   match f.callTarget k S i with
   | none => false
   | some t =>

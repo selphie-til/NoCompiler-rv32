@@ -167,7 +167,7 @@ example : clearCode.fetch 0x42000000 = some ⟨.csr .rw 0 (.reg a0) 0x347, 4⟩ 
 
 /-- `in a0: int(v)`: any value may be written. -/
 def clearFn : Fn :=
-  let E : Ty := ⟨[(a0, .var 0)] ++ keptTy, [], .search, []⟩
+  let E : Ty := ⟨[(a0, .var 0)] ++ keptTy, [], .search, [], false⟩
   { sig := { params := [0], inRegs := [(a0, .var 0)] }, entry := 0x42000000, size := 3,
     regVar := keptVars, fresh := 30, types := [(0, E), (2, E)] }
 
