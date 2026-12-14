@@ -1,0 +1,5 @@
+# Read mode, one buffered byte at cursor zero. No refill or callback.
+#: fn __bufio_get [p, b] in a0: int(p), gp: int(__global_pointer$)
+#:   borrow p ↦ bytes[64] rw {40: int(1), 48: int(b), 56: int(1), 60: int(0)} -> {}, b ↦ bytes[1] ro
+#:   where 4 | p, p + 64 ≤ b ∨ b + 1 ≤ p
+#:   stack 64

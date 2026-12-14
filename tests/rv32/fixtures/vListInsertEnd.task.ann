@@ -1,0 +1,6 @@
+# Insert into an empty list with the cursor on the sentinel.
+# The two 20-byte objects are separate and exclusive. No link values are promised on exit.
+#: fn vListInsertEnd [i, l] in a0: int(l), a1: int(i)
+#:   borrow l ↦ bytes[20] rw {4: int(l + 8), 16: int(l + 8)} -> {}, i ↦ bytes[20] rw
+#:   where 4 | i, 4 | l, i + 20 ≤ l ∨ l + 20 ≤ i
+#:   stack 0

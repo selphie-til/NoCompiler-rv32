@@ -90,9 +90,10 @@ def main():
     parser.add_argument("--nc", type=Path, default=sweep.ROOT / "target/release/nocompiler")
     parser.add_argument("--mem", default="24G")
     parser.add_argument("--jobs", type=int, default=1, help="parallel proofs; --mem applies per job")
-    parser.add_argument("--include-u106", action="store_true", help="count the published U106 ledger before new roots")
-    parser.add_argument("--include-u113", action="store_true", help="count both U106 and U113 before new roots")
-    parser.add_argument("--include-u116", action="store_true", help="include all published ledgers through U116")
+    ledgers = {106: 10, 113: 19, 116: 11, 118: 5}
+    for unit in ledgers:
+        parser.add_argument(f"--include-u{unit}", action="store_true",
+                            help=f"include all published ledgers through U{unit}")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--ledger", type=Path, help="write new proofs as TSV; must not exist")
     args = parser.parse_args()
@@ -107,10 +108,10 @@ def main():
     cli_sha = sweep.digest([args.nc])
     with (sweep.ROOT / "docs/rv32/u100-firmware.tsv").open(encoding="utf8", newline="") as f:
         entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"), cli_sha)
-    through = 116 if args.include_u116 else 113 if args.include_u113 else 106 if args.include_u106 else 100
+    through = max((u for u in ledgers if getattr(args, f"include_u{u}")), default=100)
     if args.roots or through > 100:
         sets = sweep.cases()
-        for unit, count in [(106, 10), (113, 19), (116, 11)]:
+        for unit, count in ledgers.items():
             if unit <= through:
                 include_ledger(sets, names, seen, unit, count, args.nc)
     if args.roots:

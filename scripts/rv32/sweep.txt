@@ -509,3 +509,10 @@ __retarget_lock_close_recursive.libc proved_may_stop _lock_close.libc vPortEnter
 __double_computePow5.digit proved
 __double_computeInvPow5.digit proved
 strcmp.empty proved
+xTaskCreatePinnedToCore.sched proved pvPortMalloc.port heap_caps_malloc.port heap_caps_malloc_base.port heap_caps_aligned_alloc_base.port esp_heap_adjust_alignment_to_hw.port
+realtime_adjtime.guard proved __errno
+uxListRemove.task proved
+vListInsertEnd.task proved
+psa_remove_key_data_from_memory.empty proved
+xQueueGiveMutexRecursive.task proved xTaskGetCurrentTaskHandle.task
+__bufio_get.slice proved __bufio_setdir_locked.slice

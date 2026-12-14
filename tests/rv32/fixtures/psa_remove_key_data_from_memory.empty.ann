@@ -1,0 +1,6 @@
+# The key slot has no allocated data. Clear both the pointer and the length.
+#: fn psa_remove_key_data_from_memory [p] in a0: int(p)
+#:   borrow p + 36 ↦ bytes[8] rw {0: int(0)} -> {}
+#:   where 4 | p
+#:   out a0: int(0)
+#:   stack 16

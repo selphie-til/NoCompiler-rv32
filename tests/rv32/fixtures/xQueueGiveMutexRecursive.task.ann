@@ -1,0 +1,9 @@
+# A recursive mutex held twice. If its owner calls give, the depth drops to one.
+#: fn xQueueGiveMutexRecursive [q] in a0: int(q)
+#:   borrow q ↦ bytes[16] rw {12: int(2)} -> {}
+#:   where 4 | q, 0x4080903c ≤ q
+#:   global pxCurrentTCBs ro
+#:   out a0: int
+#:   stack 16
+[at .LxQueueGiveMutexRecursive_30]
+#: join a0: int
