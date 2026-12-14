@@ -453,6 +453,35 @@ fn execute(args: &Args) -> Result<bool> {
         rom: rom.as_ref(),
         repairs: input.repairs.clone(),
     };
+    // Preserve incoming edges to a cycle member whose own contract makes
+    // its recursive calls dead. This is a discovery hint only. Each caller
+    // still needs a fresh check of every member using the original bytes.
+    let reduced = std::cell::LazyCell::new(|| {
+        let mut nodes = input.nodes.clone();
+        let mut cuts = BTreeSet::new();
+        for group in cycles.iter().filter(|g| g.len() > 1) {
+            for n in nodes.iter_mut().filter(|n| group.contains(&n.name)) {
+                if fallback
+                    .check(&n.name, &mut Contracts::new(), &mut Value::Null)
+                    .is_ok()
+                {
+                    n.deps.retain(|d| !group.contains(d));
+                    cuts.insert(n.name.clone());
+                }
+            }
+        }
+        (
+            cuts,
+            Input {
+                nodes,
+                catalog: Catalog::default(),
+                args,
+                elf: &elf,
+                rom: rom.as_ref(),
+                repairs: input.repairs.clone(),
+            },
+        )
+    });
     let mut roots = BTreeSet::new();
     for name in &args.function {
         let ids: Vec<_> = input
@@ -524,7 +553,8 @@ fn execute(args: &Args) -> Result<bool> {
         let mut selected = Contracts::new();
         let mut blocker = Value::Null;
         let mut result = input.check(&node.name, &mut selected, &mut blocker);
-        let mut used_cut = false;
+        let mut cut_input = None;
+        let mut residual = None;
         if result
             .as_ref()
             .is_err_and(|e| e.starts_with("call cycle: "))
@@ -574,7 +604,22 @@ fn execute(args: &Args) -> Result<bool> {
             {
                 selected = trial;
                 result = Ok(());
-                used_cut = true;
+                cut_input = Some(&fallback);
+            }
+            if let Err(e) = &result
+                && let Some(path) = e.strip_prefix("call cycle: ")
+                && path.split(" -> ").any(|n| reduced.0.contains(n))
+            {
+                let mut trial = Contracts::new();
+                let mut why = Value::Null;
+                match reduced.1.check(&node.name, &mut trial, &mut why) {
+                    Ok(()) => {
+                        selected = trial;
+                        result = Ok(());
+                        cut_input = Some(&reduced.1);
+                    }
+                    Err(reason) => residual = Some(json!({"reason":reason,"blocker":why})),
+                }
             }
         }
         // A syntactic dependency may be dead under the root contract. Drop it
@@ -593,15 +638,12 @@ fn execute(args: &Args) -> Result<bool> {
             result = Ok(());
         }
         let mut row = json!({"function":node.name,"entry":format!("{:#010x}",node.entry),"aliases":node.aliases,
-            "direct":node.deps,"omitted_cyclic_dependencies":used_cut,"annotations":selected,"result":"checked"});
+            "direct":node.deps,"omitted_cyclic_dependencies":cut_input.is_some(),"annotations":selected,"result":"checked"});
         let family = input.family(&node.name);
         let mut review = vec![];
         let mut sources = BTreeMap::new();
         for (n, text) in &selected {
-            let catalog = if used_cut { &fallback } else { &input }
-                .catalog
-                .lock()
-                .unwrap();
+            let catalog = cut_input.unwrap_or(&input).catalog.lock().unwrap();
             let Some(source) = catalog.get(&(family.clone(), n.clone())) else {
                 return Err(format!("no annotation source for {n}"));
             };
@@ -624,6 +666,9 @@ fn execute(args: &Args) -> Result<bool> {
         }
         row["sources"] = json!(sources);
         if let Err(e) = result {
+            if let Some(why) = residual {
+                row["after_cycle_cut"] = why;
+            }
             row["result"] = json!("blocked");
             row["blocker"] = if blocker.is_null() {
                 if let Some(path) = e.strip_prefix("call cycle: ") {

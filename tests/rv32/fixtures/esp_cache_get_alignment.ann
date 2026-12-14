@@ -1,0 +1,8 @@
+# ESP32-C61 0x40804392. A non-null, writable output word takes the
+# normal path. The null-output diagnostic (esp_log) is outside this contract.
+#: fn esp_cache_get_alignment [p]
+#:   in a1: int(p)
+#:   borrow p ↦ bytes[4] rw
+#:   where 4 ∣ p, p ≠ 0
+#:   out a0: int(0)
+#:   stack 16

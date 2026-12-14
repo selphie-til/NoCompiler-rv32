@@ -1,0 +1,24 @@
+# ESP32-C61 0x40800b90. Three aligned mutable words, with no
+# restriction on their contents. The cache output is a local at sp+12.
+#: partial fn esp_heap_adjust_alignment_to_hw [a,s,c]
+#:   in a0: int(a), a1: int(s), a2: int(c)
+#:   borrow a ↦ bytes[4] rw
+#:   borrow s ↦ bytes[4] rw
+#:   borrow c ↦ bytes[4] rw
+#:   where 4 ∣ a, 4 ∣ s, 4 ∣ c
+#:   stack 64
+
+[at .Lesp_heap_adjust_alignment_to_hw_46]
+#: join
+
+[at .Lesp_heap_adjust_alignment_to_hw_62]
+#: join
+
+[at .Lesp_heap_adjust_alignment_to_hw_7a]
+#: join
+
+[at .Lesp_heap_adjust_alignment_to_hw_9a]
+#: join
+
+[at .Lesp_heap_adjust_alignment_to_hw_a2]
+#: join

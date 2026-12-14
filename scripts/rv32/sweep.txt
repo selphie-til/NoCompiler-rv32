@@ -275,6 +275,9 @@ rom:memset.short.rom proved
 rom:esprv_intc_int_enable.zero.rom proved
 memcmp proved_may_loop
 module_runtime_attach proved
+esp_cache_get_alignment proved cache_hal_get_cache_line_size Cache_Get_Line_Size __call_Cache_Get_Line_Size
+esp_heap_adjust_alignment_to_hw proved_may_loop esp_cache_get_alignment cache_hal_get_cache_line_size Cache_Get_Line_Size esp_mspi_get_alignment esp_ptr_external_ram esp_efuse_is_flash_encryption_enabled efuse_hal_flash_encryption_enabled __call_Cache_Get_Line_Size
+esp_cpu_intr_get_desc proved
 rom:memset.aligned16.rom proved
 rom:memset.blocks16.rom proved
 rom:memset.tail8.rom proved

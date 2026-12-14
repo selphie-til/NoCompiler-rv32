@@ -6276,6 +6276,101 @@ fn u64_batch_does_not_propagate_an_unreachable_assertion() {
 }
 
 #[test]
+fn batch_u78_preserves_live_calls_into_a_static_cycle() {
+    let dir = Scratch::new("batch-u78");
+    if !proof_project_ready("batch-u78", &dir) {
+        return;
+    }
+    let heap = "esp_heap_adjust_alignment_to_hw";
+    let cache = "esp_cache_get_alignment";
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let fx = std::path::Path::new(&elf).parent().unwrap();
+    let out = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--rom",
+        &rom,
+        "--infer",
+        "--ann-dir",
+        fx.to_str().unwrap(),
+        "--function",
+        heap,
+        "--function",
+        cache,
+        "--prove",
+        "--mem",
+        "4G",
+    ]);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc["counts"],
+        serde_json::json!({"proved":1,"proved_may_loop":1})
+    );
+    for row in doc["rows"].as_array().unwrap() {
+        assert_eq!(row["omitted_cyclic_dependencies"], true);
+        assert!(row["annotations"][cache].is_string());
+        assert!(row["annotations"].get("esp_log").is_none());
+        assert_eq!(
+            row["result"],
+            if row["function"] == heap {
+                "proved_may_loop"
+            } else {
+                "proved"
+            }
+        );
+    }
+}
+
+#[test]
+fn u78_stack_facts_do_not_imply_arbitrary_preconditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let names = "esp_heap_adjust_alignment_to_hw esp_cache_get_alignment cache_hal_get_cache_line_size Cache_Get_Line_Size esp_mspi_get_alignment esp_ptr_external_ram esp_efuse_is_flash_encryption_enabled efuse_hal_flash_encryption_enabled";
+    for (name, old, new, rule) in [
+        ("esp_cache_get_alignment", "4 ∣ p", "8 ∣ p", "[call]"),
+        ("esp_cache_get_alignment", ", p ≠ 0", "", "[call]"),
+        (
+            "esp_heap_adjust_alignment_to_hw",
+            "stack 64",
+            "stack 48",
+            "[call]",
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.ann"));
+        let ann = std::fs::read_to_string(fixture_ann(name)).unwrap();
+        assert!(ann.contains(old));
+        std::fs::write(&path, ann.replace(old, new)).unwrap();
+        let mut args = vec![
+            "safe".to_string(),
+            "check".into(),
+            elf.clone(),
+            "--rom".into(),
+            rom.clone(),
+        ];
+        for member in names.split_whitespace() {
+            args.extend([
+                "--function".into(),
+                member.into(),
+                "--ann".into(),
+                if member == name {
+                    path.to_str().unwrap().into()
+                } else {
+                    fixture_ann(member)
+                },
+            ]);
+        }
+        let out = nc(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        let text = format!("{} {}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains(rule), "{text}");
+    }
+}
+
+#[test]
 fn batch_u71_selects_a_rom_variant_for_the_caller() {
     let elf = fixture_elf();
     let out = nc(&[
