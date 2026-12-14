@@ -933,16 +933,17 @@ theorem Dom.apart_spec {D E : Dom} (h : Dom.apart D E = true) : ∀ x, D.mem x �
   simp only at a1 a2
   omega
 
+/-- The shared ROM case checks the link PC explicitly because the two domains can intersect. -/
 private theorem callDomOk_sound {f : Fn} {k len : Nat} {t : Word} {Dg : Dom}
     (h : f.callDomOk k t Dg = true) (hlen : len = 2 ∨ len = 4)
     (hdom : f.dom.mem (f.pcOf (k + len / 2))) : ¬ Dg.mem (f.pcOf (k + len / 2)) := by
   unfold Fn.callDomOk at h
   simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h with h | ⟨⟨_, h2⟩, h4⟩
+  rcases h with h | ⟨⟨_, hlink2⟩, hlink4⟩
   · exact Dom.apart_spec h _ hdom
   · rcases hlen with rfl | rfl
-    · exact h2
-    · exact h4
+    · exact hlink2
+    · exact hlink4
 
 /-- After the call, the callee's variables as the caller names them: the parameters by their
     instantiation, the `out` variables by the fresh ones, which `setFrom` sets to the callee's. -/

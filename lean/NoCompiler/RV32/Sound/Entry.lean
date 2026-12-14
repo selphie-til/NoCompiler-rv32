@@ -54,7 +54,7 @@ theorem structOk_spec {f : Fn} (h : f.structOk = true) :
   have h := h.1
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true,
     Bool.not_eq_true', and_assoc] at h
-  obtain ⟨hs, hr, hn, hp, ho, hl, hpw, he, hsz⟩ := h
+  obtain ⟨hs, hr, hn, hp, ho, hl, hpw, he, hsz, -⟩ := h
   exact ⟨hs, hr, hn, hp, fun y hy => by simpa using ho y hy, fun L hL => ⟨(hl L hL).1, (hl L hL).2.1,
     fun x hx => by simpa using (hl L hL).2.2 x hx⟩, hpw, he, hsz⟩
 

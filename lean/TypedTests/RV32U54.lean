@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Step
+import NoCompiler.RV32.Check
 
 namespace TypedTests.RV32U54
 open NoCompiler.RV32
@@ -45,5 +45,30 @@ set_option maxHeartbeats 4000000
 example : (List.range 16).all (trace false) = true := by decide +kernel
 example : (List.range 15).all (fun i => trace true (i+1)) = true := by decide +kernel
 example : trace false 16 = false := by decide +kernel
+
+-- Check the actual non-linking dispatch at +0x36 with the affine register type
+-- supplied by its predecessor. Each store entry, and the return, needs an edge.
+private def dispatchTy : Ty :=
+  { regs := [(13, ⟨0x400367fa, [(-4, 0)]⟩)]
+    facts := [.le (.lit 0) (.var 0), .le (.var 0) (.lit 15)] }
+
+private def dispatchFn : Fn :=
+  { sig := { params := [0], inRegs := [] }
+    entry := fragment.base, size := fragment.halves.size
+    regVar := [], fresh := 1
+    types := (List.range 16).map fun n => (8 + 2 * n, dispatchTy) }
+
+private def checkDispatch (f : Fn) (S : Ty) : Bool :=
+  match fragment.fetch (f.pcOf 6) with
+  | some d => f.ruleAt 6 S d
+  | none => false
+
+example : checkDispatch dispatchFn dispatchTy = true := by decide +kernel
+example : checkDispatch { dispatchFn with types := dispatchFn.types.drop 1 } dispatchTy = false :=
+  by decide +kernel
+example : checkDispatch dispatchFn { dispatchTy with facts := [] } = false := by decide +kernel
+example :
+    let S : Ty := { regs := [(13, .lit 0x400367bf)], facts := [] }
+    checkDispatch { dispatchFn with types := [(8, S)] } S = true := by decide +kernel
 
 end TypedTests.RV32U54

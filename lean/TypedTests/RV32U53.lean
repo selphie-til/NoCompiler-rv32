@@ -1,4 +1,4 @@
-import NoCompiler.RV32.Step
+import NoCompiler.RV32.Check
 
 namespace TypedTests.RV32U53
 open NoCompiler.RV32
@@ -24,5 +24,48 @@ example : suffixOk ⟨0x40034f3c, #[0x4b02,0x4a92,0x4a22,0x49b2,0x0141] ++ small
 example : suffixOk ⟨0x40034f32, shared.halves.extract 2 18⟩ = true := by decide +kernel
 example : suffixOk { small with halves := small.halves.set! 5 1 } = false := by decide +kernel
 example : suffixOk { small with base := 0x40034f44 } = false := by decide +kernel
+
+private def frameFn (entry : Word) (points : List Nat) : Fn :=
+  { entry, sig := { params := [], inRegs := [] },
+    size := (0x40034f52 - entry.toNat) / 2, regVar := [], fresh := 0,
+    types := points.map fun k => (k, ⟨[], [], .search, []⟩) }
+
+private def smallFn : Fn :=
+  let entry : Word := 0x400250d6
+  frameFn entry ([0, 2, 4, 6] ++
+    (List.range 6).map (fun i => (0x40034f22 - entry.toNat) / 2 + i) ++
+    (List.range 6).map (fun i => (0x40034f46 - entry.toNat) / 2 + i))
+
+private def largeFn : Fn :=
+  let entry : Word := 0x4001f7fc
+  frameFn entry ([0, 2, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 17, 18, 19, 21, 22,
+    23, 24, 25, 27, 29, 30, 31, 32, 33, 35, 36, 37] ++
+    ([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12].map fun i => (0x40034f08 - entry.toNat) / 2 + i) ++
+    (List.range 11).map (fun i => (0x40034f3c - entry.toNat) / 2 + i))
+
+private def restore4 : Seg := ⟨0x40034f3c, shared.halves.extract 7 18⟩
+
+private def codeWithRestore (s : Seg) : Code :=
+  ⟨[⟨smallFn.entry, smallFn.romBody⟩, ⟨largeFn.entry, largeFn.romBody⟩,
+    ⟨0x40034f08, Fn.romHelper 0x40034f08⟩, ⟨0x40034f22, Fn.romHelper 0x40034f22⟩, s]⟩
+
+example : largeFn.pointsOk (codeWithRestore restore4) = true := by decide +kernel
+example : ({ largeFn with types := largeFn.types ++ [(1, (⟨[], [], .search, []⟩ : Ty))] }).pointsOk
+    (codeWithRestore restore4) = false := by decide +kernel
+example : smallFn.pointsOk (codeWithRestore restore4) = true := by decide +kernel
+example : smallFn.pointsOk (codeWithRestore { restore4 with
+    halves := restore4.halves.set! 5 0x0001 }) = false := by decide +kernel
+example : smallFn.callDomOk 2 largeFn.entry largeFn.dom = true := by decide +kernel
+example : largeFn.callDomOk 2 smallFn.entry smallFn.dom = true := by decide +kernel
+example : smallFn.callDomOk 2 largeFn.entry
+    ((0x40034f3c, 20) :: largeFn.dom) = false := by decide +kernel
+example : smallFn.callDomOk 2 largeFn.entry
+    ((smallFn.pcOf 4, 2) :: largeFn.dom) = false := by decide +kernel
+-- The link PC is inside the matching helper range, despite the bodies being disjoint.
+example : smallFn.callDomOk ((0x40034f4e - smallFn.entry.toNat) / 2)
+    largeFn.entry largeFn.dom = false := by decide +kernel
+example : smallFn.callDomOk ((0x40034f38 - smallFn.entry.toNat) / 2)
+    largeFn.entry largeFn.dom = false := by decide +kernel
+example : smallFn.callDomOk 2 0x40034f46 [(0x40034f46, 12)] = false := by decide +kernel
 
 end TypedTests.RV32U53

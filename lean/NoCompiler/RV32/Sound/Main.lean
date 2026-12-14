@@ -345,8 +345,8 @@ theorem Fn.check_start {f : Fn} {c : Code} {T : TokEnv} {D : Dom} (h : f.check c
     (fun y hy => entryVal_param hn ιp s0 hy)
   obtain ⟨S0, θ, hS0, hok⟩ := edge_sound hentry
   obtain ⟨hk0, h1, -⟩ := edgeOk_sound (globFacts_vars hs) h0 hok
-  exact ⟨hst, hall, hfc, (0, IExpr.upd (f.entryVal ιp s0) θ),
-    ⟨hk0, by simp [Fn.pcOf, he.pc], S0, hS0, h1⟩⟩
+  exact ⟨hst, hall, hfc, (f.start, IExpr.upd (f.entryVal ιp s0) θ),
+    ⟨hk0, by simpa using he.pc, S0, hS0, h1⟩⟩
 
 /-- **Soundness of the RV32 checker, with stops** (unit U20b): an accepted function meets its
     signature or reaches one of its stops, for every meaning of tokens, on the code image it was

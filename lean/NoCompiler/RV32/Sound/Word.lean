@@ -83,6 +83,10 @@ theorem fetch_len {c : Code} {pc : Word} {d : Decoded} (h : c.fetch pc = some d)
 namespace Fn
 variable {f : Fn}
 
+@[simp] theorem pcOf_start : f.pcOf f.start = f.entry := by
+  unfold Fn.pcOf Fn.origin
+  bv_omega
+
 theorem pcOf_len (k : Nat) {len : Nat} (h : len = 2 ∨ len = 4) :
     f.pcOf k + BitVec.ofNat 32 len = f.pcOf (k + len / 2) := by
   unfold Fn.pcOf
@@ -91,8 +95,9 @@ theorem pcOf_len (k : Nat) {len : Nat} (h : len = 2 ∨ len = 4) :
   omega
 
 theorem pcOf_aligned (hst : f.entry.toNat % 2 = 0) (k : Nat) : aligned (f.pcOf k) 2 := by
-  unfold aligned Fn.pcOf
-  rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+  unfold aligned Fn.pcOf Fn.origin
+  rw [BitVec.toNat_add, BitVec.toNat_sub]
+  simp only [BitVec.toNat_ofNat]
   omega
 
 theorem target_sound {k j : Nat} {off : Word} (h : f.target k off = some j) :
@@ -106,9 +111,9 @@ theorem target_sound {k j : Nat} {off : Word} (h : f.target k off = some j) :
 theorem pcOf_mem_of_not_romFrame (hr : f.romFrame = false)
     (hsz : 2 * f.size < 2 ^ 32) {k : Nat} (hk : k < f.size) :
     Dom.mem f.dom (f.pcOf k) := by
-  have e : (f.pcOf k - f.entry).toNat = 2 * k := by
+  have e : (f.pcOf k - f.origin).toNat = 2 * k := by
     unfold Fn.pcOf
-    rw [show f.entry + BitVec.ofNat 32 (2 * k) - f.entry = BitVec.ofNat 32 (2 * k) by bv_omega,
+    rw [show f.origin + BitVec.ofNat 32 (2 * k) - f.origin = BitVec.ofNat 32 (2 * k) by bv_omega,
       BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
   simp only [Fn.dom, hr, Bool.false_eq_true, ↓reduceIte, Dom.mem, List.any_cons, List.any_nil,
     Bool.or_false, decide_eq_true_eq, e]

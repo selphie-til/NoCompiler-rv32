@@ -121,4 +121,42 @@ def sumNoLoop : Fn := { sumP with loops := [] }
 example : sumNoLoop.check sumCode = false := by decide +kernel
 example : sumNoLoop.instr sumCode 12 = false := by decide +kernel
 
+/-! Two adjacent entries tail-jump to one another. Each entry checks the same code region. -/
+
+def mutualCode : Code := Code.single 0x40800000 #[0x006f, 0x0040, 0xf06f, 0xffdf]
+
+def mutualFirst : Fn :=
+  { waitFn with
+    size := 4
+    types := [(0, T0), (2, T0)]
+    loops := [{ head := 0, last := 2, vars := [], meas := .lit 0 }] }
+
+def mutualSecond : Fn := { mutualFirst with entry := 0x40800004, start := 2 }
+
+theorem mutual_closed : Prog.ok mutualCode [mutualFirst, mutualSecond] = true := by decide +kernel
+
+example (T : TokEnv) : MeetsP mutualCode [(0x40800000, 8)] 0x40800000 T waitSig [] :=
+  Prog.soundP mutualCode T [mutualFirst, mutualSecond] mutual_closed mutualFirst (by simp)
+
+example (T : TokEnv) : MeetsP mutualCode [(0x40800000, 8)] 0x40800004 T waitSig [] :=
+  Prog.soundP mutualCode T [mutualFirst, mutualSecond] mutual_closed mutualSecond (by simp)
+
+example : ({ mutualSecond with entry := 0x40800002, start := 1 } : Fn).check mutualCode =
+    false := by decide +kernel
+
+example : ({ mutualSecond with sig := { waitSig with isPartial := false } } : Fn).structOk =
+    false := by decide +kernel
+
+/-- The first entry can lower sp, but the jump to the second entry must satisfy its recorded sp. -/
+def mutualStackCode : Code := Code.single 0x40800000 #[0x1141, 0xa009, 0xf06f, 0xffdf]
+
+def mutualStackFn : Fn :=
+  { mutualSecond with
+    sig := { waitSig with stack := 16 }
+    types := [(0, T0), (1, T0.setReg Reg.sp ((.var 3 : IExpr).add (.lit (-16)))), (2, T0)] }
+
+example : mutualStackFn.instr mutualStackCode 0 = true := by decide +kernel
+example : mutualStackFn.instr mutualStackCode 1 = false := by decide +kernel
+example : mutualStackFn.check mutualStackCode = false := by decide +kernel
+
 end TypedTests.RV32Partial

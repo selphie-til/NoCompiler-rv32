@@ -493,14 +493,16 @@ private theorem romFrameSucc_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} 
       s1.reg Reg.sp = s.reg Reg.sp ∧ Lands f ι0 ι s1 [p] := by
   unfold Fn.romFrameSucc at hs
   split at hs
-  · cases hi : d.instr <;> simp only [hi] at hs <;> try contradiction
+  · rename_i hrom
+    have hstart : f.start = 0 := hrom.1
+    cases hi : d.instr <;> simp only [hi] at hs <;> try contradiction
     case jal rd off =>
       split at hs
       · rename_i hguard
         obtain ⟨hrd, hk, hlen, -⟩ := hguard
         obtain ⟨j, hj, rfl⟩ := Option.map_eq_some_iff.1 hs
         subst rd k
-        have he : s.pc = f.entry := by simpa [Fn.pcOf] using hpc
+        have he : s.pc = f.entry := by simpa [Fn.pcOf, Fn.origin, hstart] using hpc
         have ht : s.pc + off.signExtend 32 = f.pcOf j := by rw [hpc]; exact (Fn.target_sound hj).1
         have hv : HasInt ι (f.entry + 4) (.lit ((f.entry + 4).toNat : Int)) := by simp [HasInt]
         refine ⟨trivial, (s.setReg 5 (f.entry + 4)).setPc (f.pcOf j), ?_, ?_,
@@ -517,8 +519,9 @@ private theorem romFrameSucc_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} 
         cases hs
         subst rd rs off
         have hv : HasInt ι (f.entry + 4) (.lit ((f.entry + 4).toNat : Int)) := by simp [HasInt]
-        have ht : s.reg 5 = f.pcOf 2 :=
-          (hasInt_of_litOf (fun _ _ hr => h.reg hr) hc).word_eq hv
+        have ht : s.reg 5 = f.pcOf 2 := by
+          simpa [Fn.pcOf, Fn.origin, hstart] using
+            (hasInt_of_litOf (fun _ _ hr => h.reg hr) hc).word_eq hv
         have hal := Fn.pcOf_aligned hev 2
         refine ⟨trivial, s.setPc (f.pcOf 2), ?_, rfl,
           ⟨_, List.mem_singleton_self _, rfl, ι, h.setPc _, fun _ _ => rfl⟩⟩
@@ -529,6 +532,92 @@ private theorem romFrameSucc_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} 
         simp [hal]
       · cases hs
   · cases hs
+
+private theorem jumpValues_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State}
+    (h : Holds f ι0 S s ι) {e : IExpr} {values : List Int}
+    (hv : Fn.jumpValues (f.bounds S) e = some values) : e.eval ι ∈ values := by
+  unfold Fn.jumpValues at hv
+  cases ht : e.terms with
+  | nil =>
+    rw [ht] at hv
+    cases hv
+    simp [IExpr.eval, ht]
+  | cons t ts =>
+    rw [ht] at hv
+    cases ts with
+    | cons _ _ => cases hv
+    | nil =>
+      obtain ⟨a, x⟩ := t
+      cases hb : Interval.interval (f.bounds S) (.var x) with
+      | none => simp [hb] at hv
+      | some bounds =>
+        obtain ⟨lo, hi⟩ := bounds
+        simp only [hb, bind, Option.bind] at hv
+        split at hv
+        · cases hv
+          have hb' := Interval.interval_sound h.bounds_valid hb
+          simp [IExpr.eval, IExpr.var] at hb'
+          change e.eval ι ∈ List.map _ _
+          apply List.mem_map.2
+          refine ⟨(ι x - lo).toNat, List.mem_range.2 (by omega), ?_⟩
+          have hx : lo + ((ι x - lo).toNat : Int) = ι x := by omega
+          rw [hx]
+          simp [IExpr.eval, ht]
+        · cases hv
+
+private theorem mapM_mem {α β : Type} {g : α → Option β} {xs : List α} {ys : List β}
+    {x : α} (h : xs.mapM g = some ys) (hx : x ∈ xs) :
+    ∃ y ∈ ys, g x = some y := by
+  induction xs generalizing ys with
+  | nil => simp at hx
+  | cons a as ih =>
+    cases ha : g a <;> cases ht : as.mapM g <;>
+      simp [List.mapM_cons, Option.bind_eq_bind, ha, ht] at h
+    subst ys
+    rcases List.mem_cons.1 hx with rfl | hm
+    · exact ⟨_, List.mem_cons_self .., ha⟩
+    · obtain ⟨y, hy, hg⟩ := ih ht hm
+      exact ⟨y, List.mem_cons_of_mem _ hy, hg⟩
+
+private theorem indirectJumpSuccs_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State}
+    {P : Perm} {k : Nat} {d : Decoded} {outs : List (Nat × Ty)}
+    (hev : f.entry.toNat % 2 = 0) (h : Holds f ι0 S s ι)
+    (hs : f.indirectJumpSuccs (f.bounds S) k S d.instr = some outs) :
+    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧
+      s1.reg Reg.sp = s.reg Reg.sp ∧ Lands f ι0 ι s1 outs := by
+  cases hi : d.instr <;> simp only [hi, Fn.indirectJumpSuccs] at hs <;> try contradiction
+  case jalr rd rs off =>
+    split at hs
+    · contradiction
+    · rename_i hrd
+      have hzero : rd = 0 := by simpa using hrd
+      subst rd
+      cases hr : S.reg rs with
+      | none => simp [hr] at hs
+      | some e =>
+        cases hv : Fn.jumpValues (f.bounds S) e with
+        | none => simp [hr, hv] at hs
+        | some values =>
+          simp only [hr, hv, bind, Option.bind] at hs
+          obtain ⟨p, hm, hg⟩ := mapM_mem hs (jumpValues_sound h hv)
+          obtain ⟨j, hj, hp⟩ := Option.map_eq_some_iff.1 hg
+          have ht := (Fn.target_sound hj).1
+          rw [BitVec.add_comm (f.pcOf k), BitVec.sub_add_cancel] at ht
+          have hw : s.reg rs = BitVec.ofInt 32 (e.eval ι) := by
+            apply BitVec.eq_of_toNat_eq
+            have hval := h.reg hr
+            unfold HasInt at hval
+            rw [BitVec.toNat_ofInt]
+            have := (s.reg rs).isLt
+            omega
+          rw [← hw] at ht
+          have hal := Fn.pcOf_aligned hev j
+          refine ⟨trivial, s.setPc (f.pcOf j), ?_, rfl, ⟨(j, S), ?_, rfl, ι,
+            h.setPc _, fun _ _ => rfl⟩⟩
+          · change jumpTo s ((s.reg rs + off.signExtend 32) &&& ~~~1) = _
+            rw [ht]
+            simp [jumpTo, hal]
+          · exact hp ▸ hm
 
 theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
@@ -835,11 +924,19 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
   | ret => rw [he] at hs; cases hs
   | reject =>
     rw [he] at hs
-    simp only [Option.map_map, Function.comp_def] at hs
-    obtain ⟨p, hp, rfl⟩ := Option.map_eq_some_iff.1 hs
-    obtain ⟨hok, s1, hex, hsp1, hl⟩ := romFrameSucc_sound (P := P) hev h hpc hp
-    exact ⟨hok, s1, hex, spOk_same hstkP hstkle h hsp hspv hsp1,
-      lands_havoc_of_sp hsp0 hstkle hstkio hfc hsp1 hl⟩
+    cases hp : f.romFrameSucc k S d with
+    | some p =>
+      simp only [hp, Option.map_some, Option.some.injEq] at hs
+      subst outs
+      obtain ⟨hok, s1, hex, hsp1, hl⟩ := romFrameSucc_sound (P := P) hev h hpc hp
+      exact ⟨hok, s1, hex, spOk_same hstkP hstkle h hsp hspv hsp1,
+        lands_havoc_of_sp hsp0 hstkle hstkio hfc hsp1 hl⟩
+    | none =>
+      simp only [hp, Option.map_map, Function.comp_def] at hs
+      obtain ⟨next, hn, rfl⟩ := Option.map_eq_some_iff.1 hs
+      obtain ⟨hok, s1, hex, hsp1, hl⟩ := indirectJumpSuccs_sound (P := P) hev h hn
+      exact ⟨hok, s1, hex, spOk_same hstkP hstkle h hsp hspv hsp1,
+        lands_havoc_of_sp hsp0 hstkle hstkio hfc hsp1 hl⟩
 
 theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
