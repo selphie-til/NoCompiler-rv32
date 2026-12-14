@@ -1139,6 +1139,42 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_loads_extract_constant_word_fields() {
+        let cases = [
+            (4, 0, "-19088744", 0x98, true),
+            (4, 1, "-19088744", 0xba, true),
+            (4, 2, "-19088744", 0xdc, true),
+            (4, 3, "-19088744", 0xfe, true),
+            (5, 0, "-19088744", 0xba98, true),
+            (5, 2, "-19088744", 0xfedc, true),
+            (2, 0, "-19088744", 0xfedcba98u32, true),
+            (5, 2, "-19088744", 0xdcfe, false),
+            (4, 4, "-19088744", 0x98, false),
+            (5, 1, "-19088744", 0xfedc, false),
+            (5, 3, "-19088744", 0xfedc, false),
+            (0, 3, "-19088744", 0xfe, false),
+            (1, 2, "-19088744", 0xfedc, false),
+            (4, 0, "x", 0x98, false),
+        ];
+        for (funct, offset, field, result, accepted) in cases {
+            let code = Code {
+                base: 0x4200_0000,
+                halves: vec![0x0503 | (funct << 12), 5 | (offset << 4), 0x8082],
+            };
+            let text = format!(
+                "#: fn f [p, x]\n#: in a0: int(p)\n\
+                 #: borrow p ↦ bytes[8] ro {{0: int({field})}}\n#: out a0: int({result})\n"
+            );
+            let outcome = unpruned(&code, "f", &text).check(&code);
+            assert_eq!(
+                outcome.accepted(),
+                accepted,
+                "{funct}/{offset}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_isolated_zero_witnessed_facts_are_removed() {
         let code = Code {
             base: 0x4200_0000,

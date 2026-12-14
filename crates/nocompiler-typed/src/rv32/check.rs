@@ -7,7 +7,9 @@
 //!   never change, so they are global facts ([`Fn::glob_facts`]) read by every entailment. (Unit
 //!   U18b) A borrowed range may have word fields, the same at every point: the global facts say
 //!   where each lies, a `lw` at one gets the field's type ([`Fn::field_ty`]), no store touches one,
-//!   and their bytes miss every constant range ([`Fn::fields_ok`]). (Unit U22b) A call or tail call
+//!   and their bytes miss every constant range ([`Fn::fields_ok`]). (Unit U107) An unsigned byte or
+//!   halfword load inside a constant word field gets the corresponding little-endian slice.
+//!   (Unit U22b) A call or tail call
 //!   lends no read-write range that meets a field word ([`Fn::lend_ok`]), so the fields hold after it
 //!   too.
 //! * [`Fn`]: the record. Points are parcel indices, `pc_of k = entry + 2k`; `types` has an entry
@@ -503,8 +505,10 @@ pub enum Form {
     Andi(u8, i32),
     /// `rs1 & rs2`.
     And(u8, u8),
+    Or(u8, u8),
     /// `rs1 >> sh`.
     Srli(u8, u32),
+    Sltiu(u8, i32),
     /// `rs1 % rs2`, unsigned.
     Remu(u8, u8),
     /// 0 or 1: the signed and unsigned comparisons.
@@ -581,7 +585,8 @@ pub fn effect(i: &Instr) -> Effect {
     match *i {
         Instr::Lui(rd, imm) => w(rd, F::Const(imm.value << 12)),
         Instr::IOp(IOp::Addi, rd, rs1, imm) => w(rd, F::Addi(rs1.0, imm.signed())),
-        Instr::IOp(IOp::Slti | IOp::Sltiu, rd, _, _) => w(rd, F::Bool),
+        Instr::IOp(IOp::Slti, rd, _, _) => w(rd, F::Bool),
+        Instr::IOp(IOp::Sltiu, rd, rs1, imm) => w(rd, F::Sltiu(rs1.0, imm.signed())),
         Instr::IOp(IOp::Xori, rd, rs1, imm) => w(rd, F::Xori(rs1.0, imm.signed())),
         Instr::IOp(IOp::Ori, rd, _, _) => w(rd, F::Any),
         Instr::IOp(IOp::Andi, rd, rs1, imm) => w(rd, F::Andi(rs1.0, imm.signed())),
@@ -593,7 +598,8 @@ pub fn effect(i: &Instr) -> Effect {
         Instr::ROp(ROp::Sll, rd, rs1, rs2) => w(rd, F::Sll(rs1.0, rs2.0)),
         Instr::ROp(ROp::Slt, rd, _, _) => w(rd, F::Bool),
         Instr::ROp(ROp::Sltu, rd, a, b) => w(rd, F::Sltu(a.0, b.0)),
-        Instr::ROp(ROp::Xor | ROp::Sra | ROp::Or, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Xor | ROp::Sra, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Or, rd, rs1, rs2) => w(rd, F::Or(rs1.0, rs2.0)),
         Instr::ROp(ROp::Srl, rd, rs1, rs2) => w(rd, F::Srl(rs1.0, rs2.0)),
         Instr::ROp(ROp::And, rd, rs1, rs2) => w(rd, F::And(rs1.0, rs2.0)),
         Instr::ROp(ROp::Mul, rd, rs1, rs2) => w(rd, F::Mul(rs1.0, rs2.0)),
@@ -792,13 +798,41 @@ fn lit_of(e: Option<Lin>) -> Option<i128> {
     e.and_then(|e| e.as_const())
 }
 
+/// The unsigned RV32 word represented by a literal type, modulo 2^32.
+fn word_lit(s: &Ty, r: u8) -> Option<u32> {
+    lit_of(s.reg(r)).map(|c| c as u32)
+}
+
 /// The type of the written value, if it is a linear form of types the point has (`Form.ty`): exact,
 /// the word is that expression modulo 2^32. The sp rule needs this.
 fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
     match f {
         Form::Addi(rs1, imm) => s.reg(rs1)?.add_const(i128::from(imm)),
         Form::Add(rs1, rs2) => s.reg(rs1)?.add(&s.reg(rs2)?),
-        Form::Slli(rs1, sh) => s.reg(rs1)?.scale(1i128 << sh),
+        Form::Slli(rs1, sh) => {
+            let a = s.reg(rs1)?;
+            match a.as_const() {
+                Some(c) => Some(Lin::konst(i128::from((c as u32) << sh))),
+                None => a.scale(1i128 << sh),
+            }
+        }
+        Form::Srli(rs1, sh) => Some(Lin::konst(i128::from(word_lit(s, rs1)? >> sh))),
+        Form::Sltiu(rs1, imm) => Some(Lin::konst(i128::from(word_lit(s, rs1)? < imm as u32))),
+        Form::Andi(rs1, imm) => {
+            // Keep the mask facts for a known zero, which can supply divisibility witnesses.
+            let word = word_lit(s, rs1)?;
+            let mask = i128::from(imm as u32);
+            if word == 0 && (low_k(mask).is_some() || high_k(mask).is_some()) {
+                return None;
+            }
+            Some(Lin::konst(i128::from(word & imm as u32)))
+        }
+        Form::And(rs1, rs2) => Some(Lin::konst(i128::from(
+            word_lit(s, rs1)? & word_lit(s, rs2)?,
+        ))),
+        Form::Or(rs1, rs2) => Some(Lin::konst(i128::from(
+            word_lit(s, rs1)? | word_lit(s, rs2)?,
+        ))),
         Form::Const(w) => Some(Lin::konst(i128::from(w))),
         Form::Sub(rs1, rs2) => s.reg(rs1)?.sub(&s.reg(rs2)?),
         Form::Sll(rs1, rs2) => {
@@ -939,7 +973,7 @@ fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
             Some(c) => remu_ty(s.reg(rs1), x, c.rem_euclid(TWO32)),
             None => any_ty(x),
         },
-        Form::Bool | Form::Sltu(..) => {
+        Form::Bool | Form::Sltiu(..) | Form::Sltu(..) => {
             let v = Lin::var(x);
             let mut facts = vec![Formula::Ge(v.clone()), Formula::le(&v, &Lin::konst(1))?];
             if let Form::Sltu(a, b) = form
@@ -2058,18 +2092,22 @@ impl Fn {
             .map(|(_, v)| v.clone())
     }
 
-    /// The type after a load into `rd` whose word, for a 4-byte load, is known to be `int(v)` when
-    /// `v` is given (`loadTyOf`).
+    /// The type after a load into `rd`, using the exact loaded value when available (`loadTyOf`).
     fn load_ty_of(&self, s: &Ty, op: LdOp, rd: u8, v: Option<Lin>) -> Ty {
         match (op, v) {
-            (LdOp::Lw, Some(v)) => s.set_reg(rd, v),
+            (LdOp::Lw | LdOp::Lbu | LdOp::Lhu, Some(v)) => s.set_reg(rd, v),
             _ => self.write_ty(s, rd, Form::Any),
         }
     }
 
     /// The type after a load from the stack into `rd` (`loadTy`).
     fn load_ty(&self, s: &Ty, op: LdOp, rd: u8, e: &Lin) -> Ty {
-        self.load_ty_of(s, op, rd, self.slot_ty(s, e))
+        let v = if op == LdOp::Lw {
+            self.slot_ty(s, e)
+        } else {
+            None
+        };
+        self.load_ty_of(s, op, rd, v)
     }
 
     /// (Unit U18b) The type of the word a 4-byte load at `e` reads from a borrowed range, if `e`
@@ -2083,6 +2121,21 @@ impl Fn {
                     .map(|_| ty.clone())
             }),
             CapKind::Token(_) => None,
+        })
+    }
+
+    /// Exact result of a borrowed load from an invariant field (`fieldLoadTy`).
+    fn field_load_ty(&self, s: &Ty, op: LdOp, e: &Lin) -> Option<Lin> {
+        let offsets: &[i128] = match op {
+            LdOp::Lw => return self.field_ty(s, e),
+            LdOp::Lbu => &[0, 1, 2, 3],
+            LdOp::Lhu => &[0, 2],
+            _ => return None,
+        };
+        offsets.iter().find_map(|&offset| {
+            let base = e.add_const(-offset)?;
+            let word = lit_of(self.field_ty(s, &base))?.rem_euclid(TWO32);
+            Some(Lin::konst((word >> (8 * offset)) % (1 << (8 * op.width()))))
         })
     }
 
@@ -3152,11 +3205,7 @@ impl Fn {
                 // `loadOk`, then `stackOk`, then `ioLoadOk` (U14b), in Lean's order
                 let heap = self.load_ok(s, &e, op.width());
                 if heap.is_ok() {
-                    let v = if op == LdOp::Lw {
-                        self.field_ty(s, &e)
-                    } else {
-                        None
-                    };
+                    let v = self.field_load_ty(s, op, &e);
                     return Ok(vec![(next, self.load_ty_of(s, op, rd, v))]);
                 }
                 let why = match self.stack_ok(s, &e, op.width()) {
@@ -4163,6 +4212,33 @@ impl Fn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folds_rv32_literal_words() {
+        let ty = Ty {
+            regs: vec![
+                (10, Lin::konst(-1)),
+                (11, Lin::konst(-2)),
+                (12, Lin::konst(3)),
+            ],
+            facts: vec![],
+            slots: vec![],
+        };
+        for (form, expected) in [
+            (Form::Srli(10, 31), 1),
+            (Form::Slli(12, 31), 0x8000_0000),
+            (Form::Sltiu(11, -1), 1),
+            (Form::Sltiu(10, -1), 0),
+            (Form::Andi(10, -16), 0xffff_fff0),
+            (Form::And(11, 12), 2),
+            (Form::Or(11, 12), 0xffff_ffff),
+        ] {
+            assert_eq!(
+                form_tyx(&ty, form, Var(30)),
+                Some((Lin::konst(expected), vec![]))
+            );
+        }
+    }
 
     #[test]
     fn the_blocks_tile_the_window_and_name_each_word() {

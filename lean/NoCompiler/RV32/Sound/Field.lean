@@ -288,6 +288,61 @@ theorem fieldTyFast_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s
     simp [hd]
   · cases hv
 
+/-- Extract a byte or aligned halfword using the machine's little-endian reads. -/
+private theorem narrowField_read (m : Word → Byte) (b : Word) {op : LdOp} {i : Nat}
+    (hi : i ∈ Fn.fieldLoadOffsets op) :
+    (loadVal op m (b + BitVec.ofNat 32 i)).toNat =
+      (read32 m b).toNat / 256 ^ i % 256 ^ op.width := by
+  have h0 := (m b).isLt
+  have h1 := (m (b + 1)).isLt
+  have h2 := (m (b + 2)).isLt
+  have h3 := (m (b + 3)).isLt
+  cases op <;> simp [Fn.fieldLoadOffsets] at hi
+  · rcases hi with rfl | rfl | rfl | rfl
+    all_goals
+      simp [loadVal, read32, readLE, LdOp.width, BitVec.add_assoc, BitVec.toNat_ofNat] <;> omega
+  · rcases hi with rfl | rfl
+    all_goals
+      simp [loadVal, read32, readLE, LdOp.width, BitVec.add_assoc, BitVec.toNat_ofNat] <;> omega
+
+theorem narrowFieldTy_sound {f : Fn} (hs : f.sigOk = true)
+    {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
+    {op : LdOp} {e v : IExpr} (hv : f.narrowFieldTy S op e = some v)
+    {a : Word} (ha : HasInt ι a e) : HasInt ι (loadVal op s.mem a) v := by
+  unfold Fn.narrowFieldTy at hv
+  obtain ⟨i, hi, hv⟩ := List.exists_of_findSome?_eq_some hv
+  cases hf : f.fieldTy S (e.sub (.lit i)) with
+  | none => simp [hf, litOf] at hv
+  | some t =>
+    by_cases ht : t.terms = []
+    · simp [hf, litOf, ht] at hv
+      subst v
+      have hd : HasInt ι (a - BitVec.ofNat 32 i) (e.sub (.lit i)) := by
+        unfold HasInt at *
+        rw [BitVec.toNat_sub, IExpr.eval_sub, IExpr.eval_lit, BitVec.toNat_ofNat]
+        omega
+      have hw := fieldTy_sound hs h hf hd
+      have hc : (read32 s.mem (a - BitVec.ofNat 32 i)).toNat = (t.const % 2 ^ 32).toNat := by
+        simp only [HasInt, IExpr.eval, ht, List.map_nil, List.sum_nil, Int.add_zero] at hw
+        have := (read32 s.mem (a - BitVec.ofNat 32 i)).isLt
+        omega
+      have hr := narrowField_read s.mem (a - BitVec.ofNat 32 i) hi
+      rw [BitVec.sub_add_cancel, hc] at hr
+      simp [HasInt, hr]
+    · simp [hf, litOf, ht] at hv
+
+theorem fieldLoadTy_sound {f : Fn} (hs : f.sigOk = true)
+    {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Holds f ι0 S s ι)
+    {op : LdOp} {e v : IExpr} (hv : f.fieldLoadTy S op e = some v)
+    {a : Word} (ha : HasInt ι a e) : HasInt ι (loadVal op s.mem a) v := by
+  unfold Fn.fieldLoadTy at hv
+  split at hv
+  · rename_i hop
+    simp at hop
+    subst op
+    exact fieldTy_sound hs h hv ha
+  · exact narrowFieldTy_sound hs h hv ha
+
 /-- **The fields hold as `Sig.Post` reads them**, under any valuation that agrees with the entry one on
     the parameters: where they lie (`globFacts`) and the word there (`Holds.fields`). -/
 theorem Holds.field_holds {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}

@@ -33,14 +33,18 @@ The data shape:
 * `Instr.effect`: the rule table, one `Effect` per instruction of the profile; every instruction it
   does not name is rejected.
 
-The profile: every register-writing instruction of RV32IM (U10, docs/rv32/u10-arith.md). The type of
+The profile: every register-writing instruction of RV32IM (U10, docs/rv32/u10-arith.md).
+U108 evaluates constant operands for `slli`, `srli`, `sltiu`, `and`, `or` and `andi` as RV32 words.
+For low/high masks on zero the existing mask facts supply divisibility witnesses. Otherwise, when
+constant evaluation does not apply, the type of
 the result is a linear form for `addi`, `add`, `sub`, `slli`, `lui`, `xori -1` and for `sll` and `mul`
 by a constant; a fresh word with facts for `andi` and `and` by a constant (`u mod 2^k` for a mask of
 the low bits, `u - u mod 2^k` for `-2^k`, at most the constant otherwise), `srli` and `srl` by a
 constant (below `2^(32 - n)`), `remu` by a constant, and the comparisons (0 or 1); and an unknown
 word for the rest (`or`, `xor`, `ori`, `srai`, `sra`, `div*`, `rem`, `mulh*`, and the operations whose
 operand is not a constant where a rule needs one). `lb`, `lbu`, `lh`, `lhu` and `lw`, whose result
-is an unknown word (for `lw` at a field, the field's type, U18a) and whose address must lie inside a
+is an unknown word unless an invariant field determines it (`lw`, U18a, or `lbu`/`lhu` within a
+constant word field, U107) and whose address must lie inside a
 borrowed byte range and be aligned (`loadOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window (`ioLoadOk`, U14b:
 `lw` only, a fresh unknown word every time); `sb`, `sh` and `sw`, whose address must lie inside a borrowed read-write byte range and
 be aligned (`storeOk`), or in the stack frame (`stackOk`), or be a word of the peripheral window
@@ -192,10 +196,12 @@ inductive Form
   | andi (rs1 : Reg) (imm : BitVec 12)
   /-- `rs1 & rs2`. -/
   | and (rs1 rs2 : Reg)
+  | or (rs1 rs2 : Reg)
   /-- `rs1 >> sh`. -/
   | srli (rs1 : Reg) (sh : BitVec 5)
   /-- `rs1 % rs2` unsigned (`rs1` when `rs2` is 0). -/
   | remu (rs1 rs2 : Reg)
+  | sltiu (rs1 : Reg) (imm : BitVec 12)
   | sltu (rs1 rs2 : Reg)
   /-- 0 or 1: the signed and unsigned comparisons. -/
   | bool
@@ -237,7 +243,7 @@ def Instr.effect : Instr → Effect
   | .lui rd imm => .write rd (.const (imm.setWidth 32 <<< 12))
   | .iop .addi rd rs1 imm => .write rd (.addi rs1 imm)
   | .iop .slti rd _ _ => .write rd .bool
-  | .iop .sltiu rd _ _ => .write rd .bool
+  | .iop .sltiu rd rs1 imm => .write rd (.sltiu rs1 imm)
   | .iop .xori rd rs1 imm => .write rd (.xori rs1 imm)
   | .iop .ori rd _ _ => .write rd .any
   | .iop .andi rd rs1 imm => .write rd (.andi rs1 imm)
@@ -252,7 +258,7 @@ def Instr.effect : Instr → Effect
   | .rop .xor rd _ _ => .write rd .any
   | .rop .srl rd rs1 rs2 => .write rd (.srl rs1 rs2)
   | .rop .sra rd _ _ => .write rd .any
-  | .rop .or rd _ _ => .write rd .any
+  | .rop .or rd rs1 rs2 => .write rd (.or rs1 rs2)
   | .rop .and rd rs1 rs2 => .write rd (.and rs1 rs2)
   | .rop .mul rd rs1 rs2 => .write rd (.mul rs1 rs2)
   | .rop .mulh rd _ _ => .write rd .any
@@ -284,6 +290,15 @@ def litOf (e : Option IExpr) : Option Int :=
 /-- The facts `0 ≤ x < 2^32` of an unknown word. -/
 def wordFacts (x : Var) : List Constr := [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ 32))]
 
+/-- The `k ≤ 32` with `c = 2^k - 1` (a mask of the low bits), if any. -/
+def lowK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ k - 1
+/-- The `k ≤ 32` with `c = 2^32 - 2^k` (a mask of the high bits), if any. -/
+def highK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ 32 - 2 ^ k
+
+def maskWitness (imm : BitVec 12) : Bool :=
+  let mask := (imm.signExtend 32).toNat
+  (lowK mask).isSome || (highK mask).isSome
+
 /-- The type of the written value, if it is a linear form of types the point has (exact: the word is
     that expression modulo 2^32). The sp rule needs this. -/
 def Form.ty (S : Ty) : Form → Option IExpr
@@ -292,7 +307,27 @@ def Form.ty (S : Ty) : Form → Option IExpr
     match S.reg rs1, S.reg rs2 with
     | some a, some b => some (a.add b)
     | _, _ => none
-  | .slli rs1 sh => (S.reg rs1).map fun a => a.smul (2 ^ sh.toNat)
+  | .slli rs1 sh =>
+    match litOf (S.reg rs1) with
+    | some c => some (.lit ((BitVec.ofInt 32 c) <<< sh.toNat).toNat)
+    | none => (S.reg rs1).map fun a => a.smul (2 ^ sh.toNat)
+  | .srli rs1 sh =>
+    (litOf (S.reg rs1)).map fun c => .lit ((BitVec.ofInt 32 c) >>> sh.toNat).toNat
+  | .sltiu rs1 imm =>
+    (litOf (S.reg rs1)).map fun c => .lit (bool32 ((BitVec.ofInt 32 c).ult (imm.signExtend 32))).toNat
+  | .andi rs1 imm =>
+    -- Keep the mask facts for a known zero, which can supply divisibility witnesses.
+    (litOf (S.reg rs1)).bind fun c =>
+      if BitVec.ofInt 32 c = 0 ∧ maskWitness imm then none
+      else some (.lit (BitVec.ofInt 32 c &&& imm.signExtend 32).toNat)
+  | .and rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (BitVec.ofInt 32 a &&& BitVec.ofInt 32 b).toNat)
+    | _, _ => none
+  | .or rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (BitVec.ofInt 32 a ||| BitVec.ofInt 32 b).toNat)
+    | _, _ => none
   | .const w => some (.lit w.toNat)
   | .sub rs1 rs2 =>
     match S.reg rs1, S.reg rs2 with
@@ -317,11 +352,6 @@ def lowTy (a : Option IExpr) (x : Var) (k : Nat) : IExpr × List Constr :=
   match a with
   | some a => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k)), .dvd (2 ^ k) (a.sub (.var x))])
   | none => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ k))])
-
-/-- The `k ≤ 32` with `c = 2^k - 1` (a mask of the low bits), if any. -/
-def lowK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ k - 1
-/-- The `k ≤ 32` with `c = 2^32 - 2^k` (a mask of the high bits), if any. -/
-def highK (c : Nat) : Option Nat := (List.range 33).find? fun k => c == 2 ^ 32 - 2 ^ k
 
 /-- The type of `u & c`, `u` of type `a`, `0 ≤ c < 2^32`: a mask of the low `k` bits gives `u mod 2^k`;
     a mask `-2^k` gives `u - (u mod 2^k)`, a multiple of `2^k`; any other mask a value at most `c`. -/
@@ -395,7 +425,7 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
       | some c, some d =>
         (.var x, if c % 2 ^ 32 = 255 then sltu255Fact x d :: boolFacts x else boolFacts x)
       | _, _ => (.var x, boolFacts x)
-    | .bool => (.var x, boolFacts x)
+    | .sltiu .. | .bool => (.var x, boolFacts x)
     | _ => (.var x, wordFacts x)
 
 /-- `lo ≤ e < lo + 2^32`: a register of type `e` reads as `e` itself in the window from `lo`
@@ -1007,16 +1037,31 @@ def fieldTy (S : Ty) (e : IExpr) : Option IExpr :=
     | .bytes x => x.fields.findSome? fun fl => if f.entEq S e (fieldAt x fl) then some fl.ty else none
     | .token _ => none
 
-/-- The type after a load into `rd` whose word, for a 4-byte load, is known to be `int(v)` when `v`
-    is given: `v`, otherwise an unknown word. -/
+/-- Byte offsets where an unsigned load fits inside an aligned word field. -/
+def fieldLoadOffsets : LdOp → List Nat
+  | .lbu => [0, 1, 2, 3]
+  | .lhu => [0, 2]
+  | _ => []
+
+/-- Recover the little-endian slice of a constant word field under the existing load access check. -/
+def narrowFieldTy (S : Ty) (op : LdOp) (e : IExpr) : Option IExpr :=
+  (fieldLoadOffsets op).findSome? fun (i : Nat) => do
+    let c ← litOf (f.fieldTy S (e.sub (.lit i)))
+    some (.lit (Int.ofNat ((c % 2 ^ 32).toNat / 256 ^ i % 256 ^ op.width)))
+
+def fieldLoadTy (S : Ty) (op : LdOp) (e : IExpr) : Option IExpr :=
+  if op == .lw then f.fieldTy S e else f.narrowFieldTy S op e
+
+/-- The type after a load into `rd`, using the exact loaded value when available. -/
 def loadTyOf (S : Ty) (op : LdOp) (rd : Reg) (v : Option IExpr) : Ty :=
   match op, v with
-  | .lw, some v => S.setReg rd v
+  | .lw, some v | .lbu, some v | .lhu, some v => S.setReg rd v
   | _, _ => f.writeTy S rd .any
 
 /-- The type after a load from the stack into `rd`: the slot's type for a 4-byte load of a slot,
     otherwise an unknown word. -/
-def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty := f.loadTyOf S op rd (f.slotTy S e)
+def loadTy (S : Ty) (op : LdOp) (rd : Reg) (e : IExpr) : Ty :=
+  f.loadTyOf S op rd (if op == .lw then f.slotTy S e else none)
 
 end Fn
 
@@ -1339,7 +1384,10 @@ def borrowChoice (bs : List Interval.Bound) (S : Ty) (next : Nat)
     else
       let slow := f.fieldTy S e
       if slow.isSome && slow != fast && ok slow then some slow else none
-  else if ok none then some none else none
+  else if ok none then some none
+  else
+    let narrow := f.narrowFieldTy S op e
+    if narrow.isSome && ok narrow then some narrow else none
 
 inductive Plan where
   | borrow (next : Nat) (op : LdOp) (rd : Reg) (addr : IExpr)
@@ -1447,7 +1495,7 @@ def succsUsing (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded)
 
 /-- The instruction's successors with their types before checking edges. -/
 def succs (k : Nat) (S : Ty) (d : Decoded) : Option (List (Nat × Ty)) :=
-  f.succsUsing (f.bounds S) k S d (fun _ _ _ e => f.fieldTy S e)
+  f.succsUsing (f.bounds S) k S d (fun _ op _ e => f.fieldLoadTy S op e)
 
 def succsChecked (k : Nat) (S : Ty) (d : Decoded) (accept : Nat × Ty → Bool) :
     Option (List (Nat × Ty)) :=

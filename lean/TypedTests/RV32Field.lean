@@ -31,7 +31,7 @@ memory holds the two words (`Wit.words`).
 The refused cases, each next to the accepted one it differs from: a store into a field's bytes
 (TypedTests/RV32Store.lean, `item_field16` against `item_field0`); a witness whose field does not
 hold, or whose range with fields lies on the code; a field that may meet a constant
-range; a field on a constant range; a half-word load at a field (no type, so the next load is
+range; a field on a constant range; a half-word load at a symbolic field (no type, so the next load is
 refused).
 
 Not part of the trusted base: nothing depends on this file.
@@ -131,7 +131,7 @@ example : chase.satOk chaseCode (hWit 0x42000000 0x42000000) = false := by decid
 /-- Accepted: the same range just below the code. -/
 example : chase.satOk chaseCode (hWit 0x41fffffc 0x41fffffc) = true := by decide +kernel
 
-/-! ## A half-word load at a field gives no type -/
+/-! ## A half-word load at a symbolic field gives no type -/
 
 /-- `lhu a5, 0(a0)` at point 0 (4 bytes), then the same. -/
 def halfCode : Code := Code.single 0x42000000 #[0x5783, 0x0005, 0x439c, 0xc388, 0x8082]
@@ -157,6 +157,45 @@ def roBorrow (base len : IExpr) (fields : List Field) : Borrow :=
   let x : BytesCap := { base := base, len := len, mode := .ro, fields := fields }
   { cap := { kind := .bytes x }, outFields := [] }
 
+/-! ## U107: unsigned loads inside a constant word field -/
+
+def narrowCode (funct off : Nat) : Code :=
+  Code.single 0x42000000 #[BitVec.ofNat 16 (0x0503 + funct * 4096),
+    BitVec.ofNat 16 (5 + off * 16), 0x8082]
+
+def narrowFn (v : Int) : Fn :=
+  let sig : Sig :=
+    { params := [0], inRegs := [(a0, c)], outRegs := [(a0, .lit v)],
+      borrow := [roBorrow c (.lit 8) [{ off := 0, ty := .lit (-19088744) }]] }
+  { sig := sig, entry := 0x42000000, size := 3, regVar := keptVars, fresh := 30,
+    types := [(0, T0), (2, T0.setReg a0 (.lit v))] }
+
+example : (narrowFn 0x98).check (narrowCode 4 0) = true := by decide +kernel
+example : (narrowFn 0xba).check (narrowCode 4 1) = true := by decide +kernel
+example : (narrowFn 0xdc).check (narrowCode 4 2) = true := by decide +kernel
+example : (narrowFn 0xfe).check (narrowCode 4 3) = true := by decide +kernel
+example : (narrowFn 0xba98).check (narrowCode 5 0) = true := by decide +kernel
+example : (narrowFn 0xfedc).check (narrowCode 5 2) = true := by decide +kernel
+example : (narrowFn 0xfedcba98).check (narrowCode 2 0) = true := by decide +kernel
+
+example : (narrowFn 0xdcfe).check (narrowCode 5 2) = false := by decide +kernel
+example : (narrowFn 0x98).check (narrowCode 4 4) = false := by decide +kernel
+example : (narrowFn 0xfedc).check (narrowCode 5 1) = false := by decide +kernel
+example : (narrowFn 0xfedc).check (narrowCode 5 3) = false := by decide +kernel
+example : (narrowFn 0xfe).check (narrowCode 0 3) = false := by decide +kernel
+example : (narrowFn 0xfedc).check (narrowCode 1 2) = false := by decide +kernel
+
+theorem narrow_meets (T : TokEnv) :
+    Meets (narrowCode 5 2) [(0x42000000, 6)] 0x42000000 T (narrowFn 0xfedc).sig :=
+  (narrowFn 0xfedc).check_sound (narrowCode 5 2) T (by decide +kernel) rfl
+
+example : (narrowFn 0xfedc).satOk (narrowCode 5 2)
+    { vals := [(0, 0x40810000)], sp := 0x40820000, ra := 0x4200c000,
+      words := [(0x40810000, 0xfedcba98)] } = true := by decide +kernel
+
+/-- info: 'TypedTests.RV32Field.narrow_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms narrow_meets
 
 /-- A read-only borrow of the constant range `[0x40810000, 0x40810010)` next to the fields; the
     entry constraint keeps `c`'s word below it, and `h`'s too when `sep`. -/

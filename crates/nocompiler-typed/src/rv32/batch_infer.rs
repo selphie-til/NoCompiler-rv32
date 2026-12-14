@@ -696,7 +696,10 @@ impl State {
             Form::Addi(r, n) => self.address(r, n),
             Form::Add(a, b) => self.reg(a)?.add(self.reg(b)?),
             Form::Sub(a, b) => self.reg(a)?.sub(self.reg(b)?),
-            Form::Slli(r, n) => self.reg(r)?.scale(1 << n),
+            Form::Slli(r, n) => match constant(r) {
+                Some(c) => Some(Lin::konst(i128::from((c as u32) << n))),
+                None => self.reg(r)?.scale(1 << n),
+            },
             Form::Sll(r, n) => self.reg(r)?.scale(1 << (constant(n)? & 31)),
             Form::Mul(a, b) => match (constant(a), constant(b)) {
                 (Some(n), _) => self.reg(b)?.scale(n as u32 as i32 as i128),
@@ -706,6 +709,8 @@ impl State {
             Form::Xori(r, n) => Some(Lin::konst(constant(r)? ^ i128::from(n as u32))),
             Form::Andi(r, n) => Some(Lin::konst(constant(r)? & i128::from(n as u32))),
             Form::And(a, b) => Some(Lin::konst(constant(a)? & constant(b)?)),
+            Form::Or(a, b) => Some(Lin::konst(constant(a)? | constant(b)?)),
+            Form::Sltiu(r, n) => Some(Lin::konst(i128::from(constant(r)? < i128::from(n as u32)))),
             Form::Srli(r, n) => Some(Lin::konst(constant(r)? >> n)),
             Form::Srl(r, n) => Some(Lin::konst(constant(r)? >> (constant(n)? & 31))),
             _ => None,

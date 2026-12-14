@@ -434,7 +434,7 @@ theorem loadTyOf_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f ι0 S s ι) (op : LdOp) (rd : Reg) (hne : rd ≠ Reg.sp) {ov : Option IExpr} {a : Word}
-    (hslot : ∀ v, ov = some v → HasInt ι (read32 s.mem a) v) :
+    (hslot : ∀ v, ov = some v → HasInt ι (loadVal op s.mem a) v) :
     ∃ ι', Holds f ι0 (f.loadTyOf S op rd ov) (s.setReg rd (loadVal op s.mem a)) ι' ∧
       ∀ x < f.fresh, ι' x = ι x := by
   unfold Fn.loadTyOf
@@ -452,7 +452,10 @@ theorem loadTy_holds {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (hslot : ∀ v, f.slotTy S e = some v → HasInt ι (read32 s.mem a) v) :
     ∃ ι', Holds f ι0 (f.loadTy S op rd e) (s.setReg rd (loadVal op s.mem a)) ι' ∧
       ∀ x < f.fresh, ι' x = ι x :=
-  loadTyOf_holds hpf hgv h op rd hne hslot
+  loadTyOf_holds hpf hgv h op rd hne (by
+    intro v hv
+    cases op <;> simp at hv
+    exact hslot v hv)
 
 /-- The havoc does not look at the CSRs of the plain result (unit U19c): a CSR write is invisible
     to it. -/
@@ -635,7 +638,7 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
     (hnc : d.instr.effect ≠ Effect.call)
     {field : Nat → LdOp → Reg → IExpr → Option IExpr}
     (hfield : ∀ next op rd e v a, field next op rd e = some v →
-      HasInt ι a e → HasInt ι (read32 s.mem a) v)
+      HasInt ι a e → HasInt ι (loadVal op s.mem a) v)
     {outs : List (Nat × Ty)} (hs : f.succsUsing (f.bounds S) k S d field = some outs) :
     InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ P.spOk (s1.reg Reg.sp) ∧
       ∀ s', P.Havoc s s1 s' → Lands f ι0 ι s' outs := by
@@ -956,7 +959,7 @@ theorem succs_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} 
     InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧ P.spOk (s1.reg Reg.sp) ∧
       ∀ s', P.Havoc s s1 s' → Lands f ι0 ι s' outs :=
   succsUsing_sound hsig hι hP hstkP hwclear hstkio hsp hal hstkle hspv hpf hgv hev hfc hsep h hpc hlen hnc
-    (fun _ _ _ _ _ _ hv ha => fieldTy_sound hsig h hv ha) hs
+    (fun _ _ _ _ _ _ hv ha => fieldLoadTy_sound hsig h hv ha) hs
 
 theorem borrowChoice_ok {f : Fn} {bs : List Interval.Bound} {S : Ty} {next : Nat}
     {op : LdOp} {rd : Reg} {e : IExpr} {accept : Nat × Ty → Bool} {v : Option IExpr}
@@ -971,13 +974,14 @@ theorem borrowChoice_field {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {
     (h : Holds f ι0 S s ι) {next : Nat} {op : LdOp} {rd : Reg} {e v : IExpr}
     {accept : Nat × Ty → Bool}
     (hv : f.borrowChoice (f.bounds S) S next op rd e accept = some (some v)) {a : Word}
-    (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
+    (ha : HasInt ι a e) : HasInt ι (loadVal op s.mem a) v := by
   have fast (hf : f.fieldTyFast (f.bounds S) e = some v) := fieldTyFast_sound hs h hf ha
   have slow (hf : f.fieldTy S e = some v) := fieldTy_sound hs h hf ha
+  have narrow (hf : f.narrowFieldTy S op e = some v) := narrowFieldTy_sound hs h hf ha
   unfold Fn.borrowChoice at hv
   dsimp only at hv
   repeat' (split at hv)
-  all_goals simp_all [Bool.and_eq_true]
+  all_goals simp_all [Bool.and_eq_true, loadVal, read32]
 
 theorem succsChecked_spec {f : Fn} {k : Nat} {S : Ty} {d : Decoded}
     {outs : List (Nat × Ty)} {accept : Nat × Ty → Bool}
@@ -1008,7 +1012,7 @@ theorem succsChecked_spec {f : Fn} {k : Nat} {S : Ty} {d : Decoded}
 theorem chosenField_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) {accept : Nat × Ty → Bool} :
     ∀ next op rd e v a, (f.borrowChoice (f.bounds S) S next op rd e accept).getD none = some v →
-      HasInt ι a e → HasInt ι (read32 s.mem a) v := by
+      HasInt ι a e → HasInt ι (loadVal op s.mem a) v := by
   intro next op rd e v a hv ha
   cases hc : f.borrowChoice (f.bounds S) S next op rd e accept
   · simp [hc] at hv

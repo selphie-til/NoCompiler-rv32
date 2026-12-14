@@ -125,8 +125,10 @@ def Form.Writes (form : Form) (s : State) (v : Word) : Prop :=
   | .xori rs1 imm => v = s.reg rs1 ^^^ imm.signExtend 32
   | .andi rs1 imm => v = s.reg rs1 &&& imm.signExtend 32
   | .and rs1 rs2 => v = s.reg rs1 &&& s.reg rs2
+  | .or rs1 rs2 => v = s.reg rs1 ||| s.reg rs2
   | .srli rs1 sh => v = s.reg rs1 >>> sh.toNat
   | .remu rs1 rs2 => v = rvRemu (s.reg rs1) (s.reg rs2)
+  | .sltiu rs1 imm => v = bool32 ((s.reg rs1).ult (imm.signExtend 32))
   | .sltu rs1 rs2 => v = bool32 ((s.reg rs1).ult (s.reg rs2))
   | .bool => v.toNat ≤ 1
   | .any => True
@@ -168,6 +170,13 @@ theorem hasInt_of_litOf {S : Ty} {s : State} {ι : Val}
     omega
   · cases h2
 
+private theorem reg_eq_of_litOf {S : Ty} {s : State} {ι : Val}
+    (hr : ∀ r e, S.reg r = some e → HasInt ι (s.reg r) e) {r : Reg} {c : Int}
+    (h : litOf (S.reg r) = some c) : s.reg r = BitVec.ofInt 32 c := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt]
+  exact hasInt_lit_toNat (hasInt_of_litOf hr h)
+
 theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
     (hr : ∀ r e, S.reg r = some e → HasInt ι (s.reg r) e) {form : Form} {v : Word}
     (hv : form.Writes s v) {e : IExpr} (he : form.ty S = some e) : HasInt ι v e := by
@@ -186,10 +195,15 @@ theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
       exact hasInt_add (hr _ _ ha) (hr _ _ hb)
     · cases he
   | slli rs1 sh =>
-    simp only [Form.ty, Option.map_eq_some_iff] at he
-    obtain ⟨a, ha, rfl⟩ := he
-    subst hv
-    exact hasInt_shl (hr _ _ ha) _
+    simp only [Form.ty] at he
+    split at he
+    · rename_i c hc
+      cases he
+      rw [hv, reg_eq_of_litOf hr hc]
+      simp only [HasInt, IExpr.eval_lit]
+    · obtain ⟨a, ha, rfl⟩ := Option.map_eq_some_iff.1 he
+      subst hv
+      exact hasInt_shl (hr _ _ ha) _
   | const w =>
     simp only [Form.ty, Option.some.injEq] at he
     subst he; rw [hv]
@@ -239,9 +253,34 @@ theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
         rwa [hi] at this
       exact hasInt_not (hr _ _ ha) hw
     · cases he
-  | andi rs1 imm => simp [Form.ty] at he
-  | and rs1 rs2 => simp [Form.ty] at he
-  | srli rs1 sh => simp [Form.ty] at he
+  | andi rs1 imm =>
+    change ((litOf (S.reg rs1)).bind fun c =>
+      if BitVec.ofInt 32 c = 0 ∧ maskWitness imm then none
+      else some (.lit (BitVec.ofInt 32 c &&& imm.signExtend 32).toNat)) = some e at he
+    obtain ⟨c, hc, he⟩ := Option.bind_eq_some_iff.1 he
+    split at he
+    · cases he
+    · cases he
+      rw [hv, reg_eq_of_litOf hr hc]
+      simp only [HasInt, IExpr.eval_lit]
+  | srli rs1 sh =>
+    simp only [Form.ty, Option.map_eq_some_iff] at he
+    obtain ⟨c, hc, rfl⟩ := he
+    rw [hv, reg_eq_of_litOf hr hc]
+    simp only [HasInt, IExpr.eval_lit]
+  | sltiu rs1 imm =>
+    simp only [Form.ty, Option.map_eq_some_iff] at he
+    obtain ⟨c, hc, rfl⟩ := he
+    rw [hv, reg_eq_of_litOf hr hc]
+    simp only [HasInt, IExpr.eval_lit]
+  | and rs1 rs2 | or rs1 rs2 =>
+    simp only [Form.ty] at he
+    split at he
+    · rename_i a b ha hb
+      cases he
+      rw [hv, reg_eq_of_litOf hr ha, reg_eq_of_litOf hr hb]
+      simp only [HasInt, IExpr.eval_lit]
+    · cases he
   | remu rs1 rs2 => simp [Form.ty] at he
   | sltu rs1 rs2 => simp [Form.ty] at he
   | bool => simp [Form.ty] at he
@@ -526,6 +565,10 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
           · exact boolFacts_sound (bool32_le _) p hp
         · exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
       · exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
+    | sltiu rs1 imm =>
+      change v = bool32 ((s.reg rs1).ult (imm.signExtend 32)) at hv
+      subst v
+      exact ⟨_, setVal_hasInt ι x _, boolFacts_sound (bool32_le _)⟩
     | bool => exact ⟨_, setVal_hasInt ι x _, boolFacts_sound hv⟩
     | addi _ _ => exact ⟨_, any_sound ι x v⟩
     | add _ _ => exact ⟨_, any_sound ι x v⟩
@@ -535,6 +578,6 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
     | sll _ _ => exact ⟨_, any_sound ι x v⟩
     | mul _ _ => exact ⟨_, any_sound ι x v⟩
     | xori _ _ => exact ⟨_, any_sound ι x v⟩
-    | any => exact ⟨_, any_sound ι x v⟩
+    | or _ _ | any => exact ⟨_, any_sound ι x v⟩
 
 end NoCompiler.RV32

@@ -10,7 +10,7 @@ each with a signature that states what the rule gives and a variant that claims 
 * Part 2: `Form.tyx` on a concrete type, for every case of every rule: the linear forms (`lui`, `sub`,
   `xori -1`, `sll` and `mul` by a constant), the masks, the shifts, `remu`, the comparisons, the unknown
   word, and the cases a rule does not cover (a non-constant operand gives an unknown word).
-* Part 3: 17 straight-line functions, assembled by `llvm-mc -triple=riscv32 -mattr=+m,+c`. The record of
+* Part 3: straight-line machine-code functions. The record of
   each is not written by hand: `walk` decodes the code and applies `Fn.writeTy` to the effect of each
   instruction (the same function the checker's `succs` uses), so what is tested is the rule and its
   entailment, not a copy of it. Each function has `check = true` and `Meets` (from `check_sound`), and a
@@ -34,7 +34,7 @@ def v30 : IExpr := .var 30
 
 /-- The instructions that write an unknown word: no rule gives their result a relation. -/
 def anyWord : List Instr :=
-  [.iop .ori 10 11 5, .shift .srai 10 11 3, .rop .xor 10 11 12, .rop .sra 10 11 12, .rop .or 10 11 12,
+  [.iop .ori 10 11 5, .shift .srai 10 11 3, .rop .xor 10 11 12, .rop .sra 10 11 12,
    .rop .mulh 10 11 12, .rop .mulhsu 10 11 12, .rop .mulhu 10 11 12, .rop .div 10 11 12,
    .rop .divu 10 11 12, .rop .rem 10 11 12]
 
@@ -46,7 +46,7 @@ def ruleTable : List (Instr × Effect) :=
    (.iop .xori 10 11 (-1#12), .write 10 (.xori 11 (-1#12))),
    (.iop .andi 10 11 7#12, .write 10 (.andi 11 7#12)),
    (.iop .slti 10 11 5#12, .write 10 .bool),
-   (.iop .sltiu 10 11 5#12, .write 10 .bool),
+   (.iop .sltiu 10 11 5#12, .write 10 (.sltiu 11 5#12)),
    (.shift .srli 10 11 4#5, .write 10 (.srli 11 4#5)),
    (.rop .sub 10 11 12, .write 10 (.sub 11 12)),
    (.rop .sll 10 11 12, .write 10 (.sll 11 12)),
@@ -54,6 +54,7 @@ def ruleTable : List (Instr × Effect) :=
    (.rop .sltu 10 11 12, .write 10 (.sltu 11 12)),
    (.rop .srl 10 11 12, .write 10 (.srl 11 12)),
    (.rop .and 10 11 12, .write 10 (.and 11 12)),
+   (.rop .or 10 11 12, .write 10 (.or 11 12)),
    (.rop .mul 10 11 12, .write 10 (.mul 11 12)),
    (.rop .remu 10 11 12, .write 10 (.remu 11 12))]
 
@@ -82,6 +83,19 @@ example : (Form.mul 10 15).tyx (withA5 20) 30 = (x.smul 20, []) := by decide +ke
 example : (Form.mul 15 10).tyx (withA5 20) 30 = (x.smul 20, []) := by decide +kernel
 -- a negative constant (a word 2^32 - 3 is -3 as an `li` gives it): the form is exact modulo 2^32
 example : (Form.mul 10 15).tyx (withA5 (-3)) 30 = (x.smul (-3), []) := by decide +kernel
+
+-- Literal types are interpreted as RV32 words before evaluating the instruction.
+example : (Form.srli 15 31#5).tyx (withA5 (-1)) 30 = (.lit 1, []) := by decide +kernel
+example : (Form.slli 15 31#5).tyx (withA5 3) 30 = (.lit 0x80000000, []) := by decide +kernel
+example : (Form.sltiu 15 (-1#12)).tyx (withA5 (-2)) 30 = (.lit 1, []) := by decide +kernel
+example : (Form.sltiu 15 (-1#12)).tyx (withA5 (-1)) 30 = (.lit 0, []) := by decide +kernel
+example : (Form.andi 15 (-16#12)).tyx (withA5 (-1)) 30 = (.lit 0xfffffff0, []) := by decide +kernel
+example : (Form.and 15 10).tyx ((withA5 (-2)).setReg 10 (.lit 3)) 30 = (.lit 2, []) := by
+  decide +kernel
+
+example : (Form.or 15 10).tyx ((withA5 (-2)).setReg 10 (.lit 3)) 30 = (.lit 0xffffffff, []) := by
+  decide +kernel
+example : (Form.or 15 10).tyx (withA5 (-2)) 30 = (v30, wordFacts 30) := by decide +kernel
 
 -- no constant operand: an unknown word
 example : (Form.sll 10 11).tyx T0 30 = (v30, wordFacts 30) := by decide +kernel
@@ -158,6 +172,25 @@ def mk (c : Code) (n : Nat) (sg : Sig) : Fn :=
   let f0 : Fn :=
     { sig := sg, entry := base, size := n, regVar := keptVars, types := [], fresh := 30 }
   { f0 with types := walk f0 c n 0 f0.initTy }
+
+/-! ### Constant folding through decoded instructions -/
+
+-- li a0, -1; srli a0, a0, 31; slli a0, a0, 31; sltiu a1, a0, -1;
+-- andi a1, a1, 1; and a1, a1, a1; or a0, a0, a1; ret
+def foldedCode : Code := Code.single base
+  #[0x0513, 0xfff0, 0x5513, 0x01f5, 0x1513, 0x01f5, 0x3593, 0xfff5,
+    0xf593, 0x0015, 0xf5b3, 0x00b5, 0x6533, 0x00b5, 0x8082]
+
+def foldedSig : Sig := sigOf (.lit 0x80000001) Constr.tt []
+def folded : Fn := mk foldedCode 15 foldedSig
+
+theorem folded_check : folded.check foldedCode = true := by decide +kernel
+
+theorem folded_meets (T : TokEnv) : Meets foldedCode [(base, 30)] base T foldedSig :=
+  folded.check_sound foldedCode T folded_check rfl
+
+example : (mk foldedCode 15 (sigOf (.lit 0x80000000) Constr.tt [])).check foldedCode = false := by
+  decide +kernel
 
 /-! ### lui_const: lui a0, 0x12345; addi a0, a0, 0x678; ret -/
 
@@ -422,5 +455,9 @@ example : (List.range 33).all (miscBad.instr miscCode) = true := by decide +kern
 /-- info: 'TypedTests.RV32Arith.andi_high_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms andi_high_meets
+
+/-- info: 'TypedTests.RV32Arith.folded_meets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms folded_meets
 
 end TypedTests.RV32Arith
