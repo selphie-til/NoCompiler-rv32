@@ -256,9 +256,27 @@ theorem fieldTy_sound {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : S
     (ha : HasInt ι a e) : HasInt ι (read32 s.mem a) v := by
   unfold Fn.fieldTy at hv
   split at hv
-  · cases hv
+  · cases hq : S.savedWord with
+    | none => simp [hq] at hv
+    | some p =>
+      simp only [hq, Option.bind_some] at hv
+      split at hv
+      · rename_i he
+        cases hv
+        subst e
+        obtain ⟨he, hw⟩ := (h.saved p hq).2 ι (fun y hy => (h.prot y (param_protected hy)).symm)
+        have hae : a = BitVec.ofInt 32 (p.1.eval ι0) := by
+          apply BitVec.eq_of_toNat_eq
+          rw [BitVec.toNat_ofInt, he]
+          unfold HasInt at ha
+          have := a.isLt
+          omega
+        rw [hae]
+        exact hw
+      · cases hv
   rename_i hkeep
   have hkeep : S.fieldsDropped = false := by simpa using hkeep
+  simp only [Fn.entryFieldTy, hkeep, Bool.false_eq_true, ↓reduceIte] at hv
   obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
   obtain ⟨_, x, hk, _, _, _, _, _⟩ := cap_shape hs hb
   rw [hk] at hv

@@ -51,7 +51,7 @@ def sp0 (d : Int) : IExpr := (IExpr.var 3).add (.lit d)
 
 def drop (r : Reg) (S : Ty) : Ty := { S with regs := S.regs.filter (·.1 != r) }
 
-def T0 : Ty := ⟨keptTy, [], .search, [], false⟩
+def T0 : Ty := ⟨keptTy, [], .search, [], false, none⟩
 def T1 : Ty := T0.setReg Reg.sp (sp0 (-16))
 /-- ra saved at `sp₀ − 4`. -/
 def T2 : Ty := { T1 with slots := [(-4, .var 2)] }

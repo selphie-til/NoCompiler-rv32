@@ -4083,10 +4083,26 @@ fn overwritten_entry_words_are_not_load_facts() {
             assert!(stale.rejects.iter().any(|r| r.rule == Rule::Ret));
         }
     }
+    for load in [0x2503, 0x4503, 0x5503] {
+        assert!(run(0x2023, load, " -> {}", "int(0)").accepted());
+        assert!(!run(0x0023, load, " -> {}", "int(0)").accepted());
+    }
     for preserved in ["", " -> {0: int(7)}"] {
         let bad = run(0x2023, 0x2503, preserved, "int");
         assert!(bad.rejects.iter().any(|r| r.rule == Rule::Store));
     }
+}
+
+#[test]
+fn a_partial_overwrite_invalidates_the_saved_word() {
+    // sw zero,0(a0); sb a1,1(a0); lw a0,0(a0); ret
+    let code = nocompiler_rv::rv32_elf::Code {
+        base: 0x42000000,
+        halves: vec![0x2023, 0x0005, 0x00a3, 0x00b5, 0x2503, 0x0005, 0x8082],
+    };
+    let ann = "#: fn update [p] in a0: int(p) borrow p ↦ bytes[4] rw {0: int(7)} -> {} where 4 | p out a0: int(0) stack 0";
+    let bad = check_code(code, "update", ann).unwrap().outcome;
+    assert!(bad.rejects.iter().any(|r| r.rule == Rule::Ret));
 }
 
 // ---- loops that may not end (unit U23b) ----

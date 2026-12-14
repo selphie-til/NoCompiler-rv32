@@ -289,10 +289,10 @@ theorem callerPerm_of_pre {f : Fn} (hs : f.sigOk = true) {T : TokEnv} {ιp : Val
 /-- (unit U22b) Where `fieldTy` finds a type: at the address of a field of this function, whose
     type it is. -/
 theorem fieldTy_spec {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : State} {ι : Val}
-    (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.fieldTy S e = some v) {a : Word}
+    (h : Holds f ι0 S s ι) {e v : IExpr} (hv : f.entryFieldTy S e = some v) {a : Word}
     (ha : HasInt ι a e) : ∃ b ∈ f.sig.borrow, ∃ x, b.cap.kind = .bytes x ∧ ∃ fl ∈ x.fields,
       a = fieldAddr ι0 x fl ∧ v = fl.ty := by
-  unfold Fn.fieldTy at hv
+  unfold Fn.entryFieldTy at hv
   split at hv
   · cases hv
   obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
@@ -317,8 +317,8 @@ theorem fieldTy_spec {f : Fn} (hs : f.sigOk = true) {ι0 : Val} {S : Ty} {s : St
 
 /-- (unit U22b) The type `fieldTy` finds is a field's, over this function's parameters. -/
 theorem fieldTy_vars {f : Fn} (hs : f.sigOk = true) {S : Ty} {e v : IExpr}
-    (hv : f.fieldTy S e = some v) : ∀ y ∈ v.vars, y ∈ f.sig.params := by
-  unfold Fn.fieldTy at hv
+    (hv : f.entryFieldTy S e = some v) : ∀ y ∈ v.vars, y ∈ f.sig.params := by
+  unfold Fn.entryFieldTy at hv
   split at hv
   · cases hv
   obtain ⟨b, hb, hv⟩ := List.exists_of_findSome?_eq_some hv
@@ -844,7 +844,7 @@ theorem lent_fields {x : Typed.BytesCap}
     (unit U22c), for a range lent from the stack, a slot of this function at the same offset, whose word
     `m` holds (`hsl`, `stackFieldsLent`). -/
 theorem callee_fields (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val} {s : State}
-    (h : Holds f ι0 S s ι) {m : Word → Byte} (hfm : f.FieldsHold ι0 m)
+    (h : Holds f ι0 S s ι) {m : Word → Byte} (hfm : ∀ y, f.FieldByte ι0 y → m y = s.mem y)
     (hsl : ∀ p ∈ S.slots, ∀ v, f.spVar = some v →
       HasInt ι (read32 m (BitVec.ofInt 32 (ι v + p.1))) p.2) {b : Typed.Borrow}
     (hb : b ∈ g.borrow) {x : Typed.BytesCap} (hk : b.cap.kind = .bytes x) :
@@ -900,15 +900,32 @@ theorem callee_fields (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val} {s : 
       simp only [IExpr.eval_add, IExpr.eval_lit, IExpr.eval_subst]
       rw [BitVec.toNat_ofInt]
       omega
-    obtain ⟨b', hb', y, hky, fl', hfl', hae, rfl⟩ := fieldTy_spec C.sig h hv ha
-    have hw := hfm b' hb' y hky fl' hfl'
-    rw [← hae] at hw
-    obtain ⟨-, y', hky', -, hf', -⟩ := cap_shape C.sig hb'
-    rw [hky] at hky'
-    cases hky'
+    have hw := fieldTy_sound C.sig h hv ha
+    have haddr : ∀ i, i < 4 → f.FieldByte ι0
+        (BitVec.ofInt 32 (x.base.eval (IExpr.upd ι θ) + fl.off) + BitVec.ofNat 32 i) := by
+      intro i hi
+      unfold Fn.fieldTy at hv
+      split at hv
+      · cases hq : S.savedWord with
+        | none => simp [hq] at hv
+        | some p =>
+          simp only [hq, Option.bind_some] at hv
+          split at hv
+          · rename_i he
+            have hp := (h.saved p hq).2 ι (fun z hz => (h.prot z (param_protected hz)).symm)
+            have hb := (h.saved p hq).1 i hi
+            rw [hp.1, ← he, IExpr.eval_add, IExpr.eval_lit, IExpr.eval_subst] at hb
+            exact hb
+          · cases hv
+      · obtain ⟨b', hb', y, hky, fl', hfl', hae, _⟩ := fieldTy_spec C.sig h hv ha
+        exact ⟨b', hb', y, hky, fl', hfl', i, hi, by rw [hae]⟩
+    have hm : read32 m (BitVec.ofInt 32 (x.base.eval (IExpr.upd ι θ) + fl.off)) =
+        read32 s.mem (BitVec.ofInt 32 (x.base.eval (IExpr.upd ι θ) + fl.off)) := by
+      unfold read32
+      congr 1
+      exact readLE_congr _ _ 4 _ (fun i hi => hfm _ (haddr i hi))
+    rw [hm]
     have he := h.entEq e3
-    have hp : fl'.ty.eval ι0 = fl'.ty.eval ι :=
-      eval_params (hf' fl' hfl').2 (fun z hz => (h.prot z (param_protected hz)).symm)
     unfold HasInt at hw ⊢
     rw [IExpr.eval_subst] at he
     omega
@@ -1153,7 +1170,7 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     (hkept : ∀ r ∈ preservedRegs, s2.reg r = s.reg r)
     (hslots : ∀ p ∈ S.slots, f.keptSlot S θ g p = true → ∀ x, f.spVar = some x →
       read32 s2.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι x + p.1)))
-    (hfl : f.FieldsHold ι0 s2.mem) :
+    (hfl : S.fieldsDropped = false → f.FieldsHold ι0 s2.mem) :
     Holds f ι0 (f.afterCall S g θ) s2 (setFrom ι (f.freshAt S) (g.outVars.map ιg')) := by
   have hx : S.maxVar < (f.freshAt S : Nat) := f.freshAt_gt S
   have hθ1' : ∀ p ∈ θ, p.1 ∈ g.params ∧ p.2.maxVar ≤ f.freshAt S - 1 :=
@@ -1164,7 +1181,7 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     fun y hy => setFrom_below hy
   have hsp : s2.reg Reg.sp = s.reg Reg.sp := hkept _ (by decide)
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun y hy => ?_, fun p hp y hy => ?_,
-    fun y hy => ?_, fun p hp y hy => ?_, fun _ => hfl⟩
+    fun y hy => ?_, fun p hp y hy => ?_, hfl, fun _ hp => nomatch hp⟩
   · simp only [Fn.afterCall, List.mem_append, List.mem_map, List.mem_filter] at hp
     rcases hp with ⟨q, hq, rfl⟩ | ⟨hp, hpr⟩
     · exact (hregs q hq).of_eq (eval_rename hok hθ1' hθ2 hx' hag (hok.outScoped q hq)).symm
@@ -1445,8 +1462,6 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   unfold Fn.callAfter at hs
   split at hs
   · cases hs
-  rename_i hkeep
-  have hkeep : S.fieldsDropped = false := by simpa using hkeep
   rcases hT : f.callTarget k S d.instr with _ | t
   · rw [hT] at hs; cases hs
   rw [hT] at hs
@@ -1547,8 +1562,8 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       omega
   have C := h.lendCtx hs hok hcov hι hcp (fun _ => hA)
   have hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
-  have hfm1 : f.FieldsHold ι0 s1'.mem :=
-    (h.fields hkeep).frame fun y hy => hmem1 y (hfc y hy).2.1 (hfc y hy).2.2
+  have hfm1 : ∀ y, f.FieldByte ι0 y → s1'.mem y = s.mem y :=
+    fun y hy => hmem1 y (hfc y hy).2.1 (hfc y hy).2.2
   -- (unit U22c) the slots, the fields of a range lent from the stack, as they were at the call
   have hslw : ∀ p ∈ S.slots, ∀ v, f.spVar = some v →
       HasInt ι (read32 s1'.mem (BitVec.ofInt 32 (ι v + p.1))) p.2 := fun p hp v hv => by
@@ -1587,7 +1602,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [← hagu.pc, hpc2, hra1]
   · -- (unit U22b) the fields: the callee wrote none of their bytes (`fields_kept`)
-    have hfl2 : f.FieldsHold ι0 s2.mem := (h.fields hkeep).frame fun y hy => by
+    have hfl2 : S.fieldsDropped = false → f.FieldsHold ι0 s2.mem := fun hkeep => (h.fields hkeep).frame fun y hy => by
       have hxs := (hfc y hy).2.2
       rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem1 y (hfc y hy).2.1 hxs]
       exact hm y (hkept y hy)

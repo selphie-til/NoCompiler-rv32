@@ -421,11 +421,11 @@ theorem Holds.setPc {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
 /-- A type with the same registers and facts and some of the slots. -/
 theorem Holds.slots_sub {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
     (h : Holds f ι0 S s ι) (hr : S'.regs = S.regs) (hf : S'.facts = S.facts)
-    (hd : S'.fieldsDropped = S.fieldsDropped)
+    (hd : S'.fieldsDropped = S.fieldsDropped) (hq : S'.savedWord = S.savedWord)
     (hs : ∀ p ∈ S'.slots, p ∈ S.slots) : Holds f ι0 S' s ι :=
   ⟨fun p hp => h.regs p (hr ▸ hp), fun p hp => h.facts p (hf ▸ hp), h.glob, h.prot,
     fun p hp x hx => h.slots p (hs p hp) x hx, h.spLe, fun p hp x hx => h.slotsAbove p (hs p hp) x hx,
-    fun hk => h.fields (hd ▸ hk)⟩
+    fun hk => h.fields (hd ▸ hk), hq.symm ▸ h.saved⟩
 
 /-- The type after a load whose word, when `ov` gives a type, is known to have it (a stack slot, or
     (unit U18a) a field) describes the state after it. -/
@@ -621,6 +621,50 @@ private theorem indirectJumpSuccs_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : St
             simp [jumpTo, hal]
           · exact hp ▸ hm
 
+theorem rememberWord_sound {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val}
+    (hs : f.sigOk = true) (h : Holds f ι0 S s ι) {a : Word} {e : IExpr}
+    (ha : HasInt ι a e) (w : Nat) (r : Reg) :
+    f.Saved ι0 (writeLE s.mem a (s.reg r).toNat w) (f.rememberWord S e w r) := by
+  intro p hp
+  unfold Fn.rememberWord at hp
+  split at hp
+  · rename_i hw
+    subst w
+    cases hr : S.reg r with
+    | none => simp [hr] at hp
+    | some v =>
+      simp only [hr, Option.bind_some] at hp
+      split at hp
+      · rename_i hone
+        cases hp
+        obtain ⟨hv, hex⟩ := (Bool.and_eq_true _ _).mp hone
+        have hv' : ∀ y ∈ v.vars, y ∈ f.sig.params := by simpa using hv
+        obtain ⟨b, hb, hh⟩ := List.any_eq_true.mp hex
+        obtain ⟨_, x, hk, _, _, _, hx, _⟩ := cap_shape hs hb
+        rw [hk] at hh
+        obtain ⟨fl, hfl, he⟩ := List.any_eq_true.mp ((Bool.and_eq_true _ _).mp hh).2
+        have he : e = Fn.fieldAt x fl := of_decide_eq_true he
+        subst e
+        have ep (j : Val) (hj : ∀ y ∈ f.sig.params, ι0 y = j y) :
+            (Fn.fieldAt x fl).eval ι0 = (Fn.fieldAt x fl).eval j := by
+          simp only [Fn.fieldAt, IExpr.eval_add, IExpr.eval_lit, eval_params hx hj]
+        have hi : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
+        have heq : BitVec.ofInt 32 ((Fn.fieldAt x fl).eval ι0) = a := by
+          apply BitVec.eq_of_toNat_eq
+          rw [ep ι hi, BitVec.toNat_ofInt]
+          unfold HasInt at ha
+          have := a.isLt
+          omega
+        constructor
+        · intro i hi
+          exact ⟨b, hb, x, hk, fl, hfl, i, hi, by simp [fieldAddr, Fn.fieldAt]⟩
+        · intro j hj
+          refine ⟨ep j hj, ?_⟩
+          simp only [heq, read32_writeLE_self]
+          exact (h.reg hr).of_eq (eval_params hv' (fun y hy => (hi y hy).symm.trans (hj y hy)))
+      · cases hp
+  · cases hp
+
 theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : Val} {P : Perm} {k : Nat}
     (hsig : f.sigOk = true) (hι : ∀ y ∈ f.sig.params, ι y = ιp y)
     (hP : ∀ b ∈ f.sig.borrow, ∀ x, b.cap.kind = .bytes x →
@@ -665,7 +709,7 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
           · simp only [hc, and_self, decide_true, ↓reduceIte, Option.map_some, Option.some.injEq] at hs
             subst hs
             have h1 := h.slots_sub (S' := { S with
-              slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl rfl (fun p hp =>
+              slots := S.slots.filter fun p => decide (c ≤ p.1) }) rfl rfl rfl rfl (fun p hp =>
                 (List.mem_filter.1 hp).1)
             -- the new sp is `sp₀ + c`, not above `sp₀`, and not above any kept slot
             have hnew : ∀ x, f.spVar = some x →
@@ -866,7 +910,8 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
           have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
               (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
               (v := (s.reg rs2).toNat) (w := op.width) rfl hout _ (fun hd =>
-                store_fields_of_access hsig h hsep hι hra (hd ▸ hm'))
+                store_fields_of_access hsig h hsep hι hra (hd ▸ hm')) _
+                (rememberWord_sound hsig h (hasInt_add (h.reg hra) (hasInt_signExtend ι off)) op.width rs2)
           rw [hi]
           refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
             (s.pc + BitVec.ofNat 32 d.len), ?_, spOk_same hstkP hstkle h hsp hspv rfl, lands_havoc_of_sp hsp0 hstkle hstkio hfc rfl
@@ -896,7 +941,7 @@ theorem succsUsing_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι ιp : 
           have hH := h.store_out (s' := (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc
               (s.pc + BitVec.ofNat 32 d.len)) hsp hstkle (fun _ => rfl) (a := ea s rs1 off)
               (v := (s.reg rs2).toNat) (w := op.width) rfl hout false
-              (fun _ j hj hy => (hfc _ hy).2.1 (hwin j hj))
+              (fun _ j hj hy => (hfc _ hy).2.1 (hwin j hj)) none (fun _ hp => nomatch hp)
           rw [Bool.or_false] at hH
           rw [hi]
           refine ⟨hok, (s.setMem (writeLE s.mem (ea s rs1 off) (s.reg rs2).toNat op.width)).setPc

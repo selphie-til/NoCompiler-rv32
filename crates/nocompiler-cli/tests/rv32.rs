@@ -6701,3 +6701,118 @@ fn batch_root_variant_must_prove_the_cycle_unreachable() {
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["counts"]["blocked"], 1);
 }
+
+#[test]
+fn safe_prove_lends_the_last_exclusive_store() {
+    let name = "safe_prove_lends_the_last_exclusive_store";
+    let dir = Scratch::new(name);
+    let Some(lld) = common::tool("LD_LLD", &["ld.lld", "ld.lld-20", "ld.lld-19", "ld.lld-18"])
+    else {
+        common::rv32_missing(name, "ld.lld");
+        return;
+    };
+    if !proof_project_ready(name, &dir) {
+        return;
+    }
+    let src = dir.path("relay.s");
+    let obj = dir.path("relay.o");
+    let elf = dir.path("relay.elf");
+    std::fs::write(
+        &src,
+        r#"
+.text
+.globl relay, forward, read_word
+.type relay,@function
+relay:
+  addi sp, sp, -16
+  sw ra, 12(sp)
+  sw a1, 0(a0)
+  jal ra, read_word
+  lw ra, 12(sp)
+  addi sp, sp, 16
+  ret
+.size relay, .-relay
+.type forward,@function
+forward:
+  sw a1, 0(a0)
+  j read_word
+.size forward, .-forward
+.type read_word,@function
+read_word:
+  lw a0, 0(a0)
+  ret
+.size read_word, .-read_word
+"#,
+    )
+    .unwrap();
+    let build = Command::new(clang())
+        .args([
+            "--target=riscv32-unknown-elf",
+            "-march=rv32imc",
+            "-mabi=ilp32",
+            "-c",
+            &src,
+            "-o",
+            &obj,
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", stderr(&build));
+    let link = Command::new(lld)
+        .args([
+            "-m",
+            "elf32lriscv",
+            "--entry=relay",
+            "-Ttext=0x42000000",
+            &obj,
+            "-o",
+            &elf,
+        ])
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", stderr(&link));
+    let reader = dir.path("read_word.ann");
+    for caller in ["relay", "forward"] {
+        let ann = dir.path("caller.ann");
+        std::fs::write(&ann, format!("#: fn {caller} [p, v] in a0: int(p), a1: int(v) borrow p ↦ bytes[4] rw {{0: int(7)}} -> {{}} where 4 | p out a0: int(v) stack 16\n")).unwrap();
+        let mut args = [
+            "safe",
+            "prove",
+            &elf,
+            "--function",
+            caller,
+            "--ann",
+            &ann,
+            "--function",
+            "read_word",
+            "--ann",
+            &reader,
+        ];
+        let contract = "#: fn read_word [p, v] in a0: int(p), a1: int(v) borrow p ↦ bytes[4] ro {0: int(v)} where 4 | p out a0: int(v) stack 0\n";
+        std::fs::write(&reader, contract).unwrap();
+        let ok = nc(&args);
+        assert!(
+            ok.status.success() && stdout(&ok).contains(&format!("{caller}: proved")),
+            "{} {}",
+            stdout(&ok),
+            stderr(&ok)
+        );
+        std::fs::write(
+            &reader,
+            contract
+                .replace("0: int(v)", "0: int(7)")
+                .replace("out a0: int(v)", "out a0: int(7)"),
+        )
+        .unwrap();
+        args[1] = "check";
+        let bad = nc(&args);
+        assert_eq!(
+            bad.status.code(),
+            Some(1),
+            "{} {}",
+            stdout(&bad),
+            stderr(&bad)
+        );
+        assert!(format!("{} {}", stdout(&bad), stderr(&bad)).contains("[call]"));
+    }
+}

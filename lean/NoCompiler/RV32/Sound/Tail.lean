@@ -107,7 +107,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   unfold Fn.tailOk at htl
   rw [Bool.and_eq_true] at htl
   obtain ⟨hh, htl⟩ := htl
-  have hkeep : S.fieldsDropped = false := by simpa using ((Bool.and_eq_true _ _).mp hh).2
+
   rcases hT : f.callTarget k S d.instr with _ | t
   · rw [hT] at htl; cases htl
   rw [hT] at htl
@@ -175,8 +175,8 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   have hpar0 : ∀ y ∈ f.sig.params, f.entryVal ιp s0 y = ι y :=
     fun y hy => (h.prot y (param_protected hy)).symm
   -- (unit U22b) the fields of what the callee is lent hold, being this function's
-  have hfm1 : f.FieldsHold (f.entryVal ιp s0) s'.mem :=
-    (h.fields hkeep).frame fun y hy => hmem' y (hfc y hy).2.1 (hfc y hy).2.2
+  have hfm1 : ∀ y, f.FieldByte (f.entryVal ιp s0) y → s'.mem y = s.mem y :=
+    fun y hy => hmem' y (hfc y hy).2.1 (hfc y hy).2.2
   obtain ⟨hN, hgpre, hX, -⟩ := C.enter
     (T := T) (F := F) rfl rfl hpre.2.2.2.2.2.2.2 (fun x hx => (stk_clear hpre x hx).2) (sh_clear_io hpre)
     (nest_call (sf := f.sig.stack) (gs := g.stack) rfl hstkle (by rw [hr', hsp0]; omega)
@@ -198,9 +198,9 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   have hpc2' : s2.pc = s0.reg Reg.ra := by rw [hpc2, hr', hra]
   -- the type after the callee returns, without the slots, describes `s2`
   have h0 : Holds f (f.entryVal ιp s0) { S with slots := [] } s ι :=
-    h.slots_sub rfl rfl rfl (fun p hp => absurd hp List.not_mem_nil)
+    h.slots_sub rfl rfl rfl rfl (fun p hp => absurd hp List.not_mem_nil)
   -- (unit U22b) the fields: the callee wrote none of their bytes (`fields_kept`)
-  have hfl2 : f.FieldsHold (f.entryVal ιp s0) s2.mem := (h.fields hkeep).frame fun y hy => by
+  have hfl2 : S.fieldsDropped = false → f.FieldsHold (f.entryVal ιp s0) s2.mem := fun hkeep => (h.fields hkeep).frame fun y hy => by
     have hxs := (hfc y hy).2.2
     rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem' y (hfc y hy).2.1 hxs]
     exact hm y (hkf y hy)

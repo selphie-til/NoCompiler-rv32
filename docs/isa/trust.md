@@ -804,7 +804,15 @@ every step; unit U18a); a value of a global is never a known one.
 U122 allows an exclusive read-write borrow to overwrite an entry field when all exit field
 lists are empty. At the first store whose separation from fields is unproved, the checker
 sets `Ty.fieldsDropped`. Every successor retains that flag. Further loads cannot recover any
-entry field value, even for a byte or half-word, and calls using callee contracts are refused.
+entry field value, even for a byte or half-word. U124 tracks one replacement word separately.
+An aligned four-byte store must target a declared field in an exclusive read-write borrow.
+The address and stored expression depend only on entry parameters. The proof uses
+`read32_writeLE_self` and shows all four bytes lie in `FieldByte`, outside the stack, peripheral
+window and shared ranges. A borrowed store replaces or clears the record. An I/O store clears
+it. A stack store preserves it by separation. An edge may discard the record but cannot invent
+or modify it. U125 allows calls after field loss only with a saved word. A read-only callee
+can rely on its new value after the call step's memory changes have been checked. Returning
+forgets that word while keeping the entry fields unavailable.
 Registers loaded before the store retain their values. FIELD-1 still excludes interference.
 The preservation argument below applies before the flag is set.
 

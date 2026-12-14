@@ -147,6 +147,7 @@ structure Ty where
   slots : List (Int × IExpr) := []
   /-- Memory loads may no longer use the values of the entry fields. -/
   fieldsDropped : Bool := false
+  savedWord : Option (IExpr × IExpr) := none
   deriving DecidableEq, Repr
 
 namespace Ty
@@ -777,13 +778,16 @@ def sameSlots (S t : Ty) : Bool :=
     | some actual => decide (actual = e) || actual.same e
     | none => false
 
+def memorySub (S t : Ty) : Bool :=
+  (!S.fieldsDropped || t.fieldsDropped) && (t.savedWord.isNone || t.savedWord == S.savedWord)
+
 def subId (S t : Ty) : Bool :=
   sameRegs S t && sameSlots S t && sharedFacts t.facts S.facts &&
-    (!S.fieldsDropped || t.fieldsDropped)
+    memorySub S t
 
 /-- `S ≤ θ S'`: every fact and register type of `S'` follows from `S`. -/
 def sub (S : Ty) (θ : Subst) (S' : Ty) : Bool :=
-  (!S.fieldsDropped || S'.fieldsDropped) &&
+  memorySub S S' &&
   ((θ.isEmpty && subId S S') ||
   (sharedFacts (if θ.isEmpty then S'.facts else S'.facts.map (·.subst θ)) S.facts ||
     S'.facts.all (fun p => f.ent S (p.subst θ))) &&
@@ -1039,6 +1043,14 @@ def dropsFields (bs : List Interval.Bound) (S : Ty) (e : IExpr) (w : Nat) (store
     (f.sig.borrow.all (fun b => b.outFields.isEmpty) &&
       !f.borrowFast bs e w true && !f.storeOk S e w))
 
+def rememberWord (S : Ty) (e : IExpr) (w : Nat) (r : Reg) : Option (IExpr × IExpr) :=
+  if w = 4 then
+    (S.reg r).bind fun v =>
+      if v.vars.all f.sig.params.contains && f.sig.borrow.any (fun b => match b.cap.kind with
+        | .bytes x => x.mode == .rw && x.fields.any fun fl => decide (e = fieldAt x fl)
+        | _ => false) then some (e, v) else none
+  else none
+
 def access (bs : List Interval.Bound) (S : Ty) (e : IExpr) (w : Nat) (store : Bool) : Option Access :=
   let drop := f.dropsFields bs S e w store
   (firstAccess (fun _ => f.borrowFast bs e w store drop) (fun _ => f.stackFast S e w)
@@ -1070,11 +1082,16 @@ def writeTy (S : Ty) (rd : Reg) (form : Form) : Ty :=
 /-- (unit U18a) The type of the word a 4-byte load at `e` reads from a borrowed range, if `e` is,
     modulo 2^32, the address of a word field of a borrowed capability: the field's expression.
     The entry values are available until a store may overwrite a field. -/
-def fieldTy (S : Ty) (e : IExpr) : Option IExpr :=
+def entryFieldTy (S : Ty) (e : IExpr) : Option IExpr :=
   if S.fieldsDropped then none else
   f.sig.borrow.findSome? fun b => match b.cap.kind with
     | .bytes x => x.fields.findSome? fun fl => if f.entEq S e (fieldAt x fl) then some fl.ty else none
     | .token _ => none
+
+def fieldTy (S : Ty) (e : IExpr) : Option IExpr :=
+  if S.fieldsDropped then
+    S.savedWord.bind fun p => if e = p.1 then some p.2 else none
+  else f.entryFieldTy S e
 
 /-- Byte offsets where an unsigned load fits inside an aligned word field. -/
 def fieldLoadOffsets : LdOp → List Nat
@@ -1202,7 +1219,7 @@ def fieldInst (S : Ty) (g : Sig) (θ0 : Subst) (y : Var) : Option IExpr :=
   g.borrow.findSome? fun b => match b.cap.kind with
     | .bytes x => x.fields.findSome? fun fl =>
         if fl.ty.asVar == some y then
-          match f.fieldTy S ((x.base.subst θ0).add (.lit fl.off)) with
+          match f.entryFieldTy S ((x.base.subst θ0).add (.lit fl.off)) with
           | some v => some v
           | none => f.slotTy S ((x.base.subst θ0).add (.lit fl.off))
         else none
@@ -1378,7 +1395,8 @@ def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
   { regs := g.outRegs.map (fun p => (p.1, p.2.subst ρ)) ++ S.regs.filter (fun p => preservedRegs.contains p.1)
     facts := g.post.subst ρ :: S.facts
     certs := S.certs
-    slots := S.slots.filter (f.keptSlot S θ g) }
+    slots := S.slots.filter (f.keptSlot S θ g)
+    fieldsDropped := S.fieldsDropped }
 
 /-- Fixed helper regions with the same physical end share their ROM suffix. -/
 def romShared (a b : Word × Nat) : Bool :=
@@ -1400,7 +1418,7 @@ def callDomOk (k : Nat) (t : Word) (Dg : Dom) : Bool :=
     (`lendOk`), its `in` registers have the types it asks for, its entry constraint follows, and
     the stack fits (`callStackOk`). -/
 def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
-  if S.fieldsDropped then none else
+  if S.fieldsDropped && S.savedWord.isNone then none else
   match f.callTarget k S i with
   | none => none
   | some t =>
@@ -1531,8 +1549,8 @@ def plan (bs : List Interval.Bound) (k : Nat) (S : Ty) (d : Decoded) : Option Pl
       let e := a.add (.lit off.toInt)
       let next := k + d.len / 2
       match f.access bs S e op.width true with
-      | some .borrow => some (.plain [(next, { S with fieldsDropped := S.fieldsDropped || f.dropsFields bs S e op.width true })])
-      | some .io => some (.plain [(next, S)])
+      | some .borrow => some (.plain [(next, { S with fieldsDropped := S.fieldsDropped || f.dropsFields bs S e op.width true, savedWord := f.rememberWord S e op.width rs2 })])
+      | some .io => some (.plain [(next, { S with savedWord := none })])
       | some .stack => some (.plain [(next, { S with slots := f.slotsAfter S e op.width (S.reg rs2) })])
       | none => none
     | none => none
@@ -1599,7 +1617,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
    | .jal rd _ => decide (rd = 0)
    | .jalr rd _ _ => decide (rd = 0)
    | _ => false) &&
-  !S.fieldsDropped &&
+  (!S.fieldsDropped || S.savedWord.isSome) &&
   match f.callTarget k S i with
   | none => false
   | some t =>

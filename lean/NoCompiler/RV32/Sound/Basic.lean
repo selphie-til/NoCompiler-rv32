@@ -61,6 +61,19 @@ def Fn.FieldsClear (f : Fn) (ι : Val) (s0 : State) (P : Perm) : Prop :=
 
 /-- The type `S` describes state `s` under valuation `ι`; `ι0` is the entry valuation, which the
     protected variables never leave. -/
+def Fn.Saved (f : Fn) (ι0 : Val) (m : Word → Byte) (q : Option (IExpr × IExpr)) : Prop :=
+  ∀ p, q = some p →
+    (∀ i, i < 4 → f.FieldByte ι0 (BitVec.ofInt 32 (p.1.eval ι0) + BitVec.ofNat 32 i)) ∧
+    (∀ ι : Val, (∀ y ∈ f.sig.params, ι0 y = ι y) →
+      p.1.eval ι0 = p.1.eval ι ∧ HasInt ι (read32 m (BitVec.ofInt 32 (p.1.eval ι0))) p.2)
+
+theorem Fn.Saved.sub {f : Fn} {ι0 : Val} {m : Word → Byte} {S t : Ty}
+    (h : f.Saved ι0 m S.savedWord) (hd : Fn.memorySub S t = true) : f.Saved ι0 m t.savedWord := by
+  intro p hp
+  have he := (Bool.and_eq_true _ _).mp hd
+  have : some p = S.savedWord := by simpa [hp] using he.2
+  exact h p this.symm
+
 structure Holds (f : Fn) (ι0 : Val) (S : Ty) (s : State) (ι : Val) : Prop where
   regs : ∀ p ∈ S.regs, HasInt ι (s.reg p.1) p.2
   facts : ∀ p ∈ S.facts, p.holds ι
@@ -83,6 +96,7 @@ structure Holds (f : Fn) (ι0 : Val) (S : Ty) (s : State) (ι : Val) : Prop wher
   /-- (unit U18a) The fields of the borrowed ranges hold, under the entry valuation (they mention
       parameters only). -/
   fields : S.fieldsDropped = false → f.FieldsHold ι0 s.mem
+  saved : f.Saved ι0 s.mem S.savedWord
 
 theorem spVar_protected {f : Fn} {x : Var} (h : f.spVar = some x) : x ∈ f.protectedVars := by
   unfold Fn.spVar at h
@@ -161,7 +175,7 @@ theorem Holds.fresh {f : Fn} {ι0 : Val} {S : Ty} {s : State} {ι : Val} (h : Ho
     (v : Int) : Holds f ι0 S s (setVal ι x v) := by
   refine ⟨fun p hp' => (h.regs p hp').of_eq (Typed.IExpr.eval_congr_max (fun y hy => ?_)),
     fun p hp' => ?_, fun p hp' => ?_, fun y hy => ?_, fun p hp' y hy => ?_, fun y hy => ?_,
-    fun p hp' y hy => ?_, h.fields⟩
+    fun p hp' y hy => ?_, h.fields, h.saved⟩
   · have := Ty.le_maxVar_reg hp'
     have : y ≠ x := by omega
     simp [setVal, this]
@@ -225,7 +239,7 @@ theorem setReg_gen (h : Holds f ι0 S s ι) (rd : Reg) {e : IExpr} {v : Word} (h
   by_cases h0 : rd = 0
   · subst h0; simpa [Ty.setReg, State.setReg] using h
   refine ⟨fun p hp => ?_, ?_, h.glob, ?_, ?_, fun x hx => (hsp x hx).1, fun p hp x hx => ?_,
-    by rw [State.mem_setReg]; unfold Ty.setReg; split <;> exact h.fields⟩
+    by rw [State.mem_setReg]; unfold Ty.setReg; split <;> exact h.fields, by rw [State.mem_setReg]; unfold Ty.setReg; split <;> exact h.saved⟩
   · simp only [Ty.setReg, h0, ↓reduceIte, List.mem_cons, List.mem_filter, bne_iff_ne, ne_eq] at hp
     rcases hp with rfl | ⟨hp, hne⟩
     · rw [State.reg_setReg_self s h0]; exact hv
@@ -249,14 +263,14 @@ theorem addFacts (h : Holds f ι0 S s ι) {ps : List Constr} (hp : ∀ p ∈ ps,
   ⟨h.regs, fun p hm => by
     rcases List.mem_append.1 hm with hm | hm
     · exact hp p hm
-    · exact h.facts p hm, h.glob, h.prot, h.slots, h.spLe, h.slotsAbove, h.fields⟩
+    · exact h.facts p hm, h.glob, h.prot, h.slots, h.spLe, h.slotsAbove, h.fields, h.saved⟩
 
 /-- The same registers and memory: a state that differs only in its pc. -/
 theorem of_regs (h : Holds f ι0 S s ι) (hr : ∀ r, s'.reg r = s.reg r) (hm : s'.mem = s.mem) :
     Holds f ι0 S s' ι :=
   ⟨fun p hp => by rw [hr]; exact h.regs p hp, h.facts, h.glob, h.prot, fun p hp x hx => by
     rw [hm]; exact h.slots p hp x hx, fun x hx => by rw [hr]; exact h.spLe x hx,
-    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx, by rw [hm]; exact h.fields⟩
+    fun p hp x hx => by rw [hr]; exact h.slotsAbove p hp x hx, by rw [hm]; exact h.fields, by rw [hm]; exact h.saved⟩
 
 /-- Writing `rd` with an unknown word. -/
 theorem setAny (h : Holds f ι0 S s ι) (rd : Reg) (hne : rd ≠ Reg.sp) {x : Var} {v : Word}
@@ -335,7 +349,7 @@ private theorem subId_sound {f : Fn} {ι0 ι : Val} {S t : Ty} {s : State}
         simp only [hv, Bool.or_eq_true, decide_eq_true_eq] at hpair
         exact ⟨(p.1, v), Typed.lookup_mem hv, rfl, hpair.elim
           (fun e => congrArg (fun a : IExpr => a.eval ι) e) (fun e => IExpr.eval_of_same e ι)⟩
-  refine ⟨hregs, sharedFacts_sound hf h.facts, h.glob, h.prot, ?_, h.spLe, ?_, fun ht => h.fields (by simpa [ht] using hd)⟩
+  refine ⟨hregs, sharedFacts_sound hf h.facts, h.glob, h.prot, ?_, h.spLe, ?_, fun ht => h.fields (by simpa [ht] using ((Bool.and_eq_true _ _).mp hd).1), h.saved.sub hd⟩
   · intro p hp x hx
     obtain ⟨q, hq, he, hev⟩ := hslot p hp
     obtain ⟨hl, hu, hw⟩ := h.slots q hq x hx
@@ -360,7 +374,7 @@ theorem sub_sound {f : Fn} {ι0 : Val} {S S' : Ty} {s : State} {ι : Val}
   have hupd : ∀ y ∈ f.protectedVars, IExpr.upd ι θ y = ι y := fun y hy =>
     Typed.upd_of_not_mem (fun p hp e => hθ p hp (e ▸ hy))
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun x hx => ?_, fun p hp y hy => ?_,
-    fun y hy => ?_, fun p hp y hy => ?_, fun ht => h.fields (by simpa [ht] using hd)⟩
+    fun y hy => ?_, fun p hp y hy => ?_, fun ht => h.fields (by simpa [ht] using ((Bool.and_eq_true _ _).mp hd).1), h.saved.sub hd⟩
   · have := hr p hp
     split at this
     · rename_i e he
@@ -491,7 +505,7 @@ theorem edge_sound {f : Fn} {S : Ty} {k : Option Nat} {k' : Nat}
       left
       simp only [Fn.edgeId, Fn.edgeOkWith, Bool.and_eq_true] at hid
       simp only [Fn.edgeOk0, Fn.edgeOkWith, Bool.and_eq_true]
-      exact ⟨⟨⟨⟨hid.1.1.1.1, hid.1.1.1.2⟩, by have hd : (!S.fieldsDropped || S'.fieldsDropped) = true := ((Bool.and_eq_true _ _).mp (by simpa only [Fn.subId] using hid.1.1.2)).2; simp [Fn.sub, hid.1.1.2, hd]⟩, hid.1.2⟩, hid.2⟩
+      exact ⟨⟨⟨⟨hid.1.1.1.1, hid.1.1.1.2⟩, by have hd : Fn.memorySub S S' = true := ((Bool.and_eq_true _ _).mp (by simpa only [Fn.subId] using hid.1.1.2)).2; simp [Fn.sub, hid.1.1.2, hd]⟩, hid.1.2⟩, hid.2⟩
     · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl (Bool.and_eq_true _ _ |>.mp hθ).2)⟩
     · exact ⟨S', _, hS', he⟩
     · exact ⟨S', θ, hS', (Bool.or_eq_true _ _).mpr (.inl hθ)⟩

@@ -33,7 +33,7 @@ def sigOut (post : Constr) : Sig :=
 def below16 : Constr := .and (.le (.lit 0) (.var 20)) (.lt (.var 20) (.lit 16))
 
 /-- The type at the entry of a function without parameters. -/
-def E0 : Ty := ⟨keptTy, [], .search, [], false⟩
+def E0 : Ty := ⟨keptTy, [], .search, [], false, none⟩
 
 /-! ## efuse_hal_get_minor_chip_version -/
 
@@ -49,7 +49,7 @@ def minorTypes : List (Nat × Ty) :=
   let S2 := E0.setReg a5 (.lit 0x600B5000)
   let S4 := E0.setReg a5 (.lit 0x600B4800)
   let S5 := (S4.setReg a0 (.var 30)).addFacts (word 30)
-  let S6 : Ty := ⟨[(a0, .var 31)] ++ keptTy, [.le (.lit 0) (.var 31), .lt (.var 31) (.lit 16)], .search, [], false⟩
+  let S6 : Ty := ⟨[(a0, .var 31)] ++ keptTy, [.le (.lit 0) (.var 31), .lt (.var 31) (.lit 16)], .search, [], false, none⟩
   [(0, E0), (2, S2), (4, S4), (5, S5), (6, S6)]
 
 def minorWith (post : Constr) : Fn :=

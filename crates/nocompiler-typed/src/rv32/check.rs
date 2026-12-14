@@ -346,6 +346,7 @@ impl Outcome {
 pub struct Ty {
     /// A conflicting store invalidated the entry field values on this path.
     pub fields_dropped: bool,
+    pub saved_word: Option<(Lin, Lin)>,
     pub regs: Vec<(u8, Lin)>,
     pub facts: Vec<Formula>,
     /// The stack slots: the 4-byte word at `sp0 + c` (the entry sp plus `c`) is `int(e)`.
@@ -366,6 +367,7 @@ impl Ty {
             regs: vec![],
             facts: vec![Formula::False],
             fields_dropped: false,
+            saved_word: None,
             slots: vec![],
         }
     }
@@ -397,6 +399,7 @@ impl Ty {
             regs,
             facts: self.facts.clone(),
             fields_dropped: self.fields_dropped,
+            saved_word: self.saved_word.clone(),
             slots: self.slots.clone(),
         }
     }
@@ -407,6 +410,7 @@ impl Ty {
             regs: self.regs.clone(),
             facts: ps,
             fields_dropped: self.fields_dropped,
+            saved_word: self.saved_word.clone(),
             slots: self.slots.clone(),
         }
     }
@@ -1677,6 +1681,9 @@ impl Fn {
             Some(k) => Reject::at(Rule::Edge, k, m),
             None => Reject::plain(Rule::Edge, m),
         };
+        if sp.saved_word.is_some() && sp.saved_word != s.saved_word {
+            return Err(at("an edge cannot invent a stored word".into()));
+        }
         if s.fields_dropped && !sp.fields_dropped {
             return Err(at("an edge cannot recover forgotten entry fields".into()));
         }
@@ -2181,7 +2188,11 @@ impl Fn {
     /// field's expression, from the first such field (borrows in order, fields by offset).
     pub fn field_ty(&self, s: &Ty, e: &Lin) -> Option<Lin> {
         if s.fields_dropped {
-            return None;
+            return s
+                .saved_word
+                .as_ref()
+                .filter(|(a, _)| a == e)
+                .map(|(_, v)| v.clone());
         }
         self.sig.borrow.iter().find_map(|b| match &b.kind {
             CapKind::Bytes { base, fields, .. } => fields.iter().find_map(|(off, ty)| {
@@ -2943,7 +2954,10 @@ impl Fn {
                     return None;
                 }
                 let at = base.subst_all(theta0)?.add_const(*off)?;
-                self.field_ty(s, &at).or_else(|| self.slot_ty(s, &at))
+                (!s.fields_dropped)
+                    .then(|| self.field_ty(s, &at))
+                    .flatten()
+                    .or_else(|| self.slot_ty(s, &at))
             }),
             CapKind::Token(_) => None,
         })
@@ -3057,7 +3071,8 @@ impl Fn {
             regs,
             facts,
             slots,
-            fields_dropped: false,
+            fields_dropped: s.fields_dropped,
+            saved_word: None,
         })
     }
 
@@ -3067,7 +3082,7 @@ impl Fn {
     /// its `in` registers have the requested types, its entry constraint follows, and the stack fits. With `side`
     /// false only what the type after the call needs is looked for (the record builder).
     fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
-        if s.fields_dropped {
+        if s.fields_dropped && s.saved_word.is_none() {
             return Err(Reject::at(
                 Rule::Call,
                 k,
@@ -3329,14 +3344,25 @@ impl Fn {
                     .add_const(i128::from(off))
                     .ok_or_else(|| Reject::at(Rule::Store, k, "overflow"))?;
                 let heap = self.store_ok(s, &e, op.width());
-                if heap.is_ok() {
-                    return Ok(vec![(next, s.clone())]);
-                }
-                if self.sig.borrow.iter().all(|b| b.exit_fields().is_empty())
-                    && self.borrowed_store(s, &e, op.width(), true).is_ok()
+                if heap.is_ok()
+                    || (self.sig.borrow.iter().all(|b| b.exit_fields().is_empty())
+                        && self.borrowed_store(s, &e, op.width(), true).is_ok())
                 {
                     let mut t = s.clone();
-                    t.fields_dropped = true;
+                    t.fields_dropped |= heap.is_err();
+                    t.saved_word = None;
+                    if t.fields_dropped
+                        && op.width() == 4
+                        && let Some(v) = s.reg(rs2)
+                        && v.vars().all(|x| self.sig.params.contains(&x))
+                        && self.sig.borrow.iter().any(|b| {
+                            matches!(&b.kind,
+                            CapKind::Bytes {base, fields, mode: Mode::Rw, ..}
+                            if fields.keys().any(|off| base.add_const(*off).as_ref() == Some(&e)))
+                        })
+                    {
+                        t.saved_word = Some((e, v));
+                    }
                     return Ok(vec![(next, t)]);
                 }
                 // `storeOk`, then `stackOk`, then `ioStoreOk` (U14c), in Lean's order
@@ -3349,7 +3375,13 @@ impl Fn {
                     Err(why) => why,
                 };
                 match self.io_store_ok(s, &e, op.width()) {
-                    Ok(()) => Ok(vec![(next, s.clone())]),
+                    Ok(()) => Ok(vec![(
+                        next,
+                        Ty {
+                            saved_word: None,
+                            ..s.clone()
+                        },
+                    )]),
                     Err(io) => {
                         if side {
                             let mut msg = self.access_msg(heap, why);
@@ -3444,6 +3476,7 @@ impl Fn {
                 .collect(),
             facts: vec![post.clone()],
             fields_dropped: false,
+            saved_word: None,
             slots: vec![],
         };
         let theta = Self::instantiate(s, &out, &self.sig.out_vars);
@@ -3510,7 +3543,7 @@ impl Fn {
     /// call, but (unit U22c) not from the stack, its stack fits in this function's, and this
     /// function's exit follows from the type after the callee returns (without the slots).
     fn tail_ok(&self, k: usize, s: &Ty, i: &Instr) -> R<()> {
-        if s.fields_dropped {
+        if s.fields_dropped && s.saved_word.is_none() {
             return Err(Reject::at(
                 Rule::Call,
                 k,
@@ -3913,6 +3946,7 @@ impl Fn {
             regs: vec![],
             facts: vec![],
             fields_dropped: false,
+            saved_word: None,
             slots: vec![],
         };
         for b in &self.sig.borrow {
@@ -4131,6 +4165,7 @@ impl Fn {
             regs,
             facts: vec![],
             fields_dropped: false,
+            saved_word: None,
             slots: vec![],
         }
     }
@@ -4338,6 +4373,7 @@ mod tests {
             ],
             facts: vec![],
             fields_dropped: false,
+            saved_word: None,
             slots: vec![],
         };
         for (form, expected) in [
@@ -4374,6 +4410,7 @@ mod tests {
             regs: vec![(10, Lin::konst(255)), (11, Lin::var(Var(1)))],
             facts: vec![],
             fields_dropped: false,
+            saved_word: None,
             slots: vec![],
         };
         let v = Lin::var(x);

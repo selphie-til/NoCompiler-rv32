@@ -1178,6 +1178,7 @@ fn annotated_ty(
         facts,
         slots,
         fields_dropped: inc.iter().any(|t| t.fields_dropped),
+        saved_word: None,
     }
 }
 
@@ -1338,6 +1339,7 @@ mod tests {
                 regs: vec![(10, var(114))],
                 facts,
                 fields_dropped: false,
+                saved_word: None,
                 slots: vec![(-4, var(115))],
             },
         )];

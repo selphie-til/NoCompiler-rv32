@@ -294,7 +294,7 @@ theorem init_holds {f : Fn} (hst : f.structOk = true) {T : TokEnv} {ιp : Val}
   have hpar : ∀ y ∈ f.sig.params, ιp y = f.entryVal ιp s0 y := fun y hy =>
     (entryVal_param hn ιp s0 hy).symm
   refine ⟨fun p hp => ?_, fun p hp => ?_, fun p hp => ?_, fun _ _ => rfl, fun p hp => ?_,
-    fun x hx => ?_, fun p hp => ?_, fun _ b hb x hk fl hfl => ?_⟩
+    fun x hx => ?_, fun p hp => ?_, fun _ b hb x hk fl hfl => ?_, fun _ hp => nomatch hp⟩
   · rcases List.mem_append.1 hp with hp | hp
     · have hp := (List.mem_filter.1 hp).1
       exact (hregs p hp).of_eq (eval_params (hi p hp) hpar)

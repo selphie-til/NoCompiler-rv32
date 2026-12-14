@@ -65,7 +65,7 @@ example : chaseCode.fetch 0x42000002 = some ⟨.load .lw a5 a5 0, 2⟩ := by dec
 example : chaseCode.fetch 0x42000004 = some ⟨.store .sw a5 a0 0, 2⟩ := by decide
 example : chaseCode.fetch 0x42000006 = some ⟨.jalr 0 1 0, 2⟩ := by decide
 
-def T0 : Ty := ⟨[(a0, c)] ++ keptTy, [], .search, [], false⟩
+def T0 : Ty := ⟨[(a0, c)] ++ keptTy, [], .search, [], false, none⟩
 def T1 : Ty := T0.setReg a5 h
 def T2 : Ty := T1.setReg a5 w
 
@@ -146,7 +146,7 @@ def halfFn (T2' : Ty) : Fn :=
 example : (halfFn T1).check halfCode = false := by decide +kernel
 example : (halfFn T1).instr halfCode 0 = false := by decide +kernel
 /-- Refused too with `a5` unknown: the next load is through a pointer nothing is known of. -/
-def T1any : Ty := ⟨[(a0, c)] ++ keptTy, [], .search, [], false⟩
+def T1any : Ty := ⟨[(a0, c)] ++ keptTy, [], .search, [], false, none⟩
 example : (halfFn T1any).check halfCode = false := by decide +kernel
 example : (halfFn T1any).instr halfCode 2 = false := by decide +kernel
 
@@ -177,6 +177,14 @@ example : (narrowFn 0).fieldLoadTy dropped .lhu c = none := by decide +kernel
 example : (narrowFn 0).fieldLoadTy dropped .lbu c = none := by decide +kernel
 example : Fn.subId dropped T0 = false := by decide +kernel
 example : Fn.subId T0 dropped = true := by decide +kernel
+
+def replaced (n : Int) : Ty := { dropped with savedWord := some (c, .lit n) }
+
+example : Fn.subId dropped (replaced 7) = false := by decide +kernel
+example : Fn.subId (replaced 7) (replaced 8) = false := by decide +kernel
+example : Fn.subId (replaced 7) dropped = true := by decide +kernel
+example : (narrowFn 0).fieldLoadTy (replaced 7) .lw c = some (.lit 7) := by decide +kernel
+example : (narrowFn 0).fieldLoadTy (replaced 7) .lw (c.add (.lit 4)) = none := by decide +kernel
 
 example : (narrowFn 0x98).check (narrowCode 4 0) = true := by decide +kernel
 example : (narrowFn 0xba).check (narrowCode 4 1) = true := by decide +kernel
@@ -224,7 +232,7 @@ def onConst (fields : List Field) : Sig :=
   { params := [], inRegs := [], borrow := [roBorrow (.lit 0x40810000) (.lit 4) fields] }
 def onConstFn (fields : List Field) : Fn :=
   { sig := onConst fields, entry := 0x42000000, size := 1, regVar := keptVars, fresh := 30,
-    types := [(0, ⟨keptTy, [], .search, [], false⟩)] }
+    types := [(0, ⟨keptTy, [], .search, [], false, none⟩)] }
 def retCode : Code := Code.single 0x42000000 #[0x8082]
 example : (onConstFn []).check retCode = true := by decide +kernel
 example : (onConstFn [{ off := 0, ty := .lit 7 }]).check retCode = false := by decide +kernel

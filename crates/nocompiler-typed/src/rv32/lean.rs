@@ -339,8 +339,13 @@ fn ty(t: &Ty) -> String {
     } else {
         ""
     };
+    let saved = t
+        .saved_word
+        .as_ref()
+        .map(|(a, v)| format!(", savedWord := some ({}, {})", iexpr(a), iexpr(v)))
+        .unwrap_or_default();
     format!(
-        "{{ regs := {}, facts := [{}], slots := [{}]{dropped} }}",
+        "{{ regs := {}, facts := [{}], slots := [{}]{dropped}{saved} }}",
         regs(&t.regs),
         facts.join(", "),
         slots.join(", ")
