@@ -6633,3 +6633,45 @@ fn safe_prove_u94_lower_rom_helpers() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r["result"] == "proved_may_loop"));
 }
+
+#[test]
+fn batch_root_variant_must_prove_the_cycle_unreachable() {
+    let elf = fixture_elf();
+    let rom = rom_elf();
+    let dir = std::path::Path::new(&elf).parent().unwrap();
+    let run = |folder: &std::path::Path| {
+        nc(&[
+            "safe",
+            "batch",
+            &elf,
+            "--rom",
+            &rom,
+            "--ann-dir",
+            folder.to_str().unwrap(),
+            "--function",
+            "esp_log_is_tag_loggable",
+            "--variant",
+            "esp_log_is_tag_loggable=guard",
+        ])
+    };
+    let out = run(dir);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["counts"]["checked"], 1);
+
+    // A file with the right name cannot by itself justify omitting a live call.
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "esp_log_is_tag_loggable.guard.ann";
+    let ann = std::fs::read_to_string(dir.join(name)).unwrap();
+    std::fs::write(tmp.path().join(name), ann.replace("a1: int(0)", "a1: int")).unwrap();
+    let out = run(tmp.path());
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{} {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["counts"]["blocked"], 1);
+}

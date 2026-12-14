@@ -402,7 +402,10 @@ arguments must match the supplied register types.
 A family can have multiple nonempty components of ASCII letters, digits,
 underscores or hyphens. For example, `--variant fstat=all-fd.tail8` tries
 `all-fd.tail8`, then `tail8`, then the ordinary contract, in that order
-for each member. If the static closure fails, a variant can also try
+for each member. A variant file for the uniquely named canonical root can
+be selected even when the static call graph contains a cycle. A variant
+present only on dependencies still requires a resolvable static closure.
+If the static closure fails, a variant can also try
 the supplied root and its supplied direct callees. If that fails and no
 repairs were requested, batch starts with the supplied root and adds
 one supplied callee at a time at rejected static call sites (up to 64

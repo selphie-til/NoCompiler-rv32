@@ -571,17 +571,27 @@ fn execute(args: &Args) -> Result<bool> {
     }
     let mut families = BTreeSet::new();
     for (root, suffix) in &args.variant {
-        let members = graph::closure(&input.nodes, root)?;
-        if members.first() != Some(root)
+        let supplied = |name: &str| {
+            let n = rv32::bare_name(name);
+            let dir = args.ann_dir.as_ref().unwrap();
+            !n.contains(['/', '\\', ':'])
+                && (dir.join(format!("{n}.{suffix}.ann")).is_file()
+                    || (name.starts_with("rom:")
+                        && dir.join(format!("{n}.{suffix}.rom.ann")).is_file()))
+        };
+        // A root contract can make a syntactic cycle unreachable. Validate
+        // the selector here, then let the normal closure checks decide.
+        let mut matches = input
+            .nodes
+            .iter()
+            .filter(|n| &n.name == root || n.aliases.contains(root));
+        if !matches.next().is_some_and(|n| &n.name == root)
+            || matches.next().is_some()
             || !families.insert(root)
-            || !members.iter().any(|name| {
-                let n = rv32::bare_name(name);
-                let dir = args.ann_dir.as_ref().unwrap();
-                !n.contains(['/', '\\', ':'])
-                    && (dir.join(format!("{n}.{suffix}.ann")).is_file()
-                        || (name.starts_with("rom:")
-                            && dir.join(format!("{n}.{suffix}.rom.ann")).is_file()))
-            })
+            || (!supplied(root)
+                && !graph::closure(&input.nodes, root)?
+                    .iter()
+                    .any(|n| supplied(n)))
         {
             return Err(format!("duplicate or missing variant for {root}"));
         }
