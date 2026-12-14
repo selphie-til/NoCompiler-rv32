@@ -1,0 +1,48 @@
+"""A different contract or a second name for one entry is not a new proof."""
+
+import unittest
+
+import sweep
+from firmware import index, plan
+
+
+class FirmwareTests(unittest.TestCase):
+    names = {"foo": [4], "alias": [4], "ambiguous": [8, 12]}
+
+    def test_baseline_requires_same_images_and_contracts(self):
+        rows = [{"entry": hex(i * 2), "function": str(i), "result": "checked",
+                 "annotations": {str(i): "contract\r\n"}} for i in range(851)]
+        report = {"roots": "firmware", "mode": "check", "rows": rows,
+                  "firmware_sha256": sweep.digest([sweep.FIRMWARE]),
+                  "rom_sha256": sweep.digest([sweep.ROM])}
+        old = [dict(row, result="proved", root_contract='"contract\\n"') for row in rows[:401]]
+        self.assertEqual(len(index(report, old)[2]), 401)
+        for key in ("firmware_sha256", "rom_sha256", "mode", "roots"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                index({**report, key: "wrong"}, old)
+        for change in ({"result": "proved_assuming"}, {"root_contract": '"other"'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                index(report, [dict(old[0], **change), *old[1:]])
+
+    def test_unique_closed_entry(self):
+        sets = {"foo.guard": ("proved_may_stop", ["rom:helper"])}
+        self.assertEqual(plan(["foo.guard"], sets, self.names, {}), {4: "foo.guard"})
+        with self.assertRaises(ValueError):
+            plan(["foo.guard"], sets, self.names, {4: "proved"})
+
+    def test_duplicates(self):
+        sets = {name: ("proved", []) for name in ("foo", "foo.guard", "alias")}
+        for root in sets:
+            with self.subTest(root=root), self.assertRaises(ValueError):
+                plan(["foo", root], sets, self.names, {})
+
+    def test_excluded(self):
+        for root, result, deps in [
+            ("ambiguous", "proved", []),
+            ("rom:foo", "proved", []),
+            ("foo", "proved_assuming", []),
+            ("foo", "proved", ["?bar"]),
+            ("foo", "checked", []),
+        ]:
+            with self.subTest(root=root, result=result, deps=deps), self.assertRaises(ValueError):
+                plan([root], {root: (result, deps)}, self.names, {})

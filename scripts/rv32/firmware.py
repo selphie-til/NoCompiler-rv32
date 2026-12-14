@@ -1,0 +1,117 @@
+"""Compare a firmware batch with U100 and prove additional sweep roots by address."""
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import sweep
+
+
+def index(report, baseline):
+    if (report["roots"] != "firmware" or report["mode"] != "check"
+            or report["firmware_sha256"] != sweep.digest([sweep.FIRMWARE])
+            or report["rom_sha256"] != sweep.digest([sweep.ROM])):
+        raise ValueError("expected a full firmware check with the fixture ROM")
+    entries = {}
+    names = defaultdict(list)
+    for row in report["rows"]:
+        entry = int(row["entry"], 16)
+        if entry in entries or row["function"].startswith("rom:"):
+            raise ValueError(f"duplicate or non-firmware entry {entry:#x}")
+        entries[entry] = row
+        names[row["function"]].append(entry)
+    if len(entries) != 851:
+        raise ValueError("expected all 851 firmware entries")
+    seen = {}
+    for old in baseline:
+        entry = int(old["entry"], 16)
+        row = entries[entry]
+        name = old["function"]
+        if (old["result"] not in {"proved", "proved_may_loop", "proved_may_stop"}
+                or entry in seen or row["function"] != name or row["result"] != "checked"
+                or row["annotations"][name].replace("\r\n", "\n") != json.loads(old["root_contract"])):
+            raise ValueError(f"baseline mismatch at {entry:#x} ({name})")
+        seen[entry] = old["result"]
+    if len(seen) != 401:
+        raise ValueError("incomplete U100 baseline")
+    return entries, names, seen
+
+
+def plan(roots, sets, names, seen):
+    pending = {}
+    for root in roots:
+        result, deps = sets[root]
+        name = sweep.symbol(root)
+        if (len(names.get(name, [])) != 1 or name.startswith("rom:")
+                or result not in {"proved", "proved_may_loop", "proved_may_stop"}
+                or any(dep.startswith("?") for dep in deps)):
+            raise ValueError(f"not a unique firmware root with closed dependencies: {root}")
+        entry, = names[name]
+        if entry in seen or entry in pending:
+            raise ValueError(f"already counted: {root} at {entry:#x}")
+        pending[entry] = root
+    return pending
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", type=Path)
+    parser.add_argument("roots", nargs="*", help="sweep.txt roots to prove beyond U100")
+    parser.add_argument("--nc", type=Path, default=sweep.ROOT / "target/release/nocompiler")
+    parser.add_argument("--mem", default="24G")
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--ledger", type=Path, help="write new proofs as TSV; must not exist")
+    args = parser.parse_args()
+    if args.ledger and not args.roots:
+        parser.error("--ledger requires at least one additional root")
+    args.nc = args.nc.resolve()
+    if os.name == "nt" and not args.nc.suffix:
+        args.nc = args.nc.with_suffix(".exe")
+    report = json.loads(args.report.read_text(encoding="utf8"))
+    with (sweep.ROOT / "docs/rv32/u100-firmware.tsv").open(encoding="utf8", newline="") as f:
+        entries, names, seen = index(report, csv.DictReader(f, delimiter="\t"))
+    if args.roots:
+        sets = sweep.cases()
+        pending = plan(args.roots, sets, names, seen)
+        if args.ledger and args.ledger.exists():
+            parser.error("ledger already exists")
+        print("CLI sha256", sweep.digest([args.nc]))
+        print("Lean source sha256", sweep.digest(sorted((sweep.ROOT / "lean/NoCompiler").rglob("*.lean"))))
+        print("Firmware sha256", report["firmware_sha256"])
+        print("ROM sha256", report["rom_sha256"])
+        records = []
+        args.prove = True
+        args.rom_sha = report["rom_sha256"]
+        for addr, root in pending.items():
+            # Resolve the selector on the actual firmware before attributing a proof
+            # to a report row. A ROM fallback or an edited report cannot add an entry.
+            name = sweep.symbol(root)
+            listing = subprocess.check_output(
+                [args.nc, "safe", "disasm", sweep.FIRMWARE, "--function", name],
+                encoding="utf8")
+            if not listing.startswith(f"{name}: {addr:#010x},"):
+                raise ValueError(f"wrong firmware address for {name}")
+            status, detail = sweep.run(args, sets, root)
+            if status != sets[root][0]:
+                raise SystemExit(f"{root}: {detail}")
+            print(f"{addr:#010x}\t{root}\t{status}", flush=True)
+            seen[addr] = status
+            ann = (sweep.FX / (root + ".ann")).read_text(encoding="utf8")
+            records.append([f"{addr:#010x}", name, status, root, json.dumps(ann, ensure_ascii=False)])
+        if args.ledger:
+            with args.ledger.open("x", encoding="utf8", newline="") as f:
+                writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+                writer.writerow(["entry", "function", "result", "root", "root_contract"])
+                writer.writerows(sorted(records))
+    rest = [r for addr, r in entries.items() if addr not in seen]
+    print("Cumulative including U100:", len(seen), dict(Counter(seen.values())))
+    print("Remaining by first diagnostic in input report:",
+          Counter(r.get("blocker", {}).get("rule", r["result"]) for r in rest).most_common())
+
+
+if __name__ == "__main__":
+    main()

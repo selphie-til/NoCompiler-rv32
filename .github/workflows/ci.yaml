@@ -88,6 +88,7 @@ jobs:
           python3 scripts/rv32/check-rom-traces.py
           python3 scripts/rv32/test_batch_repair.py
           python3 -m unittest discover -s scripts/rv32 -p test_sweep.py
+          python3 -m unittest discover -s scripts/rv32 -p test_firmware.py
           python3 scripts/rv32/sweep.py
         env:
           NOCOMPILER_REQUIRE_RV32_ORACLES: "1"
