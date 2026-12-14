@@ -1,0 +1,4 @@
+# Zero length at a 32 KiB-aligned flash offset gives an empty cache range.
+#: fn spi_flash_check_and_flush_cache [start] in a0: int(start), a1: int(0) stack 64
+#:   where 0 ≤ start < 16777216, 32768 | start
+#:   out a0: int(0)

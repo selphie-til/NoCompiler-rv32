@@ -15,6 +15,9 @@ class ImageTests(unittest.TestCase):
             ("gpio_sleep_pullup_en.isra.0.pin", "gpio_sleep_pullup_en.isra.0"),
             ("esp_sleep_pd_config.part.0.hw", "esp_sleep_pd_config.part.0"),
             ("memcpy.elf-sha256", "memcpy"),
+            ("spi_flash_hal_init.flash", "spi_flash_hal_init"),
+            ("prvNotifyQueueSetContainer.sched", "prvNotifyQueueSetContainer"),
+            ("__ultoa_invert.digit", "__ultoa_invert"),
         ]:
             self.assertEqual(symbol(case), expected)
 

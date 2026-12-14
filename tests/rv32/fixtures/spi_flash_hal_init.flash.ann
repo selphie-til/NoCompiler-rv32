@@ -1,0 +1,5 @@
+# Invalid selector at configuration offset +32. The HAL rejects it before inspecting the other configuration fields.
+#: fn spi_flash_hal_init [config, selector] in a1: int(config) stack 48
+#:   borrow config + 32 ↦ bytes[4] ro {0: int(selector)}
+#:   where 4 | config, 6 ≤ selector ≤ 2147483647
+#:   out a0: int(258)

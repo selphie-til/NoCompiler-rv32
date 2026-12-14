@@ -1084,11 +1084,31 @@ fn annotated_ty(
             .collect(),
         None => vec![],
     };
-    Ty {
-        regs,
-        facts: r.facts.clone(),
-        slots,
+    let mut facts = r.facts.clone();
+    // The annotation cannot name a saved register. Preserve bounds and
+    // congruences on its inherited variable when every forward edge agrees.
+    // Loop invariants still need to cover later back edges explicitly.
+    if !r.is_loop
+        && let [first, _, ..] = inc
+    {
+        let kept: BTreeSet<_> = regs
+            .iter()
+            .filter(|(reg, _)| KEPT.contains(reg))
+            .filter_map(|(_, e)| e.as_var())
+            .collect();
+        for fact in &first.facts {
+            let mut vars = BTreeSet::new();
+            fact.vars(&mut vars);
+            if vars.len() == 1
+                && vars.is_subset(&kept)
+                && !facts.contains(fact)
+                && inc[1..].iter().all(|s| s.facts.contains(fact))
+            {
+                facts.push(fact.clone());
+            }
+        }
     }
+    Ty { regs, facts, slots }
 }
 
 #[cfg(test)]

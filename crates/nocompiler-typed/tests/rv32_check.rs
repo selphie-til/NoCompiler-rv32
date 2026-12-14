@@ -3188,6 +3188,34 @@ fn the_screen_holds_an_assumed_rom_function_to_its_rom_globals() {
 // ---- unit U17c: libgcc's 64-bit division in the ROM ----
 
 #[test]
+fn single_digit_join_preserves_the_radix_but_not_an_unproved_loop_exit() {
+    let caller = ann("__ultoa_invert.digit");
+    let div = ann("__udivdi3.rom");
+    let rem = ann("__umoddi3.rom");
+    let check = |text: &str| {
+        with_rom(
+            &elf(),
+            &[
+                ("__ultoa_invert", text),
+                ("rom:__udivdi3", &div),
+                ("rom:__umoddi3", &rem),
+            ],
+            &[],
+        )
+        .unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"))
+    };
+    assert!(check(&caller).members.iter().all(|m| m.outcome.accepted()));
+    let two_digits = mutate(&caller, "n < 10", "n ≤ 10");
+    assert!(
+        check(&two_digits).members.iter().any(|m| m
+            .outcome
+            .rejects
+            .iter()
+            .any(|r| r.offset == Some(0x70)))
+    );
+}
+
+#[test]
 fn rom_division_checks_all_shift_windows_without_assumptions() {
     let caller = ann("rtc_time_us_to_slowclk");
     let div = ann("__udivdi3.rom");

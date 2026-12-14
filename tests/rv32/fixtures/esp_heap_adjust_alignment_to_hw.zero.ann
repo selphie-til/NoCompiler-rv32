@@ -1,0 +1,4 @@
+# The capability word is zero, bypassing the alignment adjustment.
+#: fn esp_heap_adjust_alignment_to_hw [c] in a2: int(c) stack 48
+#:   borrow c ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | c

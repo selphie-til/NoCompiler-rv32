@@ -1,0 +1,11 @@
+# One digit. The original high word is zero and the low word is below the radix.
+#: fn __ultoa_invert [n,p] in a0: int(n), a1: int(0), a2: int(p), a3: int(10)
+#:   borrow p ↦ bytes[1] rw
+#:   global __clz_tab ro
+#:   where 0 ≤ n < 10, p + 1 ≤ 0x4003b140 ∨ 0x4003b240 ≤ p
+#:   out a0: int(p + 1)
+#:   stack 48
+[at .L__ultoa_invert_5c]
+#: join
+[at .L__ultoa_invert_74]
+#: join
