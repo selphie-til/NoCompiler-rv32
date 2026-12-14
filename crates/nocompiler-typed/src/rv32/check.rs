@@ -2960,7 +2960,7 @@ impl Fn {
             }
         }
         let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
-        if !self.ent(s, &pre) {
+        if !self.ent(&s.add_facts(self.sp_facts()), &pre) {
             return Err(bad(format!(
                 "the callee `{}`'s entry constraint {} does not follow at the call",
                 c.name,

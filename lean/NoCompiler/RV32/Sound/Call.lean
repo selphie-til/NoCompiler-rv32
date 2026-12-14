@@ -1397,7 +1397,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       rw [IExpr.eval_subst] at hv
       exact hv
   have hprec : g.pre.holds ιc := by
-    have := h.ent hpre
+    have := (h.addFacts (ps := f.spFacts) (spFacts_holds hsp hal hstkle)).ent hpre
     unfold Constr.holds at this ⊢
     rw [Typed.Constr.eval_subst] at this
     exact this

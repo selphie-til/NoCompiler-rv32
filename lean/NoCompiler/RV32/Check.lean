@@ -1191,7 +1191,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
-            f.ent S (g.pre.subst θ) && f.callStackOk S g then
+            f.ent (S.addFacts f.spFacts) (g.pre.subst θ) && f.callStackOk S g then
           some (f.afterCall S g θ)
         else none
 
