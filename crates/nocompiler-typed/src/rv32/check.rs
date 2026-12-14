@@ -639,7 +639,8 @@ impl<'a> FunctionCode<'a> {
     }
 
     fn index(self, addr: u32) -> usize {
-        (addr - self.body.base) as usize / 2
+        // A fixed helper may precede its caller. Match RV32 pcOf modulo 2^32.
+        addr.wrapping_sub(self.body.base) as usize / 2
     }
 
     fn segments(self) -> impl Iterator<Item = &'a Code> {
@@ -1202,7 +1203,7 @@ impl Fn {
     pub(super) fn rom_frame(&self) -> Option<&'static [u16]> {
         let [_, restore] = super::rom::frame_helpers(self.entry)?;
         super::rom::frame_body(self.entry).filter(|_| {
-            self.size == (restore.base - self.entry) as usize / 2 + restore.halves.len()
+            self.size == restore.base.wrapping_sub(self.entry) as usize / 2 + restore.halves.len()
         })
     }
 

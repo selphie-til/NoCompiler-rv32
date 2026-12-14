@@ -27,6 +27,17 @@ SYMBOLS = (
     "uart_tx_switch",
     "uart_tx_flush",
     "tlsf_check",
+    "uart_hal_enable_autobaud",
+    "uart_hal_disable_autobaud",
+    "uart_hal_txfifo_rst",
+    "uart_hal_rxfifo_rst",
+    "uart_hal_set_rx_stop_err",
+    "uart_hal_clk_set_div",
+    "uart_hal_set_parity",
+    "uart_hal_set_stop_bits_num",
+    "uart_hal_set_data_bits_num",
+    "uart_serial_rx_intr_enable",
+    "uart_serial_rx_intr_disable",
 )
 FRAME_COUNTS = (0, 4, 8, 10, 12)
 

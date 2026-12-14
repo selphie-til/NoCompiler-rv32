@@ -27,6 +27,23 @@ pub fn infer(elf: &[u8], name: &str) -> Result<Vec<String>, String> {
 /// Keep field hypotheses separate: machine code alone cannot distinguish
 /// an ordinary memory buffer from an MMIO device at the loaded address.
 pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>), String> {
+    propose_image(elf, name, false)
+}
+
+/// The pinned ROM's SRAM sections lack SHF_ALLOC. Use its address layout
+/// for candidates. Rom::global checks each named object again at admission.
+pub fn rom_proposals(
+    rom: &super::rom::Rom,
+    name: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
+    propose_image(&rom.bytes, name, true)
+}
+
+fn propose_image(
+    elf: &[u8],
+    name: &str,
+    rom: bool,
+) -> Result<(Vec<String>, Option<String>), String> {
     let code = rv32_elf::function(elf, name)?;
     let empty = format!("fn {name} [] stack 0");
     if !matches!(parse_annot_for(&empty, Target::Riscv32), Ok(Annot::Sig(sig)) if sig.name == name)
@@ -80,7 +97,7 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
         None
     };
     let objects = if uses_objects || gp_addr.is_some() {
-        data_objects(elf)
+        data_objects(elf, rom)
     } else {
         Vec::new()
     };
@@ -797,7 +814,8 @@ struct DataObject {
     writable: bool,
 }
 
-fn data_objects(elf: &[u8]) -> Vec<DataObject> {
+fn data_objects(elf: &[u8], rom: bool) -> Vec<DataObject> {
+    use super::rom::{DATA, HEAP_END, MASK};
     let Ok(elf) = Elf::parse(elf) else {
         return Vec::new();
     };
@@ -825,17 +843,31 @@ fn data_objects(elf: &[u8]) -> Vec<DataObject> {
             let section = elf.sections.get(usize::from(s.shndx))?;
             let end = s.value + s.size;
             if end > WORD_LIMIT as u64
-                || section.flags & SHF_ALLOC == 0
+                || (!rom && section.flags & SHF_ALLOC == 0)
                 || section.flags & SHF_EXECINSTR != 0
                 || !(section.addr <= s.value && end <= section.addr + section.size)
             {
                 return None;
             }
+            let writable = if rom {
+                let inside = |r: std::ops::Range<u32>| {
+                    u64::from(r.start) <= s.value && end <= u64::from(r.end)
+                };
+                if inside(DATA) {
+                    s.value >= u64::from(HEAP_END)
+                } else if inside(MASK) {
+                    false
+                } else {
+                    return None;
+                }
+            } else {
+                section.flags & SHF_WRITE != 0
+            };
             Some(DataObject {
                 name: s.name.clone(),
                 start: s.value.into(),
                 end: end.into(),
-                writable: section.flags & SHF_WRITE != 0,
+                writable,
             })
         })
         .collect();
