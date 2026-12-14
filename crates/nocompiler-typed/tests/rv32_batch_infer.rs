@@ -325,3 +325,31 @@ fn null_test_does_not_get_an_unconditional_borrow() {
             .all(|s| !s.contains("borrow"))
     );
 }
+
+#[test]
+fn terminal_abort_and_assert_paths_have_no_normal_exit() {
+    for (name, stop) in [
+        ("spi_timing_get_flash_timing_param", "abort"),
+        ("intr_get_item.part.0", "__assert_func"),
+        ("regdma_find_module_link_head.part.0", "__assert_func"),
+    ] {
+        let candidates = infer(FIRMWARE, name).unwrap();
+        let text = candidates
+            .iter()
+            .find(|s| s.contains("ensures false"))
+            .unwrap();
+        let set = nocompiler_typed::rv32::check_set(FIRMWARE, &[(name, text)]).unwrap();
+        let member = &set.members[0];
+        assert!(member.outcome.accepted(), "{:?}", member.outcome);
+        assert_eq!(member.record.stops.len(), 1);
+        assert_eq!(member.record.stops[0].1, stop);
+    }
+    for name in ["nc_sum", "realtime_getres"] {
+        assert!(
+            !infer(FIRMWARE, name)
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("ensures false"))
+        );
+    }
+}

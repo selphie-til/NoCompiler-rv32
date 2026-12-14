@@ -98,6 +98,25 @@ pub fn proposals(elf: &[u8], name: &str) -> Result<(Vec<String>, Option<String>)
     };
     push_candidate(&mut candidates, render(&Contract::default(), &names, false));
     push_candidate(&mut candidates, render(&Contract::default(), &names, true));
+    // A straight-line assertion failure has no normal exit. Keep the
+    // original entry unconstrained and let the checker verify the stop.
+    if let Some((last, prefix)) = graph.nodes.split_last()
+        && matches!(last.effect, Effect::Call)
+        && prefix.iter().all(|n| {
+            matches!(
+                n.effect,
+                Effect::Write(..) | Effect::Auipc(..) | Effect::Store(..)
+            )
+        })
+        && let [(site, target)] = super::call_sites(&code).as_slice()
+        && 2 * site == last.offset as usize
+        && super::stop_table(elf).is_ok_and(|stops| stops.iter().any(|(a, _)| a == target))
+    {
+        push_candidate(
+            &mut candidates,
+            format!("#: fn {name} [] ensures false stack {}\n", flow.stack),
+        );
+    }
     if let Some(contract) = memory.contract(false, &mut names) {
         push_candidate(&mut candidates, render(&contract, &names, false));
         push_candidate(&mut candidates, render(&contract, &names, true));
