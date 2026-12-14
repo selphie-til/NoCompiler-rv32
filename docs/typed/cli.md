@@ -403,6 +403,11 @@ A family can have multiple nonempty components of ASCII letters, digits,
 underscores or hyphens. For example, `--variant fstat=all-fd.tail8` tries
 `all-fd.tail8`, then `tail8`, then the ordinary contract, in that order
 for each member. If the static closure fails, a variant can also try
-the supplied root and its supplied direct callees. The checker must
+the supplied root and its supplied direct callees. If that fails and no
+repairs were requested, batch starts with the supplied root and adds
+one supplied callee at a time at rejected static call sites (up to 64
+checks). This can recover a transitive dependency even when another
+direct call is dead. A failed search does not establish reachability.
+The checker must
 establish that every omitted call is unreachable under these contracts.
 See [the firmware and ROM runs](../rv32/u81-u89.md).

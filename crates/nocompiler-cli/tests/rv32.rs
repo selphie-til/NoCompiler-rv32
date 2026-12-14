@@ -6286,6 +6286,22 @@ fn batch_u78_preserves_live_calls_into_a_static_cycle() {
     let elf = fixture_elf();
     let rom = rom_elf();
     let fx = std::path::Path::new(&elf).parent().unwrap();
+    let supplied = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--rom",
+        &rom,
+        "--ann-dir",
+        fx.to_str().unwrap(),
+        "--function",
+        heap,
+        "--function",
+        cache,
+    ]);
+    assert!(supplied.status.success(), "{}", stderr(&supplied));
+    let checked: serde_json::Value = serde_json::from_slice(&supplied.stdout).unwrap();
+    assert_eq!(checked["counts"]["checked"], 2);
     let out = nc(&[
         "safe",
         "batch",
@@ -6456,6 +6472,10 @@ fn batch_rechecks_variant_closures() {
         "xQueueReceiveFromISR",
         "--variant",
         "xQueueReceiveFromISR=empty",
+        "--function",
+        "xQueueGenericCreateStatic",
+        "--variant",
+        "xQueueGenericCreateStatic=rtos",
     ]);
     let out = nc(&cmd);
     assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
@@ -6475,6 +6495,45 @@ fn batch_rechecks_variant_closures() {
                 .any(|r| r["annotations"][name] == text)
         );
     }
+    let queue = doc["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["function"] == "xQueueGenericCreateStatic")
+        .unwrap();
+    assert!(queue["annotations"]["vPortClearInterruptMaskFromISR"].is_string());
+    assert!(queue["annotations"]["xTaskRemoveFromEventList"].is_null());
+    // A missing live transitive dependency must still block the root.
+    let tmp = tempfile::tempdir().unwrap();
+    for ann in [
+        "xQueueGenericCreateStatic.rtos",
+        "xQueueGenericReset.rtos",
+        "vListInitialise",
+        "vPortEnterCritical",
+        "vPortExitCritical",
+    ] {
+        std::fs::copy(fixture_ann(ann), tmp.path().join(format!("{ann}.ann"))).unwrap();
+    }
+    let check_queue = || {
+        nc(&[
+            "safe",
+            "batch",
+            &elf,
+            "--ann-dir",
+            tmp.path().to_str().unwrap(),
+            "--function",
+            "xQueueGenericCreateStatic",
+            "--variant",
+            "xQueueGenericCreateStatic=rtos",
+        ])
+    };
+    let missing = check_queue();
+    assert_eq!(missing.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(report["rows"][0]["result"], "blocked");
+    let dep = "vPortClearInterruptMaskFromISR";
+    std::fs::copy(fixture_ann(dep), tmp.path().join(format!("{dep}.ann"))).unwrap();
+    assert!(check_queue().status.success());
     for invalid in ["fstat=..", "fstat=tail8.", "fstat=a..b", "fstat=../tail8"] {
         let mut cmd = args.to_vec();
         cmd.push(invalid);
@@ -6538,4 +6597,39 @@ fn safe_prove_u87_rom_division() {
             "rtc_time_us_to_slowclk"
         ]
     );
+}
+
+#[test]
+fn safe_prove_u94_lower_rom_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("proof.jsonl");
+    let out = nc(&[
+        "safe",
+        "prove",
+        &fixture_elf(),
+        "--rom",
+        &rom_elf(),
+        "--function",
+        "rom:uart_hal_enable_autobaud",
+        "--ann",
+        &fixture_ann("uart_hal_enable_autobaud.rom"),
+        "--function",
+        "rom:uart_ll_update",
+        "--ann",
+        &fixture_ann("uart_ll_update.rom"),
+        "--mem",
+        "4G",
+        "--timeout",
+        "180",
+        "--out",
+        log.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["result"] == "proved_may_loop"));
 }

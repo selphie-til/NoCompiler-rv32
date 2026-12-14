@@ -216,12 +216,11 @@ impl Input<'_> {
         if !self.args.infer {
             return Err(format!("missing annotation for {name}"));
         }
-        let bytes = if rom {
-            &self.rom.ok_or("missing ROM")?.bytes[..]
+        let (texts, field) = if rom {
+            rv32::batch_infer::rom_proposals(self.rom.ok_or("missing ROM")?, bare)?
         } else {
-            self.elf
+            rv32::batch_infer::proposals(self.elf, bare)?
         };
-        let (texts, field) = rv32::batch_infer::proposals(bytes, bare)?;
         Ok(Candidates {
             texts,
             supplied: None,
@@ -277,6 +276,52 @@ impl Input<'_> {
             (Some(n), None) => Ok(&n.name),
             _ => Err(format!("no unique entry at {addr:#x}")),
         }
+    }
+
+    // A variant may make even direct calls dead. Grow a supplied closure
+    // only at rejected call sites, checking the entire set after each addition.
+    fn live_variant(&self, root: &str) -> Option<Contracts> {
+        let mut trial = Contracts::new();
+        let mut next = root;
+        for _ in 0..64 {
+            if trial.contains_key(next) {
+                return None;
+            }
+            let options = self.candidates(root, next).ok()?;
+            self.catalog
+                .lock()
+                .unwrap()
+                .get(&(self.family(root), next.to_owned()))?
+                .supplied
+                .as_ref()?;
+            trial.insert(next.to_owned(), options.first()?.clone());
+            let refs: Vec<_> = trial
+                .iter()
+                .map(|(n, t)| (n.as_str(), t.as_str()))
+                .collect();
+            let (bad, rejects) = match rv32::check_set_rom(self.elf, self.rom, &refs, &[]) {
+                Err((n, rv32::Failure::Record { rejects, .. })) => (n, rejects),
+                Err(_) => return None,
+                Ok(set) => {
+                    let Some(m) = set.members.into_iter().find(|m| !m.outcome.accepted()) else {
+                        return Some(trial);
+                    };
+                    (m.record.name, m.outcome.rejects)
+                }
+            };
+            let bytes = if bad.starts_with("rom:") {
+                self.rom?.bytes.as_slice()
+            } else {
+                self.elf
+            };
+            let code = nocompiler_rv::rv32_elf::function(bytes, rv32::bare_name(&bad)).ok()?;
+            next = rv32::call_sites(&code).into_iter().find_map(|(k, addr)| {
+                let dep = self.target(addr).ok()?;
+                (!trial.contains_key(dep) && rejects.iter().any(|r| r.offset == Some(2 * k as u32)))
+                    .then_some(dep)
+            })?;
+        }
+        None
     }
 
     fn check(&self, root: &str, selected: &mut Contracts, blocker: &mut Value) -> Result<()> {
@@ -701,6 +746,9 @@ fn execute(args: &Args) -> Result<bool> {
                 .is_ok_and(|set| set.members.iter().all(|m| m.outcome.accepted()))
             {
                 selected = trial;
+                result = Ok(());
+            } else if let Some(live) = input.live_variant(&node.name) {
+                selected = live;
                 result = Ok(());
             }
         }
