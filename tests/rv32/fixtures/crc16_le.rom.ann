@@ -1,0 +1,10 @@
+# Arbitrary initial checksum and byte count. The table contents and result are unspecified.
+#: fn crc16_le [p,n]
+#:   in a1: int(p), a2: int(n)
+#:   global crc16_le_table ro
+#:   borrow p ↦ bytes[n] ro
+#:   where 0 ≤ n < 4294967296
+#:   stack 0
+
+[at .Lcrc16_le_12]
+#: inv [i] a1: int(p), a2: int(n), a3: int(0x4003d0f4), a4: int(i) where 0 ≤ i ≤ n decreases n − i

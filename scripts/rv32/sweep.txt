@@ -370,3 +370,6 @@ __udivsi3.rom proved_may_loop
 __clzdi2.rom proved
 __ctzdi2.rom proved
 __ffsdi2.rom proved
+crc16_le.rom proved
+crc32_le.rom proved_may_loop
+esp_crc8.rom proved_may_loop
