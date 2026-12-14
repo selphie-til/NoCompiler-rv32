@@ -154,6 +154,7 @@ pub(super) fn run(a: &Args, o: &Opts) -> Option<ExitCode> {
 /// One function of the set, as the output and the rows have it.
 struct Entry<'a> {
     name: &'a str,
+    loop_owner: &'a str,
     callees: Vec<String>,
     /// The blocks of the peripheral window it reads and writes (a report, unit U14d).
     io: nocompiler_typed::rv32::check::IoBlocks,
@@ -187,6 +188,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
         .iter()
         .map(|m| Entry {
             name: &m.record.name,
+            loop_owner: m.record.loop_owner(),
             // the callees proved in the same run (an assumed one is listed apart)
             callees: m
                 .record
@@ -273,7 +275,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
             })
             .collect();
         let first = ident(&a.function[0]);
-        let (id, text, audit) = if n == 1 && set.assumed.is_empty() {
+        let (id, text, audit) = if n == 1 && set.assumed.is_empty() && set.image.segs.len() == 1 {
             let m = &set.members[0];
             let id = format!("fn_{first}");
             let text = lean::module(
@@ -358,7 +360,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
                             .iter()
                             .map(|(off, a)| {
                                 json!({
-                                    "function": e.name,
+                                    "function": e.loop_owner,
                                     "offset": format!("{off:#x}"),
                                     "address": format!("{a:#010x}"),
                                 })

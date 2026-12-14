@@ -29,6 +29,10 @@ def digest(files):
 
 
 def symbol(stem):
+    if stem == "rom:esprv_intc_int_enable.zero.rom":
+        return "rom:esprv_intc_int_enable"
+    if stem == "rom:memset.short.rom":
+        return "rom:memset"
     if stem == "memcpy.variant":
         return "memcpy"
     if stem.endswith(".rom"):

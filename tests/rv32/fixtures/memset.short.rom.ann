@@ -1,0 +1,40 @@
+# ESP32-C61 rev 1.0 ROM 0x4003678e. Short fills only, including n=0.
+# +0x36 can land at any of 15 stores or ret. Each join forgets n's
+# relation to the landing point, so even short fills require capacity 15.
+# The result is the original pointer. Filled byte values are unspecified.
+#: fn memset [d,n]
+#:   in a0: int(d), a2: int(n)
+#:   borrow d ↦ bytes[15] rw
+#:   where 0 ≤ n ≤ 15
+#:   out a0: int(d)
+#:   stack 0
+[at .Lmemset_3e]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_42]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_46]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_4a]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_4e]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_52]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_56]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_5a]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_5e]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_62]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_66]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_6a]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_6e]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_72]
+#: join a4: int(d), a0: int(d)
+[at .Lmemset_76]
+#: join a4: int(d), a0: int(d)

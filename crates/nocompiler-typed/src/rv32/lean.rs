@@ -1081,9 +1081,14 @@ pub fn set_module(members: &[Member], assumed: &[Assumed], image: &Image, module
         }
         let _ = writeln!(
             s,
-            "def fn_{i} : NoCompiler.RV32.Fn :=\n  {{ sig := sig_{i}, entry := 0x{:08x}#32, size := {}, regVar := [{}],\n    loops := [{}], types := types_{i}, fresh := {}, tails := {},\n    callees := [{}]{} }}\n",
+            "def fn_{i} : NoCompiler.RV32.Fn :=\n  {{ sig := sig_{i}, entry := 0x{:08x}#32, size := {}{}, regVar := [{}],\n    loops := [{}], types := types_{i}, fresh := {}, tails := {},\n    callees := [{}]{} }}\n",
             f.entry,
             f.size,
+            if f.start == 0 {
+                String::new()
+            } else {
+                format!(", start := {}", f.start)
+            },
             reg_var.join(", "),
             loops.join(", "),
             f.fresh,

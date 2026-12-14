@@ -271,3 +271,5 @@ xTaskGetIdleTaskHandleForCore proved_may_stop
 xTaskGetSchedulerState proved
 xTaskGetTickCount proved
 xTaskGetTickCountFromISR proved
+rom:memset.short.rom proved
+rom:esprv_intc_int_enable.zero.rom proved

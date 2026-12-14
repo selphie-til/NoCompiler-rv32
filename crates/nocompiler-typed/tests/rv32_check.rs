@@ -1492,15 +1492,41 @@ fn rom_uart_reports_the_unsupported_link_register_before_asking_for_a_join() {
 }
 
 #[test]
-fn rom_memset_reports_the_computed_jump_before_asking_for_a_join() {
+fn short_rom_memset_checks_the_whole_dispatch() {
+    let a = ann("memset.short.rom");
+    let check = |text: &str| with_rom(&elf(), &[("rom:memset", text)], &[]);
+    let set = check(&a).unwrap();
+    assert!(set.members[0].outcome.accepted());
+    for (from, to, rule, offset) in [
+        ("bytes[15]", "bytes[14]", Rule::Store, 0x3a),
+        ("≤ 15", "≤ 16", Rule::Call, 0x96),
+        ("a4: int(d)", "a4: int(d + 1)", Rule::Edge, 0x36),
+    ] {
+        let bad = mutate(&a, from, to);
+        let rejects = match check(&bad) {
+            Ok(set) => set.members.into_iter().next().unwrap().outcome.rejects,
+            Err((_, Failure::Record { rejects, .. })) => rejects,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert!(
+            rejects
+                .iter()
+                .any(|r| r.rule == rule && r.offset == Some(offset)),
+            "{rejects:?}"
+        );
+    }
+}
+
+#[test]
+fn unrestricted_rom_memset_still_rejects_the_linked_indirect_call() {
     let result = with_rom(&elf(), &[("rom:memset", "#: fn memset [] stack 0")], &[]);
     let Err((_, Failure::Record { rejects, .. })) = result else {
         panic!("expected a record rejection");
     };
     let r = &rejects[0];
-    assert_eq!((r.rule, r.offset), (Rule::Call, Some(0x36)), "{r:?}");
+    assert_eq!((r.rule, r.offset), (Rule::Call, Some(0x96)), "{r:?}");
     assert!(
-        r.msg.contains("indirect jump") && r.msg.contains("a3"),
+        r.msg.contains("indirect call") && r.msg.contains("a3"),
         "{r:?}"
     );
 }
@@ -1525,8 +1551,8 @@ fn a_register_jump_does_not_imply_an_external_target() {
         .replace("int(f)", "int(0x4200626e)");
     let internal = fixed.replace("0x4200626e", "0x40806394");
     let (_, rule, off, msg) = set_refused(&[(name, internal)]);
-    assert_eq!((rule, off), (Rule::Call, Some(8)));
-    assert!(msg.contains("0x40806394 within this function"), "{msg}");
+    // A known internal destination now goes through the ordinary edge rules.
+    assert_eq!((rule, off), (Rule::Rank, Some(8)), "{msg}");
     assert!(!msg.contains("tail call"), "{msg}");
 
     let (_, rule, off, msg) = set_refused(&[(name, fixed), ("nc_qmul", ann("nc_qmul"))]);
@@ -4146,4 +4172,14 @@ fn the_text_audit_of_a_partial_module() {
     );
     assert!(lean::audit(&text, &[], true).is_err());
     assert_eq!(lean::audit(&text, &[], false), Ok(()));
+}
+
+#[test]
+fn internal_auipc_jalr_is_not_a_batch_dependency() {
+    // auipc t0,0; jalr zero,8(t0); ret
+    let code = nocompiler_rv::rv32_elf::Code {
+        base: 0x42000000,
+        halves: vec![0x0297, 0, 0x8067, 0x0082, 0x8067, 0],
+    };
+    assert!(nocompiler_typed::rv32::call_targets(&code).is_empty());
 }

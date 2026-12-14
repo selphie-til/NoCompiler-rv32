@@ -16,6 +16,8 @@ RUST = Path("crates/nocompiler-typed/src/rv32/rom.rs")
 LEAN = Path("lean/NoCompiler/RV32/Check.lean")
 CLI = ROOT / "target/release" / ("nocompiler.exe" if os.name == "nt" else "nocompiler")
 SYMBOLS = (
+    "esprv_intc_int_enable",
+    "spimem_flash_ll_set_buffer_data",
     "usb_serial_device_print_is_enabled",
     "uart_serial_tx_one_char",
     "uart_serial_tx_flush",
@@ -70,7 +72,7 @@ def rows(halves, width):
 
 def rust_table(bodies):
     lines = [
-        "/// Exact bodies accepted with save_0/restore_0, as in Lean's Fn.romBody.",
+        "/// Exact bodies accepted with fixed ROM frame helpers, as in Lean's Fn.romBody.",
         "#[rustfmt::skip]",
         "pub(super) fn frame_body(entry: u32) -> Option<&'static [u16]> {",
         "    match entry {",
@@ -84,7 +86,7 @@ def rust_table(bodies):
 
 def lean_table(bodies):
     lines = [
-        "/-- Complete bodies using the fixed save_0/restore_0 pair in the rev 1.0 ROM. -/",
+        "/-- Complete bodies using fixed frame helpers in the rev 1.0 ROM. -/",
         "def romBody : Array Half :=",
     ]
     for index, (entry, halves) in enumerate(bodies):

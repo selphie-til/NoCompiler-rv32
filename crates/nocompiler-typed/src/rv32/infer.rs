@@ -397,7 +397,11 @@ fn prune_dead_facts(f: &mut Fn, code: FunctionCode<'_>) {
         )
         .then(|| Var(ty.max_var()))
         .filter(|max| max.0 >= f.fresh && removable[i].contains(max));
-        for kp in successors.into_iter().flatten() {
+        for kp in successors
+            .into_iter()
+            .flatten()
+            .chain(f.indirect_points(ty, &d.instr).into_iter().flatten())
+        {
             if let Ok(j) = f.types.binary_search_by_key(&kp, |(k, _)| *k) {
                 predecessors[j].push((i, fresh_base));
             }
@@ -663,6 +667,7 @@ fn build_tails(
     // `j`: the points reachable from `j` are a tail. They are closed under `succ_all`, which holds
     // every edge `succs` gives, so no edge of the record leaves them (`tailsClosed`).
     let insn_at: BTreeMap<usize, &Decoded> = insns.iter().map(|(k, d)| (*k, d)).collect();
+    let calls = super::scan_calls(code.body, size);
     let reach = |j: usize| -> BTreeSet<usize> {
         let mut seen = BTreeSet::new();
         let mut todo = vec![j];
@@ -670,6 +675,16 @@ fn build_tails(
             let Some(d) = insn_at.get(&x) else { continue };
             if seen.insert(x) {
                 todo.extend(succ_all(x, d));
+                // Include the fall-through chain of a forward jump table in the
+                // rank proposal. The checker validates every actual target.
+                if matches!(d.instr, nocompiler_rv::rv32::Instr::Jalr(rd,..) if rd.0==0)
+                    && matches!(effect(&d.instr), Effect::Reject)
+                    && code.frame_target(x, d).is_none()
+                    && !targets.contains_key(&x)
+                    && !matches!(calls.get(&x), Some(Some(_)))
+                {
+                    todo.push(x + usize::from(d.len) / 2);
+                }
             }
         }
         seen
@@ -705,6 +720,7 @@ fn build_tails(
         name: name.to_string(),
         sig,
         entry,
+        start: 0,
         size,
         reg_var,
         loops,
@@ -813,7 +829,7 @@ fn build_tails(
                                 .any(|(site, _)| *site == prev)
                         {
                             errs.push(Reject::at(Rule::Call, prev, format!(
-                                "the instruction scan cannot resolve this indirect jump through {}. No incoming edge was found at +{:#x}. Indirect jumps within a function are unsupported",
+                                "the instruction scan cannot resolve this indirect jump through {}. No incoming edge was found at +{:#x}. An internal jump needs a bounded target and checked edges to all destinations",
                                 Reg(rs.0).name(), 2 * k
                             )));
                             break;
@@ -870,7 +886,10 @@ fn build_tails(
             }
             // the successors, for the points after this one (the side conditions are checked later)
             let frame_target = code.frame_target(*k, d);
-            if frame_target.is_some() || !matches!(effect(&d.instr), Effect::Ret | Effect::Reject) {
+            if frame_target.is_some()
+                || !matches!(effect(&d.instr), Effect::Ret | Effect::Reject)
+                || f0.indirect_points(&ty, &d.instr).is_some()
+            {
                 match f0.succs_with_frame(*k, &ty, d, false, frame_target) {
                     Ok(outs) => {
                         let branch = matches!(effect(&d.instr), Effect::Branch(..));

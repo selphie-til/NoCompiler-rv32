@@ -515,7 +515,7 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
             _ => {}
         }
     }
-    ras.push(f.entry.wrapping_add(2 * f.size as u32));
+    ras.push(f.pc_of(f.size));
     for (b, n) in image.ranges() {
         if let Ok(e) = u32::try_from(b + n) {
             ras.push(e);

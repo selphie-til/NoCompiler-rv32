@@ -22,6 +22,7 @@ pub mod check;
 pub mod cli;
 pub mod infer;
 pub mod lean;
+mod recursive;
 pub mod rom;
 mod targets;
 pub mod witness;
@@ -253,12 +254,12 @@ fn scan_calls(code: &Code, size: usize) -> BTreeMap<usize, Option<u32>> {
                 }
             }
             (Effect::Reject, Instr::Jalr(rd, rs1, off)) if rd.0 == 0 => {
-                out.insert(
-                    k,
-                    consts
-                        .get(&rs1.0)
-                        .map(|c| c.wrapping_add(off.signed() as u32) & !1),
-                );
+                let t = consts
+                    .get(&rs1.0)
+                    .map(|c| c.wrapping_add(off.signed() as u32) & !1);
+                if t.is_none_or(|a| a.wrapping_sub(code.base) >= 2 * size as u32) {
+                    out.insert(k, t);
+                }
             }
             (Effect::Write(rd, _) | Effect::Load(_, rd, _, _), _) => {
                 consts.remove(&rd);
@@ -608,19 +609,29 @@ pub fn check_set_rom(
         frames.resize_with(codes.len(), || None);
     }
     let stubs: Vec<String> = mnames[fns.len()..].to_vec();
-    // All supported bodies use the same two byte-checked segments from one ROM.
-    // Keep only one copy in the image, even when the bodies are independent roots.
-    let helpers: &[Code] = frames
-        .iter()
-        .flatten()
-        .next()
-        .map_or(&[], |frame| &frame.segs);
+    // Each per-function frame keeps its own entry points. The proof image keeps
+    // only the longest byte-matching suffix at each physical helper end.
+    let mut helpers: Vec<(&str, &Code)> = Vec::new();
+    for (body, frame) in codes.iter().zip(&frames) {
+        let Some(frame) = frame else { continue };
+        let expected = rom::frame_helpers(body.base).expect("validated ROM frame");
+        for (spec, segment) in expected.into_iter().zip(&frame.segs) {
+            if helpers
+                .iter()
+                .any(|&(_, old)| rom::helper_suffix(segment, old))
+            {
+                continue;
+            }
+            helpers.retain(|&(_, old)| !rom::helper_suffix(old, segment));
+            helpers.push((spec.name, segment));
+        }
+    }
     let all: Vec<(&str, &Code)> = mnames
         .iter()
         .map(String::as_str)
         .chain(assumed.iter().map(|(n, _)| *n))
         .zip(codes.iter().chain(&acodes))
-        .chain(rom::FRAME_HELPERS.into_iter().zip(helpers))
+        .chain(helpers.iter().copied())
         .collect();
     let image = Image {
         segs: all.iter().map(|(_, code)| (*code).clone()).collect(),
@@ -667,7 +678,7 @@ pub fn check_set_rom(
             ));
         }
     }
-    let edges: Vec<Vec<usize>> = calls
+    let mut edges: Vec<Vec<usize>> = calls
         .iter()
         .enumerate()
         .map(|(i, calls)| {
@@ -702,15 +713,35 @@ pub fn check_set_rom(
             },
         ));
     }
-    let order = callee_first_order(&edges).map_err(|cyc| {
-        set(format!(
-            "the functions call each other in a cycle: {}; recursion is not supported (the closed set has no cycle)",
-            cyc.iter()
-                .map(|j| mnames[*j].as_str())
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        ))
-    })?;
+    let mut component = None;
+    let order = match callee_first_order(&edges) {
+        Ok(order) => order,
+        Err(cyc) => {
+            if assumed.is_empty() && !in_rom.contains(&true) && frames.iter().all(Option::is_none) {
+                component = recursive::component(&codes, &sig_names, &anns, &cyc);
+            }
+            if component.is_none() {
+                return Err(set(format!(
+                    "the functions call each other in a cycle: {}; recursion is not supported outside an adjacent stack-neutral partial tail component",
+                    cyc.iter()
+                        .map(|j| mnames[*j].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                )));
+            }
+            for (a, n) in anns.iter_mut().zip(&sig_names) {
+                a.blocks = ann::parse(
+                    &format!("#: partial fn {n} [] stack 0\n[at .L{n}_0]\n#: inv []\n"),
+                    n,
+                )
+                .map_err(|e| (n.clone(), Failure::Ann(e)))?
+                .blocks;
+            }
+            // Internal jumps are checked against the combined code at every entry.
+            edges.iter_mut().for_each(Vec::clear);
+            (0..codes.len()).collect()
+        }
+    };
     let mut symbols: Vec<(u32, String)> = mnames
         .iter()
         .zip(&codes)
@@ -763,10 +794,10 @@ pub fn check_set_rom(
         }));
         let code = codes[i].clone();
         let function_code = check::FunctionCode {
-            body: &code,
+            body: component.as_ref().unwrap_or(&code),
             frame: frames[i].as_ref(),
         };
-        let record = infer::build_with_targets(
+        let mut record = infer::build_with_targets(
             function_code,
             name,
             &sig_names[i],
@@ -777,6 +808,9 @@ pub fn check_set_rom(
             &targets[i],
         )
         .map_err(|rejects| {
+            if let Some(body) = &component {
+                return recursive::failure(body, &codes, &mnames, rejects);
+            }
             (
                 name.to_string(),
                 Failure::Record {
@@ -785,6 +819,10 @@ pub fn check_set_rom(
                 },
             )
         })?;
+        if let Some(body) = &component {
+            record.start = ((code.base - body.base) / 2) as usize;
+            record.entry = code.base;
+        }
         // (U20c) a stop is apart from the function's full region (`Prog.okAS`); the stops it
         // reaches are by `stopOk`, its callees' could be another member's entry only
         if let Some((a, n)) = record
@@ -797,6 +835,11 @@ pub fn check_set_rom(
             )));
         }
         let outcome = record.check_in(function_code);
+        if let Some(body) = &component
+            && !outcome.accepted()
+        {
+            return Err(recursive::failure(body, &codes, &mnames, outcome.rejects));
+        }
         keeps.insert(
             i,
             record.keeps_borrow_in(function_code).or_else(|| {
@@ -841,7 +884,7 @@ pub fn check_set_rom(
             .iter()
             .map(|m| &m.code)
             .chain(assumed.iter().map(|a| &a.code))
-            .chain(helpers)
+            .chain(helpers.into_iter().map(|(_, code)| code))
             .cloned()
             .collect(),
     };

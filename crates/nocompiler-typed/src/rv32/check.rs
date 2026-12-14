@@ -958,6 +958,8 @@ pub struct Fn {
     pub sig: Sig,
     /// The entry address (2-aligned) and the number of 16-bit parcels.
     pub entry: u32,
+    /// Entry parcel within a contiguous partial tail component.
+    pub start: usize,
     pub size: usize,
     /// The variable standing for the entry value of each kept register, in `KEPT` order.
     pub reg_var: Vec<(u8, Var)>,
@@ -1135,7 +1137,9 @@ fn apart(a: &Lin, la: &Lin, b: &Lin, lb: &Lin) -> Option<Formula> {
 
 impl Fn {
     pub fn pc_of(&self, k: usize) -> u32 {
-        self.entry.wrapping_add((2 * k) as u32)
+        self.entry
+            .wrapping_sub((2 * self.start) as u32)
+            .wrapping_add((2 * k) as u32)
     }
 
     /// (Unit U20b) The addresses of the stops, in the record's order.
@@ -1145,6 +1149,7 @@ impl Fn {
 
     /// As in Lean's `Fn.romFrame`, size spans the gaps for PC arithmetic only.
     pub(super) fn rom_frame(&self) -> Option<&'static [u16]> {
+        super::rom::frame_helpers(self.entry)?;
         super::rom::frame_body(self.entry)
             .filter(|_| self.size == (0x4003_4f52 - self.entry) as usize / 2)
     }
@@ -1152,13 +1157,12 @@ impl Fn {
     /// The code region: the function's own parcels (`Fn.dom`).
     pub fn dom(&self) -> Dom {
         if let Some(body) = self.rom_frame() {
-            return vec![
-                (self.entry, 2 * body.len() as u64),
-                (0x4003_4f22, 12),
-                (0x4003_4f46, 12),
-            ];
+            let helpers = super::rom::frame_helpers(self.entry).expect("known ROM frame");
+            return std::iter::once((self.entry, 2 * body.len() as u64))
+                .chain(helpers.map(|h| h.region()))
+                .collect();
         }
-        vec![(self.entry, 2 * self.size as u64)]
+        vec![(self.pc_of(0), 2 * self.size as u64)]
     }
 
     /// The code region of the function and of every callee (`Fn.fullDom`).
@@ -2072,6 +2076,70 @@ impl Fn {
         }
     }
 
+    /// U54. A conservative subset of Lean's interval bounds. Never drop a
+    /// value just because it maps outside the body or to an untyped point.
+    pub(super) fn indirect_points(&self, s: &Ty, i: &Instr) -> Option<Vec<usize>> {
+        let Instr::Jalr(rd, rs, off) = *i else {
+            return None;
+        };
+        if rd.0 != 0 || (rs.0 == 1 && off.signed() == 0) {
+            return None;
+        }
+        let e = s.reg(rs.0)?;
+        let (lo, hi, stride) = match e.terms.len() {
+            0 => (0, 0, 0i128),
+            1 => {
+                let (&x, &a) = e.terms.first_key_value()?;
+                let (mut lo, mut hi) = (i128::MIN, i128::MAX);
+                let global = self.glob_facts();
+                let mut pending = s.facts.iter().chain(&global).collect::<Vec<_>>();
+                while let Some(f) = pending.pop() {
+                    match f {
+                        Formula::And(ps) => pending.extend(ps),
+                        Formula::Ge(b) | Formula::Eq(b) if b.terms.len() == 1 => {
+                            let eq = matches!(f, Formula::Eq(_));
+                            match b.terms.get(&x) {
+                                Some(1) => {
+                                    let v = b.konst.checked_neg()?;
+                                    lo = lo.max(v);
+                                    if eq {
+                                        hi = hi.min(v);
+                                    }
+                                }
+                                Some(-1) => {
+                                    hi = hi.min(b.konst);
+                                    if eq {
+                                        lo = lo.max(b.konst);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !(0..16).contains(&hi.checked_sub(lo)?) {
+                    return None;
+                }
+                (lo, hi, a)
+            }
+            _ => return None,
+        };
+        let mut points = Vec::new();
+        for n in lo..=hi {
+            let value = (e.konst as u32).wrapping_add((stride as u32).wrapping_mul(n as u32));
+            let t = value.wrapping_add(off.signed() as u32) & !1;
+            let k = (t.wrapping_sub(self.pc_of(0)) / 2) as usize;
+            if k >= self.size || self.pc_of(k) != t {
+                return None;
+            }
+            if !points.contains(&k) {
+                points.push(k);
+            }
+        }
+        Some(points)
+    }
+
     pub(crate) fn unsupported_link(&self, k: usize, i: &Instr) -> Option<Reject> {
         let (Instr::Jal(rd, _) | Instr::Jalr(rd, _, _)) = i else {
             return None;
@@ -2107,7 +2175,7 @@ impl Fn {
             Ok(t) => t,
             Err(m) if tail => {
                 return bad(format!(
-                    "cannot resolve this indirect jump as a tail call: {m}. Indirect jumps within a function are unsupported"
+                    "cannot resolve this indirect jump as a tail call: {m}. An internal jump needs a bounded target and checked edges to all destinations"
                 ));
             }
             Err(_) => return None,
@@ -2118,7 +2186,7 @@ impl Fn {
         let internal = dom_mem(&self.dom(), t);
         if tail && internal {
             return bad(format!(
-                "indirect jump to {t:#010x} within this function is unsupported"
+                "indirect jump to {t:#010x} within this function has no valid checked edge"
             ));
         }
         let scanned = super::scan_calls(code, code.halves.len());
@@ -2845,16 +2913,15 @@ impl Fn {
             return Err(bad(format!("the call target {t:#010x} is odd")));
         }
         // Check both possible link PCs, as in Lean's width-independent Fn.callDomOk.
-        // Only identical, complete save_0 and restore_0 segments may coincide.
-        let shared = self.entry == 0x4002_5512
-            && self.rom_frame().is_some()
-            && t == 0x4002_5368
+        let dom = self.dom();
+        let shared = self.rom_frame().is_some()
+            && !dom_mem(&dom, t)
+            && dom_mem(&c.dom, t)
             && !dom_mem(&c.dom, self.pc_of(k + 1))
             && !dom_mem(&c.dom, self.pc_of(k + 2));
-        let apart = self.dom().iter().all(|&(b, n)| {
+        let apart = dom.iter().enumerate().all(|(i, &(b, n))| {
             c.dom.iter().all(|&(b2, n2)| {
-                if shared && (b, n) == (b2, n2) && matches!((b, n), (0x4003_4f22 | 0x4003_4f46, 12))
-                {
+                if shared && i != 0 && super::rom::shared_helpers((b, n), (b2, n2)) {
                     return true;
                 }
                 u64::from(b) + n <= 1 << 32
@@ -2984,7 +3051,7 @@ impl Fn {
             }
             Effect::Write(rd, form) => Ok(vec![(next, self.write_ty(s, rd, form))]),
             Effect::Branch(op, rs1, rs2, off) => {
-                let Some(j) = target_of(self.entry, self.size, k, off) else {
+                let Some(j) = target_of(self.pc_of(0), self.size, k, off) else {
                     return Err(Reject::at(
                         Rule::Target,
                         k,
@@ -2997,7 +3064,7 @@ impl Fn {
                 let (taken, fall) = br_facts(s, op, rs1, rs2);
                 Ok(vec![(j, s.add_facts(taken)), (next, s.add_facts(fall))])
             }
-            Effect::Jump(off) => match target_of(self.entry, self.size, k, off) {
+            Effect::Jump(off) => match target_of(self.pc_of(0), self.size, k, off) {
                 Some(j) => Ok(vec![(j, s.clone())]),
                 None => Err(Reject::at(
                     Rule::Target,
@@ -3118,6 +3185,9 @@ impl Fn {
             }
             Effect::Ret => Err(Reject::at(Rule::Profile, k, "a return has no successor")),
             Effect::Reject => {
+                if let Some(points) = self.indirect_points(s, &d.instr) {
+                    return Ok(points.into_iter().map(|j| (j, s.clone())).collect());
+                }
                 if let Some(r) = self.unsupported_link(k, &d.instr) {
                     return Err(r);
                 }
@@ -3221,7 +3291,7 @@ impl Fn {
     fn tail_shaped(&self, k: usize, i: &Instr) -> bool {
         match *i {
             Instr::Jal(rd, off) => {
-                rd.0 == 0 && target_of(self.entry, self.size, k, off.signed()).is_none()
+                rd.0 == 0 && target_of(self.pc_of(0), self.size, k, off.signed()).is_none()
             }
             Instr::Jalr(rd, rs1, off) => rd.0 == 0 && !(rs1.0 == 1 && off.signed() == 0),
             _ => false,
@@ -3396,7 +3466,10 @@ impl Fn {
         if self.stop_at(k, s, &d.instr).is_some() {
             return Ok(());
         }
-        if frame_target.is_none() && self.tail_shaped(k, &d.instr) {
+        if frame_target.is_none()
+            && self.tail_shaped(k, &d.instr)
+            && self.indirect_points(s, &d.instr).is_none()
+        {
             return self.tail_ok(k, s, &d.instr);
         }
         match effect(&d.instr) {
@@ -3759,6 +3832,9 @@ impl Fn {
                 }
             }
         }
+        if self.start != 0 && (!self.sig.partial || self.rom_frame().is_some()) {
+            return Err("a nonzero start requires a partial non-frame function".into());
+        }
         if self.entry % 2 != 0 {
             return Err("the entry is not 2-aligned".into());
         }
@@ -3870,7 +3946,7 @@ impl Fn {
                 rejects: vec![r],
             };
         }
-        if let Err(r) = self.edge(None, &self.init_ty(), 0) {
+        if let Err(r) = self.edge(None, &self.init_ty(), self.start) {
             return Outcome {
                 first: Some(First::EntryEdge),
                 rejects: vec![Reject {
@@ -3901,6 +3977,20 @@ impl Fn {
             out.rejects.push(r);
         }
         out
+    }
+
+    /// U57 puts the single loop head at the first member of the region.
+    pub fn loop_owner(&self) -> &str {
+        if self.start != 0
+            && let Some((_, name)) = self
+                .call_names
+                .symbols
+                .iter()
+                .find(|(a, _)| *a == self.pc_of(0))
+        {
+            return name;
+        }
+        &self.name
     }
 
     /// The loops whose head has no `decreases` (unit U23b): `(offset, address)` of each head.
@@ -3936,7 +4026,9 @@ impl Fn {
             let frame_target = code.frame_target(*k, &d);
             if matches!(e, Effect::Ret)
                 || self.stop_at(*k, s, &d.instr).is_some()
-                || (frame_target.is_none() && self.tail_shaped(*k, &d.instr))
+                || (frame_target.is_none()
+                    && self.tail_shaped(*k, &d.instr)
+                    && self.indirect_points(s, &d.instr).is_none())
             {
                 exits.insert(*k);
                 continue;
@@ -3993,6 +4085,7 @@ impl Fn {
                     (matches!(effect(&d.instr), Effect::Ret)
                         || (code.frame_target(*k, &d).is_none()
                             && self.tail_shaped(*k, &d.instr)
+                            && self.indirect_points(s, &d.instr).is_none()
                             && self.stop_at(*k, s, &d.instr).is_none()))
                         && !self.dead(s)
                 })

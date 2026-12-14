@@ -253,7 +253,7 @@ pub fn loops_text(f: &check::Fn) -> String {
     let items: Vec<String> = f
         .spins()
         .iter()
-        .map(|(off, a)| format!("{}+{off:#x}@{a:#010x}", f.name))
+        .map(|(off, a)| format!("{}+{off:#x}@{a:#010x}", f.loop_owner()))
         .chain(f.partial_callees().iter().map(|n| format!("via {n}")))
         .collect();
     if items.is_empty() {
@@ -351,7 +351,7 @@ fn export(set: &super::SetChecked, out: &str) -> Result<(), ExitCode> {
             }
         }
     }
-    let text = if set.members.len() == 1 && set.assumed.is_empty() {
+    let text = if set.members.len() == 1 && set.assumed.is_empty() && set.image.segs.len() == 1 {
         super::lean::module(
             &first.record,
             &first.code,
