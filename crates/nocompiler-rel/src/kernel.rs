@@ -274,7 +274,7 @@ fn prove(o: &Opts, head: &str, name: &str, tmp: &Path) -> Map<String, Value> {
         row.insert("error".into(), json!(e.to_string()));
         return row;
     }
-    run_job(o, &f, &evidence, &id, row)
+    run_job(o, &f, &evidence, &id, row, Mode::Env)
 }
 
 /// Run the Lean module `f` under the limits of `o` and classify the outcome into `row`'s
@@ -287,13 +287,14 @@ fn run_job(
     evidence: &Evidence,
     id: &str,
     mut row: Map<String, Value>,
+    mode: Mode,
 ) -> Map<String, Value> {
     wait_for_memory(&o.mem);
     let scope = format!("kernelcheck-{id}");
     let job = lean_runtime::run(
         &lean_dir(),
         f,
-        Mode::Env,
+        mode,
         Limits {
             wall_secs: (o.timeout != 0).then_some(o.timeout),
             memory: Some(&o.mem),

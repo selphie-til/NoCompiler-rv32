@@ -545,7 +545,16 @@ fn lean_row(
     if let Some(dir) = &o.log_dir {
         let _ = std::fs::write(Path::new(dir).join(format!("rv32_{id}.lean")), text);
     }
-    run_job(o, &f, &evidence, &format!("rv32_{id}"), Map::new())
+    // Large RV32 records can exhaust Lean's default per-declaration fuel
+    // even with ample memory and wall time. Keep both external limits intact.
+    run_job(
+        o,
+        &f,
+        &evidence,
+        &format!("rv32_{id}"),
+        Map::new(),
+        lean_runtime::Mode::EnvHeartbeats(800_000),
+    )
 }
 
 /// The ledger of the riscv32 functions of one run, in the shape of the other targets': the Rust

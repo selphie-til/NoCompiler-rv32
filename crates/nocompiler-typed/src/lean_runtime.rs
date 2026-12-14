@@ -71,6 +71,8 @@ impl Run {
 #[derive(Clone, Copy)]
 pub enum Mode {
     Env,
+    /// Use a larger finite elaboration budget, without changing the input module.
+    EnvHeartbeats(u32),
     Build,
 }
 
@@ -105,10 +107,13 @@ fn run_with_tools(
             args.extend(["/usr/bin/time", "-f", "PEAK %M"].map(OsString::from));
         }
         args.push(lake.to_owned());
-        if matches!(mode, Mode::Env) {
+        if !matches!(mode, Mode::Build) {
             args.push("env".into());
         }
         args.push("lean".into());
+        if let Mode::EnvHeartbeats(n) = mode {
+            args.push(format!("-DmaxHeartbeats={n}").into());
+        }
         args.push(file.as_os_str().to_owned());
         if let Some(mb) = lean_memory {
             if matches!(mode, Mode::Build) {
@@ -460,6 +465,10 @@ mod tests {
         let file = std::path::absolute("Input.lean").unwrap();
         let file = file.to_str().unwrap();
         check(request(Mode::Env), &["env", "lean", file, "-M4096"]);
+        check(
+            request(Mode::EnvHeartbeats(800000)),
+            &["env", "lean", "-DmaxHeartbeats=800000", file, "-M4096"],
+        );
         check(request(Mode::Build), &["lean", file, "--", "-M4096"]);
 
         // A failed Lean job in an established scope must not be retried.
