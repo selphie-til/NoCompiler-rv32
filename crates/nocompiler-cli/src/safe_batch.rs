@@ -167,6 +167,9 @@ impl Input<'_> {
             }
             if let Some((_, suffix)) = self.args.variant.iter().find(|(n, _)| n == root) {
                 paths.insert(0, dir.join(format!("{bare}.{suffix}.ann")));
+                if rom {
+                    paths.insert(0, dir.join(format!("{bare}.{suffix}.rom.ann")));
+                }
             }
             for path in paths {
                 match fs::read_to_string(&path) {
@@ -471,13 +474,11 @@ fn execute(args: &Args) -> Result<bool> {
             || !families.insert(root)
             || !members.iter().any(|name| {
                 let n = rv32::bare_name(name);
+                let dir = args.ann_dir.as_ref().unwrap();
                 !n.contains(['/', '\\', ':'])
-                    && args
-                        .ann_dir
-                        .as_ref()
-                        .unwrap()
-                        .join(format!("{n}.{suffix}.ann"))
-                        .is_file()
+                    && (dir.join(format!("{n}.{suffix}.ann")).is_file()
+                        || (name.starts_with("rom:")
+                            && dir.join(format!("{n}.{suffix}.rom.ann")).is_file()))
             })
         {
             return Err(format!("duplicate or missing variant for {root}"));

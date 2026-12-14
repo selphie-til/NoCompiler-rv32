@@ -29,12 +29,12 @@ def digest(files):
 
 
 def symbol(stem):
-    if stem == "rom:esprv_intc_int_enable.zero.rom":
-        return "rom:esprv_intc_int_enable"
-    if stem == "rom:memset.short.rom":
-        return "rom:memset"
-    if stem == "memcpy.variant":
-        return "memcpy"
+    # Variant suffixes are part of the fixture name, not the ELF symbol.
+    # Keep dotted ELF names intact (including GCC's .part.0).
+    base, _, suffix = stem.removesuffix(".rom").rpartition(".")
+    if suffix in {"variant", "short", "zero", "aligned16", "blocks16", "tail8",
+                  "bytes3", "elf-sha256"}:
+        return base
     if stem.endswith(".rom"):
         return "rom:" + stem[:-4]
     return stem.partition(".timg")[0]

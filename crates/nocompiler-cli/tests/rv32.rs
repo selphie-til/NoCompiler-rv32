@@ -6274,3 +6274,33 @@ fn u64_batch_does_not_propagate_an_unreachable_assertion() {
         }
     }
 }
+
+#[test]
+fn batch_u71_selects_a_rom_variant_for_the_caller() {
+    let elf = fixture_elf();
+    let out = nc(&[
+        "safe",
+        "batch",
+        &elf,
+        "--rom",
+        &rom_elf(),
+        "--ann-dir",
+        std::path::Path::new(&elf)
+            .parent()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "--function",
+        "_fstat_r",
+        "--variant",
+        "_fstat_r=tail8",
+    ]);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &doc["rows"][0];
+    assert_eq!(row["result"], "checked");
+    assert_eq!(
+        row["annotations"]["rom:memset"],
+        std::fs::read_to_string(fixture_ann("memset.tail8.rom")).unwrap()
+    );
+}

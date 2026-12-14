@@ -2,10 +2,19 @@
 
 import unittest
 
-from sweep import ROM, image_matches
+from sweep import ROM, image_matches, symbol
 
 
 class ImageTests(unittest.TestCase):
+    def test_contract_variants_preserve_image_and_dotted_symbols(self):
+        for case, expected in [
+            ("rom:memset.tail8.rom", "rom:memset"),
+            ("systimer_hal_init.rom", "rom:systimer_hal_init"),
+            ("esp_app_format_init_elf_sha256.part.0", "esp_app_format_init_elf_sha256.part.0"),
+            ("memcpy.elf-sha256", "memcpy"),
+        ]:
+            self.assertEqual(symbol(case), expected)
+
     def test_every_member_must_identify_the_same_image(self):
         members = ["caller", "rom:callee"]
         rom = {"name": ROM.name, "sha256": "abc"}

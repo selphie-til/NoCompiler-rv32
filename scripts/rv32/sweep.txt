@@ -275,3 +275,10 @@ rom:memset.short.rom proved
 rom:esprv_intc_int_enable.zero.rom proved
 memcmp proved_may_loop
 module_runtime_attach proved
+rom:memset.aligned16.rom proved
+rom:memset.blocks16.rom proved
+rom:memset.tail8.rom proved
+memcpy.bytes3 proved
+memcpy.elf-sha256 proved
+_fstat_r.tail8 proved rom:memset.tail8.rom __call_memset
+esp_app_get_elf_sha256.elf-sha256 proved esp_app_format_init_elf_sha256.part.0 memcpy.elf-sha256

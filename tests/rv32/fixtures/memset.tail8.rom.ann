@@ -1,0 +1,23 @@
+# ESP32-C61 rev 1.0 ROM memset with an exact eight-byte tail.
+# The bounded indirect jump has one possible live landing point.
+#: fn memset [d, n]
+#:   in a0: int(d), a2: int(n)
+#:   borrow d ↦ bytes[n] rw
+#:   where 16 | d, 8 ≤ n, 16 | n − 8, d + n < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemset_10]
+#: join a0: int(d), a2: int(n), a4: int(d), t1: int(15) where 16 ≤ n
+
+[at .Lmemset_18]
+#: inv [i] a0: int(d), a2: int(8), a3: int(d + n − 8), a4: int(d + i), t1: int(15) where 16 | i, 0 ≤ i, i + 24 ≤ n decreases n − i
+
+[at .Lmemset_2a]
+#: join a0: int(d), a2: int(8), a4: int(d + n − 8), t1: int(15)
+
+[at .Lmemset_3a]
+#: join a4: int(d), a0: int(d) where false
+
+[at .Lmemset_56]
+#: join a4: int(d + n − 8), a0: int(d)
