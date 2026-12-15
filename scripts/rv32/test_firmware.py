@@ -61,6 +61,7 @@ class FirmwareTests(unittest.TestCase):
             (129, 5, "_lock_try_acquire.empty"),
             (131, 1, "__retarget_lock_release_recursive.depth"),
             (132, 1, "__retarget_lock_release.full"),
+            (133, 1, "prvNotifyQueueSetContainer.item"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"
