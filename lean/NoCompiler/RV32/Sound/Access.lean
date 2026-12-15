@@ -7,18 +7,6 @@ theorem Holds.bounds_valid {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} (h : Hol
     ∀ b ∈ f.bounds S, b.Valid ι :=
   boundsOf_sound fun p hp => (List.mem_append.mp hp).elim (h.facts p) (h.glob p)
 
-theorem affineLe_sound {bs : List Bound} {ι : Val} (hs : ∀ b ∈ bs, b.Valid ι)
-    {a b : IExpr} (h : Fn.affineLe bs a b = true) : (.le a b : Constr).holds ι := by
-  unfold Fn.affineLe at h
-  split at h
-  · rename_i c hc
-    have hb := evalLimit_sound hs hc
-    simp only [Limit, ↓reduceIte, IExpr.eval_sub] at hb
-    simp only [decide_eq_true_eq] at h
-    simp only [Constr.holds, Constr.eval, decide_eq_true_eq]
-    omega
-  · contradiction
-
 theorem apartFast_sound {bs : List Bound} {ι : Val} (hs : ∀ b ∈ bs, b.Valid ι)
     {a la b lb : IExpr} (h : Fn.apartFast bs a la b lb = true) :
     (Fn.apart a la b lb).holds ι := by

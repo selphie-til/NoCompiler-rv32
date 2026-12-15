@@ -767,8 +767,29 @@ def globFacts : List Constr := f.sig.pre :: (f.sig.borrow.flatMap capFactsOf ++ 
     these facts. -/
 def sty (S : Ty) : STy := { regs := [], facts := f.globFacts ++ S.facts, caps := [], certs := S.certs }
 
+section
+open Interval
+
+def affineLe (bs : List Bound) (a b : IExpr) : Bool :=
+  match evalLimit bs true (b.sub a) with
+  | some lo => decide (0 ≤ lo)
+  | none => false
+
+/-- A separation query often follows from a single bound. Avoid distributing
+    unrelated disjunctions in the full arithmetic context in this case. -/
+def smallSeparation (S : Ty) : Constr → Bool
+  | .or (.le a b) (.le c d) =>
+    let bs := boundsOf (f.sty S).facts
+    affineLe bs a b || affineLe bs c d ||
+      f.sig.pre.conjuncts.any fun t =>
+        let st : STy := { regs := [], facts := [t], caps := [], certs := S.certs }
+        st.ent (.or (.le a b) (.le c d))
+  | _ => false
+
+end
+
 /-- `Ψ ⊢ ψ`. -/
-def ent (S : Ty) (ψ : Constr) : Bool := ψ.fold == .tt || (f.sty S).ent ψ
+def ent (S : Ty) (ψ : Constr) : Bool := ψ.fold == .tt || f.smallSeparation S ψ || (f.sty S).ent ψ
 
 /-- `a ≡ b (mod 2^32)` under Ψ. -/
 def entEq (S : Ty) (a b : IExpr) : Bool := a.same b || f.ent S (eqMod32 a b)
@@ -1007,11 +1028,6 @@ def bounds (S : Ty) : List Bound := boundsOf (S.facts ++ f.globFacts)
 
 section
 open Interval
-
-def affineLe (bs : List Bound) (a b : IExpr) : Bool :=
-  match evalLimit bs true (b.sub a) with
-  | some lo => decide (0 ≤ lo)
-  | none => false
 
 def apartFast (bs : List Bound) (a la b lb : IExpr) : Bool :=
   affineLe bs (a.add la) b || affineLe bs (b.add lb) a
@@ -1379,6 +1395,17 @@ def stackGlobalFacts : List Constr :=
           (.lit x.base.const) (.lit x.len.const)
   | none => []
 
+/-- Try each conjunct with at most one stack/global separation before the full
+    query. Expanding all the independent disjunctions at once can exhaust the kernel. -/
+def smallPre (f : Fn) (S : Ty) : Constr → Bool
+  | .and p q => f.smallPre S p && f.smallPre S q
+  | p => f.ent (S.addFacts f.spFacts) p ||
+      f.stackGlobalFacts.any fun r => f.ent (S.addFacts (f.spFacts ++ [r])) p
+
+def callPre (S : Ty) (p : Constr) : Bool :=
+  (!f.stackGlobalFacts.isEmpty && f.smallPre S p) ||
+    f.ent (S.addFacts (f.spFacts ++ f.stackGlobalFacts)) p
+
 /-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
     `jal`'s, or `jalr`'s when the register is a known constant. -/
 def callTarget (k : Nat) (S : Ty) : Instr → Option Word
@@ -1457,7 +1484,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
             (g.inRegs.all fun p => match S.reg p.1 with
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
-            f.ent (S.addFacts (f.spFacts ++ f.stackGlobalFacts)) (g.pre.subst θ) && f.callStackOk S g then
+            f.callPre S (g.pre.subst θ) && f.callStackOk S g then
           some (f.afterCall S g θ (f.callDrops S θ g))
         else none
 

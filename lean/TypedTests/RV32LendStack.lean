@@ -178,4 +178,19 @@ example : (callerC.afterCall (typesA ⟨-4, [(1, 3)]⟩ |>.lookup 3 |>.getD E0) 
     [(0, ⟨-4, [(1, 3)]⟩)]).slots = [] := by decide +kernel
 example : callerC.check imgC = false := by decide +kernel
 
+/-- The stack slot and a borrowed word miss shared words for different reasons. -/
+private def separatedCaller : Fn :=
+  { callerA with sig := { ssig with
+      pre := .and (.dvd 16 (p.add (.lit 4))) (.le (.lit 0x4080905c) p),
+      borrow := [sharedWord, bw (.lit 0x4080901c) 4 .rw] } }
+
+private def missesWord (base : IExpr) (addr : Int) :=
+  Fn.apart base (.lit 4) (.lit addr) (.lit 4)
+
+example : separatedCaller.smallSeparation SA (missesWord p 0x40809050) = true := by decide +kernel
+example : separatedCaller.smallSeparation SA (missesWord p 0x4080905c) = false := by decide +kernel
+example : separatedCaller.smallPre SA
+    (.and (missesWord m16 0x40809050) (missesWord m16 0x4080901c)) = true := by decide +kernel
+example : separatedCaller.callPre SA (missesWord m16 0x40809060) = false := by decide +kernel
+
 end TypedTests.RV32LendStack

@@ -1299,6 +1299,30 @@ theorem callStack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} 
       have : ((s.reg Reg.sp).toNat : Int) % 16 = 0 := by rw [hspn]; exact g3
       omega
 
+theorem Holds.callPre {f : Fn} {S : Ty} {ι0 ι : Val} {s : State} (h : Holds f ι0 S s ι)
+    (hs : ∀ p ∈ f.spFacts, p.holds ι) (hg : ∀ p ∈ f.stackGlobalFacts, p.holds ι)
+    {p : Constr} (hp : f.callPre S p = true) : p.holds ι := by
+  rcases Bool.or_eq_true_iff.mp hp with hsmall | hfull
+  · have hpart := (Bool.and_eq_true_iff.mp hsmall).2
+    clear hp hsmall
+    induction p with
+    | and a b ha hb =>
+      rw [Fn.smallPre, Bool.and_eq_true] at hpart
+      exact Bool.and_eq_true_iff.mpr ⟨ha hpart.1, hb hpart.2⟩
+    | _ =>
+      simp only [Fn.smallPre, Bool.or_eq_true] at hpart
+      rcases hpart with hsp | hr
+      · exact (h.addFacts hs).ent hsp
+      · obtain ⟨r, hr, he⟩ := List.any_eq_true.mp hr
+        exact (h.addFacts (ps := f.spFacts ++ [r]) (by
+          intro x hx
+          rcases List.mem_append.mp hx with hx | hx
+          · exact hs x hx
+          · rw [List.mem_singleton.mp hx]; exact hg r hr)).ent he
+  · exact (h.addFacts (ps := f.spFacts ++ f.stackGlobalFacts) (by
+      intro x hx
+      exact (List.mem_append.mp hx).elim (hs x) (hg x))).ent hfull
+
 /-! ### The callee is entered, and the caller's permission holds its run -/
 
 /-- **The callee's permission nests in the caller's** (units U15b, U22a, U22c): its stack region lies
@@ -1545,10 +1569,8 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       rw [IExpr.eval_subst] at hv
       exact hv
   have hprec : g.pre.holds ιc := by
-    have := (h.addFacts (ps := f.spFacts ++ f.stackGlobalFacts) (fun ψ hψ => by
-      rcases List.mem_append.1 hψ with hm | hm
-      · exact spFacts_holds hsp hal hstkle ψ hm
-      · exact stackGlobalFacts_holds hcp hsp hstkle ψ hm)).ent hpre
+    have := h.callPre (spFacts_holds hsp hal hstkle)
+      (stackGlobalFacts_holds hcp hsp hstkle) hpre
     unfold Constr.holds at this ⊢
     rw [Typed.Constr.eval_subst] at this
     exact this

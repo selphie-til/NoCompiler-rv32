@@ -102,12 +102,45 @@ theorem spVar_protected {f : Fn} {x : Var} (h : f.spVar = some x) : x ∈ f.prot
   unfold Fn.spVar at h
   exact List.mem_append_right _ (List.mem_map.2 ⟨_, Typed.lookup_mem h, rfl⟩)
 
+open Interval in
+theorem affineLe_sound {bs : List Bound} {ι : Val} (hs : ∀ b ∈ bs, b.Valid ι)
+    {a b : IExpr} (h : Fn.affineLe bs a b = true) : (.le a b : Constr).holds ι := by
+  unfold Fn.affineLe at h
+  split at h
+  · rename_i c hc
+    have hb := evalLimit_sound hs hc
+    simp only [Limit, ↓reduceIte, IExpr.eval_sub] at hb
+    simp only [decide_eq_true_eq] at h
+    simp only [Constr.holds, Constr.eval, decide_eq_true_eq]
+    omega
+  · contradiction
+
+theorem smallSeparation_sound {f : Fn} {S : Ty} {ι : Val} {p : Constr}
+    (he : f.smallSeparation S p = true) (h : ∀ q ∈ (f.sty S).hyps, q.holds ι) : p.holds ι := by
+  have hv := Interval.boundsOf_sound (facts := (f.sty S).facts) (ι := ι) (by
+    intro q hq
+    exact h q (List.mem_append_left _ hq))
+  unfold Fn.smallSeparation at he
+  split at he
+  · rcases Bool.or_eq_true_iff.mp he with hle | ht
+    · simp only [Constr.holds, Constr.eval, Bool.or_eq_true]
+      exact (Bool.or_eq_true_iff.mp hle).imp (affineLe_sound hv) (affineLe_sound hv)
+    · obtain ⟨t, ht, he⟩ := List.any_eq_true.mp ht
+      have hp := h f.sig.pre (by simp [Fn.sty, STy.hyps, Fn.globFacts])
+      refine STy.ent_sound he ?_
+      intro q hq
+      simp only [STy.hyps, List.filterMap_nil, List.append_nil, List.mem_singleton] at hq
+      subst q
+      exact Typed.Constr.eval_of_conjunct ht hp
+  · contradiction
+
 theorem ent_sound {f : Fn} {S : Ty} {ι : Val} {p : Constr}
     (he : f.ent S p = true) (h : ∀ q ∈ (f.sty S).hyps, q.holds ι) : p.holds ι := by
   simp only [Fn.ent, Bool.or_eq_true, beq_iff_eq] at he
-  rcases he with hf | he
+  rcases he with (hf | hb) | he
   · have e := Constr.eval_fold ι p
     simpa [hf, Constr.eval, Constr.holds] using e.symm
+  · exact smallSeparation_sound hb h
   · exact STy.ent_sound he h
 
 namespace Holds
