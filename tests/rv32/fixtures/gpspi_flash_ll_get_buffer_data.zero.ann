@@ -1,0 +1,4 @@
+# The zero-length request reads no device register and writes no data.
+#: fn gpspi_flash_ll_get_buffer_data [d] in a1: int(d), a2: int(0)
+#:   where 0 ≤ d < 4294967296
+#:   stack 64

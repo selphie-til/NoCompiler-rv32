@@ -2498,6 +2498,62 @@ fn with_rom(
     nocompiler_typed::rv32::check_set_rom(elf, Some(&rom()), fns, assumed)
 }
 
+#[test]
+fn zero_length_contracts_do_not_cover_live_calls() {
+    let image = elf();
+    for (name, suffix, from, to, offset) in [
+        (
+            "tlsf_walk_pool_impl",
+            "zero",
+            "0: int(0)",
+            "0: int(16)",
+            0x50,
+        ),
+        (
+            "rom:multi_heap_aligned_alloc_impl_offs",
+            "zero.rom",
+            "a1: int(0)",
+            "a1: int(16)",
+            0x1c,
+        ),
+        (
+            "gpspi_flash_ll_get_buffer_data",
+            "zero",
+            "a2: int(0)",
+            "a2: int(1)",
+            0x10,
+        ),
+    ] {
+        let text = ann(&format!("{}.{suffix}", name.trim_start_matches("rom:")));
+        let memcpy = ann("memcpy.zero");
+        let check = |contract: &str| {
+            let mut inputs = vec![(name, contract)];
+            if name == "gpspi_flash_ll_get_buffer_data" {
+                inputs.push(("memcpy", &memcpy));
+            }
+            with_rom(&image, &inputs, &[])
+        };
+        assert!(
+            check(&text)
+                .unwrap()
+                .members
+                .iter()
+                .all(|m| m.outcome.accepted())
+        );
+        let rejects = match check(&mutate(&text, from, to)) {
+            Err((_, Failure::Record { rejects, .. })) => rejects,
+            Ok(set) => set.members.into_iter().next().unwrap().outcome.rejects,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        assert!(
+            rejects
+                .iter()
+                .any(|r| r.rule == Rule::Call && r.offset == Some(offset)),
+            "{name}"
+        );
+    }
+}
+
 /// `elf` with the 32-bit word at the address `addr` of its code replaced by `word`.
 fn patched(elf: &[u8], addr: u32, word: u32) -> Vec<u8> {
     let e = nocompiler_rv::elf::Elf::parse(elf).unwrap();

@@ -1,0 +1,7 @@
+# No source or destination access for a zero count.
+#: fn memcpy [d,s] in a0: int(d), a1: int(s), a2: int(0)
+#:   where 0 ≤ d < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+[at .Lmemcpy_c0]
+#: join where false

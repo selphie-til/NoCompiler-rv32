@@ -1,0 +1,5 @@
+# The walk starts on a terminal block (size and flags zero). No walker is called.
+#: fn tlsf_walk_pool_impl [p,w] in a0: int(p), a1: int(w)
+#:   borrow p ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p, 4 < p, 0 < w < 4294967296
+#:   stack 32
