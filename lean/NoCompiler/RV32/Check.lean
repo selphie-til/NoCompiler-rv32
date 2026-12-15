@@ -21,11 +21,9 @@ The data shape:
   sp, has a type; U8). No flags (RISC-V compares inside the branch) and no capabilities: the
   borrowed ranges are the signature's and never change, so what they say of the address space is a
   global fact (`Fn.globFacts`, with the entry constraint) that every entailment reads. (Unit U18a,
-  docs/rv32/u18-loaded-ptr-design.md, (a1)) A borrowed range may have word fields, the same at every
-  point: `globFacts` says where each lies, a 4-byte load at one gets the field's type (`fieldTy`), no
-  store touches one (`storeOk`), and its bytes miss every constant range (`fieldsOk`). (Unit U22b)
-  A call or tail call lends no read-write range that meets a field word (`missesFields`), so the
-  fields hold after it too.
+  docs/rv32/u18-loaded-ptr-design.md, (a1)) A borrowed range may have word fields, until forgotten: `globFacts` says where each lies, a 4-byte load at one gets the field's type (`fieldTy`), its
+  bytes miss every constant range (`fieldsOk`). A store or returning call that may overwrite a
+  field forgets all fields and requires empty exit field lists. Tail calls require separation.
 * `Fn`: the record. The points are parcel indices, `pcOf k = origin + 2k` with
   `origin = entry - 2 * start`, `size` is the number of 16-bit parcels, and `types`
   has an entry for the first parcel of each instruction and for no other. `loops` are intervals of
@@ -87,7 +85,7 @@ call, as a borrowed range always does here. (Unit U22b, (L2)) A range lent read-
 fields: a parameter that no `in` register gives is the type of this function's field at the address
 of the callee's field of type `int(y)` (`fieldInst`, not trusted), each field of the callee is a field
 of this function at the same address with an equal type (`fieldsLent`), and a range lent read-write
-misses this function's field words (`missesFields`). (Unit U22c, (L3)) A call (not a tail call) may
+misses the fields or forgets them on return (`callDrops`). (Unit U22c, (L3)) A call (not a tail call) may
 lend a range of this function's stack: a range `[sp₀ + c, sp₀ + c + n)` at or above the sp at the
 call (`stackRange`), whose fields are the slots at the same offsets (`stackFieldsLent`); a parameter
 may be the type of such a slot (`fieldInst`). The stack region misses the global variables and the
@@ -1332,12 +1330,21 @@ def lendSep (S : Ty) (θ : Subst) (stk : Bool) : List Borrow → Bool
   | [] => true
   | b :: bs => bs.all (f.lendApart S θ stk b) && lendSep S θ stk bs
 
+/-- At a returning call, forget all field values if an argument loan may write a field.
+    A stack loan is already separate. No promised exit field may be lost. -/
+def callDrops (S : Ty) (θ : Subst) (g : Sig) : Bool :=
+  f.sig.borrow.all (fun b => b.outFields.isEmpty) &&
+  g.borrow.any fun b => match lendCap b with
+    | some x => x.mode == .rw && !f.stackBorrow S θ true b &&
+        !f.missesFields S (x.base.subst θ) (x.len.subst θ)
+    | none => false
+
 /-- What a call at a point of type `S` lends the callee `g`, whose parameters θ instantiates: each
     global variable it borrows is covered by one this function borrows (`coversCap`, unit U15b: the
     callee touches only bytes this function already treats as shared); (unit U22a) each range it
     may be lent (`lendCap`) lies inside an argument borrow of this function of the same or a
     stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); (unit
-    U22b) a range lent read-write misses this function's field words (`missesFields`), and the
+    U22b) a range lent read-write misses the fields or the return forgets them (U127), and the
     fields of a range lent read-only are this function's (`fieldsLent`); or (unit U22c), at a call
     (`stk`), the range is lent from this function's stack (`lendsStack`); and its borrows may be lent
     together (`lendSep`). -/
@@ -1348,7 +1355,7 @@ def lendOk (S : Ty) (θ : Subst) (g : Sig) (stk : Bool) : Bool :=
     | none, some x =>
       (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
         f.fieldsLent S θ x) ||
       (stk && f.lendsStack S θ x)
     | none, none => false) &&
@@ -1399,14 +1406,14 @@ def keptSlot (S : Ty) (θ : Subst) (g : Sig) (p : Int × IExpr) : Bool :=
     callee's exit constraint is a fact; the slots stay (the callee does not touch the stack above
     the sp it was called with), except (unit U22c) those a range lent read-write from the stack meets
     (`keptSlot`). -/
-def afterCall (S : Ty) (g : Sig) (θ : Subst) : Ty :=
+def afterCall (S : Ty) (g : Sig) (θ : Subst) (forget : Bool := false) : Ty :=
   let x := f.freshAt S
   let ρ : Subst := θ ++ g.outVars.zipIdx.map fun (p : Var × Nat) => (p.1, IExpr.var (x + p.2))
   { regs := g.outRegs.map (fun p => (p.1, p.2.subst ρ)) ++ S.regs.filter (fun p => preservedRegs.contains p.1)
     facts := g.post.subst ρ :: S.facts
     certs := S.certs
     slots := S.slots.filter (f.keptSlot S θ g)
-    fieldsDropped := S.fieldsDropped }
+    fieldsDropped := S.fieldsDropped || forget }
 
 /-- Fixed helper regions with the same physical end share their ROM suffix. -/
 def romShared (a b : Word × Nat) : Bool :=
@@ -1443,7 +1450,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
               | some e => f.entEq S e (p.2.subst θ)
               | none => false) &&
             f.ent (S.addFacts (f.spFacts ++ f.stackGlobalFacts)) (g.pre.subst θ) && f.callStackOk S g then
-          some (f.afterCall S g θ)
+          some (f.afterCall S g θ (f.callDrops S θ g))
         else none
 
 end Fn

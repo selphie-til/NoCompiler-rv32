@@ -27,7 +27,7 @@ type of the caller's field at the address of a field of the callee (`Fn.fieldIns
 callee's fields hold on entry because the caller's do at the same addresses with equal types
 (`Fn.fieldsLent`, `LendCtx.callee_fields`); the caller's fields hold after the call because the
 callee writes none of their bytes (`LendCtx.fields_kept`): its stack, its global variables and the
-window miss them (`Fn.FieldsClear`), and a range lent read-write misses them (`Fn.missesFields`).
+window miss them (`Fn.FieldsClear`), and a range lent read-write misses them unless the return drops the fields (U127).
 This replaces U18a's "a function with fields makes no call".
 
 (Unit U22c, (L3)) At a call (not a tail call) a range may be lent from the caller's stack
@@ -553,7 +553,7 @@ theorem lent_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (
     {x : Typed.BytesCap} (hlc : lendCap b = some x) :
     ((f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
         f.fieldsLent S θ x) = true) ∨
     (stk = true ∧ ∃ c n, f.stackRange S (x.base.subst θ) (x.len.subst θ) = some (c, n) ∧
       f.stackFieldsLent S θ x c n = true) := by
@@ -579,7 +579,7 @@ theorem lent_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (
 theorem lent (C : LendCtx f S θ g ι ιp P s0 stk e) {x : Typed.BytesCap}
     (harg : (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
         f.fieldsLent S θ x) = true) :
     ∃ b' ∈ f.sig.borrow, ∃ y, b'.cap.kind = .bytes y ∧ (x.mode = .rw → y.mode = .rw) ∧
       0 ≤ x.base.eval (IExpr.upd ι θ) ∧ 0 ≤ x.len.eval (IExpr.upd ι θ) ∧
@@ -822,21 +822,22 @@ theorem sep (C : LendCtx f S θ g ι ιp P s0 stk e) (F : TokFp) : Separated (IE
       (.inr hex) hyj hyi
 
 /-- (unit U22b) What `lendOk` asks of a range lent from an argument borrow: it misses this function's
-    field words when it is read-write (`missesFields`), and its fields are this function's
+    field words when it is read-write and the return keeps them (`missesFields`), and its fields are this function's
     (`fieldsLent`). -/
 theorem lent_fields {x : Typed.BytesCap}
     (harg : (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
         f.fieldsLent S θ x) = true) :
-    (x.mode = .rw → f.missesFields S (x.base.subst θ) (x.len.subst θ) = true) ∧
+    ((stk && f.callDrops S θ g) = false → x.mode = .rw → f.missesFields S (x.base.subst θ) (x.len.subst θ) = true) ∧
       f.fieldsLent S θ x = true := by
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at harg
   obtain ⟨⟨-, hmf⟩, hfl⟩ := harg
-  refine ⟨fun hr => ?_, hfl⟩
-  rcases hmf with hm | hm
+  refine ⟨fun hkeep hr => ?_, hfl⟩
+  rcases hmf with (hm | hm) | hd
   · rw [hr] at hm; cases hm
   · exact hm
+  · simp [hd.1, hd.2] at hkeep
 
 /-- (unit U22b) **The fields of the callee's ranges hold** in a memory `m` where this function's do:
     a global variable has none, and each field of a lent range lies inside it, is 4-aligned, and is
@@ -935,6 +936,7 @@ theorem callee_fields (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val} {s : 
     this function's, and off its global variables, which are shared bytes of this function; and a
     range lent read-write misses it (`missesFields`). -/
 theorem fields_kept (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val}
+    (hkeep : (stk && f.callDrops S θ g) = false)
     (hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y) {T : TokEnv} {F : TokFp} {s1 : State}
     (hN : ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).NestAt P)
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack) (hfc : f.FieldsClear ι0 s0 P) :
@@ -966,7 +968,7 @@ theorem fields_kept (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val}
           obtain ⟨-, -, -, -, -, -, -, -, -, hw⟩ := stackRange_sound (C.stack hs) hrg
           simp only [IExpr.eval_subst] at hw
           exact hstk (hw y hi.1 hi.2).1
-        have hmf := (lent_fields harg).1 hrw
+        have hmf := (lent_fields harg).1 hkeep hrw
         obtain ⟨b', hb', y', hky, fl, hfl, i, hi4, -, -, -, hyv, -⟩ :=
           fieldByte_spec C.glob (fieldByte_params C.sig hpar0 hy)
         unfold Fn.missesFields at hmf
@@ -1159,7 +1161,7 @@ theorem Fn.callInst_spec {f : Fn} (hs : f.sigOk = true) (hpf : ∀ y ∈ f.prote
     agrees with the instantiation off the `out` variables), and the words of the slots are
     unchanged. Then the type `afterCall` makes describes `s2` under the valuation that gives the
     renamed `out` variables the callee's values. -/
-theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
+theorem afterCall_holds {forget : Bool} {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     (hpf : ∀ y ∈ f.protectedVars, y < f.fresh)
     (hgv : ∀ p ∈ f.globFacts, ∀ y ∈ p.vars, y ∈ f.protectedVars)
     (h : Holds f ι0 S s ι) {g : Typed.Sig} (hok : CalleeSpec g) {θ : Subst}
@@ -1170,8 +1172,8 @@ theorem afterCall_holds {f : Fn} {ι0 : Val} {S : Ty} {s s2 : State} {ι : Val}
     (hkept : ∀ r ∈ preservedRegs, s2.reg r = s.reg r)
     (hslots : ∀ p ∈ S.slots, f.keptSlot S θ g p = true → ∀ x, f.spVar = some x →
       read32 s2.mem (BitVec.ofInt 32 (ι x + p.1)) = read32 s.mem (BitVec.ofInt 32 (ι x + p.1)))
-    (hfl : S.fieldsDropped = false → f.FieldsHold ι0 s2.mem) :
-    Holds f ι0 (f.afterCall S g θ) s2 (setFrom ι (f.freshAt S) (g.outVars.map ιg')) := by
+    (hfl : (S.fieldsDropped || forget) = false → f.FieldsHold ι0 s2.mem) :
+    Holds f ι0 (f.afterCall S g θ forget) s2 (setFrom ι (f.freshAt S) (g.outVars.map ιg')) := by
   have hx : S.maxVar < (f.freshAt S : Nat) := f.freshAt_gt S
   have hθ1' : ∀ p ∈ θ, p.1 ∈ g.params ∧ p.2.maxVar ≤ f.freshAt S - 1 :=
     fun p hp => ⟨(hθ1 p hp).1, Nat.le_sub_one_of_lt (hθ1 p hp).2⟩
@@ -1579,7 +1581,6 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   obtain ⟨hN, hgpre, hX, hwr⟩ := C.enter (T := T) (F := F) (by rw [hsp1]) hstkP
     hstkio hstksh hshio (nest_call hstkP hstkle (by rw [hsp1]; exact cs1) (by rw [hsp1]; exact cs2))
     hinreg hprec hn (fun b hb x hk => C.callee_fields h hfm1 hslw hb hk)
-  have hkept := C.fields_kept hpar0 hN hstkP hfc
   refine hrun (ιc, F) s1' _ hentry hgpre hn hN hX (fun s2 ⟨u, hagu, hds, hm⟩ => hR.ofReach (.done ?_))
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hd | hds
@@ -1598,15 +1599,19 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       have hxs := hstksh x hx0
       rw [← hagu.mem x (fun hn => hxs hn.1), ← hmem1 x (hstkio x hx0) hxs]
       exact hm x (fun hw => (hwr x hx0 hw).elim hx hl)
-  refine ⟨(k + d.len / 2, f.afterCall S g θ), List.mem_singleton_self _, ?_,
+  refine ⟨(k + d.len / 2, f.afterCall S g θ (f.callDrops S θ g)), List.mem_singleton_self _, ?_,
     setFrom ι (f.freshAt S) (g.outVars.map ιg'), ?_, fun x hx => ?_⟩
   · rw [← hagu.pc, hpc2, hra1]
-  · -- (unit U22b) the fields: the callee wrote none of their bytes (`fields_kept`)
-    have hfl2 : S.fieldsDropped = false → f.FieldsHold ι0 s2.mem := fun hkeep => (h.fields hkeep).frame fun y hy => by
+  · -- (unit U22b) retained fields: the callee wrote none of their bytes (`fields_kept`)
+    have hfl2 : (S.fieldsDropped || f.callDrops S θ g) = false → f.FieldsHold ι0 s2.mem := by
+      intro hkeep
+      simp only [Bool.or_eq_false_iff] at hkeep
+      have hkept := C.fields_kept (by simpa using hkeep.2) hpar0 hN hstkP hfc
+      refine (h.fields hkeep.1).frame fun y hy => ?_
       have hxs := (hfc y hy).2.2
       rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem1 y (hfc y hy).2.1 hxs]
       exact hm y (hkept y hy)
-    refine afterCall_holds hpf hgv h hok hθ1 hθ2 hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
+    refine afterCall_holds (forget := f.callDrops S θ g) hpf hgv h hok hθ1 hθ2 hag (fun p hp => by rw [hr2]; exact hregs p hp) hpost
       (fun r hr => ?_) (fun p hp hkp x hx => ?_) hfl2
     · have hne : r ≠ Reg.ra := by
         have : ∀ r ∈ preservedRegs, r ≠ Reg.ra := by decide

@@ -1911,6 +1911,17 @@ fn lean_decides_callee_globals() {
         false,
         "Prog.ok code prog = true",
     ));
+    // A returning call may consume the caller's field only with no exit promise.
+    let set = lend(mutate(&hal, bw, "borrow h ↦ bytes[8] rw {0: int(0)} -> {}"));
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    mods.push((module(&set, "LendForget"), true, ""));
+    let forged = module(&set, "LendRevive");
+    assert!(forged.contains(", fieldsDropped := true"));
+    mods.push((
+        forged.replace(", fieldsDropped := true", ""),
+        false,
+        "Prog.ok code prog = true",
+    ));
     let mut text = String::from(
         "import NoCompiler.RV32.Sound.Prog\nimport NoCompiler.RV32.Sound.Sat\nimport NoCompiler.RV32.Image\n",
     );

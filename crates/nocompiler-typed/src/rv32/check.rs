@@ -5,13 +5,12 @@
 //! * [`Ty`]: the type of a point, the registers' value types (a register not listed is any word,
 //!   x0 is `0`) and facts. No flags, no capabilities: the borrowed ranges are the signature's and
 //!   never change, so they are global facts ([`Fn::glob_facts`]) read by every entailment. (Unit
-//!   U18b) A borrowed range may have word fields, the same at every point: the global facts say
-//!   where each lies, a `lw` at one gets the field's type ([`Fn::field_ty`]), no store touches one,
+//!   U18b) A borrowed range may have word fields until forgotten: the global facts say
+//!   where each lies, a `lw` at one gets the field's type ([`Fn::field_ty`]), stores can discard fields,
 //!   and their bytes miss every constant range ([`Fn::fields_ok`]). (Unit U107) An unsigned byte or
 //!   halfword load inside a constant word field gets the corresponding little-endian slice.
-//!   (Unit U22b) A call or tail call
-//!   lends no read-write range that meets a field word ([`Fn::lend_ok`]), so the fields hold after it
-//!   too.
+//!   A returning call may lend overlapping bytes read-write only by forgetting the fields
+//!   when no exit fields are required. Tail calls still require separation.
 //! * [`Fn`]: the record. Points are parcel indices, `pc_of k = entry + 2k`; `types` has an entry
 //!   for the first parcel of each instruction and for no other; `loops` are intervals of points
 //!   with a measure.
@@ -2554,6 +2553,7 @@ impl Fn {
             .filter_map(|b| glob_cap(b).ok())
             .collect();
         // the callee's borrows, instantiated: (base, length, read-write, a global variable)
+        let forget = stk && self.call_drops(s, g, theta)?;
         let mut lent: Vec<(Lin, Lin, bool, Option<Glob>)> = Vec::new();
         for b in &g.borrow {
             if let Ok(x) = glob_cap(b) {
@@ -2587,7 +2587,9 @@ impl Fn {
                 self.show_lin(&ll),
                 if rw { "rw" } else { "ro" }
             );
-            if let Err(m) = self.lends_from_args(s, theta, &bb, &ll, rw, len, fields, &what)? {
+            if let Err(m) =
+                self.lends_from_args(s, theta, &bb, &ll, rw, len, fields, &what, forget)?
+            {
                 // (unit U22c) or from the stack, at a call
                 let Some((c0, n)) = self.stack_range(s, &bb, &ll) else {
                     return Ok(Err(m));
@@ -2613,6 +2615,25 @@ impl Fn {
         self.lend_sep_msg(s, stk, &lent)
     }
 
+    /// Mirrors Lean callDrops. No stack loan can change an argument field.
+    fn call_drops(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<bool> {
+        if self.sig.borrow.iter().any(|b| !b.exit_fields().is_empty()) {
+            return Ok(false);
+        }
+        for b in &g.borrow {
+            if let Ok((base, len, true, _)) = lend_cap(b) {
+                let bb = Self::subst_lin(base, theta)?;
+                let ll = Self::subst_lin(len, theta)?;
+                if self.stack_range(s, &bb, &ll).is_none()
+                    && self.misses_fields(s, &bb, &ll).is_err()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// (Unit U22a, U22b) The range `[bb, bb + ll)` is lent from an argument borrow (`lendsFrom`,
     /// `missesGlobs`, `missesFields`, `fieldsLent`). Err completes "the callee `NAME` ...".
     #[allow(clippy::too_many_arguments)]
@@ -2626,6 +2647,7 @@ impl Fn {
         len: &Lin,
         fields: &BTreeMap<i128, Lin>,
         what: &str,
+        forget: bool,
     ) -> R<Result<(), String>> {
         // this function's argument borrows that hold the range, and whether one is read-write
         let mut held = false;
@@ -2687,7 +2709,7 @@ impl Fn {
                 )));
             }
         }
-        if rw {
+        if rw && !forget {
             if let Err(m) = self.misses_fields(s, bb, ll) {
                 return Ok(Err(format!("{what}, {m}")));
             }
@@ -2890,7 +2912,7 @@ impl Fn {
                     .is_some_and(|f| self.ent(s, &f));
                 if !ok {
                     return Err(format!(
-                        "which is read-write and is not known to miss this function's field word at {} + {off} (a field holds at every point, so a range lent read-write misses every field, unit U22b)",
+                        "which is read-write and is not known to miss this function's field word at {} + {off} (this call must preserve the caller's fields)",
                         self.show_lin(yb)
                     ));
                 }
@@ -3056,7 +3078,7 @@ impl Fn {
     /// (its `out` variables renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, the
     /// exit constraint is a fact, the slots stay but (unit U22c) those a range lent read-write
     /// from the stack meets ([`Fn::kept_slot`]).
-    fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<Ty> {
+    fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst, stk: bool) -> R<Ty> {
         let x = self.fresh_at(s).0;
         let mut rho = theta.clone();
         for (i, y) in g.out_vars.iter().enumerate() {
@@ -3085,7 +3107,7 @@ impl Fn {
             regs,
             facts,
             slots,
-            fields_dropped: s.fields_dropped,
+            fields_dropped: s.fields_dropped || (stk && self.call_drops(s, g, theta)?),
             saved_word: None,
         })
     }
@@ -3113,7 +3135,7 @@ impl Fn {
         let g = &c.sig;
         let theta = self.call_inst(s, g).map_err(bad)?;
         if !side {
-            return self.after_call(s, g, &theta);
+            return self.after_call(s, g, &theta, true);
         }
         Self::callee_sig_ok(g).map_err(|m| {
             bad(format!(
@@ -3192,7 +3214,7 @@ impl Fn {
             )));
         }
         self.call_stack_ok(s, g).map_err(bad)?;
-        self.after_call(s, g, &theta)
+        self.after_call(s, g, &theta, true)
     }
 
     /// The successors of the instruction `d` at point `k` (type `s`) with the types after it
@@ -3647,7 +3669,7 @@ impl Fn {
         })?;
         let mut s0 = s.clone();
         s0.slots.clear();
-        let after = self.after_call(&s0, g, &theta)?;
+        let after = self.after_call(&s0, g, &theta, false)?;
         self.exit_ok(k, &after, Rule::Call, &what).map_err(|r| {
             Reject::at(
                 Rule::Call,

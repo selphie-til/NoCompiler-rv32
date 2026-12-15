@@ -183,7 +183,7 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
       (by rw [hr', hsp0]; exact Nat.le_refl _)) hinreg hprec hn
     (fun b hb x hk => C.callee_fields h hfm1 (fun p hp => absurd hp (by
       rw [← slots_nil h hsp hspv hsp0]; exact List.not_mem_nil)) hb hk)
-  have hkf := C.fields_kept hpar0 hN rfl hfc
+  have hkf := C.fields_kept rfl hpar0 hN rfl hfc
   refine hrun (ιc, F) s' _ hentry hgpre hn hN hX (fun s2 ⟨u, hagu, hds, hm⟩ => hR.ofReach (.done ?_))
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hdone | hds
@@ -205,9 +205,9 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
     rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem' y (hfc y hy).2.1 hxs]
     exact hm y (hkf y hy)
   obtain ⟨hθ1', hθ2'⟩ := Fn.callInst_spec hs hpf ((congrArg (f.callInst · g) (slots_nil h hsp hspv hsp0)).trans hI)
-  have hH := afterCall_holds hpf hgv h0 hok hθ1' hθ2' hag hregs hpost
+  have hH := afterCall_holds (forget := false) hpf hgv h0 hok hθ1' hθ2' hag hregs hpost
     (fun r hr => by rw [hpres r hr, hr'])
-    (fun p hp => absurd hp List.not_mem_nil) hfl2
+    (fun p hp => absurd hp List.not_mem_nil) (by simpa using hfl2)
   refine ⟨by unfold InD; rw [hpc2']; exact he.ret, .inl ⟨hpc2', fun r hr => ?_,
     exit_sound hst hpre hH hexit⟩⟩
   rw [hpres r hr, hr']
