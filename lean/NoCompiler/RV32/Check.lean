@@ -1321,14 +1321,14 @@ def stackBorrow (S : Ty) (θ : Subst) (stk : Bool) (b : Borrow) : Bool :=
   | some x => stk && (f.stackRange S (x.base.subst θ) (x.len.subst θ)).isSome
   | none => false
 
-/-- Two borrows may be lent together if their modes or ranges allow it. A covered global
-    and a range on the caller's live stack are separated by the caller's entry contract. -/
+/-- Two borrows may be lent together if their modes or ranges allow it. The caller's entry contract
+    separates its live stack from every covered global and argument borrow. -/
 def lendApart (S : Ty) (θ : Subst) (stk : Bool) (b b' : Borrow) : Bool :=
   match globCap b, globCap b' with
   | some _, some _ => globApart b b'
   | _, _ =>
-    (globCap b).isSome && f.stackBorrow S θ stk b' ||
-    (globCap b').isSome && f.stackBorrow S θ stk b ||
+    (!f.stackBorrow S θ stk b && f.stackBorrow S θ stk b') ||
+    (!f.stackBorrow S θ stk b' && f.stackBorrow S θ stk b) ||
     match b.cap.kind, b'.cap.kind with
     | .bytes x, .bytes y => (x.mode == .ro && y.mode == .ro) ||
         f.ent S (apart (x.base.subst θ) (x.len.subst θ) (y.base.subst θ) (y.len.subst θ))

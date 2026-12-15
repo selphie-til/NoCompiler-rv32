@@ -149,6 +149,15 @@ example : callerA.lendOk SA [(0, m16)] zeroBSig false = false := by decide +kern
 -- U117: only the live frame can use the stack/global separation at a normal call.
 private def sharedWord := bw (.lit 0x40809050) 4 .rw
 
+-- At a normal call, one range is on the live stack and the other must
+-- come from an entry borrow. lendOk still checks coverage for both.
+private def argWord := bw (.var 1) 4 .rw
+example : callerA.lendApart SA [(0, m16)] true (bw p 4 .ro) argWord = true := by decide +kernel
+example : callerA.lendApart SA [(0, m16)] true argWord (bw p 4 .ro) = true := by decide +kernel
+example : callerA.lendApart SA [(0, m16)] false argWord (bw p 4 .ro) = false := by decide +kernel
+example : callerA.lendApart SA [(0, m16), (1, m16)] true argWord (bw p 4 .ro) = false := by
+  decide +kernel
+
 example : callerA.lendApart SA [(0, m16)] true (bw p 4 .ro) sharedWord = true := by decide +kernel
 example : callerA.lendApart SA [(0, m16)] true sharedWord (bw p 4 .ro) = true := by decide +kernel
 example : callerA.lendApart SA [(0, m16)] false (bw p 4 .ro) sharedWord = false := by decide +kernel

@@ -2740,11 +2740,12 @@ impl Fn {
                     }
                     continue;
                 }
-                let stack_and_global = stk
-                    && ((x.3.is_some() && self.stack_range(s, &y.0, &y.1).is_some())
-                        || (y.3.is_some() && self.stack_range(s, &x.0, &x.1).is_some()));
+                // lendApart: entry capabilities are disjoint from the caller's stack.
+                let on_stack = |b: &(Lin, Lin, bool, Option<Glob>)| {
+                    stk && b.3.is_none() && self.stack_range(s, &b.0, &b.1).is_some()
+                };
                 if (!x.2 && !y.2)
-                    || stack_and_global
+                    || on_stack(x) != on_stack(y)
                     || apart(&x.0, &x.1, &y.0, &y.1).is_some_and(|f| self.ent(s, &f))
                 {
                     continue;

@@ -736,6 +736,23 @@ theorem stackBorrow_mem (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borr
       exact (hmem w lo hi).1
   · cases hs
 
+/-- A successfully lent range outside the stack case comes from the caller's
+    entry capabilities. Their footprints cannot overlap its stack. -/
+theorem nonstack_off_stack (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow}
+    (hb : b ∈ g.borrow) (hs : f.stackBorrow S θ stk b = false)
+    {F : TokFp} {w : Word} (hfp : Cap.fp (IExpr.upd ι θ) F b.cap w) :
+    ¬ (Spec.stackRegion s0 f.sig.stack).mem w := by
+  rcases C.callee.borrow b hb with ⟨x, hx⟩ | ⟨x, hx⟩
+  · exact (C.glob_off_stack hb hx hfp).1
+  rcases C.lent_cases hb hx with harg | ⟨hst, c, n, hr, -⟩
+  · obtain ⟨b', hb', y, hky, -, -, -, -, hw, -⟩ := C.lent harg
+    obtain ⟨-, hk, -⟩ := lendCap_spec hx
+    obtain ⟨r, hm, hmem⟩ := hfp
+    rw [callee_regions C.callee hb hk, List.mem_singleton] at hm
+    subst hm
+    exact ((C.perm.caps b' hb' y hky).2.2 w (Region.mem_of_within hmem hw)).1
+  · simp [Fn.stackBorrow, hx, hst, hr] at hs
+
 theorem lendSep_pairwise {S : Ty} {θ : Subst} {stk : Bool} : ∀ {bs : List Typed.Borrow}, f.lendSep S θ stk bs = true →
     bs.Pairwise fun b b' => f.lendApart S θ stk b b' = true
   | [], _ => List.Pairwise.nil
@@ -789,10 +806,8 @@ theorem apart_sound (C : LendCtx f S θ g ι ιp P s0 stk e) {F : TokFp} {b b' :
     have fp2 : Cap.fp (IExpr.upd ι θ) F b'.cap w :=
       ⟨_, by rw [callee_regions C.callee hb' hk']; exact List.mem_singleton_self _, hm2⟩
     rcases hap with ⟨hg, hs⟩ | ⟨hg, hs⟩ | ⟨h, h'⟩ | h
-    · obtain ⟨z, hz⟩ := Option.isSome_iff_exists.mp hg
-      exact (C.glob_off_stack hb hz fp1).1 (C.stackBorrow_mem hb' hs fp2)
-    · obtain ⟨z, hz⟩ := Option.isSome_iff_exists.mp hg
-      exact (C.glob_off_stack hb' hz fp2).1 (C.stackBorrow_mem hb hs fp1)
+    · exact C.nonstack_off_stack hb (by simpa using hg) fp1 (C.stackBorrow_mem hb' hs fp2)
+    · exact C.nonstack_off_stack hb' (by simpa using hg) fp2 (C.stackBorrow_mem hb hs fp1)
     · rcases hrw with e | e
       · rw [e] at h; cases h
       · rw [e] at h'; cases h'
