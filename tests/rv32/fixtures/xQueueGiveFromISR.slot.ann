@@ -1,0 +1,5 @@
+# Full mutex with no owner. No enqueue or wakeup occurs.
+#: fn xQueueGiveFromISR [q] in a0: int(q)
+#:   borrow q ↦ bytes[68] ro {0: int(0), 8: int(0), 56: int(1), 60: int(1), 64: int(0)}
+#:   where 4 | q, 0x4080905c <= q
+#:   stack 32

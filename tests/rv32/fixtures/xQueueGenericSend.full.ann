@@ -1,0 +1,19 @@
+# Failed nonblocking give of a full mutex.
+#: fn xQueueGenericSend [q] in a0: int(q), a1: int(0), a2: int(0), a3: int(0)
+#:   borrow q ↦ bytes[68] ro {56: int(1), 60: int(1), 64: int(0)}
+#:   where 4 | q, 0x4080905c <= q
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global uxSchedulerSuspended ro
+#:   global xSchedulerRunning ro
+#:   out a0: int(0)
+#:   stack 80
+
+[at .LxQueueGenericSend_16]
+#: inv [] where false decreases 0
+
+[at .LxQueueGenericSend_32]
+#: join
+
+[at .LxQueueGenericSend_4a]
+#: join
