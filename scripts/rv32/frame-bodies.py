@@ -27,6 +27,7 @@ SYMBOLS = (
     "uart_tx_switch",
     "uart_tx_flush",
     "tlsf_check",
+    "multi_heap_aligned_alloc_impl_offs",
     "uart_hal_enable_autobaud",
     "uart_hal_disable_autobaud",
     "uart_hal_txfifo_rst",
