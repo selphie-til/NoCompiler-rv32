@@ -56,6 +56,7 @@ class FirmwareTests(unittest.TestCase):
             (123, 7, "uxListRemove.task"),
             (125, 1, "vListInsert.task"),
             (126, 4, "get_flash_clock_divider.slice"),
+            (127, 2, "__bufio_fill_locked.slice"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"

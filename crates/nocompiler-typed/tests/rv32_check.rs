@@ -4104,6 +4104,57 @@ fn a_call_lends_word_fields() {
 }
 
 #[test]
+fn returning_rw_loan_forgets_the_buffer_pointer() {
+    let caller = "__bufio_fill_locked";
+    let deps = [
+        "__bufio_buffer_allocate_locked.slice",
+        "calloc.default",
+        "heap_caps_malloc_default.default",
+        "heap_caps_malloc.default",
+        "heap_caps_malloc_base.default",
+        "heap_caps_aligned_alloc_base.default",
+        "esp_heap_adjust_alignment_to_hw.default",
+    ]
+    .map(|stem| (stem.split_once('.').unwrap().0, ann(stem)));
+    let check = |image: &[u8], contract: &str| {
+        let mut pairs = vec![(caller, contract)];
+        pairs.extend(deps.iter().map(|(name, text)| (*name, text.as_str())));
+        match check_set(image, &pairs) {
+            Ok(set) => {
+                set.members
+                    .into_iter()
+                    .find(|m| m.record.name == caller)
+                    .unwrap()
+                    .outcome
+                    .rejects
+            }
+            Err((name, Failure::Record { rejects, .. })) if name == caller => rejects,
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    let image = elf();
+    let contract = ann("__bufio_fill_locked.slice");
+    assert!(check(&image, &contract).is_empty());
+    for bad in [
+        mutate(&contract, " -> {}", ""),
+        mutate(&contract, " rw ", " ro "),
+    ] {
+        assert!(
+            check(&image, &bad)
+                .iter()
+                .any(|r| r.rule == Rule::Call && r.offset == Some(12))
+        );
+    }
+    // Replace the result branch and li -1 with lw a0,48(s0). This word was lent
+    // rw. The callee has no postcondition describing its value on return.
+    let reload = patched(&image, 0x42008f64, 0x03042503);
+    let any = mutate(&contract, "out a0: int(-1)", "out a0: int");
+    assert!(check(&reload, &any).is_empty());
+    let stale = mutate(&any, "out a0: int", "out a0: int(0)");
+    assert!(check(&reload, &stale).iter().any(|r| r.rule == Rule::Ret));
+}
+
+#[test]
 fn overwritten_entry_words_are_not_load_facts() {
     let run = |store: u16, load: u16, exit: &str, out: &str| {
         // sw/sb zero, 0(a0); lw/lbu/lhu a0, 0(a0); ret
