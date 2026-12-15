@@ -205,6 +205,8 @@ inductive Form
   | srli (rs1 : Reg) (sh : BitVec 5)
   | srai (rs1 : Reg) (sh : BitVec 5)
   | mulhu (rs1 rs2 : Reg)
+  | div (rs1 rs2 : Reg)
+  | rem (rs1 rs2 : Reg)
   | divu (rs1 rs2 : Reg)
   /-- `rs1 % rs2` unsigned (`rs1` when `rs2` is 0). -/
   | remu (rs1 rs2 : Reg)
@@ -271,9 +273,9 @@ def Instr.effect : Instr → Effect
   | .rop .mulh rd _ _ => .write rd .any
   | .rop .mulhsu rd _ _ => .write rd .any
   | .rop .mulhu rd rs1 rs2 => .write rd (.mulhu rs1 rs2)
-  | .rop .div rd _ _ => .write rd .any
+  | .rop .div rd rs1 rs2 => .write rd (.div rs1 rs2)
   | .rop .divu rd rs1 rs2 => .write rd (.divu rs1 rs2)
-  | .rop .rem rd _ _ => .write rd .any
+  | .rop .rem rd rs1 rs2 => .write rd (.rem rs1 rs2)
   | .rop .remu rd rs1 rs2 => .write rd (.remu rs1 rs2)
   | .branch op rs1 rs2 off => .branch op rs1 rs2 (off.signExtend 32)
   | .jal rd off => if rd = 0 then .jump (off.signExtend 32) else if rd = Reg.ra then .call else .reject
@@ -335,6 +337,14 @@ def Form.ty (S : Ty) : Form → Option IExpr
   | .slt rs1 rs2 =>
     match litOf (S.reg rs1), litOf (S.reg rs2) with
     | some a, some b => some (.lit (evalR .slt (BitVec.ofInt 32 a) (BitVec.ofInt 32 b)).toNat)
+    | _, _ => none
+  | .div rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (rvDiv (BitVec.ofInt 32 a) (BitVec.ofInt 32 b)).toNat)
+    | _, _ => none
+  | .rem rs1 rs2 =>
+    match litOf (S.reg rs1), litOf (S.reg rs2) with
+    | some a, some b => some (.lit (rvRem (BitVec.ofInt 32 a) (BitVec.ofInt 32 b)).toNat)
     | _, _ => none
   | .divu rs1 rs2 =>
     match litOf (S.reg rs1), litOf (S.reg rs2) with

@@ -520,6 +520,8 @@ pub enum Form {
     Srli(u8, u32),
     Srai(u8, u32),
     Mulhu(u8, u8),
+    Div(u8, u8),
+    Rem(u8, u8),
     Divu(u8, u8),
     Sltiu(u8, i32),
     Slti(u8, i32),
@@ -619,7 +621,8 @@ pub fn effect(i: &Instr) -> Effect {
         Instr::ROp(ROp::Mulh | ROp::Mulhsu, rd, _, _) => w(rd, F::Any),
         Instr::ROp(ROp::Mulhu, rd, a, b) => w(rd, F::Mulhu(a.0, b.0)),
         Instr::ROp(ROp::Divu, rd, a, b) => w(rd, F::Divu(a.0, b.0)),
-        Instr::ROp(ROp::Div | ROp::Rem, rd, _, _) => w(rd, F::Any),
+        Instr::ROp(ROp::Div, rd, a, b) => w(rd, F::Div(a.0, b.0)),
+        Instr::ROp(ROp::Rem, rd, a, b) => w(rd, F::Rem(a.0, b.0)),
         Instr::ROp(ROp::Remu, rd, rs1, rs2) => w(rd, F::Remu(rs1.0, rs2.0)),
         Instr::Branch(op, rs1, rs2, off) => Effect::Branch(op, rs1.0, rs2.0, off.signed()),
         Instr::Jal(rd, off) if rd.0 == 0 => Effect::Jump(off.signed()),
@@ -841,6 +844,17 @@ fn form_ty(s: &Ty, f: Form) -> Option<Lin> {
         Form::Slt(a, b) => Some(Lin::konst(i128::from(
             (word_lit(s, a)? as i32) < (word_lit(s, b)? as i32),
         ))),
+        Form::Div(a, b) | Form::Rem(a, b) => {
+            let x = word_lit(s, a)? as i32;
+            let y = word_lit(s, b)? as i32;
+            let result = match (f, y) {
+                (Form::Div(..), 0) => -1,
+                (_, 0) => x,
+                (Form::Div(..), _) => x.wrapping_div(y),
+                _ => x.wrapping_rem(y),
+            };
+            Some(Lin::konst(i128::from(result as u32)))
+        }
         Form::Divu(a, b) => Some(Lin::konst(i128::from(
             word_lit(s, a)?
                 .checked_div(word_lit(s, b)?)
@@ -4387,6 +4401,14 @@ mod tests {
             (Form::Sltu(13, 0), 0),
             (Form::Srai(13, 31), 0xffff_ffff),
             (Form::Ori(12, -16), 0xffff_fff3),
+            (Form::Div(13, 10), 0x8000_0000),
+            (Form::Rem(13, 10), 0),
+            (Form::Div(12, 11), 0xffff_ffff),
+            (Form::Rem(12, 11), 1),
+            (Form::Div(10, 12), 0),
+            (Form::Rem(10, 12), 0xffff_ffff),
+            (Form::Div(12, 0), 0xffff_ffff),
+            (Form::Rem(12, 0), 3),
             (Form::Divu(10, 12), 0x5555_5555),
             (Form::Remu(10, 12), 0),
             (Form::Divu(12, 0), 0xffff_ffff),

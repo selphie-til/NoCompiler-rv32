@@ -35,8 +35,7 @@ def v30 : IExpr := .var 30
 /-- The instructions that write an unknown word: no rule gives their result a relation. -/
 def anyWord : List Instr :=
   [.rop .xor 10 11 12, .rop .sra 10 11 12,
-   .rop .mulh 10 11 12, .rop .mulhsu 10 11 12, .rop .div 10 11 12,
-   .rop .rem 10 11 12]
+   .rop .mulh 10 11 12, .rop .mulhsu 10 11 12]
 
 example : anyWord.all (fun i => decide (∃ rd, i.effect = .write rd .any)) = true := by decide
 
@@ -58,6 +57,8 @@ def ruleTable : List (Instr × Effect) :=
    (.rop .and 10 11 12, .write 10 (.and 11 12)),
    (.rop .or 10 11 12, .write 10 (.or 11 12)),
    (.rop .mul 10 11 12, .write 10 (.mul 11 12)),
+   (.rop .div 10 11 12, .write 10 (.div 11 12)),
+   (.rop .rem 10 11 12, .write 10 (.rem 11 12)),
    (.rop .divu 10 11 12, .write 10 (.divu 11 12)),
    (.rop .mulhu 10 11 12, .write 10 (.mulhu 11 12)),
    (.rop .remu 10 11 12, .write 10 (.remu 11 12))]
@@ -100,6 +101,9 @@ example : (Form.sltu 15 0).tyx (withA5 0x80000000) 30 = (.lit 0, []) := by decid
 example : (Form.srai 15 31#5).tyx (withA5 0x80000000) 30 = (.lit 0xffffffff, []) := by
   decide +kernel
 example : (Form.ori 15 (-16#12)).tyx (withA5 3) 30 = (.lit 0xfffffff3, []) := by decide +kernel
+example : (Form.div 15 0).tyx (withA5 26) 30 = (.lit 0xffffffff, []) := by decide +kernel
+example : (Form.rem 15 0).tyx (withA5 (-1)) 30 = (.lit 0xffffffff, []) := by decide +kernel
+example : (Form.div 15 10).tyx (withA5 26) 30 = (v30, wordFacts 30) := by decide +kernel
 example : (Form.divu 15 0).tyx (withA5 26) 30 = (.lit 0xffffffff, []) := by decide +kernel
 example : (Form.remu 15 0).tyx (withA5 26) 30 = (.lit 26, []) := by decide +kernel
 example : (Form.divu 15 15).tyx (withA5 26) 30 = (.lit 1, []) := by decide +kernel

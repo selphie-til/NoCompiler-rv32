@@ -130,6 +130,8 @@ def Form.Writes (form : Form) (s : State) (v : Word) : Prop :=
   | .srli rs1 sh => v = s.reg rs1 >>> sh.toNat
   | .srai rs1 sh => v = evalSh .srai (s.reg rs1) sh.toNat
   | .mulhu rs1 rs2 => v = evalR .mulhu (s.reg rs1) (s.reg rs2)
+  | .div rs1 rs2 => v = rvDiv (s.reg rs1) (s.reg rs2)
+  | .rem rs1 rs2 => v = rvRem (s.reg rs1) (s.reg rs2)
   | .divu rs1 rs2 => v = rvDivu (s.reg rs1) (s.reg rs2)
   | .remu rs1 rs2 => v = rvRemu (s.reg rs1) (s.reg rs2)
   | .sltiu rs1 imm => v = bool32 ((s.reg rs1).ult (imm.signExtend 32))
@@ -279,7 +281,7 @@ theorem Form.ty_sound {S : Ty} {s : State} {ι : Val}
     rw [hv, reg_eq_of_litOf hr hc]
     simp only [HasInt, IExpr.eval_lit]
   | and rs1 rs2 | or rs1 rs2 | sltu rs1 rs2 | slt rs1 rs2 | mulhu rs1 rs2
-  | divu rs1 rs2 | remu rs1 rs2 =>
+  | div rs1 rs2 | rem rs1 rs2 | divu rs1 rs2 | remu rs1 rs2 =>
     simp only [Form.ty] at he
     split at he
     · rename_i a b ha hb
@@ -588,6 +590,6 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
     | sll _ _ => exact ⟨_, any_sound ι x v⟩
     | mul _ _ => exact ⟨_, any_sound ι x v⟩
     | xori _ _ => exact ⟨_, any_sound ι x v⟩
-    | or _ _ | ori _ _ | srai _ _ | mulhu _ _ | divu _ _ | any => exact ⟨_, any_sound ι x v⟩
+    | or _ _ | ori _ _ | srai _ _ | mulhu _ _ | div _ _ | rem _ _ | divu _ _ | any => exact ⟨_, any_sound ι x v⟩
 
 end NoCompiler.RV32
