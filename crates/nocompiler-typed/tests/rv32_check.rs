@@ -4582,3 +4582,49 @@ fn internal_auipc_jalr_is_not_a_batch_dependency() {
     };
     assert!(nocompiler_typed::rv32::call_targets(&code).is_empty());
 }
+
+#[test]
+fn writable_depth_requires_the_entry_value_and_forgets_it_at_normal_and_tail_calls() {
+    let mut fns = vec![
+        (
+            "__retarget_lock_release_recursive",
+            ann("__retarget_lock_release_recursive.depth"),
+        ),
+        (
+            "_lock_release_recursive",
+            ann("_lock_release_recursive.depth"),
+        ),
+        ("lock_release_generic", ann("lock_release_generic.depth")),
+        (
+            "xQueueGiveMutexRecursive",
+            ann("xQueueGiveMutexRecursive.depth"),
+        ),
+        (
+            "xTaskGetCurrentTaskHandle",
+            ann("xTaskGetCurrentTaskHandle.task"),
+        ),
+    ];
+    fns.extend(named(&["xTaskGetSchedulerState", "check_lock_nonzero"]));
+    assert!(
+        set_of(&fns)
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    for (index, offset) in [(0, 0xa), (1, 2), (2, 0x46)] {
+        let mut subset = fns[index..].to_vec();
+        for (from, to) in [
+            ("int(2)", "int(3)"),
+            ("rw {0: int(2)} -> {}", "rw {0: int(2)}"),
+            ("rw {0: int(2)}", "ro {0: int(2)}"),
+        ] {
+            subset[0].1 = mutate(&fns[index].1, from, to);
+            let (name, rule, pc, _) = set_refused(&subset);
+            assert_eq!(
+                (name.as_str(), rule, pc),
+                (fns[index].0, Rule::Call, Some(offset))
+            );
+        }
+    }
+}

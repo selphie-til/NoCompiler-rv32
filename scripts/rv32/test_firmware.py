@@ -59,6 +59,7 @@ class FirmwareTests(unittest.TestCase):
             (127, 2, "__bufio_fill_locked.slice"),
             (128, 4, "tlsf_check_pool_impl.zero"),
             (129, 5, "_lock_try_acquire.empty"),
+            (131, 1, "__retarget_lock_release_recursive.depth"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"
