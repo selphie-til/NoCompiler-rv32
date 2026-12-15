@@ -1,0 +1,12 @@
+# Copy a four-byte item to the back of a queue with its write cursor at q+84.
+# The source is aligned and separate from the queue. The caller grants exclusive
+# access to the cursor, item count and destination. No byte equality is claimed.
+#: fn prvCopyDataToQueue [q, src]
+#:   in a0: int(q), a1: int(src), a2: int(0)
+#:   borrow q ↦ bytes[16] rw {4: int(q + 84)} -> {}, q + 56 ↦ bytes[4] rw, q + 64 ↦ bytes[4] ro {0: int(4)} -> {}, q + 84 ↦ bytes[4] rw, src ↦ bytes[4] ro
+#:   where 4 | q, 4 | src, q + 88 < 4294967296, src + 4 < 4294967296
+#:   where src + 4 ≤ q ∨ q + 88 ≤ src
+#:   out a0: int(0)
+#:   stack 16
+[at .LprvCopyDataToQueue_18]
+#: join

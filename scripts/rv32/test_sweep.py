@@ -18,6 +18,7 @@ class ImageTests(unittest.TestCase):
             ("memcpy.elf-sha256", "memcpy"),
             ("spi_flash_hal_init.flash", "spi_flash_hal_init"),
             ("prvNotifyQueueSetContainer.sched", "prvNotifyQueueSetContainer"),
+            ("prvCopyDataToQueue.queue", "prvCopyDataToQueue"),
             ("__ultoa_invert.digit", "__ultoa_invert"),
         ]:
             self.assertEqual(symbol(case), expected)
