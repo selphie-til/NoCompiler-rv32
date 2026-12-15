@@ -1,0 +1,14 @@
+# Nonblocking attempt on an initialized, unavailable recursive lock.
+# Both the handle and the token count must remain stable throughout.
+#: fn _lock_try_acquire_recursive [p,q] in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(q)}, q + 8 ↦ bytes[4] ro, q + 12 ↦ bytes[4] rw, q + 56 ↦ bytes[12] ro {0: int(0), 8: int(0)}
+#:   where 16 | p + 4, 16 | q + 8, 0x40809100 <= q
+#:   where p + 4 ≤ 0x4080901c ∨ 0x40809020 ≤ p
+#:   where p + 4 ≤ 0x4080904c ∨ 0x40809050 ≤ p
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global pxCurrentTCBs ro
+#:   out a0: int
+#:   stack 176

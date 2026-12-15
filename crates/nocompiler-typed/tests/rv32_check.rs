@@ -790,6 +790,58 @@ fn stack_slot_misses_globals_but_has_no_fixed_order_relative_to_them() {
 }
 
 #[test]
+fn stack_handle_and_argument_counter_require_separate_valid_loans() {
+    let root = "__retarget_lock_try_acquire_recursive";
+    let mut fns = vec![
+        (root, ann("__retarget_lock_try_acquire_recursive.slot")),
+        (
+            "_lock_try_acquire_recursive",
+            ann("_lock_try_acquire_recursive.port"),
+        ),
+        ("lock_acquire_generic", ann("lock_acquire_generic.task")),
+        (
+            "xQueueTakeMutexRecursive",
+            ann("xQueueTakeMutexRecursive.slot"),
+        ),
+        ("xQueueSemaphoreTake", ann("xQueueSemaphoreTake.slot")),
+        (
+            "xTaskGetCurrentTaskHandle",
+            ann("xTaskGetCurrentTaskHandle.task"),
+        ),
+    ];
+    fns.extend(named(&[
+        "check_lock_nonzero",
+        "xTaskGetSchedulerState",
+        "vPortEnterCritical",
+        "vPortExitCritical",
+        "vPortClearInterruptMaskFromISR",
+    ]));
+    assert!(
+        set_of(&fns)
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    let original = fns[0].1.clone();
+    for (from, to) in [
+        ("bytes[4] rw", "bytes[4] ro"),
+        ("bytes[4] rw", "bytes[3] rw"),
+        (
+            "56 ↦ bytes[12] ro {0: int(0)",
+            "56 ↦ bytes[12] ro {0: int(1)",
+        ),
+    ] {
+        fns[0].1 = mutate(&original, from, to);
+        let (name, rule, offset, _) = set_refused(&fns);
+        assert_eq!(
+            (name.as_str(), rule, offset),
+            (root, Rule::Call, Some(0x26))
+        );
+    }
+}
+
+#[test]
 fn interrupt_descriptor_needs_the_last_word() {
     let root = "is_vect_desc_usable.constprop.0";
     let mut fns = named(&["esp_cpu_intr_get_desc", "intr_handler_get"]);

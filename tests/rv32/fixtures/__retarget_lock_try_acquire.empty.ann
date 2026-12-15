@@ -1,0 +1,13 @@
+# Nonblocking attempt on an initialized, unavailable normal lock.
+# Both the handle and the token count must remain stable throughout.
+#: fn __retarget_lock_try_acquire [q] in a0: int(q)
+#:   borrow q ↦ bytes[68] ro {0: int(0), 56: int(0), 64: int(0)}
+#:   where 4 | q, 0x4080905c <= q
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global port_xSchedulerRunning rw
+#:   global xPortSwitchFlag rw
+#:   out a0: int
+#:   stack 176
