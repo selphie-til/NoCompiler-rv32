@@ -517,3 +517,8 @@ psa_remove_key_data_from_memory.empty proved
 xQueueGiveMutexRecursive.task proved xTaskGetCurrentTaskHandle.task
 __bufio_get.slice proved __bufio_setdir_locked.slice
 vListInsert.task proved
+panic_print_str.empty proved
+__bufio_buffer_allocate_locked.slice proved calloc.default heap_caps_malloc_default.default heap_caps_malloc.default heap_caps_malloc_base.default heap_caps_aligned_alloc_base.default esp_heap_adjust_alignment_to_hw.default
+is_vect_desc_usable.constprop.0.slice proved esp_cpu_intr_get_desc intr_handler_get
+div.slice.rom proved
+get_flash_clock_divider.slice proved div.slice.rom __call_div

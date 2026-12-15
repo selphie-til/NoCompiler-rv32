@@ -790,6 +790,47 @@ fn stack_slot_misses_globals_but_has_no_fixed_order_relative_to_them() {
 }
 
 #[test]
+fn interrupt_descriptor_needs_the_last_word() {
+    let root = "is_vect_desc_usable.constprop.0";
+    let mut fns = named(&["esp_cpu_intr_get_desc", "intr_handler_get"]);
+    fns.push((root, ann("is_vect_desc_usable.constprop.0.slice")));
+    assert!(
+        set_of(&fns)
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    fns[2].1 = mutate(&fns[2].1, "bytes[16]", "bytes[15]");
+    let (name, rule, offset, _) = set_refused(&fns);
+    assert_eq!(
+        (name.as_str(), rule, offset),
+        (root, Rule::Load, Some(0x22))
+    );
+}
+
+#[test]
+fn exact_clock_division_checks_the_rom_remainder() {
+    let caller = ann("get_flash_clock_divider.slice");
+    let div = ann("div.slice.rom");
+    let set = with_rom(
+        &elf(),
+        &[("get_flash_clock_divider", &caller), ("div", &div)],
+        &[],
+    )
+    .unwrap();
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    let wrong = mutate(&div, "a1: int(0)", "a1: int(1)");
+    let refused = with_rom(&elf(), &[("div", &wrong)], &[]).unwrap();
+    assert!(
+        refused
+            .members
+            .iter()
+            .any(|m| m.outcome.rejects.iter().any(|r| r.rule == Rule::Ret))
+    );
+}
+
+#[test]
 fn pow5_table_copy_needs_all_four_output_words() {
     for name in ["__double_computePow5", "__double_computeInvPow5"] {
         let text = ann(&format!("{name}.digit"));

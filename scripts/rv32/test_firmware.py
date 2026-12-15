@@ -45,44 +45,29 @@ class FirmwareTests(unittest.TestCase):
     @patch("sweep.run", return_value=("checked", ""))
     def test_carried_contracts_are_rechecked_and_not_counted_twice(self, run):
         import csv
-        with (sweep.ROOT / "docs/rv32/u106-firmware.tsv").open(encoding="utf8", newline="") as f:
-            names = {r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")}
-        seen = {}
+        names, seen = {}, {}
         sets = sweep.cases()
-        include_ledger(sets, names, seen, 106, 10, "nc")
-        self.assertEqual(len(seen), 10)
-        with self.assertRaisesRegex(ValueError, "already counted"):
-            plan(["heap_caps_malloc.port"], sets, names, seen)
-
-        with (sweep.ROOT / "docs/rv32/u113-firmware.tsv").open(encoding="utf8", newline="") as f:
-            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
-        include_ledger(sets, names, seen, 113, 19, "nc")
-        self.assertEqual(len(seen), 29)
-        with self.assertRaisesRegex(ValueError, "already counted"):
-            plan(["regdma_link_get_instance.mode"], sets, names, seen)
-
-        with (sweep.ROOT / "docs/rv32/u116-firmware.tsv").open(encoding="utf8", newline="") as f:
-            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
-        include_ledger(sets, names, seen, 116, 11, "nc")
-        self.assertEqual(len(seen), 40)
-        with self.assertRaisesRegex(ValueError, "already counted"):
-            plan(["xQueueSemaphoreTake.empty"], sets, names, seen)
-
-        with (sweep.ROOT / "docs/rv32/u118-firmware.tsv").open(encoding="utf8", newline="") as f:
-            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
-        include_ledger(sets, names, seen, 118, 5, "nc")
-        self.assertEqual(len(seen), 45)
-        with self.assertRaisesRegex(ValueError, "already counted"):
-            plan(["strcmp.empty"], sets, names, seen)
-
-        with (sweep.ROOT / "docs/rv32/u123-firmware.tsv").open(encoding="utf8", newline="") as f:
-            names.update({r["function"]: [int(r["entry"], 16)] for r in csv.DictReader(f, delimiter="\t")})
-        include_ledger(sets, names, seen, 123, 7, "nc")
-        self.assertEqual(len(seen), 52)
-        with self.assertRaisesRegex(ValueError, "already counted"):
-            plan(["uxListRemove.task"], sets, names, seen)
-
-        self.assertEqual(run.call_count, 52)
+        total = 0
+        for unit, count, duplicate in [
+            (106, 10, "heap_caps_malloc.port"),
+            (113, 19, "regdma_link_get_instance.mode"),
+            (116, 11, "xQueueSemaphoreTake.empty"),
+            (118, 5, "strcmp.empty"),
+            (123, 7, "uxListRemove.task"),
+            (125, 1, "vListInsert.task"),
+            (126, 4, "get_flash_clock_divider.slice"),
+        ]:
+            with self.subTest(unit=unit):
+                ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"
+                with ledger.open(encoding="utf8", newline="") as f:
+                    names.update({r["function"]: [int(r["entry"], 16)]
+                                  for r in csv.DictReader(f, delimiter="\t")})
+                include_ledger(sets, names, seen, unit, count, "nc")
+                total += count
+                self.assertEqual(len(seen), total)
+                with self.assertRaisesRegex(ValueError, "already counted"):
+                    plan([duplicate], sets, names, seen)
+        self.assertEqual(run.call_count, total)
         run.return_value = ("FAIL", "rejected")
         with self.assertRaisesRegex(ValueError, "U116 regression"):
             include_ledger(sets, names, {}, 116, 11, "nc")

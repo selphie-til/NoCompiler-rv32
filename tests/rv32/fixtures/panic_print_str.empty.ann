@@ -1,0 +1,5 @@
+# An aligned empty string with four readable zero bytes. No console output.
+#: fn panic_print_str [p] in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p
+#:   stack 16
