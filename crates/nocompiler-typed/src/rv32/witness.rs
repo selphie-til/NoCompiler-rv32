@@ -207,6 +207,26 @@ fn model(facts: &[Formula], vars: &[Var]) -> Option<Val> {
     Some(v)
 }
 
+/// Many code segments can exhaust the symbolic search even for two parameters.
+/// Try the same small candidates directly, at most SMALL.len() squared valuations.
+/// Every constraint must evaluate successfully, including all image exclusions.
+fn small_model(facts: &[Formula], vars: &[Var]) -> Option<Val> {
+    if vars.len() > 2 {
+        return None;
+    }
+    for mut index in 0..SMALL.len().pow(vars.len() as u32) {
+        let mut v = Val::new();
+        for x in vars {
+            v.insert(x.0, SMALL[index % SMALL.len()]);
+            index /= SMALL.len();
+        }
+        if facts.iter().all(|f| holds(f, &v) == Some(true)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// The segments of an image, each `(base, bytes)`: what `Protected` is about, one segment at a
 /// time (`Code` is a list of segments in Lean; a single function's image has one).
 fn segments(image: &Image) -> Vec<(i128, i128)> {
@@ -498,7 +518,9 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
         g.vars(&mut vars);
     }
     let vars: Vec<Var> = vars.into_iter().collect();
-    let v = model(&facts, &vars).ok_or_else(|| none("no value found for the parameters"))?;
+    let v = model(&facts, &vars)
+        .or_else(|| small_model(&facts, &vars))
+        .ok_or_else(|| none("no value found for the parameters"))?;
     // ra: the end of the function's own code if that is outside the whole region, else the end of
     // another segment, else the first address after all of them
     let mut ras = Vec::new();
@@ -565,4 +587,21 @@ pub fn find_in(f: &Fn, image: &Image) -> Result<Witness, String> {
         }
     }
     Err(none(&last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_search_checks_both_parameters_and_all_exclusions() {
+        let x = Var(0);
+        let y = Var(1);
+        let mut facts = vec![is(x, 12).unwrap(), is(y, 1 << 31).unwrap()];
+        let v = small_model(&facts, &[x, y]).unwrap();
+        assert_eq!((v[&0], v[&1]), (12, 1 << 31));
+        facts.push(at_most(y, 4096).unwrap());
+        assert!(small_model(&facts, &[x, y]).is_none());
+        assert!(small_model(&[], &[x, y, Var(2)]).is_none());
+    }
 }
