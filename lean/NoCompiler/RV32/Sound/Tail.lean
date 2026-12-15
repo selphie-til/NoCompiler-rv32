@@ -8,8 +8,8 @@ sp, gp, tp and s0 to s11 back at their entry values too. The callee returns to t
 caller with the callee-saved registers as they were at the jump, so as at this function's entry, and
 with its exit conditions, from which `exitOk` derives this function's: the callee's return is this
 function's (`Spec.Done`). (Units U15b, U22a) The callee's borrows are lent as at a call (`Fn.lendOk`,
-`LendCtx.enter`); (unit U22b) so are fields: the callee's hold on entry, and this function's still hold
-when the callee returns, for the exit (`LendCtx.callee_fields`, `LendCtx.fields_kept`). (Unit U22c) No
+`LendCtx.enter`); (unit U22b) so are fields: the callee's hold on entry, and only fields kept by the loan must hold
+when the callee returns (`LendCtx.callee_fields`, `LendCtx.fields_kept`). (Unit U22c) No
 range of the stack is lent at a tail call (`lendOk` with `stk` false): at the jump sp is back at the
 entry sp, so there is no slot (`slots_nil`), and the caller's frame is gone when the callee runs.
 -/
@@ -183,7 +183,6 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
       (by rw [hr', hsp0]; exact Nat.le_refl _)) hinreg hprec hn
     (fun b hb x hk => C.callee_fields h hfm1 (fun p hp => absurd hp (by
       rw [← slots_nil h hsp hspv hsp0]; exact List.not_mem_nil)) hb hk)
-  have hkf := C.fields_kept rfl hpar0 hN rfl hfc
   refine hrun (ιc, F) s' _ hentry hgpre hn hN hX (fun s2 ⟨u, hagu, hds, hm⟩ => hR.ofReach (.done ?_))
   -- (unit U20c) the callee reaches one of its stops: one of this function's, outside `D`
   rcases hds with hdone | hds
@@ -199,15 +198,19 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   -- the type after the callee returns, without the slots, describes `s2`
   have h0 : Holds f (f.entryVal ιp s0) { S with slots := [] } s ι :=
     h.slots_sub rfl rfl rfl rfl (fun p hp => absurd hp List.not_mem_nil)
-  -- (unit U22b) the fields: the callee wrote none of their bytes (`fields_kept`)
-  have hfl2 : S.fieldsDropped = false → f.FieldsHold (f.entryVal ιp s0) s2.mem := fun hkeep => (h.fields hkeep).frame fun y hy => by
+  -- Only a tail call that retains the entry fields must preserve their bytes.
+  have hfl2 : (S.fieldsDropped || f.callDrops S θ g) = false → f.FieldsHold (f.entryVal ιp s0) s2.mem := by
+    intro hkeep
+    simp only [Bool.or_eq_false_iff] at hkeep
+    have hkf := C.fields_kept hkeep.2 hpar0 hN rfl hfc
+    refine (h.fields hkeep.1).frame fun y hy => ?_
     have hxs := (hfc y hy).2.2
     rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem' y (hfc y hy).2.1 hxs]
     exact hm y (hkf y hy)
   obtain ⟨hθ1', hθ2'⟩ := Fn.callInst_spec hs hpf ((congrArg (f.callInst · g) (slots_nil h hsp hspv hsp0)).trans hI)
-  have hH := afterCall_holds (forget := false) hpf hgv h0 hok hθ1' hθ2' hag hregs hpost
+  have hH := afterCall_holds (forget := f.callDrops S θ g) hpf hgv h0 hok hθ1' hθ2' hag hregs hpost
     (fun r hr => by rw [hpres r hr, hr'])
-    (fun p hp => absurd hp List.not_mem_nil) (by simpa using hfl2)
+    (fun p hp => absurd hp List.not_mem_nil) hfl2
   refine ⟨by unfold InD; rw [hpc2']; exact he.ret, .inl ⟨hpc2', fun r hr => ?_,
     exit_sound hst hpre hH hexit⟩⟩
   rw [hpres r hr, hr']

@@ -81,7 +81,7 @@ docs/rv32/u22-callee-cap-design.md (L1)) A callee may borrow a range over its pa
 it lies inside that borrow, which is read-write if the callee's is, and misses this function's global
 variables (`missesGlobs`), and the callee's borrows may be lent together (`lendSep`); all of it is
 `lendOk`. Nothing of the lent bytes is recorded, so a range lent read-write holds any value after the
-call, as a borrowed range always does here. (Unit U22b, (L2)) A range lent read-only may have word
+call, as a borrowed range always does here. (Unit U22b, (L2)) A lent range may have word
 fields: a parameter that no `in` register gives is the type of this function's field at the address
 of the callee's field of type `int(y)` (`fieldInst`, not trusted), each field of the callee is a field
 of this function at the same address with an equal type (`fieldsLent`), and a range lent read-write
@@ -1171,15 +1171,14 @@ def globApart (b b' : Borrow) : Bool :=
 
 /-- (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)) A borrow a callee may be lent from an
     argument borrow of its caller: an unguarded byte range that is not a constant range (a global
-    variable is `globCap`), not on the heap, and without fields or (unit U22b, (L2)) read-only with
-    word fields only, whose exit fields are none or the entry ones (as the syntax writes a borrow
-    without `->`). The result is its byte range. -/
+    variable is `globCap`), not on the heap, and with at most word fields. Writable loans
+    require empty exit fields. Read-only loans may also preserve their entry fields. -/
 def lendCap (b : Borrow) : Option BytesCap :=
   if b.cap.guard == .tt && !Cap.constRange b.cap then
     match b.cap.kind with
     | .bytes x =>
       if !x.heap && (b.outFields.isEmpty || b.outFields == x.fields) &&
-          (x.fields.isEmpty || (x.mode == .ro && x.fields.all fun fl => !fl.byte)) then
+          (x.fields.isEmpty || ((x.mode == .ro || b.outFields.isEmpty) && x.fields.all fun fl => !fl.byte)) then
         some x
       else none
     | .token _ => none
@@ -1339,7 +1338,7 @@ def lendSep (S : Ty) (θ : Subst) (stk : Bool) : List Borrow → Bool
   | [] => true
   | b :: bs => bs.all (f.lendApart S θ stk b) && lendSep S θ stk bs
 
-/-- At a returning call, forget all field values if an argument loan may write a field.
+/-- At an ordinary or tail call, forget all field values if an argument loan may write a field.
     A stack loan is already separate. No promised exit field may be lost. -/
 def callDrops (S : Ty) (θ : Subst) (g : Sig) : Bool :=
   f.sig.borrow.all (fun b => b.outFields.isEmpty) &&
@@ -1354,7 +1353,7 @@ def callDrops (S : Ty) (θ : Subst) (g : Sig) : Bool :=
     may be lent (`lendCap`) lies inside an argument borrow of this function of the same or a
     stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`); (unit
     U22b) a range lent read-write misses the fields or the return forgets them (U127), and the
-    fields of a range lent read-only are this function's (`fieldsLent`); or (unit U22c), at a call
+    fields of a lent range are this function's (`fieldsLent`); or (unit U22c), at a call
     (`stk`), the range is lent from this function's stack (`lendsStack`); and its borrows may be lent
     together (`lendSep`). -/
 def lendOk (S : Ty) (θ : Subst) (g : Sig) (stk : Bool) : Bool :=
@@ -1364,7 +1363,7 @@ def lendOk (S : Ty) (θ : Subst) (g : Sig) (stk : Bool) : Bool :=
     | none, some x =>
       (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || f.callDrops S θ g) &&
         f.fieldsLent S θ x) ||
       (stk && f.lendsStack S θ x)
     | none, none => false) &&
@@ -1658,7 +1657,7 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
             | some e => f.entEq S e (p.2.subst θ)
             | none => false) &&
           f.ent S (g.pre.subst θ) && f.keptOk S &&
-          f.exitOk (f.afterCall { S with slots := [] } g θ)
+          f.exitOk (f.afterCall { S with slots := [] } g θ (f.callDrops S θ g))
 
 /-- (unit U20b, docs/rv32/u20-noreturn-design.md) A call or jump to a stop: `jal` or `jalr` that
     links ra or nothing, to a known address (`callTarget`) of `stops`, even, outside the function's

@@ -1223,8 +1223,8 @@ type Lent<'a> = (&'a Lin, &'a Lin, bool, &'a BTreeMap<i128, Lin>);
 
 /// `lendCap` (unit U22a, docs/rv32/u22-callee-cap-design.md (L1)): a borrow a callee may be lent
 /// from an argument borrow of its caller, an unguarded byte range that is not a constant range (a
-/// global variable is [`glob_cap`]), not on the heap, without fields or (unit U22b, (L2)) read-only
-/// with word fields only, whose exit fields are none or the entry ones (a borrow without `->`).
+/// global variable is [`glob_cap`]), not on the heap. Word fields may be lent read-only
+/// or read-write. A writable loan must have no exit fields.
 /// Err says what it is not.
 fn lend_cap(b: &crate::sig::SigCap) -> Result<Lent<'_>, String> {
     if b.guard != Formula::True {
@@ -1254,9 +1254,9 @@ fn lend_cap(b: &crate::sig::SigCap) -> Result<Lent<'_>, String> {
     if !u8s.is_empty() {
         return Err("it has byte (`u8`) fields".into());
     }
-    if !fields.is_empty() && *mode == Mode::Rw {
+    if !out.is_empty() && *mode == Mode::Rw {
         return Err(
-            "it is read-write and has fields (a range with fields is lent read-only only, unit U22b)"
+            "it is read-write and has fields promised at exit (use an empty exit field map for a writable loan)"
                 .into(),
         );
     }
@@ -2485,7 +2485,7 @@ impl Fn {
                     lm
                 };
                 return Err(format!(
-                    "it borrows a range that is neither a global variable nor a range a caller can lend ({m}); a callee may borrow global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers) and, unit U22a, unguarded ranges that are not on the heap, without fields or (unit U22b) read-only with word fields"
+                    "it borrows a range that is neither a global variable nor a range a caller can lend ({m}); a callee may borrow global variables (`global SYM ro|rw`, or `borrow ADDR ↦ bytes[N] ro|rw` with numbers) and, unit U22a, unguarded ranges that are not on the heap, with word fields only (writable loans require empty exit fields)"
                 ));
             }
         }
@@ -2539,7 +2539,7 @@ impl Fn {
     /// may be lent lies, instantiated, inside an argument borrow of this function of the same or a
     /// stronger mode (`lendsFrom`) and misses this function's global variables (`missesGlobs`);
     /// (unit U22b) a range lent read-write misses this function's field words (`missesFields`), and
-    /// each field of a range lent read-only is this function's field at the same address
+    /// each lent field matches this function's field at the same address
     /// (`fieldsLent`); or (unit U22c), at a call (`stk`), the range is lent from this function's
     /// stack ([`Fn::stack_range`], [`Fn::stack_fields_lent`]) and the callee is not seen to keep
     /// its address (`Callee::keeps`, a heuristic outside the theorem); and its borrows may be lent
@@ -2553,7 +2553,7 @@ impl Fn {
             .filter_map(|b| glob_cap(b).ok())
             .collect();
         // the callee's borrows, instantiated: (base, length, read-write, a global variable)
-        let forget = stk && self.call_drops(s, g, theta)?;
+        let forget = self.call_drops(s, g, theta)?;
         let mut lent: Vec<(Lin, Lin, bool, Option<Glob>)> = Vec::new();
         for b in &g.borrow {
             if let Ok(x) = glob_cap(b) {
@@ -3079,7 +3079,7 @@ impl Fn {
     /// (its `out` variables renamed to fresh ones), sp, gp, tp and s0 to s11 keep theirs, the
     /// exit constraint is a fact, the slots stay but (unit U22c) those a range lent read-write
     /// from the stack meets ([`Fn::kept_slot`]).
-    fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst, stk: bool) -> R<Ty> {
+    fn after_call(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<Ty> {
         let x = self.fresh_at(s).0;
         let mut rho = theta.clone();
         for (i, y) in g.out_vars.iter().enumerate() {
@@ -3108,7 +3108,7 @@ impl Fn {
             regs,
             facts,
             slots,
-            fields_dropped: s.fields_dropped || (stk && self.call_drops(s, g, theta)?),
+            fields_dropped: s.fields_dropped || self.call_drops(s, g, theta)?,
             saved_word: None,
         })
     }
@@ -3136,7 +3136,7 @@ impl Fn {
         let g = &c.sig;
         let theta = self.call_inst(s, g).map_err(bad)?;
         if !side {
-            return self.after_call(s, g, &theta, true);
+            return self.after_call(s, g, &theta);
         }
         Self::callee_sig_ok(g).map_err(|m| {
             bad(format!(
@@ -3215,7 +3215,7 @@ impl Fn {
             )));
         }
         self.call_stack_ok(s, g).map_err(bad)?;
-        self.after_call(s, g, &theta, true)
+        self.after_call(s, g, &theta)
     }
 
     /// The successors of the instruction `d` at point `k` (type `s`) with the types after it
@@ -3670,7 +3670,7 @@ impl Fn {
         })?;
         let mut s0 = s.clone();
         s0.slots.clear();
-        let after = self.after_call(&s0, g, &theta, false)?;
+        let after = self.after_call(&s0, g, &theta)?;
         self.exit_ok(k, &after, Rule::Call, &what).map_err(|r| {
             Reject::at(
                 Rule::Call,

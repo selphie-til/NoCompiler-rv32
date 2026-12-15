@@ -252,4 +252,22 @@ example : (fsWith []).check TypedTests.RV32Tail.code = true := by decide +kernel
 example : (fsWith [{ off := 0, ty := .lit 7 }]).check TypedTests.RV32Tail.code = true := by
   decide +kernel
 
+/-- A mutable recursion counter has an entry value but no promised exit value. -/
+def depthSig (n : Int) (keep : Bool := false) : Sig :=
+  let x : BytesCap := { base := c, len := .lit 4, mode := .rw, fields := [{off := 0, ty := .lit n}] }
+  { params := [0], inRegs := [(a0, c)], pre := .dvd 4 c,
+    borrow := [{ cap := {kind := .bytes x}, outFields := if keep then x.fields else [] }] }
+
+def depthFn := chaseFn (depthSig 2)
+def depthTy : Ty := { T0 with facts := [.dvd 4 c] }
+
+example : depthFn.lendOk depthTy [] (depthSig 2) true = true := by decide +kernel
+example : depthFn.lendOk depthTy [] (depthSig 2) false = true := by decide +kernel
+example : depthFn.lendOk depthTy [] (depthSig 3) false = false := by decide +kernel
+example : depthFn.lendOk depthTy [] (depthSig 2 true) false = false := by decide +kernel
+example : (chaseFn (depthSig 2 true)).lendOk depthTy [] (depthSig 2) false = false := by decide +kernel
+example : (depthFn.afterCall depthTy (depthSig 2) [] (depthFn.callDrops depthTy [] (depthSig 2))).fieldsDropped = true :=
+  by decide +kernel
+
+
 end TypedTests.RV32Field

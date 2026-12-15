@@ -21,11 +21,11 @@ may read, and of the caller's stack region the callee may write only its own (`L
 slots then survive the call as before; a range lent read-write holds what the callee left, which the
 type after the call does not record (the checker records nothing of a borrowed range).
 
-(Unit U22b, (L2)) A range lent read-only may have word fields. A parameter of the callee may be the
+(Unit U22b, (L2)) A lent range may have word fields. A parameter of the callee may be the
 type of the caller's field at the address of a field of the callee (`Fn.fieldInst`, not trusted:
 `Fn.callInst_spec` asks only that every parameter has a value below the fresh variables). The
 callee's fields hold on entry because the caller's do at the same addresses with equal types
-(`Fn.fieldsLent`, `LendCtx.callee_fields`); the caller's fields hold after the call because the
+(`Fn.fieldsLent`, `LendCtx.callee_fields`); retained caller fields hold after the call because the
 callee writes none of their bytes (`LendCtx.fields_kept`): its stack, its global variables and the
 window miss them (`Fn.FieldsClear`), and a range lent read-write misses them unless the return drops the fields (U127).
 This replaces U18a's "a function with fields makes no call".
@@ -36,7 +36,7 @@ what `StackAt` says of sp there). Its bytes are not in a range of the caller, so
 nests in the caller's as `Perm.NestAt` says (RV32/Sound/Nest.lean): they are bytes of the caller's stack
 region not below any sp the callee may set. They miss the window, the shared bytes and the fields (the
 stack region does, `Sig.Pre`, `FieldsClear`) and the callee's own stack region (they are at or above its
-top). The fields of a range lent read-only are the caller's slots at the same offsets
+top). The fields of a lent range are the caller's slots at the same offsets
 (`Fn.stackFieldsLent`). Of the caller's stack region the callee may now write its own stack region and
 the ranges lent read-write (`Fn.LentStk`); the slots `afterCall` keeps miss the latter (`Fn.keptSlot`).
 -/
@@ -195,10 +195,10 @@ theorem coversCap_spec {b' b : Typed.Borrow} (h : coversCap b' b = true) :
 /-! ### Ranges lent to a callee (unit U22a) -/
 
 /-- What `lendCap` says of a borrow: an unguarded byte range, not on the heap, not a constant range,
-    without fields or (unit U22b) read-only with word fields only. -/
+    with word fields only and no promised exit fields on writable loans. -/
 theorem lendCap_spec {b : Typed.Borrow} {x : Typed.BytesCap} (h : lendCap b = some x) :
     b.cap.guard = .tt ∧ b.cap.kind = .bytes x ∧ x.heap = false ∧
-      (x.fields = [] ∨ (x.mode = .ro ∧ ∀ fl ∈ x.fields, fl.byte = false)) ∧
+      (x.fields = [] ∨ ((x.mode = .ro ∨ b.outFields = []) ∧ ∀ fl ∈ x.fields, fl.byte = false)) ∧
       Cap.constRange b.cap = false := by
   unfold lendCap at h
   split at h
@@ -553,7 +553,7 @@ theorem lent_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (
     {x : Typed.BytesCap} (hlc : lendCap b = some x) :
     ((f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || f.callDrops S θ g) &&
         f.fieldsLent S θ x) = true) ∨
     (stk = true ∧ ∃ c n, f.stackRange S (x.base.subst θ) (x.len.subst θ) = some (c, n) ∧
       f.stackFieldsLent S θ x c n = true) := by
@@ -579,7 +579,7 @@ theorem lent_cases (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (
 theorem lent (C : LendCtx f S θ g ι ιp P s0 stk e) {x : Typed.BytesCap}
     (harg : (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || f.callDrops S θ g) &&
         f.fieldsLent S θ x) = true) :
     ∃ b' ∈ f.sig.borrow, ∃ y, b'.cap.kind = .bytes y ∧ (x.mode = .rw → y.mode = .rw) ∧
       0 ≤ x.base.eval (IExpr.upd ι θ) ∧ 0 ≤ x.len.eval (IExpr.upd ι θ) ∧
@@ -842,9 +842,9 @@ theorem sep (C : LendCtx f S θ g ι ιp P s0 stk e) (F : TokFp) : Separated (IE
 theorem lent_fields {x : Typed.BytesCap}
     (harg : (f.sig.borrow.any (f.lendsFrom S (x.base.subst θ) (x.len.subst θ) (x.mode == .rw)) &&
         f.missesGlobs S (x.base.subst θ) (x.len.subst θ) &&
-        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || (stk && f.callDrops S θ g)) &&
+        (x.mode == .ro || f.missesFields S (x.base.subst θ) (x.len.subst θ) || f.callDrops S θ g) &&
         f.fieldsLent S θ x) = true) :
-    ((stk && f.callDrops S θ g) = false → x.mode = .rw → f.missesFields S (x.base.subst θ) (x.len.subst θ) = true) ∧
+    (f.callDrops S θ g = false → x.mode = .rw → f.missesFields S (x.base.subst θ) (x.len.subst θ) = true) ∧
       f.fieldsLent S θ x = true := by
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at harg
   obtain ⟨⟨-, hmf⟩, hfl⟩ := harg
@@ -852,7 +852,7 @@ theorem lent_fields {x : Typed.BytesCap}
   rcases hmf with (hm | hm) | hd
   · rw [hr] at hm; cases hm
   · exact hm
-  · simp [hd.1, hd.2] at hkeep
+  · simp [hd] at hkeep
 
 /-- (unit U22b) **The fields of the callee's ranges hold** in a memory `m` where this function's do:
     a global variable has none, and each field of a lent range lies inside it, is 4-aligned, and is
@@ -951,7 +951,7 @@ theorem callee_fields (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val} {s : 
     this function's, and off its global variables, which are shared bytes of this function; and a
     range lent read-write misses it (`missesFields`). -/
 theorem fields_kept (C : LendCtx f S θ g ι ιp P s0 stk e) {ι0 : Val}
-    (hkeep : (stk && f.callDrops S θ g) = false)
+    (hkeep : f.callDrops S θ g = false)
     (hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y) {T : TokEnv} {F : TokFp} {s1 : State}
     (hN : ((Sig.spec g T).perm (IExpr.upd ι θ, F) s1).NestAt P)
     (hstkP : P.stk = Spec.stackRegion s0 f.sig.stack) (hfc : f.FieldsClear ι0 s0 P) :
@@ -1621,7 +1621,7 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     have hfl2 : (S.fieldsDropped || f.callDrops S θ g) = false → f.FieldsHold ι0 s2.mem := by
       intro hkeep
       simp only [Bool.or_eq_false_iff] at hkeep
-      have hkept := C.fields_kept (by simpa using hkeep.2) hpar0 hN hstkP hfc
+      have hkept := C.fields_kept hkeep.2 hpar0 hN hstkP hfc
       refine (h.fields hkeep.1).frame fun y hy => ?_
       have hxs := (hfc y hy).2.2
       rw [← hagu.mem y (fun hn => hxs hn.1), ← hmem1 y (hfc y hy).2.1 hxs]
