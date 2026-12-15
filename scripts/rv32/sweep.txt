@@ -554,3 +554,5 @@ lock_release_generic.full proved_may_stop xQueueGiveFromISR.slot xQueueGenericSe
 xQueueGiveFromISR.slot proved vPortClearInterruptMaskFromISR xPortSetInterruptMaskFromISR
 xQueueGenericSend.full proved_may_stop xTaskGetSchedulerState vPortEnterCritical vPortExitCritical vPortClearInterruptMaskFromISR
 prvCopyDataToQueue.queue proved memcpy.variant
+prvCopyDataToQueue.item proved memcpy.variant
+prvNotifyQueueSetContainer.item proved_may_loop prvCopyDataToQueue.item memcpy.variant uxTaskGetNumberOfTasks.sched

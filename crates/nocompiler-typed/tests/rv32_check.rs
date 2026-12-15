@@ -4082,6 +4082,71 @@ fn a_call_lends_a_range_of_the_stack() {
     );
 }
 
+#[test]
+fn queue_cursor_is_not_the_stack_item_address() {
+    let check = |bytes: &[u8], copy: &str| {
+        check_set(
+            bytes,
+            &[
+                (
+                    "prvNotifyQueueSetContainer",
+                    &ann("prvNotifyQueueSetContainer.item"),
+                ),
+                ("prvCopyDataToQueue", copy),
+                ("memcpy", &ann("memcpy.variant")),
+                (
+                    "uxTaskGetNumberOfTasks",
+                    &ann("uxTaskGetNumberOfTasks.sched"),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    let bytes = elf();
+    let copy = ann("prvCopyDataToQueue.item");
+    let ok = check(&bytes, &copy);
+    for m in &ok.members {
+        assert!(
+            m.outcome.accepted(),
+            "{}: {:?}",
+            m.record.name,
+            m.outcome.rejects
+        );
+    }
+    // Replace lw s1,56(a0) with mv s1,a1. The count store now leaks
+    // src + 1 in addition to the legitimate cursor stores.
+    let leak = patched(&bytes, 0x4080_4a02, 0xc422_84ae);
+    // Keep the count store unrelated (sw s0,56(s0)), then replace
+    // lw a5,0(s0) with mv a5,s1. Only the last cursor store leaks src.
+    let late = patched(
+        &patched(&leak, 0x4080_4a14, 0x40b2_dc00),
+        0x4080_4a4a,
+        0xc05c_87a6,
+    );
+    for rejected in [
+        check(&leak, &copy),
+        check(&late, &copy),
+        check(&bytes, &ann("prvCopyDataToQueue.queue")),
+    ] {
+        let caller = rejected
+            .members
+            .iter()
+            .find(|m| m.record.name == "prvNotifyQueueSetContainer")
+            .unwrap();
+        assert!(
+            rejected
+                .members
+                .iter()
+                .skip(1)
+                .all(|m| m.outcome.accepted())
+        );
+        let why = &caller.outcome.rejects[0];
+        assert_eq!(why.offset, Some(0x36));
+        assert_eq!(why.rule, Rule::Call);
+        assert!(why.msg.contains("may keep it"), "{}", why.msg);
+    }
+}
+
 // ---- unit U22b: a call lends a callee word fields ----
 
 /// The ROM's watchdog HAL that the task watchdog's functions call, by name.

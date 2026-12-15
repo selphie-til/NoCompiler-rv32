@@ -1,0 +1,15 @@
+# Locked, empty, single-slot queue set with four-byte items. The member
+# points to the set at +72. Both lock bytes, allocation flag and padding
+# at +68 are zero. No other agent updates the set during the call.
+#: partial fn prvNotifyQueueSetContainer [q, s]
+#:   in a0: int(q)
+#:   borrow q + 72 ↦ bytes[4] ro {0: int(s)} -> {}, s ↦ bytes[88] rw {0: int(s + 84), 4: int(s + 84), 56: int(0), 60: int(1), 64: int(4), 68: int(0)} -> {}
+#:   where 4 | q, 4 | s, 0x40809100 ≤ s, s + 88 < 4294967296, 0x40809100 ≤ q
+#:   where q + 76 ≤ s ∨ s + 88 ≤ q + 72
+#:   global uxCurrentNumberOfTasks ro
+#:   out a0: int
+#:   stack 48
+[at .LprvNotifyQueueSetContainer_10]
+#: inv []
+[at .LprvNotifyQueueSetContainer_50]
+#: join
