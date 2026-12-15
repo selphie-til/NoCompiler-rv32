@@ -1076,7 +1076,14 @@ pub struct Callee {
     /// (Unit U22c) Why the callee may keep the address of a range it is lent after it returns
     /// ([`Fn::keeps_borrow`], or it is assumed): a range of the caller's stack is not lent to it.
     /// A heuristic outside the theorem (LEND-1 in docs/isa/trust.md); `None` when none is seen.
-    pub keeps: Option<String>,
+    pub keeps: Option<Retention>,
+}
+
+/// LEND-1 diagnostic. Only direct stores have expressions in this callee's namespace.
+#[derive(Clone, Debug)]
+pub struct Retention {
+    pub(super) reason: String,
+    pub(super) stored: Option<Vec<Lin>>,
 }
 
 /// (Unit U20b) `Dom.mem`: `x` lies in one of the ranges (`(x - base) mod 2^32 < bytes`).
@@ -2604,7 +2611,13 @@ impl Fn {
                         "{what}, a range of this function's stack, {m}"
                     )));
                 }
-                if let Some(why) = &c.keeps {
+                if let Some(keep) = &c.keeps
+                    && !keep
+                        .stored
+                        .as_ref()
+                        .is_some_and(|vs| vs.iter().all(|v| self.nonstack_store(v, theta, c0)))
+                {
+                    let why = &keep.reason;
                     return Ok(Err(format!(
                         "{what}, a range of this function's stack, and the callee {why}; the address of the stack is not lent to a callee that may keep it (a heuristic, outside the theorem: LEND-1 in docs/isa/trust.md, unit U22c)"
                     )));
@@ -2849,10 +2862,84 @@ impl Fn {
     /// the record, not part of the theorem (LEND-1 in docs/isa/trust.md): a word with no type is not
     /// looked at. `None` when none is seen.
     pub fn keeps_borrow(&self, code: &Code) -> Option<String> {
-        self.keeps_borrow_in(code.into())
+        self.keeps_borrow_in(code.into()).map(|k| k.reason)
     }
 
-    pub(super) fn keeps_borrow_in(&self, code: FunctionCode<'_>) -> Option<String> {
+    // LEND-1 only: follow an immediate word reload back through a unique
+    // fall-through path to a known field. Do not reintroduce a field type
+    // into the certificate. Stop at any possible overlap, merge or call.
+    fn retained_reload(&self, code: FunctionCode<'_>, k: usize, src: u8) -> Option<Lin> {
+        if code.frame.is_some() || self.start != 0 || src == 0 {
+            return None;
+        }
+        let previous = |target: usize| {
+            if target == 0 {
+                return None;
+            }
+            let mut pred = None;
+            for (i, ty) in &self.types {
+                let d = code.fetch(*i)?;
+                match effect(&d.instr) {
+                    Effect::Jump(off) | Effect::Branch(_, _, _, off) => {
+                        if target_of(self.entry, self.size, *i, off) == Some(target) {
+                            return None;
+                        }
+                        if matches!(d.instr, Instr::Jal(..)) {
+                            continue;
+                        }
+                    }
+                    Effect::Ret => continue,
+                    Effect::Reject => return None,
+                    _ => (),
+                }
+                if i.checked_add(usize::from(d.len) / 2)? == target {
+                    if pred.is_some() {
+                        return None;
+                    }
+                    pred = Some((*i, ty, d.instr));
+                }
+            }
+            pred
+        };
+        let (mut at, load, Instr::Load(LdOp::Lw, rd, rs, off)) = previous(k)? else {
+            return None;
+        };
+        if rd.0 != src {
+            return None;
+        }
+        let addr = load.reg(rs.0)?.add_const(i128::from(off.signed()))?;
+        if !addr.vars().all(|x| self.sig.params.contains(&x)) {
+            return None;
+        }
+        loop {
+            let (i, ty, instr) = previous(at)?;
+            match instr {
+                Instr::Branch(..) => (),
+                Instr::Store(_, base, _, off) => {
+                    let dst = ty.reg(base.0)?.add_const(i128::from(off.signed()))?;
+                    if dst.terms != addr.terms {
+                        return None;
+                    }
+                    let delta = dst.konst.checked_sub(addr.konst)?.rem_euclid(TWO32);
+                    if !(4..=TWO32 - 4).contains(&delta) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            if !ty.fields_dropped {
+                return self.field_ty(ty, &addr);
+            }
+            at = i;
+        }
+    }
+
+    pub(super) fn keeps_borrow_in(&self, code: FunctionCode<'_>) -> Option<Retention> {
+        let mut reason = None;
+        let mut stored = Vec::new();
+        // The exception needs an account of every live external store. Keep
+        // the original screen for records with no observed address store.
+        let mut precise = self.callees.iter().all(|c| c.keeps.is_none());
         let vars: BTreeSet<Var> = self
             .sig
             .borrow
@@ -2880,18 +2967,61 @@ impl Fn {
             if own {
                 continue;
             }
-            if let Some(v) = s.reg(rs2.0) {
-                // a dead point is not looked at (asked last: it is an entailment query)
-                if v.vars().any(|x| vars.contains(&x)) && !self.dead(s) {
-                    return Some(format!(
+            let value = s.reg(rs2.0);
+            if value.as_ref().is_some_and(|v| v.terms.is_empty()) || self.dead(s) {
+                continue;
+            }
+            if let Some(v) = value {
+                if v.vars().any(|x| vars.contains(&x)) {
+                    reason.get_or_insert_with(|| format!(
                         "stores {} at {:#010x}, a word that holds the address of a range it borrows",
                         reg_name(rs2.0),
                         self.entry.wrapping_add(2 * *k as u32)
                     ));
                 }
+                stored.push((*k, rs2.0, v));
+            } else {
+                precise = false;
             }
         }
-        None
+        reason.map(|reason| Retention {
+            reason,
+            stored: precise.then(|| {
+                stored
+                    .into_iter()
+                    .map(|(k, src, v)| {
+                        if v.vars().all(|x| vars.contains(&x)) {
+                            v
+                        } else {
+                            self.retained_reload(code, k, src).unwrap_or(v)
+                        }
+                    })
+                    .collect()
+            }),
+        })
+    }
+
+    // Accept only a direct cursor into a distinct, nonempty caller borrow.
+    // Its one-past value can touch the stack bottom, never an interior loan.
+    fn nonstack_store(&self, v: &Lin, theta: &Subst, loan: i128) -> bool {
+        let Some(x) = v.vars().next() else {
+            return false;
+        };
+        if v.terms.len() != 1 || v.coef(x) != 1 || v.konst < 0 {
+            return false;
+        }
+        let Some(actual) = theta.get(&x) else {
+            return false;
+        };
+        self.sig.borrow.iter().any(|b| {
+            let Ok((base, len, _, _)) = lend_cap(b) else {
+                return false;
+            };
+            base == actual
+                && len.terms.is_empty()
+                && len.konst > 0
+                && (v.konst < len.konst || (v.konst == len.konst && loan > -self.sig.stack))
+        })
     }
 
     /// (Unit U22b) The range `[b, b + l)` misses the 4 bytes of every word field of this function's
@@ -3119,13 +3249,6 @@ impl Fn {
     /// its `in` registers have the requested types, its entry constraint follows, and the stack fits. With `side`
     /// false only what the type after the call needs is looked for (the record builder).
     fn call_after(&self, k: usize, s: &Ty, i: &Instr, side: bool) -> R<Ty> {
-        if s.fields_dropped && s.saved_word.is_none() {
-            return Err(Reject::at(
-                Rule::Call,
-                k,
-                "call after entry fields were forgotten",
-            ));
-        }
         let bad = |m: String| Reject::at(Rule::Call, k, m);
         let t = self
             .call_target(k, s, i)
@@ -3134,6 +3257,16 @@ impl Fn {
             return Err(bad(self.outside_msg(t)));
         };
         let g = &c.sig;
+        if s.fields_dropped
+            && s.saved_word.is_none()
+            && g.borrow.iter().any(|b| glob_cap(b).is_err())
+        {
+            return Err(Reject::at(
+                Rule::Call,
+                k,
+                "call after entry fields were forgotten",
+            ));
+        }
         let theta = self.call_inst(s, g).map_err(bad)?;
         if !side {
             return self.after_call(s, g, &theta);
@@ -3207,7 +3340,23 @@ impl Fn {
         let pre = Self::subst_formula(&Formula::and(g.pre.clone()), &theta)?;
         let mut call_facts = self.sp_facts();
         call_facts.extend(self.stack_global_facts());
-        if !self.ent(&s.add_facts(call_facts), &pre) {
+        let facts = s.add_facts(call_facts);
+        if !self.ent(&facts, &pre)
+            && !self.sp_var().is_some_and(|sp| {
+                let mut bottom = Lin::var(sp);
+                bottom.konst = -self.sig.stack;
+                self.sig.stack > 0
+                    && self.sig.borrow.iter().any(|b| {
+                        let Ok((base, len, _, _)) = lend_cap(b) else {
+                            return false;
+                        };
+                        len.terms.is_empty()
+                            && len.konst > 0
+                            && self::apart(&bottom, &Lin::konst(self.sig.stack), base, len)
+                                .is_some_and(|p| self.ent(&facts.add_facts(vec![p]), &pre))
+                    })
+            })
+        {
             return Err(bad(format!(
                 "the callee `{}`'s entry constraint {} does not follow at the call",
                 c.name,

@@ -193,4 +193,13 @@ example : separatedCaller.smallPre SA
     (.and (missesWord m16 0x40809050) (missesWord m16 0x4080901c)) = true := by decide +kernel
 example : separatedCaller.callPre SA (missesWord m16 0x40809060) = false := by decide +kernel
 
+-- A nonempty argument range is separate from the live frame. An empty
+-- borrow gives no evidence about its base, nor about bytes past its end.
+private def withArg (n : Nat) : Fn :=
+  { callerA with sig := { ssig with borrow := [bw p n .rw] } }
+
+example : (withArg 4).callPre SA (Fn.apart m16 (.lit 4) p (.lit 4)) = true := by decide +kernel
+example : (withArg 0).callPre SA (Fn.apart m16 (.lit 4) p (.lit 4)) = false := by decide +kernel
+example : (withArg 4).callPre SA (Fn.apart m16 (.lit 4) p (.lit 8)) = false := by decide +kernel
+
 end TypedTests.RV32LendStack

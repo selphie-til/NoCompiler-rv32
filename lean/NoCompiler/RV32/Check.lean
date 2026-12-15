@@ -1395,15 +1395,27 @@ def stackGlobalFacts : List Constr :=
           (.lit x.base.const) (.lit x.len.const)
   | none => []
 
+/-- Nonempty, fixed-size argument borrows are also outside the caller stack. -/
+def stackArgFacts : List Constr :=
+  match f.spVar with
+  | none => []
+  | some v =>
+    if f.sig.stack = 0 then [] else
+      f.sig.borrow.filterMap fun b => (lendCap b).bind fun x =>
+        if x.len.terms.isEmpty && decide (0 < x.len.const) then
+          some (apart ((IExpr.var v).add (.lit (-(f.sig.stack : Int)))) (.lit f.sig.stack)
+            x.base x.len)
+        else none
+
 /-- Try each conjunct with at most one stack/global separation before the full
     query. Expanding all the independent disjunctions at once can exhaust the kernel. -/
 def smallPre (f : Fn) (S : Ty) : Constr → Bool
   | .and p q => f.smallPre S p && f.smallPre S q
   | p => f.ent (S.addFacts f.spFacts) p ||
-      f.stackGlobalFacts.any fun r => f.ent (S.addFacts (f.spFacts ++ [r])) p
+      (f.stackGlobalFacts ++ f.stackArgFacts).any fun r => f.ent (S.addFacts (f.spFacts ++ [r])) p
 
 def callPre (S : Ty) (p : Constr) : Bool :=
-  (!f.stackGlobalFacts.isEmpty && f.smallPre S p) ||
+  (!(f.stackGlobalFacts ++ f.stackArgFacts).isEmpty && f.smallPre S p) ||
     f.ent (S.addFacts (f.spFacts ++ f.stackGlobalFacts)) p
 
 /-- The address a call instruction at point `k`, of a function whose type there is `S`, goes to:
@@ -1470,13 +1482,13 @@ def callDomOk (k : Nat) (t : Word) (Dg : Dom) : Bool :=
     (`lendOk`), its `in` registers have the types it asks for, its entry constraint follows, and
     the stack fits (`callStackOk`). -/
 def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
-  if S.fieldsDropped && S.savedWord.isNone then none else
   match f.callTarget k S i with
   | none => none
   | some t =>
     match f.callees.lookup t with
     | none => none
     | some (g, Dg) =>
+      if S.fieldsDropped && S.savedWord.isNone && !g.borrow.all (fun b => (globCap b).isSome) then none else
       match f.callInst S g with
       | none => none
       | some θ =>

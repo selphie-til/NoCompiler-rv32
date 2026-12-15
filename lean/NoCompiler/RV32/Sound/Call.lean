@@ -491,6 +491,65 @@ theorem capFacts (C : LendCtx f S θ g ι ιp P s0 stk e) {b : Typed.Borrow} (hb
   obtain ⟨g1, g2, g3, -⟩ := field_facts C.glob hb hk
   exact ⟨eb, el, by omega, by omega, by omega⟩
 
+theorem stackArgFacts_holds (C : LendCtx f S θ g ι ιp P s0 stk e)
+    (hsp : ∀ v, f.spVar = some v → ι v = (s0.reg Reg.sp).toNat)
+    (hstk : f.sig.stack ≤ (s0.reg Reg.sp).toNat) :
+    ∀ ψ ∈ f.stackArgFacts, ψ.holds ι := by
+  intro ψ hψ
+  unfold Fn.stackArgFacts at hψ
+  split at hψ
+  case h_1 => simp at hψ
+  rename_i v hv
+  split at hψ
+  · simp at hψ
+  rename_i hn
+  obtain ⟨b, hb, hm⟩ := List.mem_filterMap.1 hψ
+  cases hg : lendCap b with
+  | none => simp [hg] at hm
+  | some x =>
+    simp only [hg, Option.bind_some] at hm
+    split at hm
+    case isFalse => cases hm
+    rename_i hlen
+    simp only [Bool.and_eq_true, List.isEmpty_iff, decide_eq_true_eq] at hlen
+    cases hm
+    have hk := (lendCap_spec hg).2.1
+    obtain ⟨eb, el, hbase, _, hend⟩ := C.capFacts hb hk
+    have hpos : 0 < x.len.eval ιp := by simpa [IExpr.eval, hlen.1] using hlen.2
+    have hs := hsp v hv
+    have hu := (s0.reg Reg.sp).isLt
+    simp only [Fn.apart, Constr.holds, Constr.eval, IExpr.eval_add, IExpr.eval_lit,
+      IExpr.eval_var, Bool.or_eq_true, decide_eq_true_eq]
+    rw [eb, el]
+    by_cases hleft : ι v ≤ (x.base.eval ιp)
+    · exact Or.inl (by omega)
+    by_cases hright : (x.base.eval ιp) + (x.len.eval ιp) ≤ ι v - f.sig.stack
+    · exact Or.inr (by omega)
+    exfalso
+    let k : Int := max (ι v - f.sig.stack) (x.base.eval ιp)
+    have hk0 : 0 ≤ k := by omega
+    have hk32 : k < 2 ^ 32 := by omega
+    let w : Word := BitVec.ofInt 32 k
+    have hw : (w.toNat : Int) = k := by
+      rw [BitVec.toNat_ofInt]
+      omega
+    have hbStack := stackRegion_base hstk
+    have hsStack : (Spec.stackRegion s0 f.sig.stack).size = f.sig.stack := rfl
+    have hwStack : (Spec.stackRegion s0 f.sig.stack).mem w := by
+      rw [Region.mem_iff (by rw [hbStack, hsStack]; omega), hbStack, hsStack]
+      omega
+    have hbGlobal : ((BytesCap.region ιp x).base.toNat : Int) = (x.base.eval ιp) := by
+      change ((BitVec.ofInt 32 (x.base.eval ιp)).toNat : Int) = _
+      rw [BitVec.toNat_ofInt]
+      omega
+    have hsGlobal : ((BytesCap.region ιp x).size : Int) = (x.len.eval ιp) := by
+      change ((x.len.eval ιp).toNat : Int) = _
+      omega
+    have hwGlobal : (BytesCap.region ιp x).mem w := by
+      rw [Region.mem_iff (by omega)]
+      omega
+    exact ((C.perm.caps b hb x hk).2.2 w hwGlobal).1 hwStack
+
 /-- A range `[B, B + L)` that `lendsFrom` lends from the caller's borrow `b'`: in the address space,
     inside `b'`'s range, which is an argument borrow (not a constant range), read-write if asked. -/
 theorem lendsFrom_sound (C : LendCtx f S θ g ι ιp P s0 stk e) {B L : IExpr} {rw : Bool}
@@ -1301,6 +1360,7 @@ theorem callStack_sound {f : Fn} {ι0 : Val} {S : Ty} {s s0 : State} {ι : Val} 
 
 theorem Holds.callPre {f : Fn} {S : Ty} {ι0 ι : Val} {s : State} (h : Holds f ι0 S s ι)
     (hs : ∀ p ∈ f.spFacts, p.holds ι) (hg : ∀ p ∈ f.stackGlobalFacts, p.holds ι)
+    (ha : ∀ p ∈ f.stackArgFacts, p.holds ι)
     {p : Constr} (hp : f.callPre S p = true) : p.holds ι := by
   rcases Bool.or_eq_true_iff.mp hp with hsmall | hfull
   · have hpart := (Bool.and_eq_true_iff.mp hsmall).2
@@ -1318,7 +1378,7 @@ theorem Holds.callPre {f : Fn} {S : Ty} {ι0 ι : Val} {s : State} (h : Holds f 
           intro x hx
           rcases List.mem_append.mp hx with hx | hx
           · exact hs x hx
-          · rw [List.mem_singleton.mp hx]; exact hg r hr)).ent he
+          · rw [List.mem_singleton.mp hx]; exact (List.mem_append.mp hr).elim (hg r) (ha r))).ent he
   · exact (h.addFacts (ps := f.spFacts ++ f.stackGlobalFacts) (by
       intro x hx
       exact (List.mem_append.mp hx).elim (hs x) (hg x))).ent hfull
@@ -1501,8 +1561,6 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
     InD D s ∧ (∃ s', Step c P s s') ∧ ∀ s', Step c P s s' →
       R (fun s2 => Lands f ι0 ι s2 [(k + d.len / 2, S')] ∨ (¬ InD D s2 ∧ s2.pc ∈ f.stops)) s' := by
   unfold Fn.callAfter at hs
-  split at hs
-  · cases hs
   rcases hT : f.callTarget k S d.instr with _ | t
   · rw [hT] at hs; cases hs
   rw [hT] at hs
@@ -1511,6 +1569,8 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
   · rw [hL] at hs; cases hs
   rw [hL] at hs
   dsimp only at hs
+  split at hs
+  · cases hs
   rcases hI : f.callInst S g with _ | θ
   · rw [hI] at hs; cases hs
   rw [hI] at hs
@@ -1568,12 +1628,6 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       unfold HasInt at hv ⊢
       rw [IExpr.eval_subst] at hv
       exact hv
-  have hprec : g.pre.holds ιc := by
-    have := h.callPre (spFacts_holds hsp hal hstkle)
-      (stackGlobalFacts_holds hcp hsp hstkle) hpre
-    unfold Constr.holds at this ⊢
-    rw [Typed.Constr.eval_subst] at this
-    exact this
   have hn : g.stack ≤ (s1'.reg Reg.sp).toNat := by rw [hsp1]; omega
   have hentry : Entry Dg t s1' :=
     ⟨hpc1, by rw [hra1]; exact hnd, by rw [hra1]; exact Fn.pcOf_aligned hev _,
@@ -1600,6 +1654,12 @@ theorem call_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {F : TokFp} {ι0 :
       have hx0 := hsp x hx
       omega
   have C := h.lendCtx hs hok hcov hι hcp (fun _ => hA)
+  have hprec : g.pre.holds ιc := by
+    have := h.callPre (spFacts_holds hsp hal hstkle)
+      (stackGlobalFacts_holds hcp hsp hstkle) (C.stackArgFacts_holds hsp hstkle) hpre
+    unfold Constr.holds at this ⊢
+    rw [Typed.Constr.eval_subst] at this
+    exact this
   have hpar0 : ∀ y ∈ f.sig.params, ι0 y = ι y := fun y hy => (h.prot y (param_protected hy)).symm
   have hfm1 : ∀ y, f.FieldByte ι0 y → s1'.mem y = s.mem y :=
     fun y hy => hmem1 y (hfc y hy).2.1 (hfc y hy).2.2

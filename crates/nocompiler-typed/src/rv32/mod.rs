@@ -772,7 +772,7 @@ pub fn check_set_rom(
     let mut done: BTreeMap<usize, Checked> = BTreeMap::new();
     // (U22c) why each checked member may keep the address of a range it is lent: its own store
     // (`Fn::keeps_borrow`), or a callee of the set that may (a heuristic outside the theorem)
-    let mut keeps: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    let mut keeps: BTreeMap<usize, Option<check::Retention>> = BTreeMap::new();
     for &i in &order {
         let name = mnames[i].as_str();
         let mut callees: Vec<check::Callee> = edges[i]
@@ -795,10 +795,11 @@ pub fn check_set_rom(
             sig: asigs[*j].0.clone(),
             dom: assume::dom(&acodes[*j]),
             stops: astops[*j].clone(),
-            keeps: Some(
-                "is assumed (`--assume`), so what it does with an address it is lent is not looked at"
+            keeps: Some(check::Retention {
+                stored: None,
+                reason: "is assumed (`--assume`), so what it does with an address it is lent is not looked at"
                     .into(),
-            ),
+            }),
         }));
         let code = codes[i].clone();
         let function_code = check::FunctionCode {
@@ -850,13 +851,15 @@ pub fn check_set_rom(
         }
         keeps.insert(
             i,
-            record.keeps_borrow_in(function_code).or_else(|| {
-                edges[i].iter().find_map(|j| {
-                    keeps[j]
-                        .as_ref()
-                        .map(|w| format!("calls `{}`, which {w}", mnames[*j]))
+            edges[i]
+                .iter()
+                .find_map(|j| {
+                    keeps[j].as_ref().map(|w| check::Retention {
+                        reason: format!("calls `{}`, which {}", mnames[*j], w.reason),
+                        stored: None,
+                    })
                 })
-            }),
+                .or_else(|| record.keeps_borrow_in(function_code)),
         );
         done.insert(
             i,

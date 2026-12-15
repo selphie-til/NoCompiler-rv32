@@ -813,6 +813,10 @@ it. A stack store preserves it by separation. An edge may discard the record but
 or modify it. U125 allows calls after field loss only with a saved word. A read-only callee
 can rely on its new value after the call step's memory changes have been checked. Returning
 forgets that word while keeping the entry fields unavailable.
+U133 also permits an ordinary call after field loss without a saved word when the callee
+borrows only globals or has no borrows. It cannot request any of the forgotten fields.
+For call preconditions, `LendCtx.stackArgFacts_holds` uses the caller's entry permission
+to separate each nonempty, fixed-size argument loan from its stack.
 U127 and U131 permit an ordinary or tail call to lend a field word from an exclusive `rw` range when
 all exit field lists are empty. `Fn.callDrops` flags a non-stack `rw` loan whose separation
 from the fields cannot be proved. The callee may require entry words on a writable range
@@ -1245,12 +1249,17 @@ is part of a theorem:
   address after it returns (in a global variable, a device register or a structure another agent
   reads), so that another agent writes the bytes later, when they may be another frame: the theorem
   stays true (it is about the run until the function returns), but the assumption for the later run
-  becomes implausible. The Rust side refuses to lend a range of the stack to a callee that stores,
-  outside its own stack, a word whose type mentions a variable of the base of one of its borrows, or
-  that calls a function of the set that does, and to an assumed callee (`Callee::keeps`,
-  `Fn::keeps_borrow`, `crates/nocompiler-typed/src/rv32/check.rs`). This is a heuristic over the
-  record and is outside the theorem: a word with no type (an address masked or computed by an
-  instruction the checker does not follow) is not looked at.
+  becomes implausible. The Rust side screens stores outside the
+  callee's own stack for words whose types mention variables of borrowed bases. It refuses stack
+  loans to assumed callees and when a nested callee has such a store. For direct stores U133 allows
+  an exception only if every live nonconstant external store can be traced to a fixed offset in
+  a nonempty caller argument borrow. A one-past cursor is allowed only when the loan starts strictly
+  above the bottom of the frame. An immediate word reload can use an entry field for this screen
+  along a unique fall-through path across branches and demonstrably disjoint stores. This does not
+  restore any field type in Lean. See `Fn::keeps_borrow` and `Fn::retained_reload` in
+  `crates/nocompiler-typed/src/rv32/check.rs`. The screen is a heuristic outside the theorem.
+  It may miss retention when no stored type mentions a borrowed base, for example after masking
+  a pointer. It does not establish the provenance of arbitrary copied payload bytes.
 - Nothing writable holds the code, and the code is not changed while it runs.
 - What a peripheral access may do: IO-1 to IO-4 ("The peripheral window" above; IO-4, the cross-core interrupt's handler returns, since unit U21a). That no capability and no stack byte is a peripheral register is no longer an assumption: it is a conjunct of `Sig.Pre` (unit U14a). Every address of a capability is RAM the hart may access: the model's memory is total, so an access fault (unmapped address, a protection fault) is not excluded by the theorems. Not checked against the TRM. A result that need not terminate (unit U23a) needs neither IO-4 nor the part of IO-3 about writes that reset the chip or stop the CPU ("Results that may not terminate" above).
 - For a result that need not terminate (unit U23a), each assumption here that holds while the function runs holds for as long as the run goes on, without bound when it never returns ("Results that may not terminate" above).
