@@ -436,6 +436,11 @@ def sltu255Fact (x : Var) (d : IExpr) : Constr :=
     (.or (.and (.eq (.var x) (.lit 0)) (.le d (.lit 255)))
       (.and (.eq (.var x) (.lit 1)) (.lt (.lit 255) d)))
 
+/-- Unsigned (d - 1) / d vanishes when d represents a positive word. -/
+def predDivFact (x : Var) (d : IExpr) : Constr :=
+  .or (.not (.and (.le (.lit 1) d) (.lt d (.lit (2 ^ 32)))))
+    (.eq (.var x) (.lit 0))
+
 /-- The type of the written value and the facts about the fresh variable `x` that it uses
     (`x` is not a variable of the point's type). A linear form has no facts. -/
 def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
@@ -443,6 +448,17 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
   | some e => (e, [])
   | none =>
     match form with
+    | .sll a _ =>
+      if litOf (S.reg a) = some 1 then
+        (.var x, .le (.lit 1) (.var x) :: wordFacts x)
+      else (.var x, wordFacts x)
+    | .divu a b =>
+      match S.reg b with
+      | some d =>
+        if S.reg a = some ((IExpr.lit (-1)).add d) then
+          (.var x, predDivFact x d :: wordFacts x)
+        else (.var x, wordFacts x)
+      | none => (.var x, wordFacts x)
     | .srli _ sh => (.var x, [.le (.lit 0) (.var x), .lt (.var x) (.lit (2 ^ (32 - sh.toNat)))])
     | .srl rs1 rs2 =>
       match litOf (S.reg rs2) with

@@ -1001,6 +1001,27 @@ fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
         return Some((e, vec![]));
     }
     match form {
+        Form::Sll(a, _) if lit_of(s.reg(a)) == Some(1) => {
+            let mut facts = word_facts(x);
+            facts.insert(0, Formula::le(&Lin::konst(1), &Lin::var(x))?);
+            Some((Lin::var(x), facts))
+        }
+        Form::Divu(a, b)
+            if s.reg(b)
+                .is_some_and(|d| Lin::konst(-1).add(&d).is_some_and(|e| Some(e) == s.reg(a))) =>
+        {
+            let d = s.reg(b)?;
+            let mut facts = word_facts(x);
+            let valid = Formula::and(vec![
+                Formula::le(&Lin::konst(1), &d)?,
+                Formula::lt(&d, &Lin::konst(TWO32))?,
+            ]);
+            facts.insert(
+                0,
+                Formula::or(vec![Formula::negate(valid), Formula::Eq(Lin::var(x))]),
+            );
+            Some((Lin::var(x), facts))
+        }
         Form::Srli(_, sh) => below_ty(x, 1i128 << (32 - sh)),
         Form::Srl(rs1, rs2) => match lit_of(s.reg(rs2)) {
             Some(c) => below_ty(x, 1i128 << (32 - c.rem_euclid(32))),

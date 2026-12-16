@@ -74,6 +74,19 @@ example : (anyWord ++ ruleTable.map (·.1)).all (fun i => decide (i.effect ≠ .
 /-- The entry type with `a5 = c` (a constant). -/
 def withA5 (c : Int) : Ty := T0.setReg a5 (.lit c)
 
+-- U136: a variable shift of one cannot lose the only set bit.
+example : (Form.sll 15 10).tyx (withA5 1) 30 =
+    (v30, .le (.lit 1) v30 :: wordFacts 30) := by decide +kernel
+example : (Form.sll 15 10).tyx (withA5 2) 30 = (v30, wordFacts 30) := by decide +kernel
+
+example : (Form.divu 15 10).tyx (T0.setReg a5 ((IExpr.lit (-1)).add x)) 30 =
+    (v30, predDivFact 30 x :: wordFacts 30) := by decide +kernel
+example : (Form.divu 15 10).tyx (T0.setReg a5 ((IExpr.lit 1).add x)) 30 =
+    (v30, wordFacts 30) := by decide +kernel
+-- At divisor zero the fact permits the architectural all-ones result.
+example : (predDivFact 30 (.lit 0)).eval (fun _ => 0xffffffff) = true := by decide +kernel
+example : (predDivFact 30 (.lit 1)).eval (fun _ => 1) = false := by decide +kernel
+
 /-- The facts `0 ≤ v < n`. -/
 def below (v : IExpr) (n : Int) : List Constr := [.le (.lit 0) v, .lt v (.lit n)]
 

@@ -474,6 +474,27 @@ private theorem sltu255_sound {ι : Val} {x : Var} {u n : Word} {d : IExpr}
     simp [hb, bool32, setVal]
     omega
 
+private theorem predDiv_sound {ι : Val} {x : Var} {u n : Word} {d : IExpr}
+    (hu : HasInt (setVal ι x (rvDivu u n).toNat) u ((IExpr.lit (-1)).add d))
+    (hn : HasInt (setVal ι x (rvDivu u n).toNat) n d) :
+    (predDivFact x d).holds (setVal ι x (rvDivu u n).toNat) := by
+  let z := d.eval (setVal ι x (rvDivu u n).toNat)
+  by_cases hz : 1 ≤ z ∧ z < 2 ^ 32
+  · have hu' := u.isLt
+    have hn' := n.isLt
+    simp only [HasInt, IExpr.eval_add, IExpr.eval_lit] at hu hn
+    unfold z at hz
+    have hlt : u.toNat < n.toNat := by omega
+    have hne : n ≠ 0 := by intro h; simp [h] at hlt
+    have hzero : (rvDivu u n).toNat = 0 := by
+      simp only [rvDivu, hne, ite_false, BitVec.toNat_udiv, Nat.div_eq_of_lt hlt]
+    simp [predDivFact, Constr.holds, Constr.eval, IExpr.eval_var, IExpr.eval_lit, setVal, hzero]
+  · simp only [predDivFact, Constr.holds, Constr.eval, Constr.lt, IExpr.eval_add, IExpr.eval_lit,
+      IExpr.eval_var, Bool.or_eq_true, decide_eq_true_eq]
+    unfold z at hz
+    simp
+    omega
+
 theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s ι x)
     (hs : ∀ p ∈ S.facts, p.holds ι)
     {form : Form} {v : Word} (hv : form.Writes s v) :
@@ -587,9 +608,37 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
     | slli _ _ => exact ⟨_, any_sound ι x v⟩
     | const _ => exact ⟨_, any_sound ι x v⟩
     | sub _ _ => exact ⟨_, any_sound ι x v⟩
-    | sll _ _ => exact ⟨_, any_sound ι x v⟩
+    | sll a b =>
+      dsimp only
+      split
+      · rename_i ha
+        have hl := hasInt_lit_toNat (hasInt_of_litOf (hr' 0) ha)
+        have hv' : 1 ≤ v.toNat := by
+          rw [hv, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, hl]
+          have hk : (s.reg b).toNat % 32 < 32 := Nat.mod_lt _ (by decide)
+          simp only [show ((1 : Int) % 2 ^ 32).toNat = 1 by decide, Nat.one_mul]
+          rw [Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide : 1 < 2) hk)]
+          exact Nat.two_pow_pos _
+        refine ⟨_, (any_sound ι x v).1, fun p hp => ?_⟩
+        rcases List.mem_cons.mp hp with rfl | hp
+        · simp [Constr.holds, Constr.eval, IExpr.eval_var, IExpr.eval_lit, setVal]; omega
+        · exact (any_sound ι x v).2 p hp
+      · exact ⟨_, any_sound ι x v⟩
+    | divu a b =>
+      dsimp only
+      split
+      · rename_i d hd
+        split
+        · rename_i ha
+          rw [hv]
+          refine ⟨_, (any_sound ι x _).1, fun p hp => ?_⟩
+          rcases List.mem_cons.mp hp with rfl | hp
+          · exact predDiv_sound (hr' _ _ _ ha) (hr' _ _ _ hd)
+          · exact (any_sound ι x _).2 p hp
+        · exact ⟨_, any_sound ι x v⟩
+      · exact ⟨_, any_sound ι x v⟩
     | mul _ _ => exact ⟨_, any_sound ι x v⟩
     | xori _ _ => exact ⟨_, any_sound ι x v⟩
-    | or _ _ | ori _ _ | srai _ _ | mulhu _ _ | div _ _ | rem _ _ | divu _ _ | any => exact ⟨_, any_sound ι x v⟩
+    | or _ _ | ori _ _ | srai _ _ | mulhu _ _ | div _ _ | rem _ _ | any => exact ⟨_, any_sound ι x v⟩
 
 end NoCompiler.RV32
