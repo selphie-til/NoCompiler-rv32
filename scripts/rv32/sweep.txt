@@ -566,3 +566,5 @@ mmu_hal_check_valid_ext_vaddr_region.zero proved
 mmu_hal_unmap_region.zero proved_may_stop mmu_hal_pages_to_bytes.zero mmu_hal_check_valid_ext_vaddr_region.zero
 esp_log.guard proved
 regdma_link_update_next.guard proved
+delay_us.at_0x40807148 proved_may_loop ets_delay_us __call_ets_delay_us
+delay_us.at_0x40807286 proved_may_loop ets_delay_us __call_ets_delay_us

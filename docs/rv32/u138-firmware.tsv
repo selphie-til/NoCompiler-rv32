@@ -1,0 +1,3 @@
+entry	function	result	root	root_contract
+0x40807148	delay_us.at_0x40807148	proved_may_loop	delay_us.at_0x40807148	"""# Firmware wrapper at 0x40807148. Pass any a1 to ROM ets_delay_us.\n# mcycle polling may continue indefinitely. On return a0 is zero.\n#: partial fn delay_us.at_0x40807148 [u]\n#:   in a1: int(u)\n#:   global s_ticks_per_us ro\n#:   stack 16\n#:   out a0: int(0)\n"""
+0x40807286	delay_us.at_0x40807286	proved_may_loop	delay_us.at_0x40807286	"""# Firmware wrapper at 0x40807286. Pass any a1 to ROM ets_delay_us.\n# mcycle polling may continue indefinitely. On return a0 is zero.\n#: partial fn delay_us.at_0x40807286 [u]\n#:   in a1: int(u)\n#:   global s_ticks_per_us ro\n#:   stack 16\n#:   out a0: int(0)\n"""

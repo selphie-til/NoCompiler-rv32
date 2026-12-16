@@ -31,6 +31,15 @@ class FirmwareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(["foo.guard"], sets, self.names, {4: "proved"})
 
+    def test_same_symbol_distinct_addresses(self):
+        names = {"delay_us": [4, 8]}
+        roots = ["delay_us.at_0x00000004", "delay_us.at_0x00000008"]
+        sets = {n: ("proved_may_loop", []) for n in roots + ["delay_us", "delay_us.at_0x00000006"]}
+        self.assertEqual(plan(roots, sets, names, {}), dict(zip([4, 8], roots)))
+        for n in ("delay_us", "delay_us.at_0x00000006", roots[1]):
+            with self.assertRaises(ValueError):
+                plan([n], sets, names, {8: "proved"})
+
     def test_duplicates(self):
         sets = {name: ("proved", []) for name in ("foo", "foo.guard", "alias")}
         for root in sets:
@@ -66,6 +75,7 @@ class FirmwareTests(unittest.TestCase):
             (135, 2, "__dtoa_engine.words"),
             (136, 1, "mmu_hal_unmap_region.zero"),
             (137, 2, "esp_log.guard"),
+            (138, 2, "delay_us.at_0x40807148"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"
