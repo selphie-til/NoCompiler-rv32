@@ -556,3 +556,6 @@ xQueueGenericSend.full proved_may_stop xTaskGetSchedulerState vPortEnterCritical
 prvCopyDataToQueue.queue proved memcpy.variant
 prvCopyDataToQueue.item proved memcpy.variant
 prvNotifyQueueSetContainer.item proved_may_loop prvCopyDataToQueue.item memcpy.variant uxTaskGetNumberOfTasks.sched
+psa_free_key_slot.wipe proved
+rom:memset.tail12.rom proved
+psa_wipe_key_slot.wipe proved psa_remove_key_data_from_memory.empty rom:memset.tail12.rom __call_memset psa_free_key_slot.wipe

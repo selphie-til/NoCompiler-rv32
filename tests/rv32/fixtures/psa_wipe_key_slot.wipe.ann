@@ -1,0 +1,9 @@
+# Empty key data pointer on entry. Aligned 44-byte slot separate from global_data.
+# No postcondition about the bytes after the wipe.
+#: fn psa_wipe_key_slot [p] in a0: int(p)
+#:   borrow p ↦ bytes[44] rw {36: int(0)} -> {}
+#:   where p + 44 ≤ 0x40808eb0 ∨ 0x40808f68 ≤ p, 16 | p, p + 44 < 4294967296
+#:   borrow 1082166960 ↦ bytes[184] rw
+#:   stack 32
+[at .Lpsa_wipe_key_slot_2a]
+#: join

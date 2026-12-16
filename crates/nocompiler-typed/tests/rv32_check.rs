@@ -4693,3 +4693,59 @@ fn writable_depth_requires_the_entry_value_and_forgets_it_at_normal_and_tail_cal
         }
     }
 }
+
+#[test]
+fn forgotten_fields_allow_only_field_free_borrows_at_calls_and_tails() {
+    let clear = ann("memset.tail12.rom");
+    let free = ann("psa_free_key_slot.wipe");
+    let run = |clear: &str, free: &str| {
+        with_rom(
+            &elf(),
+            &[
+                ("psa_wipe_key_slot", &ann("psa_wipe_key_slot.wipe")),
+                (
+                    "psa_remove_key_data_from_memory",
+                    &ann("psa_remove_key_data_from_memory.empty"),
+                ),
+                ("rom:memset", clear),
+                ("psa_free_key_slot", free),
+            ],
+            &[],
+        )
+    };
+    assert!(
+        run(&clear, &free)
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    let needs_word = |s: &str| s.replace("] rw", "] rw {0: int(0)} -> {}");
+    let bad_free = free
+        .replacen("] rw", "] rw {0: int(0)} -> {}", 1)
+        .replace("4 ∣ p", "4 ∣ p, p + 36 ≤ 0x40808eb0 ∨ 0x40808f68 ≤ p");
+    for (result, offset) in [
+        (run(&needs_word(&clear), &free), 0x3c),
+        (run(&clear, &bad_free), 0x50),
+    ] {
+        let rejects = match result {
+            Err((name, Failure::Record { rejects, .. })) => {
+                assert_eq!(name, "psa_wipe_key_slot");
+                rejects
+            }
+            Ok(set) => {
+                set.members
+                    .into_iter()
+                    .find(|m| m.code.base == 0x420089a0)
+                    .unwrap()
+                    .outcome
+                    .rejects
+            }
+            Err((name, error)) => panic!("{name}: {error:?}"),
+        };
+        let r = &rejects[0];
+        assert_eq!(r.offset, Some(offset));
+        assert_eq!(r.rule, Rule::Call);
+        assert!(r.msg.contains("fields were forgotten"), "{}", r.msg);
+    }
+}

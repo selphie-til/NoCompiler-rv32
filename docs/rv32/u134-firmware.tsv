@@ -1,0 +1,2 @@
+entry	function	result	root	root_contract
+0x420089a0	psa_wipe_key_slot	proved	psa_wipe_key_slot.wipe	"""# Empty key data pointer on entry. Aligned 44-byte slot separate from global_data.\n# No postcondition about the bytes after the wipe.\n#: fn psa_wipe_key_slot [p] in a0: int(p)\n#:   borrow p ↦ bytes[44] rw {36: int(0)} -> {}\n#:   where p + 44 ≤ 0x40808eb0 ∨ 0x40808f68 ≤ p, 16 | p, p + 44 < 4294967296\n#:   borrow 1082166960 ↦ bytes[184] rw\n#:   stack 32\n[at .Lpsa_wipe_key_slot_2a]\n#: join\n"""
