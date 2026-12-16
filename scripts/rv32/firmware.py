@@ -88,6 +88,19 @@ def include_ledger(sets, names, seen, unit, count, nc):
         seen[entry] = row["result"]
 
 
+def verify_address(nc, name, addr):
+    # Disasm reports the symbol before decoding. A zero parcel can stop the
+    # listing. Only the subsequent full proof can establish unreachability.
+    listing = subprocess.run(
+        [nc, "safe", "disasm", sweep.FIRMWARE, "--function", name],
+        capture_output=True, encoding="utf8")
+    if not listing.stdout.startswith(f"{name}: {addr:#010x},"):
+        raise ValueError(f"wrong firmware address for {name}")
+    if not (listing.returncode == 1 and listing.stdout.rstrip().endswith(
+            "  ?  0000      (not in the RV32IMC profile)")):
+        listing.check_returncode()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
@@ -95,7 +108,7 @@ def main():
     parser.add_argument("--nc", type=Path, default=sweep.ROOT / "target/release/nocompiler")
     parser.add_argument("--mem", default="24G")
     parser.add_argument("--jobs", type=int, default=1, help="parallel proofs; --mem applies per job")
-    ledgers = {106: 10, 113: 19, 116: 11, 118: 5, 123: 7, 125: 1, 126: 4, 127: 2, 128: 4, 129: 5, 131: 1, 132: 1, 133: 1, 134: 1, 135: 2, 136: 1, 137: 2, 138: 2}
+    ledgers = {106: 10, 113: 19, 116: 11, 118: 5, 123: 7, 125: 1, 126: 4, 127: 2, 128: 4, 129: 5, 131: 1, 132: 1, 133: 1, 134: 1, 135: 2, 136: 1, 137: 2, 138: 2, 139: 1}
     for unit in ledgers:
         parser.add_argument(f"--include-u{unit}", action="store_true",
                             help=f"include all published ledgers through U{unit}")
@@ -138,11 +151,7 @@ def main():
             # Resolve the selector on the actual firmware before attributing a proof
             # to a report row. A ROM fallback or an edited report cannot add an entry.
             name = sweep.symbol(root)
-            listing = subprocess.check_output(
-                [args.nc, "safe", "disasm", sweep.FIRMWARE, "--function", name],
-                encoding="utf8")
-            if not listing.startswith(f"{name}: {addr:#010x},"):
-                raise ValueError(f"wrong firmware address for {name}")
+            verify_address(args.nc, name, addr)
             status, detail = sweep.run(args, sets, root)
             return addr, root, name, status, detail
 

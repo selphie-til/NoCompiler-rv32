@@ -1811,7 +1811,9 @@ def structOk : Bool :=
   (!f.romFrame || f.types.all fun p => decide (f.dom.mem (f.pcOf p.1)))
 
 /-- The parcel indices at which the instructions of the function start, found by decoding from
-    parcel 0 (`fuel` parcels at most): `none` if a parcel does not decode, an instruction would
+    parcel 0 (`fuel` parcels at most). A zero padding parcel has no type point, so
+    neither the entry edge nor any live successor may enter it. Return `none`
+    if any other parcel does not decode, an instruction would
     run past `size`, or the decoding does not end exactly at `size`. -/
 def starts (c : Code) : Nat → Nat → Option (List Nat)
   | 0, k => if k = f.size then some [] else none
@@ -1819,7 +1821,12 @@ def starts (c : Code) : Nat → Nat → Option (List Nat)
     if k = f.size then some [] else
     match c.fetch (f.pcOf k) with
     | some d => if k + d.len / 2 ≤ f.size then (starts c fuel (k + d.len / 2)).map (k :: ·) else none
-    | none => none
+    | none =>
+      if c.segs.any (fun g =>
+          let off := (f.pcOf k - g.base).toNat
+          off % 2 == 0 && g.halves[off / 2]? == some 0)
+      then starts c fuel (k + 1)
+      else none
 
 /-- The recorded points are exactly the starts of the decoded instructions, so no branch can land in
     the middle of a 32-bit instruction. -/

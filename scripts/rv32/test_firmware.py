@@ -31,6 +31,21 @@ class FirmwareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(["foo.guard"], sets, self.names, {4: "proved"})
 
+    @patch("firmware.subprocess.run")
+    def test_address_before_padding_still_requires_matching_symbol(self, run):
+        import subprocess
+        from firmware import verify_address
+        for status, parcel in [(1, "0000"), (1, "ffff"), (3, "0000")]:
+            listing = f"f: 0x00000004, 4 bytes\n0x00000006  ?  {parcel}      (not in the RV32IMC profile)\n"
+            run.return_value = subprocess.CompletedProcess([], status, stdout=listing)
+            if status == 1 and parcel == "0000":
+                verify_address("nc", "f", 4)
+                with self.assertRaises(ValueError):
+                    verify_address("nc", "f", 6)
+            else:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    verify_address("nc", "f", 4)
+
     def test_same_symbol_distinct_addresses(self):
         names = {"delay_us": [4, 8]}
         roots = ["delay_us.at_0x00000004", "delay_us.at_0x00000008"]
@@ -76,6 +91,7 @@ class FirmwareTests(unittest.TestCase):
             (136, 1, "mmu_hal_unmap_region.zero"),
             (137, 2, "esp_log.guard"),
             (138, 2, "delay_us.at_0x40807148"),
+            (139, 1, "mmu_hal_map_region.zero"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"

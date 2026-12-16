@@ -228,6 +228,11 @@ fn scan_calls(code: &Code, size: usize) -> BTreeMap<usize, Option<u32>> {
     let mut consts: BTreeMap<u8, u32> = BTreeMap::new();
     let mut k = 0;
     while k < code.halves.len() {
+        if code.halves[k] == 0 {
+            consts.clear();
+            k += 1;
+            continue;
+        }
         let Some(d) = fetch(code, k) else { break };
         let pc = code.base.wrapping_add(2 * k as u32);
         match (effect(&d.instr), d.instr) {

@@ -692,6 +692,12 @@ impl<'a> FunctionCode<'a> {
             };
             let mut k = start;
             while k < end {
+                // Fn.starts excludes padding from the type map. Every live
+                // edge (including fallthrough and entry) still needs a type.
+                if s.halves.get(k - start) == Some(&0) {
+                    k += 1;
+                    continue;
+                }
                 let d = fetch(s, k - start).ok_or_else(|| {
                     (
                         k,

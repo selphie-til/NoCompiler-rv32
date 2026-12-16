@@ -475,6 +475,14 @@ fn build_tails(
         .instructions(size)
         .map_err(|(k, msg)| vec![Reject::at(Rule::Points, k, msg)])?;
     let starts: BTreeSet<usize> = insns.iter().map(|(k, _)| *k).collect();
+    // Padding breaks physical fallthrough. A block after a gap can be
+    // visited before its only predecessor. Propose bottom if no edge has
+    // reached it yet; the checker must validate every later incoming edge.
+    let after_padding: BTreeSet<_> = insns
+        .windows(2)
+        .filter(|w| code.frame.is_none() && w[0].0 + usize::from(w[0].1.len) / 2 < w[1].0)
+        .map(|w| w[1].0)
+        .collect();
     // (U20b) the calls that go to a stop, as the instructions read (the types decide each below):
     // control does not go on after them
     let stop_calls: BTreeSet<usize> = super::call_sites(code.body)
@@ -809,7 +817,10 @@ fn build_tails(
             // The wider fixed ROM save helpers jump over alternate entry prologues.
             // Retain those instruction points and check any incoming edge against bottom.
             let all_dead = (!inc.is_empty() && inc.iter().all(Ty::is_bottom))
-                || (inc.is_empty() && code.in_frame_save(*k) && !failed_edges.contains_key(k));
+                || (inc.is_empty()
+                    && !failed_edges.contains_key(k)
+                    && (code.in_frame_save(*k)
+                        || (after_padding.contains(k) && !resolved.contains_key(k))));
             let inc: Vec<Ty> = inc.into_iter().filter(|t| !t.is_bottom()).collect();
             let target = targets.get(k);
             let dead_target =

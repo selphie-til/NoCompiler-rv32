@@ -205,4 +205,19 @@ def pixelWrong : Fn :=
 theorem pixel_wrong : pixelWrong.check pixelCode = false := by decide +kernel
 example : pixelWrong.structOk = true := by decide +kernel
 
+-- U139: c.j +4 skips an actual zero parcel. No type may be supplied for
+-- the gap, and neither c.j +2 nor a fallthrough may enter it.
+private def padTy : Ty := { regs := keptTy, facts := [] }
+private def padFn : Fn :=
+  { sig := { params := [], inRegs := [] }, entry := 0x40800000, size := 3,
+    regVar := keptVars, types := [(0, padTy), (2, padTy)], fresh := 30 }
+private def padImage (jump gap : Half) := Code.single padFn.entry #[jump, gap, 0x8082]
+
+example : padFn.check (padImage 0xa011 0) = true := by decide +kernel
+example : padFn.check (padImage 0xa009 0) = false := by decide +kernel
+example : padFn.check (padImage 0x0001 0) = false := by decide +kernel
+example : padFn.pointsOk (padImage 0xa011 0xffff) = false := by decide +kernel
+example : ({ padFn with types := [(0, padTy), (1, padTy), (2, padTy)] } : Fn).pointsOk
+    (padImage 0xa011 0) = false := by decide +kernel
+
 end TypedTests.RV32Check
