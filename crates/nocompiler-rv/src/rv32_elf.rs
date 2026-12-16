@@ -542,7 +542,23 @@ pub fn function(elf_bytes: &[u8], name: &str) -> Result<Code, String> {
     }
     check_flags(elf.flags)?;
 
-    let named: Vec<_> = elf.symbols.iter().filter(|s| s.name == name).collect();
+    // An exact symbol always wins. Only disambiguate existing function
+    // entries in linked images, never offsets into a function or section.
+    let mut named: Vec<_> = elf.symbols.iter().filter(|s| s.name == name).collect();
+    if named.is_empty()
+        && elf.e_type == ET_EXEC
+        && let Some((base, hex)) = name.rsplit_once(".at_0x")
+        && hex.len() == 8
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(addr) = u32::from_str_radix(hex, 16)
+    {
+        named = elf
+            .symbols
+            .iter()
+            .filter(|s| s.name == base && s.value == u64::from(addr))
+            .collect();
+    }
+
     let funcs: Vec<_> = named.iter().filter(|s| s.kind == STT_FUNC).collect();
     let sym = match funcs.as_slice() {
         [s] => **s,

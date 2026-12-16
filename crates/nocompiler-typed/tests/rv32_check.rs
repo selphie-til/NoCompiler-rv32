@@ -4813,3 +4813,24 @@ fn variadic_early_returns_require_the_guard_and_spill_frame() {
         assert_eq!((rule, offset), expected);
     }
 }
+
+#[test]
+fn duplicate_delay_symbols_require_exact_entry_addresses() {
+    use nocompiler_rv::rv32_elf::function;
+    let image = elf();
+    assert!(function(&image, "delay_us").is_err());
+    for bad in [
+        "delay_us.at_0x4080714a",
+        "delay_us.at_0x4080715e",
+        "delay_us.at_0x4080714",
+        "other.at_0x40807148",
+    ] {
+        assert!(function(&image, bad).is_err(), "{bad}");
+    }
+    for addr in [0x40807148, 0x40807286] {
+        let name = format!("delay_us.at_0x{addr:08x}");
+        let code = function(&image, &name).unwrap();
+        assert_eq!(code.base, addr);
+        assert_eq!(code.halves.len(), 11);
+    }
+}
