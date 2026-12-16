@@ -4749,3 +4749,19 @@ fn forgotten_fields_allow_only_field_free_borrows_at_calls_and_tails() {
         assert!(r.msg.contains("fields were forgotten"), "{}", r.msg);
     }
 }
+
+#[test]
+fn special_word_paths_require_one_writable_byte_and_the_full_frame() {
+    for (name, offset, frame) in [("__dtoa_engine", 0x84, 160), ("__dtox_engine", 0x26, 48)] {
+        let contract = ann(&format!("{name}.words"));
+        assert!(run(name, &contract).unwrap().outcome.accepted());
+        let ro = mutate(&contract, "bytes[1] rw", "bytes[1] ro");
+        assert_eq!(rejected(name, &ro).1[0], (Rule::Store, Some(offset)));
+        let short = mutate(
+            &contract,
+            &format!("stack {frame}"),
+            &format!("stack {}", frame - 16),
+        );
+        assert_eq!(rejected(name, &short).1[0], (Rule::Sp, Some(0)));
+    }
+}

@@ -63,6 +63,7 @@ class FirmwareTests(unittest.TestCase):
             (132, 1, "__retarget_lock_release.full"),
             (133, 1, "prvNotifyQueueSetContainer.item"),
             (134, 1, "psa_wipe_key_slot.wipe"),
+            (135, 2, "__dtoa_engine.words"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"
