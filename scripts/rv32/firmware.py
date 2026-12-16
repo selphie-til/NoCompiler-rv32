@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--nc", type=Path, default=sweep.ROOT / "target/release/nocompiler")
     parser.add_argument("--mem", default="24G")
     parser.add_argument("--jobs", type=int, default=1, help="parallel proofs; --mem applies per job")
-    ledgers = {106: 10, 113: 19, 116: 11, 118: 5, 123: 7, 125: 1, 126: 4, 127: 2, 128: 4, 129: 5, 131: 1, 132: 1, 133: 1, 134: 1, 135: 2}
+    ledgers = {106: 10, 113: 19, 116: 11, 118: 5, 123: 7, 125: 1, 126: 4, 127: 2, 128: 4, 129: 5, 131: 1, 132: 1, 133: 1, 134: 1, 135: 2, 136: 1}
     for unit in ledgers:
         parser.add_argument(f"--include-u{unit}", action="store_true",
                             help=f"include all published ledgers through U{unit}")

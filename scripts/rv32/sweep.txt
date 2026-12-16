@@ -561,3 +561,6 @@ rom:memset.tail12.rom proved
 psa_wipe_key_slot.wipe proved psa_remove_key_data_from_memory.empty rom:memset.tail12.rom __call_memset psa_free_key_slot.wipe
 __dtoa_engine.words proved
 __dtox_engine.words proved
+mmu_hal_pages_to_bytes.zero proved_may_stop
+mmu_hal_check_valid_ext_vaddr_region.zero proved
+mmu_hal_unmap_region.zero proved_may_stop mmu_hal_pages_to_bytes.zero mmu_hal_check_valid_ext_vaddr_region.zero

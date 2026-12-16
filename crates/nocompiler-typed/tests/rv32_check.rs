@@ -4765,3 +4765,25 @@ fn special_word_paths_require_one_writable_byte_and_the_full_frame() {
         assert_eq!(rejected(name, &short).1[0], (Rule::Sp, Some(0)));
     }
 }
+
+#[test]
+fn unmapping_zero_bytes_requires_a_positive_page_size() {
+    let root = "mmu_hal_unmap_region";
+    let cases = [
+        (root, ann("mmu_hal_unmap_region.zero")),
+        ("mmu_hal_pages_to_bytes", ann("mmu_hal_pages_to_bytes.zero")),
+        (
+            "mmu_hal_check_valid_ext_vaddr_region",
+            ann("mmu_hal_check_valid_ext_vaddr_region.zero"),
+        ),
+    ];
+    let set = set_of(&cases).unwrap();
+    assert!(set.members.iter().all(|m| m.outcome.accepted()));
+    for (index, from, to) in [(0, "a2: int(0)", "a2: int(1)"), (1, "1 ≤ r", "0 ≤ r")] {
+        let mut bad = cases.clone();
+        bad[index].1 = mutate(&bad[index].1, from, to);
+        let (name, _, offset, _) = set_refused(&bad);
+        assert_eq!(name, root);
+        assert_eq!(offset, Some(0x84));
+    }
+}

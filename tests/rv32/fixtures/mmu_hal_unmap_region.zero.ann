@@ -1,0 +1,5 @@
+# Zero length only. The page count is zero for every normally returned page size.
+# Bad alignment or an invalid range may stop at abort. No page is unmapped.
+#: fn mmu_hal_unmap_region [v] in a1: int(v), a2: int(0) stack 48
+[at .Lmmu_hal_unmap_region_1e]
+#: join
