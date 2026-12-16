@@ -65,6 +65,7 @@ class FirmwareTests(unittest.TestCase):
             (134, 1, "psa_wipe_key_slot.wipe"),
             (135, 2, "__dtoa_engine.words"),
             (136, 1, "mmu_hal_unmap_region.zero"),
+            (137, 2, "esp_log.guard"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"

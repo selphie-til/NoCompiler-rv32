@@ -1,0 +1,3 @@
+# 0x40805836. Low three bits clear: spill a3-a7 and return without logging.
+# Integer-register path only. No variadic ABI or argument decoding claim.
+#: fn esp_log [x] in a0: int(x) where 8 | x stack 64

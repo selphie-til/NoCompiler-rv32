@@ -4787,3 +4787,29 @@ fn unmapping_zero_bytes_requires_a_positive_page_size() {
         assert_eq!(offset, Some(0x84));
     }
 }
+
+#[test]
+fn variadic_early_returns_require_the_guard_and_spill_frame() {
+    for (name, guard, other, frame, expected) in [
+        ("esp_log", "8 | x", "4 | x", 64, (Rule::Call, Some(0x26))),
+        (
+            "regdma_link_update_next",
+            "int(0)",
+            "int(4)",
+            80,
+            (Rule::Annotation, Some(0x78)),
+        ),
+    ] {
+        let contract = ann(&format!("{name}.guard"));
+        assert!(run(name, &contract).unwrap().outcome.accepted());
+        let short = mutate(
+            &contract,
+            &format!("stack {frame}"),
+            &format!("stack {}", frame - 16),
+        );
+        assert_eq!(rejected(name, &short).1[0], (Rule::Sp, Some(0)));
+        let outside = mutate(&contract, guard, other);
+        let (_, rule, offset, _) = set_refused(&[(name, outside)]);
+        assert_eq!((rule, offset), expected);
+    }
+}
