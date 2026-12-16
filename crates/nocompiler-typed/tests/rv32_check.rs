@@ -4834,3 +4834,55 @@ fn duplicate_delay_symbols_require_exact_entry_addresses() {
         assert_eq!(code.halves.len(), 11);
     }
 }
+
+#[test]
+fn zero_padding_must_have_no_live_entry() {
+    let accepts = |halves| {
+        let code = nocompiler_rv::rv32_elf::Code {
+            base: 0x40800000,
+            halves,
+        };
+        check_code(code, "f", "#: fn f [] stack 0").is_ok_and(|c| c.outcome.accepted())
+    };
+    assert!(accepts(vec![0xa011, 0, 0x8082]));
+    assert!(!accepts(vec![0xa009, 0, 0x8082]));
+    assert!(!accepts(vec![1, 0, 0x8082]));
+    assert!(!accepts(vec![0]));
+    assert!(!accepts(vec![0xa011, 0xffff, 0x8082]));
+    assert!(accepts(vec![0x0013, 0, 0x8082])); // upper half of addi
+}
+
+#[test]
+fn mapping_zero_bytes_still_writes_a_word_and_needs_a_nonzero_page_size() {
+    let root = "mmu_hal_map_region";
+    let physical = "mmu_ll_check_valid_paddr_region.isra.0";
+    let cases = [
+        (root, ann("mmu_hal_map_region.zero")),
+        (
+            "mmu_hal_pages_to_bytes",
+            ann("mmu_hal_pages_to_bytes.slice"),
+        ),
+        (physical, ann(physical)),
+        (
+            "mmu_hal_check_valid_ext_vaddr_region",
+            ann("mmu_hal_check_valid_ext_vaddr_region.zero"),
+        ),
+    ];
+    assert!(
+        set_of(&cases)
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.outcome.accepted())
+    );
+    for (index, from, to, expected) in [
+        (0, "a4: int(0)", "a4: int(1)", 0x100),
+        (0, "bytes[4]", "bytes[3]", 0x68),
+        (1, "1 ≤ r", "0 ≤ r", 0x100),
+    ] {
+        let mut bad = cases.clone();
+        bad[index].1 = mutate(&bad[index].1, from, to);
+        let (name, _, offset, _) = set_refused(&bad);
+        assert_eq!((name.as_str(), offset), (root, Some(expected)));
+    }
+}
