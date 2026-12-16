@@ -623,7 +623,23 @@ theorem Form.sound {S : Ty} {s : State} {ι : Val} {x : Var} (hr : RegsFresh S s
         rcases List.mem_cons.mp hp with rfl | hp
         · simp [Constr.holds, Constr.eval, IExpr.eval_var, IExpr.eval_lit, setVal]; omega
         · exact (any_sound ι x v).2 p hp
-      · exact ⟨_, any_sound ι x v⟩
+      · split
+        · rename_i d hd
+          refine ⟨_, (any_sound ι x v).1, fun p hp => ?_⟩
+          rcases List.mem_cons.mp hp with rfl | hp
+          · by_cases he : d.eval (setVal ι x v.toNat) = 1
+            · have h := hr' v.toNat _ _ hd
+              simp only [HasInt, he] at h
+              have hl : (s.reg a).toNat = 1 := by have := (s.reg a).isLt; omega
+              have hp : 1 ≤ v.toNat := by
+                rw [hv, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, hl, Nat.one_mul]
+                have hk : (s.reg b).toNat % 32 < 32 := Nat.mod_lt _ (by decide)
+                rw [Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide : 1 < 2) hk)]
+                exact Nat.two_pow_pos _
+              simp [Constr.holds, Constr.eval, IExpr.eval_var, IExpr.eval_lit, setVal, he]; omega
+            · simp [Constr.holds, Constr.eval, IExpr.eval_lit, he]
+          · exact (any_sound ι x v).2 p hp
+        · exact ⟨_, any_sound ι x v⟩
     | divu a b =>
       dsimp only
       split

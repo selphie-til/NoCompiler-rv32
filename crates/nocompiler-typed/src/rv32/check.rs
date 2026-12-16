@@ -1006,6 +1006,17 @@ fn form_tyx(s: &Ty, form: Form, x: Var) -> Typed {
             facts.insert(0, Formula::le(&Lin::konst(1), &Lin::var(x))?);
             Some((Lin::var(x), facts))
         }
+        Form::Sll(a, _) if s.reg(a).is_some() => {
+            let mut facts = word_facts(x);
+            facts.insert(
+                0,
+                Formula::or(vec![
+                    Formula::negate(Formula::Eq(s.reg(a)?.add_const(-1)?)),
+                    Formula::le(&Lin::konst(1), &Lin::var(x))?,
+                ]),
+            );
+            Some((Lin::var(x), facts))
+        }
         Form::Divu(a, b)
             if s.reg(b)
                 .is_some_and(|d| Lin::konst(-1).add(&d).is_some_and(|e| Some(e) == s.reg(a))) =>

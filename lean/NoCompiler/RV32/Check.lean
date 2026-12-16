@@ -451,7 +451,9 @@ def Form.tyx (S : Ty) (x : Var) (form : Form) : IExpr × List Constr :=
     | .sll a _ =>
       if litOf (S.reg a) = some 1 then
         (.var x, .le (.lit 1) (.var x) :: wordFacts x)
-      else (.var x, wordFacts x)
+      else match S.reg a with
+        | some d => (.var x, .or (.not (.eq d (.lit 1))) (.le (.lit 1) (.var x)) :: wordFacts x)
+        | none => (.var x, wordFacts x)
     | .divu a b =>
       match S.reg b with
       | some d =>

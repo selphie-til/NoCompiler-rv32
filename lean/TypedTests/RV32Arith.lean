@@ -77,7 +77,8 @@ def withA5 (c : Int) : Ty := T0.setReg a5 (.lit c)
 -- U136: a variable shift of one cannot lose the only set bit.
 example : (Form.sll 15 10).tyx (withA5 1) 30 =
     (v30, .le (.lit 1) v30 :: wordFacts 30) := by decide +kernel
-example : (Form.sll 15 10).tyx (withA5 2) 30 = (v30, wordFacts 30) := by decide +kernel
+example : (Form.sll 15 10).tyx (withA5 2) 30 =
+    (v30, .or (.not (.eq (.lit 2) (.lit 1))) (.le (.lit 1) v30) :: wordFacts 30) := by decide +kernel
 
 example : (Form.divu 15 10).tyx (T0.setReg a5 ((IExpr.lit (-1)).add x)) 30 =
     (v30, predDivFact 30 x :: wordFacts 30) := by decide +kernel
@@ -135,7 +136,8 @@ example : (Form.or 15 10).tyx ((withA5 (-2)).setReg 10 (.lit 3)) 30 = (.lit 0xff
 example : (Form.or 15 10).tyx (withA5 (-2)) 30 = (v30, wordFacts 30) := by decide +kernel
 
 -- no constant operand: an unknown word
-example : (Form.sll 10 11).tyx T0 30 = (v30, wordFacts 30) := by decide +kernel
+example : (Form.sll 10 11).tyx T0 30 =
+    (v30, .or (.not (.eq x (.lit 1))) (.le (.lit 1) v30) :: wordFacts 30) := by decide +kernel
 example : (Form.mul 10 11).tyx T0 30 = (v30, wordFacts 30) := by decide +kernel
 -- `xori` by anything but -1
 example : (Form.xori 10 5#12).tyx T0 30 = (v30, wordFacts 30) := by decide +kernel

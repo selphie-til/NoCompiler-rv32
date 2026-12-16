@@ -1164,7 +1164,8 @@ fn annotated_ty(
         for fact in &first.facts {
             let mut vars = BTreeSet::new();
             fact.vars(&mut vars);
-            if vars.len() == 1
+            // A quotient can depend on a divisor kept in another saved register.
+            if (1..=2).contains(&vars.len())
                 && vars.is_subset(&kept)
                 && !facts.contains(fact)
                 && inc[1..].iter().all(|s| s.facts.contains(fact))
