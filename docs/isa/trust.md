@@ -814,7 +814,9 @@ or modify it. U125 allows calls after field loss only with a saved word. A read-
 can rely on its new value after the call step's memory changes have been checked. Returning
 forgets that word while keeping the entry fields unavailable.
 U133 also permits an ordinary call after field loss without a saved word when the callee
-borrows only globals or has no borrows. It cannot request any of the forgotten fields.
+borrows only globals or has no borrows. U134 permits ordinary and tail calls in this
+state for byte borrows with empty entry field lists. The checker still verifies each loan
+and the exit contract. The callee cannot request any of the forgotten values.
 For call preconditions, `LendCtx.stackArgFacts_holds` uses the caller's entry permission
 to separate each nonempty, fixed-size argument loan from its stack.
 U127 and U131 permit an ordinary or tail call to lend a field word from an exclusive `rw` range when

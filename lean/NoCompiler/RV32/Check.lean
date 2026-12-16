@@ -1476,6 +1476,13 @@ def callDomOk (k : Nat) (t : Word) (Dg : Dom) : Bool :=
       f.romHelperDom.all (fun a => Dg.all fun b => Dom.apart [a] [b] || romShared a b) &&
       decide (¬ Dg.mem (f.pcOf (k + 1))) && decide (¬ Dg.mem (f.pcOf (k + 2))))
 
+/-- With no retained word after field loss, only field-free byte
+    borrows can be requested. Coverage and exit checks still apply. -/
+def fieldFree (g : Sig) : Bool :=
+  g.borrow.all fun b => match b.cap.kind with
+    | .bytes x => x.fields.isEmpty
+    | _ => false
+
 /-- The type after the call instruction `i` at point `k` of type `S`, if the call is allowed: the
     target is a callee of the table, at an even address, whose domain passes `callDomOk`,
     the callee's signature has the shape of `calleeSigOk` and this function lends it its borrows
@@ -1488,7 +1495,7 @@ def callAfter (k : Nat) (S : Ty) (i : Instr) : Option Ty :=
     match f.callees.lookup t with
     | none => none
     | some (g, Dg) =>
-      if S.fieldsDropped && S.savedWord.isNone && !g.borrow.all (fun b => (globCap b).isSome) then none else
+      if S.fieldsDropped && S.savedWord.isNone && !fieldFree g then none else
       match f.callInst S g with
       | none => none
       | some θ =>
@@ -1681,13 +1688,13 @@ def tailOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
    | .jal rd _ => decide (rd = 0)
    | .jalr rd _ _ => decide (rd = 0)
    | _ => false) &&
-  (!S.fieldsDropped || S.savedWord.isSome) &&
   match f.callTarget k S i with
   | none => false
   | some t =>
     match f.callees.lookup t with
     | none => false
     | some (g, _) =>
+      if S.fieldsDropped && S.savedWord.isNone && !fieldFree g then false else
       match f.callInst S g with
       | none => false
       | some θ =>

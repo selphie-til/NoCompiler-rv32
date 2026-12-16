@@ -36,7 +36,7 @@ theorem tail_shape {f : Fn} {k : Nat} {S : Ty} {i : Instr} (h : f.tailOk k S i =
     (∃ off, i = .jal 0 off) ∨ ∃ rs1 off, i = .jalr 0 rs1 off := by
   unfold Fn.tailOk at h
   rw [Bool.and_eq_true] at h
-  have h := ((Bool.and_eq_true _ _).mp h.1).1
+  have h := h.1
   cases i with
   | jal rd off =>
     simp only [decide_eq_true_eq] at h
@@ -116,6 +116,8 @@ theorem tail_sound {f : Fn} {c : Code} {D : Dom} {T : TokEnv} {ιp : Val} {F : T
   · rw [hL] at htl; cases htl
   rw [hL] at htl
   dsimp only at htl
+  split at htl
+  · cases htl
   rcases hI : f.callInst S g with _ | θ
   · rw [hI] at htl; cases htl
   rw [hI] at htl

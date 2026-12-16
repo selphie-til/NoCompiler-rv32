@@ -2628,6 +2628,13 @@ impl Fn {
         self.lend_sep_msg(s, stk, &lent)
     }
 
+    /// After forgetting, no entry field can supply the callee's inputs.
+    fn field_free(g: &Sig) -> bool {
+        g.borrow
+            .iter()
+            .all(|b| matches!(&b.kind, CapKind::Bytes { fields, .. } if fields.is_empty()))
+    }
+
     /// Mirrors Lean callDrops. No stack loan can change an argument field.
     fn call_drops(&self, s: &Ty, g: &Sig, theta: &Subst) -> R<bool> {
         if self.sig.borrow.iter().any(|b| !b.exit_fields().is_empty()) {
@@ -3257,10 +3264,7 @@ impl Fn {
             return Err(bad(self.outside_msg(t)));
         };
         let g = &c.sig;
-        if s.fields_dropped
-            && s.saved_word.is_none()
-            && g.borrow.iter().any(|b| glob_cap(b).is_err())
-        {
+        if s.fields_dropped && s.saved_word.is_none() && !Self::field_free(g) {
             return Err(Reject::at(
                 Rule::Call,
                 k,
@@ -3729,13 +3733,6 @@ impl Fn {
     /// call, but (unit U22c) not from the stack, its stack fits in this function's, and this
     /// function's exit follows from the type after the callee returns (without the slots).
     fn tail_ok(&self, k: usize, s: &Ty, i: &Instr) -> R<()> {
-        if s.fields_dropped && s.saved_word.is_none() {
-            return Err(Reject::at(
-                Rule::Call,
-                k,
-                "tail call after entry fields were forgotten",
-            ));
-        }
         let bad = |m: String| {
             Reject::at(
                 Rule::Call,
@@ -3748,6 +3745,9 @@ impl Fn {
             return Err(bad(self.outside_msg(t)));
         };
         let g = &c.sig;
+        if s.fields_dropped && s.saved_word.is_none() && !Self::field_free(g) {
+            return Err(bad("tail call after entry fields were forgotten".into()));
+        }
         let theta = self.call_inst(s, g).map_err(bad)?;
         Self::callee_sig_ok(g).map_err(|m| {
             bad(format!(

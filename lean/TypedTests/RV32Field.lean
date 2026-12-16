@@ -258,6 +258,11 @@ def depthSig (n : Int) (keep : Bool := false) : Sig :=
   { params := [0], inRegs := [(a0, c)], pre := .dvd 4 c,
     borrow := [{ cap := {kind := .bytes x}, outFields := if keep then x.fields else [] }] }
 
+example : Fn.fieldFree (depthSig 2) = false := by decide +kernel
+example : Fn.fieldFree { (depthSig 2) with borrow :=
+    [{ cap := {kind := .bytes { base := c, len := .lit 4, mode := .rw }}, outFields := [] }] } = true :=
+  by decide +kernel
+
 def depthFn := chaseFn (depthSig 2)
 def depthTy : Ty := { T0 with facts := [.dvd 4 c] }
 
