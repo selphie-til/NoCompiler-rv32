@@ -49,10 +49,10 @@ theorem structOk_spec {f : Fn} (h : f.structOk = true) :
     (∀ x ∈ f.protectedVars, x < f.fresh) ∧ (∀ y ∈ f.sig.outVars, y ∉ f.protectedVars) ∧
     (∀ L ∈ f.loops, L.head ≤ L.last ∧ L.last < f.size ∧ ∀ x ∈ L.meas.vars, x < f.fresh) ∧
     f.loops.Pairwise (fun K L => K.head < L.head ∧ (K.last < L.head ∨ L.last ≤ K.last)) ∧
-    f.entry.toNat % 2 = 0 ∧ 2 * f.size < 2 ^ 32 := by
+    f.entry.toNat % 2 = 0 ∧ (f.linkedFill = true ∨ 2 * f.size < 2 ^ 32) := by
   rw [Fn.structOk, Bool.and_eq_true] at h
   have h := h.1
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true,
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true,
     Bool.not_eq_true', and_assoc] at h
   obtain ⟨hs, hr, hn, hp, ho, hl, hpw, he, hsz, -⟩ := h
   exact ⟨hs, hr, hn, hp, fun y hy => by simpa using ho y hy, fun L hL => ⟨(hl L hL).1, (hl L hL).2.1,
@@ -60,9 +60,10 @@ theorem structOk_spec {f : Fn} (h : f.structOk = true) :
 
 theorem Fn.pcOf_mem {f : Fn} (hst : f.structOk = true) {k : Nat} (hk : k < f.size)
     {S : Ty} (hS : f.tyAt k = some S) : f.dom.mem (f.pcOf k) := by
-  cases hr : f.romFrame
+  cases hr : f.romFrame || f.linkedFill
   · obtain ⟨-, -, -, -, -, -, -, -, hsz⟩ := structOk_spec hst
-    exact pcOf_mem_of_not_romFrame hr hsz hk
+    simp only [Bool.or_eq_false_iff] at hr
+    exact pcOf_mem_of_not_romFrame hr.1 hr.2 (hsz.resolve_left (by simp [hr.2])) hk
   · rw [Fn.structOk, Bool.and_eq_true] at hst
     have hpoints := hst.2
     simp only [hr, Bool.not_true, Bool.false_or, List.all_eq_true, decide_eq_true_eq] at hpoints

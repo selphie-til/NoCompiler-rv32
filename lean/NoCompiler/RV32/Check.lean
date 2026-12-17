@@ -734,10 +734,26 @@ def romFrame : Bool :=
 def romHelperDom : Dom :=
   [f.romSave, f.romRestore].map fun base => (base, 2 * (romHelper base).size)
 
+/-- Adding 2^31 parcels selects another typing at the same 32-bit PC. -/
+def linkedFill : Bool := f.entry == 0x4003678e && f.start == 0 && f.size == 0x8000003c
+
+def fillBytes : Array Half :=
+  #[ 0x433d, 0x872a, 0x7363, 0x02c3, 0x7793, 0x00f7, 0xefbd, 0xe5ad,
+    0x7693, 0xff06, 0x8a3d, 0x96ba, 0xc30c, 0xc34c, 0xc70c, 0xc74c,
+    0x0741, 0x6be3, 0xfed7, 0xe211, 0x8082, 0x06b3, 0x40c3, 0x068a,
+    0x0297, 0x0000, 0x9696, 0x8067, 0x00a6, 0x0723, 0x00b7, 0x06a3,
+    0x00b7, 0x0623, 0x00b7, 0x05a3, 0x00b7, 0x0523, 0x00b7, 0x04a3,
+    0x00b7, 0x0423, 0x00b7, 0x03a3, 0x00b7, 0x0323, 0x00b7, 0x02a3,
+    0x00b7, 0x0223, 0x00b7, 0x01a3, 0x00b7, 0x0123, 0x00b7, 0x00a3,
+    0x00b7, 0x0023, 0x00b7, 0x8082, 0xf593, 0x0ff5, 0x9693, 0x0085,
+    0x8dd5, 0x9693, 0x0105, 0x8dd5, 0xb761, 0x9693, 0x0027, 0x0297,
+    0x0000, 0x9696, 0x8286, 0x80e7, 0xfa86, 0x8096, 0x17c1, 0x8f1d,
+    0x963e, 0x74e3, 0xf8c3, 0xb7a5 ]
+
 /-- The code region: the function's own parcels. -/
 def dom : Dom :=
   if f.romFrame then (f.entry, 2 * f.romBody.size) :: f.romHelperDom
-  else [(f.origin, 2 * f.size)]
+  else if f.linkedFill then [(f.entry, 168)] else [(f.origin, 2 * f.size)]
 
 /-- The code region of the function and of every callee it calls (each callee's entry in the table
     holds its own full region). -/
@@ -1736,6 +1752,17 @@ def stopOk (k : Nat) (S : Ty) (i : Instr) : Bool :=
   | none => false
   | some t => f.stops.contains t && decide (t.toNat % 2 = 0) && !decide (f.fullDom.mem t)
 
+/-- Only the twelve-byte prefix at +0x46 has a second return context. -/
+def fillSucc (k : Nat) (S : Ty) (d : Decoded) : Option (Nat × Ty) :=
+  if f.linkedFill then
+    if k = 75 ∧ d.instr = .jalr 1 13 0xfa8 ∧ d.len = 4 ∧
+        litOf (S.reg 13) = some 0x4003682c then
+      some (0x80000023, S.setReg 1 (.lit 0x40036828))
+    else if k = 0x8000003b ∧ d.instr = .jalr 0 1 0 ∧ litOf (S.reg 1) = some 0x40036828 then
+      some (77, S)
+    else none
+  else none
+
 /-- Check instruction `d` at point `k`, of type `S`. -/
 def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
   match d.instr.effect with
@@ -1752,7 +1779,9 @@ def instr (c : Code) (k : Nat) : Bool :=
   | none => true
   | some S =>
     (match c.fetch (f.pcOf k) with
-     | some d => f.ruleAt k S d || f.tailOk k S d.instr || f.stopOk k S d.instr
+     | some d => (match f.fillSucc k S d with
+          | some (j, U) => f.edge (some k) U j
+          | none => f.ruleAt k S d) || f.tailOk k S d.instr || f.stopOk k S d.instr
      | none => false) || f.dead S
 
 /-! ### Structure -/
@@ -1806,9 +1835,9 @@ def structOk : Bool :=
      L.meas.vars.all (· < f.fresh)) &&
   -- loops in the order of their heads, each apart from or inside the ones before it
   decide (f.loops.Pairwise fun K L => K.head < L.head ∧ (K.last < L.head ∨ L.last ≤ K.last)) &&
-  decide (f.entry.toNat % 2 = 0) && decide (2 * f.size < 2 ^ 32) &&
+  decide (f.entry.toNat % 2 = 0) && (f.linkedFill || decide (2 * f.size < 2 ^ 32)) &&
   (f.start == 0 || (f.sig.isPartial && !f.romFrame)) &&
-  (!f.romFrame || f.types.all fun p => decide (f.dom.mem (f.pcOf p.1)))
+  (!(f.romFrame || f.linkedFill) || f.types.all fun p => decide (f.dom.mem (f.pcOf p.1)))
 
 /-- The parcel indices at which the instructions of the function start, found by decoding from
     parcel 0 (`fuel` parcels at most). A zero padding parcel has no type point, so
@@ -1852,6 +1881,13 @@ def pointsOk (c : Code) : Bool :=
         let save ← helperStarts f.romSave
         let restore ← helperStarts f.romRestore
         return ks ++ save ++ restore) == some points
+  else if f.linkedFill then
+    let body := { f with size := 84 }
+    c.segs.any (fun g =>
+      let delta := (f.entry - g.base).toNat
+      delta % 2 == 0 && g.halves.extract (delta / 2) (delta / 2 + 84) == fillBytes) &&
+    (body.starts c 84 0).map (fun ks =>
+      ks ++ (List.range 13).map (fun i => 0x80000023 + 2*i)) == some points
   else f.starts c f.size 0 == some points
 
 /-- The whole function. -/

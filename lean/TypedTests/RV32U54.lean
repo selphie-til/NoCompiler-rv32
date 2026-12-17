@@ -71,4 +71,29 @@ example :
     let S : Ty := { regs := [(13, .lit 0x400367bf)], facts := [] }
     checkDispatch { dispatchFn with types := [(8, S)] } S = true := by decide +kernel
 
+-- The linked prefix reuses actual PCs with an independent set of type points.
+private def body : Fn := { dispatchFn with entry := 0x4003678e, size := 84 }
+private def image (hs : Array Half) : Code := ⟨[⟨body.entry, hs⟩]⟩
+private def linked : Fn :=
+  let ks := (body.starts (image Fn.fillBytes) 84 0).getD []
+  { body with size := 0x8000003c
+              types := (ks ++ (List.range 13).map (fun i => 0x80000023 + 2*i)).map
+                fun k => (k, dispatchTy) }
+
+example : linked.pointsOk (image Fn.fillBytes) = true := by decide +kernel
+example : linked.pointsOk (image (Fn.fillBytes.set! 74 1)) = false := by decide +kernel
+example : linked.pointsOk (image (Fn.fillBytes.set! 77 1)) = false := by decide +kernel
+example : linked.dom = [(0x4003678e, 168)] := by decide +kernel
+
+private def land (k : Nat) (v : Int) : Option Nat := do
+  let d ← (image Fn.fillBytes).fetch (linked.pcOf k)
+  let S : Ty := { regs := [(13, .lit v), (1, .lit v)], facts := [] }
+  return (← linked.fillSucc k S d).1
+
+example : land 75 0x4003682c = some 0x80000023 := by decide +kernel
+example : land 75 0x40036830 = none := by decide +kernel
+example : land 0x8000003b 0x40036828 = some 77 := by decide +kernel
+example : land 0x8000003b 0x4003682a = none := by decide +kernel
+example : land 59 0x40036828 = none := by decide +kernel
+
 end TypedTests.RV32U54

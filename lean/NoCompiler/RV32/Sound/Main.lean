@@ -29,6 +29,48 @@ every prefix for `Fn.check_soundP_in`, whose callees meet their signatures witho
 (`MeetsP`, through `VerifiedImgP.callRuns`).
 -/
 namespace NoCompiler.RV32
+
+open Typed in
+private theorem fillSucc_sound {f : Fn} {ι0 ι : Val} {S : Ty} {s : State} {P : Perm} {k : Nat}
+    {d : Decoded} {p : Nat × Ty} (h : Holds f ι0 S s ι)
+    (hpc : s.pc = f.pcOf k) (hs : f.fillSucc k S d = some p) :
+    InstrOk P d.instr s ∧ ∃ s1, exec d.instr d.len s = some s1 ∧
+      s1.reg Reg.sp = s.reg Reg.sp ∧ Lands f ι0 ι s1 [p] := by
+  unfold Fn.fillSucc at hs
+  split at hs
+  · rename_i hf
+    simp only [Fn.linkedFill, Bool.and_eq_true, beq_iff_eq] at hf
+    have pc (j : Nat) : f.pcOf j = 0x4003678e + BitVec.ofNat 32 (2*j) := by
+      simp [Fn.pcOf, Fn.origin, hf.1.1, hf.1.2]
+    split at hs
+    · rename_i hg
+      obtain ⟨rfl, hi, hl, hc⟩ := hg
+      cases hs
+      have hv : HasInt ι (0x4003682c : Word) (.lit 0x4003682c) := by simp [HasInt]
+      have hr : s.reg 13 = 0x4003682c := (hasInt_of_litOf (fun _ _ hr => h.reg hr) hc).word_eq hv
+      have hv' : HasInt ι (0x40036828 : Word) (.lit 0x40036828) := by simp [HasInt]
+      rw [hi]
+      refine ⟨trivial, (s.setReg 1 0x40036828).setPc (f.pcOf 0x80000023), ?_, ?_,
+        ⟨_, List.mem_singleton_self _, rfl, ι, (h.setReg 1 (by decide) hv').setPc _, fun _ _ => rfl⟩⟩
+      · simp only [exec, hr, hpc, pc, hl, jumpTo]
+        rfl
+      · rw [State.reg_setPc]; exact State.reg_setReg_ne s (by decide) _
+    · split at hs
+      · rename_i hg
+        obtain ⟨-, hi, hc⟩ := hg
+        cases hs
+        have hv : HasInt ι (0x40036828 : Word) (.lit 0x40036828) := by simp [HasInt]
+        have hr : s.reg Reg.ra = 0x40036828 := (hasInt_of_litOf (fun _ _ hr => h.reg hr) hc).word_eq hv
+        rw [hi]
+        refine ⟨trivial, s.setPc (f.pcOf 77), ?_, rfl,
+          ⟨_, List.mem_singleton_self _, rfl, ι, h.setPc _, fun _ _ => rfl⟩⟩
+        rw [exec_ret s _ (by change aligned (s.reg Reg.ra) 2; rw [hr]; decide), pc]
+        change some (s.setPc (s.reg Reg.ra)) = _
+        rw [hr]
+        rfl
+      · contradiction
+  · contradiction
+
 open NoCompiler.Typed (IExpr Constr Var Val Subst STy)
 
 /-- A point of the function, its valuation, and the state there. -/
@@ -231,6 +273,28 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
         (fun hq => hq.1 hd)
       exact ⟨hd, hex, fun s' h' => hR.ofReach (Core.Reach.mono (fun _ hq => .inl hq) (hk s' h'))⟩
     rw [htl, hso, Bool.or_false, Bool.or_false] at hi0
+    cases hfill : f.fillSucc k S d
+    case some p =>
+      rw [hfill] at hi0
+      have hedge : ∀ q ∈ [p], f.edge (some k) q.2 q.1 = true := by
+        intro q hq
+        rw [List.mem_singleton] at hq
+        subst q
+        exact hi0
+      have hsp : ∀ x, f.spVar = some x → ι x = (s0.reg Reg.sp).toNat := fun x hx => by
+        rw [h.prot x (spVar_protected hx)]
+        simpa using entryVal_reg hn ιp s0 (p := (Reg.sp, x)) (Typed.lookup_mem hx)
+      obtain ⟨hok, s1, hex, hsame, hl⟩ := fillSucc_sound (P := (Sig.spec f.sig T).perm (ιp, F) s0) h hpc hfill
+      have hspok := spOk_same (P := (Sig.spec f.sig T).perm (ιp, F) s0) rfl hpre.2.2.2.2.2.1 h hsp hspv hsame
+      refine ⟨hd, ⟨s1, .exec hf' hok hex hspok (Perm.Havoc.refl _ _ _)⟩, ?_⟩
+      intro s' hst'
+      obtain ⟨s2, hx2, -, hh⟩ := Step.inv hf' hst'
+      rw [hex] at hx2; cases hx2
+      have hsp0 : ∀ x, f.spVar = some x → f.entryVal ιp s0 x = (s0.reg Reg.sp).toNat :=
+        fun x hx => (h.prot x (spVar_protected hx)).symm.trans (hsp x hx)
+      exact hR.ofReach (.done (.inr (land_sound hst hk hgv hedge
+        (lands_havoc_of_sp hsp0 hpre.2.2.2.2.2.1 (stk_clear hpre) hfc hsame hl s' hh))))
+    simp only [hfill] at hi0
     unfold Fn.ruleAt at hi0
     split at hi0
     · -- the return
