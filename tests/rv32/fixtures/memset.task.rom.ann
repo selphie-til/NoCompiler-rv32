@@ -1,0 +1,41 @@
+# A 256-byte fill of the task stack, and the two nested TLS/context fills.
+# The linked 12-byte prefix is only entered for the 144-byte fill.
+# Four extra writable bytes cover the overapproximation of the final byte stores.
+#: fn memset [d,n] in a0: int(d), a2: int(n)
+#:   borrow d ↦ bytes[n + 4] rw
+#:   where ((n = 0 ∨ n = 256) ∧ 16 | d) ∨ (n = 144 ∧ 16 | d − 4), 4 ≤ d, d + n + 4 < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemset_8a]
+#: join a0: int(d), a2: int(144), a4: int(d), a5: int(4), t1: int(15) where n = 144
+
+[at .Lmemset_e]
+#: join [i,j] a0: int(d), a2: int(j), a4: int(d + i), t1: int(15) where i + j = n, 16 | d + i, 0 ≤ i, 16 ≤ j, (j = 132 ∨ j = 256)
+
+[at .Lmemset_10]
+#: join [i,j] a0: int(d), a2: int(j), a4: int(d + i), t1: int(15) where i + j = n, 16 | d + i, 0 ≤ i, 16 ≤ j, (j = 132 ∨ j = 256)
+
+[at .Lmemset_18]
+#: inv [i,m,v] a0: int(d), a2: int(m), a3: int(d + v), a4: int(d + i), t1: int(15) where 16 | d + i, 16 | d + v, 0 ≤ i, i + 16 ≤ v, m + v = n, 0 ≤ m ≤ 4 decreases n − i
+
+[at .Lmemset_2a]
+#: join [m] a0: int(d), a2: int(m), a4: int(d + n − m), t1: int(15) where 0 ≤ m ≤ 4, m ≤ n
+
+[at .Lmemset_3a]
+#: join a0: int(d), a4: int(d) where false
+
+[at .Lmemset_66]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_6a]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_6e]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_72]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_76]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n

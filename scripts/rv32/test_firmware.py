@@ -92,6 +92,7 @@ class FirmwareTests(unittest.TestCase):
             (137, 2, "esp_log.guard"),
             (138, 2, "delay_us.at_0x40807148"),
             (139, 1, "mmu_hal_map_region.zero"),
+            (141, 2, "pxPortInitialiseStack.tls"),
         ]:
             with self.subTest(unit=unit):
                 ledger = sweep.ROOT / f"docs/rv32/u{unit}-firmware.tsv"
