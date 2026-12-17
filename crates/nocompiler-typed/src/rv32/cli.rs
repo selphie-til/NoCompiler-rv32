@@ -351,7 +351,7 @@ fn export(set: &super::SetChecked, out: &str) -> Result<(), ExitCode> {
             }
         }
     }
-    let text = if set.members.len() == 1 && set.assumed.is_empty() && set.image.segs.len() == 1 {
+    let text = if set.contiguous_single() {
         super::lean::module(
             &first.record,
             &first.code,

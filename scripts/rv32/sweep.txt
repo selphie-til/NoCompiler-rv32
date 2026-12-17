@@ -571,3 +571,5 @@ delay_us.at_0x40807286 proved_may_loop ets_delay_us __call_ets_delay_us
 mmu_hal_pages_to_bytes.slice proved_may_stop
 mmu_hal_map_region.zero proved_may_stop mmu_hal_pages_to_bytes.slice mmu_ll_check_valid_paddr_region.isra.0 mmu_hal_check_valid_ext_vaddr_region.zero
 memcpy.tls proved
+pxPortInitialiseStack.tls proved memcpy.tls rom:memset.tls.rom __call_memset
+rom:memset.tls.rom proved

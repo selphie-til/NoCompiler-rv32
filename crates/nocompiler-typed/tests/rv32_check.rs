@@ -4900,3 +4900,25 @@ fn tls_copy_needs_both_complete_ranges() {
         assert_eq!(rejected("memcpy", &short).1[0], (rule, Some(offset)));
     }
 }
+
+#[test]
+fn linked_memset_preserves_the_physical_domain_and_requires_exact_bytes() {
+    let text = ann("memset.tls.rom");
+    let functions = [("rom:memset", text.as_str())];
+    let set = with_rom(&elf(), &functions, &[]).unwrap_or_else(|(n, e)| panic!("{n}: {e:?}"));
+    assert!(!set.contiguous_single());
+    assert!(set.members[0].outcome.accepted());
+    assert_eq!(set.members[0].record.dom(), vec![(0x4003_678e, 168)]);
+    let original = rom();
+    // Replace the save or restore with a nop, keeping adjacent parcels intact.
+    for (addr, changed) in [(0x4003_6822, 0x80e7_0001), (0x4003_6828, 0x17c1_0001)] {
+        let bad = nocompiler_typed::rv32::rom::Rom {
+            path: original.path.clone(),
+            bytes: patched(&original.bytes, addr, changed),
+        };
+        if let Ok(set) = nocompiler_typed::rv32::check_set_rom(&elf(), Some(&bad), &functions, &[])
+        {
+            assert!(!set.members[0].outcome.accepted());
+        }
+    }
+}

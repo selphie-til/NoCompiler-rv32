@@ -289,7 +289,7 @@ impl Reject {
     pub fn at(rule: Rule, k: usize, msg: impl Into<String>) -> Reject {
         Reject {
             rule,
-            offset: Some(2 * k as u32),
+            offset: Some((2 * k) as u32),
             line: None,
             msg: msg.into(),
             indirect_target: None,
@@ -655,7 +655,24 @@ impl<'a> From<&'a Code> for FunctionCode<'a> {
     }
 }
 
+// A second context at the same RV32 PCs for the linked twelve-byte prefix.
+// The logical size bounds type keys, never the number of bytes to fetch.
+pub(super) const FILL_LIMIT: usize = 0x8000_003c;
+const FILL_BYTES: [u16; 84] = [
+    0x433d, 0x872a, 0x7363, 0x02c3, 0x7793, 0x00f7, 0xefbd, 0xe5ad, 0x7693, 0xff06, 0x8a3d, 0x96ba,
+    0xc30c, 0xc34c, 0xc70c, 0xc74c, 0x0741, 0x6be3, 0xfed7, 0xe211, 0x8082, 0x06b3, 0x40c3, 0x068a,
+    0x0297, 0x0000, 0x9696, 0x8067, 0x00a6, 0x0723, 0x00b7, 0x06a3, 0x00b7, 0x0623, 0x00b7, 0x05a3,
+    0x00b7, 0x0523, 0x00b7, 0x04a3, 0x00b7, 0x0423, 0x00b7, 0x03a3, 0x00b7, 0x0323, 0x00b7, 0x02a3,
+    0x00b7, 0x0223, 0x00b7, 0x01a3, 0x00b7, 0x0123, 0x00b7, 0x00a3, 0x00b7, 0x0023, 0x00b7, 0x8082,
+    0xf593, 0x0ff5, 0x9693, 0x0085, 0x8dd5, 0x9693, 0x0105, 0x8dd5, 0xb761, 0x9693, 0x0027, 0x0297,
+    0x0000, 0x9696, 0x8286, 0x80e7, 0xfa86, 0x8096, 0x17c1, 0x8f1d, 0x963e, 0x74e3, 0xf8c3, 0xb7a5,
+];
+
 impl<'a> FunctionCode<'a> {
+    pub(super) fn linked_fill(self) -> bool {
+        self.frame.is_none() && self.body.base == 0x4003_678e && self.body.halves == FILL_BYTES
+    }
+
     pub fn size(self) -> usize {
         let end = self.frame.map_or(self.body, |f| &f.segs[1]);
         self.index(end.base) + end.halves.len()
@@ -671,11 +688,26 @@ impl<'a> FunctionCode<'a> {
     }
 
     pub fn fetch(self, k: usize) -> Option<Decoded> {
+        let k = if (0x8000_0023..FILL_LIMIT).contains(&k) && self.linked_fill() {
+            k - 0x8000_0000
+        } else {
+            k
+        };
         self.segments()
             .find_map(|s| k.checked_sub(self.index(s.base)).and_then(|i| fetch(s, i)))
     }
 
     pub fn instructions(self, size: usize) -> Result<Vec<(usize, Decoded)>, (usize, String)> {
+        if size == FILL_LIMIT {
+            if !self.linked_fill() {
+                return Err((0, "the linked ROM memset bytes do not match".into()));
+            }
+            let mut out = self.instructions(self.size())?;
+            for k in (35..60).step_by(2) {
+                out.push((0x8000_0000 + k, fetch(self.body, k).unwrap()));
+            }
+            return Ok(out);
+        }
         if self.frame.is_some() && size != self.size() {
             return Err((
                 0,
@@ -718,8 +750,15 @@ impl<'a> FunctionCode<'a> {
         Ok(out)
     }
 
-    /// The two edges that use t0 instead of ra. The resume edge still needs the right type of t0.
-    pub fn frame_target(self, k: usize, d: &Decoded) -> Option<usize> {
+    /// Fixed ROM edges. Register values are checked in succs_with_frame.
+    pub fn frame_target(self, size: usize, k: usize, d: &Decoded) -> Option<usize> {
+        if size == FILL_LIMIT && self.linked_fill() {
+            return match k {
+                75 => Some(0x8000_0023),
+                0x8000_003b => Some(77),
+                _ => None,
+            };
+        }
         let save = &self.frame?.segs[0];
         let start = self.index(save.base);
         match d.instr {
@@ -749,7 +788,7 @@ impl<'a> FunctionCode<'a> {
 
 /// The index of the parcel at `pc_of k + off`, if it is one of the function's (`Fn.target`).
 pub fn target_of(entry: u32, size: usize, k: usize, off: i32) -> Option<usize> {
-    let pc = entry.wrapping_add(2 * k as u32);
+    let pc = entry.wrapping_add((2 * k) as u32);
     let t = pc.wrapping_add(off as u32);
     let j = (t.wrapping_sub(entry) / 2) as usize;
     (entry.wrapping_add((2 * j) as u32) == t && j < size).then_some(j)
@@ -1344,6 +1383,9 @@ impl Fn {
             return std::iter::once((self.entry, 2 * body.len() as u64))
                 .chain(helpers.map(|h| h.region()))
                 .collect();
+        }
+        if self.size == FILL_LIMIT && self.entry == 0x4003_678e && self.start == 0 {
+            return vec![(self.entry, 168)];
         }
         vec![(self.pc_of(0), 2 * self.size as u64)]
     }
@@ -3021,7 +3063,7 @@ impl Fn {
                     reason.get_or_insert_with(|| format!(
                         "stores {} at {:#010x}, a word that holds the address of a range it borrows",
                         reg_name(rs2.0),
-                        self.entry.wrapping_add(2 * *k as u32)
+                        self.entry.wrapping_add((2 * *k) as u32)
                     ));
                 }
                 stored.push((*k, rs2.0, v));
@@ -3425,6 +3467,28 @@ impl Fn {
         frame_target: Option<usize>,
     ) -> R<Vec<(usize, Ty)>> {
         if let Some(j) = frame_target {
+            if self.size == FILL_LIMIT {
+                let (reg, value) = if k == 75 {
+                    (13, 0x4003_682c)
+                } else {
+                    (1, 0x4003_6828)
+                };
+                if s.reg(reg).and_then(|e| e.as_const()) != Some(value) {
+                    return Err(Reject::at(
+                        Rule::Target,
+                        k,
+                        "the ROM memset prefix needs its exact target and link",
+                    ));
+                }
+                return Ok(vec![(
+                    j,
+                    if k == 75 {
+                        s.set_reg(1, Lin::konst(0x4003_6828))
+                    } else {
+                        s.clone()
+                    },
+                )]);
+            }
             let link = i128::from(self.entry + 4);
             return if k == 0 {
                 Ok(vec![(j, s.set_reg(5, Lin::konst(link)))])
@@ -3943,7 +4007,7 @@ impl Fn {
             return self.tail_ok(k, s, &d.instr);
         }
         match effect(&d.instr) {
-            Effect::Ret => self.ret_ok(k, s),
+            Effect::Ret if frame_target.is_none() => self.ret_ok(k, s),
             _ => {
                 for (kp, sp) in self.succs_with_frame(k, s, d, true, frame_target)? {
                     self.edge(Some(k), &sp, kp)?;
@@ -4091,7 +4155,7 @@ impl Fn {
             Some(s) => {
                 let r = match code.fetch(k) {
                     Some(d) => self
-                        .rule_at(k, s, &d, code.frame_target(k, &d))
+                        .rule_at(k, s, &d, code.frame_target(self.size, k, &d))
                         .map_err(|r| {
                             if r.rule == Rule::Call {
                                 self.indirect_error(code.body, k, s, &d.instr).unwrap_or(r)
@@ -4310,7 +4374,7 @@ impl Fn {
         if self.entry % 2 != 0 {
             return Err("the entry is not 2-aligned".into());
         }
-        if 2 * self.size >= 1usize << 32 {
+        if 2 * self.size >= 1usize << 32 && self.size != FILL_LIMIT {
             return Err("the function does not fit the address space".into());
         }
         Ok(())
@@ -4497,7 +4561,7 @@ impl Fn {
             }
             let Some(d) = code.fetch(*k) else { continue };
             let e = effect(&d.instr);
-            let frame_target = code.frame_target(*k, &d);
+            let frame_target = code.frame_target(self.size, *k, &d);
             if matches!(e, Effect::Ret)
                 || self.stop_at(*k, s, &d.instr).is_some()
                 || (frame_target.is_none()
@@ -4557,7 +4621,7 @@ impl Fn {
             !s.is_bottom()
                 && code.fetch(*k).is_some_and(|d| {
                     (matches!(effect(&d.instr), Effect::Ret)
-                        || (code.frame_target(*k, &d).is_none()
+                        || (code.frame_target(self.size, *k, &d).is_none()
                             && self.tail_shaped(*k, &d.instr)
                             && self.indirect_points(s, &d.instr).is_none()
                             && self.stop_at(*k, s, &d.instr).is_none()))

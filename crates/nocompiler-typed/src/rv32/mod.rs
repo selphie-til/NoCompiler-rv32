@@ -110,6 +110,17 @@ pub struct SetChecked {
     pub rom: Option<String>,
 }
 
+impl SetChecked {
+    /// The single-function theorem spells out a contiguous domain of size
+    /// 2 * fn.size. Use Prog and fn.dom for records with extra typing contexts.
+    pub fn contiguous_single(&self) -> bool {
+        self.members.len() == 1
+            && self.assumed.is_empty()
+            && self.image.segs.len() == 1
+            && self.members[0].record.size == self.members[0].code.halves.len()
+    }
+}
+
 /// A callee whose contract is assumed, not proved (unit U9c): its bytes are a segment of the
 /// image, its signature is the one in its `.ann`, and nothing checks that the bytes meet it.
 pub struct Assumed {

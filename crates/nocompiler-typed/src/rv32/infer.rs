@@ -385,7 +385,10 @@ fn prune_dead_facts(f: &mut Fn, code: FunctionCode<'_>) {
         let successors = match effect {
             Effect::Branch(_, _, _, off) => [Some(next), target(off)],
             Effect::Jump(off) => [target(off), None],
-            Effect::Ret | Effect::Reject => [code.frame_target(*k, &d), None],
+            _ if code.frame_target(f.size, *k, &d).is_some() => {
+                [code.frame_target(f.size, *k, &d), None]
+            }
+            Effect::Ret | Effect::Reject => [None, None],
             _ => [Some(next), None],
         };
         // Edge instantiation may lack a register to recover a fresh ID, or misidentify
@@ -452,7 +455,11 @@ fn build_tails(
     targets: &Targets,
     stop_tails: bool,
 ) -> Result<Fn, Rejects> {
-    let size = code.size();
+    let size = if code.linked_fill() && ann.blocks.iter().any(|b| b.offset == 0x8a) {
+        super::check::FILL_LIMIT
+    } else {
+        code.size()
+    };
     let entry = code.body.base;
     let mut errs: Rejects = Vec::new();
 
@@ -496,7 +503,7 @@ fn build_tails(
         match effect(&d.instr) {
             Effect::Branch(_, _, _, off) => target_of(entry, size, k, off).into_iter().collect(),
             Effect::Jump(off) => target_of(entry, size, k, off).into_iter().collect(),
-            _ => code.frame_target(k, d).into_iter().collect(),
+            _ => code.frame_target(size, k, d).into_iter().collect(),
         }
     };
     // every successor of an instruction (the next one included, where control continues)
@@ -504,6 +511,7 @@ fn build_tails(
         let next = k + usize::from(d.len) / 2;
         let mut v = succ_targets(k, d);
         if !stop_calls.contains(&k)
+            && code.frame_target(size, k, d).is_none()
             && matches!(
                 effect(&d.instr),
                 Effect::Write(..)
@@ -544,7 +552,7 @@ fn build_tails(
                 Effect::Write(rd, _) | Effect::Load(_, rd, _, _) | Effect::Auipc(rd, _) => vec![rd],
                 // a call leaves only sp, gp, tp and s0 to s11 as they were (`afterCall`)
                 Effect::Call => (1u8..32).filter(|r| !KEPT[1..].contains(r)).collect(),
-                Effect::Reject if *k == 0 && code.frame_target(*k, d).is_some() => vec![5],
+                Effect::Reject if *k == 0 && code.frame_target(size, *k, d).is_some() => vec![5],
                 _ => vec![],
             })
             .collect()
@@ -691,7 +699,7 @@ fn build_tails(
                 // rank proposal. The checker validates every actual target.
                 if matches!(d.instr, nocompiler_rv::rv32::Instr::Jalr(rd,..) if rd.0==0)
                     && matches!(effect(&d.instr), Effect::Reject)
-                    && code.frame_target(x, d).is_none()
+                    && code.frame_target(size, x, d).is_none()
                     && !targets.contains_key(&x)
                     && !matches!(calls.get(&x), Some(Some(_)))
                 {
@@ -935,7 +943,7 @@ fn build_tails(
                 continue;
             }
             // the successors, for the points after this one (the side conditions are checked later)
-            let frame_target = code.frame_target(*k, d);
+            let frame_target = code.frame_target(size, *k, d);
             if frame_target.is_some()
                 || !matches!(effect(&d.instr), Effect::Ret | Effect::Reject)
                 || f0.indirect_points(&ty, &d.instr).is_some()

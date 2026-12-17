@@ -275,7 +275,7 @@ fn prove(a: &Args, o: &Opts, file: &str) -> ExitCode {
             })
             .collect();
         let first = ident(&a.function[0]);
-        let (id, text, audit) = if n == 1 && set.assumed.is_empty() && set.image.segs.len() == 1 {
+        let (id, text, audit) = if set.contiguous_single() {
             let m = &set.members[0];
             let id = format!("fn_{first}");
             let text = lean::module(
