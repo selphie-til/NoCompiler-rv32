@@ -683,7 +683,9 @@ fn build_tails(
     // `j`: the points reachable from `j` are a tail. They are closed under `succ_all`, which holds
     // every edge `succs` gives, so no edge of the record leaves them (`tailsClosed`).
     let insn_at: BTreeMap<usize, &Decoded> = insns.iter().map(|(k, d)| (*k, d)).collect();
-    let calls = super::scan_calls(code.body, size);
+    // Scan physical addresses only. The linked memset context adds 2^31
+    // to type keys without extending the code by another 2^32 bytes.
+    let calls = super::scan_calls(code.body, code.size());
     let reach = |j: usize, dead_edges: &BTreeSet<(usize, usize)>| -> BTreeSet<usize> {
         let mut seen = BTreeSet::new();
         let mut todo = vec![j];
