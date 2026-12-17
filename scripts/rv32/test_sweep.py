@@ -11,6 +11,7 @@ class ImageTests(unittest.TestCase):
             ("__retarget_lock_release_recursive.depth", "__retarget_lock_release_recursive"),
             ("rom:memset.tail12.rom", "rom:memset"),
             ("__dtoa_engine.words", "__dtoa_engine"),
+            ("memcpy.tls", "memcpy"),
             ("psa_wipe_key_slot.wipe", "psa_wipe_key_slot"),
             ("rom:memset.tail8.rom", "rom:memset"),
             ("systimer_hal_init.rom", "rom:systimer_hal_init"),

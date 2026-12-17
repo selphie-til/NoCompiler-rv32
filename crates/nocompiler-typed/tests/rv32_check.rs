@@ -4886,3 +4886,17 @@ fn mapping_zero_bytes_still_writes_a_word_and_needs_a_nonzero_page_size() {
         assert_eq!((name.as_str(), offset), (root, Some(expected)));
     }
 }
+
+#[test]
+fn tls_copy_needs_both_complete_ranges() {
+    let text = ann("memcpy.tls");
+    assert!(run("memcpy", &text).unwrap().outcome.accepted());
+    for (access, rule, offset) in [("ro", Rule::Load, 0x26), ("rw", Rule::Store, 0x2c)] {
+        let short = mutate(
+            &text,
+            &format!("bytes[16] {access}"),
+            &format!("bytes[15] {access}"),
+        );
+        assert_eq!(rejected("memcpy", &short).1[0], (rule, Some(offset)));
+    }
+}
