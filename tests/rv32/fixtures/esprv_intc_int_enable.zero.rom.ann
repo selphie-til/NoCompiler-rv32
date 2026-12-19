@@ -1,0 +1,4 @@
+# ESP32-C61 rev 1.0 ROM. A zero mask returns without accessing interrupt registers.
+#: fn esprv_intc_int_enable []
+#:   in a0: int(0)
+#:   stack 16

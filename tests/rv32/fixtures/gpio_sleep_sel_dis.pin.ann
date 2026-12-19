@@ -1,0 +1,8 @@
+# Sleep configuration of GPIO0.
+#: fn gpio_sleep_sel_dis [] in a0: int(0) stack 32
+#: global port_uxCriticalNesting rw
+#: global port_uxOldInterruptState rw
+[at .Lgpio_sleep_sel_dis_24]
+#: join
+[at .Lgpio_sleep_sel_dis_62]
+#: join

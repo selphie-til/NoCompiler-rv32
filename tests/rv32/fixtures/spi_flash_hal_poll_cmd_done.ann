@@ -1,0 +1,21 @@
+# spi_flash_hal_poll_cmd_done from esp32c61.elf (0x408024d2, 8 bytes, IRAM): waits until the SPI
+# host the HAL context points to has finished its command.
+#
+#   spi_flash_hal_poll_cmd_done(host):  a4 := *(uint32 *)(host + 4);
+#       L: a5 := *(uint32 *)(a4 + 0); if a5 != 0 goto L; ret
+#
+# The first `lw` reads `spi`, the word at offset 4 of `spi_flash_hal_context_t`: the field
+# `{4: int(0x60003000)}` gives it the base of MSPI1, as for `spi_flash_hal_check_status` (unit U18b;
+# the value was not read from the firmware's initialization). The loop reads a word of MSPI1, which
+# may change at every step, so it has no measure: the function is `partial` and its `inv` has no
+# `decreases` (unit U23b). The theorem is `MeetsP`: every prefix of every run is safe, and a run
+# that returns does so as the signature says; it does not say that the command ever finishes.
+# Safety only.
+#: partial fn spi_flash_hal_poll_cmd_done [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[8] ro {4: int(0x60003000)}
+#:   where  4 ∣ p
+#:   stack  0
+
+[at .Lspi_flash_hal_poll_cmd_done_2]
+#: inv [] a0: int(p), a4: int(0x60003000)

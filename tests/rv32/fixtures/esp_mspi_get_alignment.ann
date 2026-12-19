@@ -1,0 +1,18 @@
+# esp32c61.elf, 0x408030fa. Checks an address and queries flash encryption.
+# The address is only classified, so every register word is allowed.
+# The 16-byte stack frame saves ra and s0.
+# If the function returns, its alignment is 1 or 16 bytes.
+#: partial fn esp_mspi_get_alignment [p]
+#:   in a0: int(p)
+#:   out a0: int(r)
+#:   where r = 1 ∨ r = 16
+#:   stack 16
+
+[at .Lesp_mspi_get_alignment_1a]
+#: join
+
+[at .Lesp_mspi_get_alignment_1c]
+#: join [r] a0: int(r) where r = 1 ∨ r = 16
+
+[at .Lesp_mspi_get_alignment_26]
+#: join

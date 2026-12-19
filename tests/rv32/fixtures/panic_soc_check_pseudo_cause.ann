@@ -1,0 +1,20 @@
+# panic_soc_check_pseudo_cause from esp32c61.elf (0x42001596, 48 bytes, flash): when the cache
+# reports an error, a panic whose cause is 1, 2 or 5 is recorded as a cache error (25).
+#
+#   panic_soc_check_pseudo_cause(info):  sp -= 16; save s0 and ra; s0 := info;
+#       if esp_cache_err_has_active_err() == 0 goto R;
+#       c := s0[34]; if (c - 1 < 2 unsigned) | (c - 5 == 0) { s0[34] := 25 };
+#   R: restore; sp += 16; ret
+#
+# A closed set with `esp_cache_err_has_active_err` (`jal ra`), which reads the peripheral window
+# (unit U14b). The signature borrows the 140 bytes of the panic info up to the cause word (offset
+# 136), read-write and 4-aligned. Three edges reach R (offset 0x28). Measured after U14b; not run by
+# CI.
+#: fn panic_soc_check_pseudo_cause [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[140] rw
+#:   where  4 ∣ p
+#:   stack  16
+
+[at .Lpanic_soc_check_pseudo_cause_28]
+#: join

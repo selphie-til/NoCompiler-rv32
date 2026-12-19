@@ -1,0 +1,17 @@
+# spi_flash_chip_gd_detect_size from esp32c61.elf (0x40806136, 38 bytes, IRAM): the flash size from the chip ID's low byte (`1 << id`), or an error
+# when the ID is 0 or 0xffff. The error path sets a0 and jumps back to the shared store and `ret`.
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn spi_flash_chip_gd_detect_size [c, s]
+#:   in     a0: int(c), a1: int(s)
+#:   borrow c ↦ bytes[28] ro
+#:   borrow s ↦ bytes[4] rw
+#:   where  4 ∣ c ∧ 4 ∣ s
+#:   out    a0: int
+#:   stack  0
+
+[at .Lspi_flash_chip_gd_detect_size_1a]
+#: join a0: int
+
+[at .Lspi_flash_chip_gd_detect_size_1e]
+#: join

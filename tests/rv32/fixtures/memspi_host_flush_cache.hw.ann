@@ -1,0 +1,7 @@
+# Use the SPI_MEM0 host path. The call to the cache flush routine is made for SPI_MEM1.
+#: fn memspi_host_flush_cache [host]
+#:   in a0: int(host)
+#:   borrow host |-> bytes[8] ro {4: int(0x60002000)}
+#:   where 4 | host
+#:   out a0: int(0)
+#:   stack 0

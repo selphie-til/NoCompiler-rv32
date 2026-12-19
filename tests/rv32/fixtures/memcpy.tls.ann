@@ -1,0 +1,12 @@
+# Copy the 16 bytes between _thread_local_data_start and _thread_local_data_end.
+# As in pxPortInitialiseStack, the destination lies below the TLS image.
+# Source contents are arbitrary. No equality of copied bytes is claimed.
+#: fn memcpy [d]
+#:   in a0: int(d), a1: int(0x42012f0c), a2: int(16)
+#:   borrow d ↦ bytes[16] rw, 0x42012f0c ↦ bytes[16] ro
+#:   where 4 | d, d + 16 ≤ 0x42012f0c
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemcpy_26]
+#: inv [i] a1: int(0x42012f0c + i), a3: int(d + 16), a4: int(d + 16), a5: int(d + i) where 4 | i, 0 ≤ i ≤ 12 decreases 16 − i

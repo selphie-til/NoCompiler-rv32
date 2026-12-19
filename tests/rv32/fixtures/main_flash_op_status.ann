@@ -1,0 +1,10 @@
+# main_flash_op_status from esp32c61.elf (0x408071ae, 6 bytes, IRAM): the flash operation status
+# hook, which records whether an erase is under way.
+#
+#   main_flash_op_status(uint32 op_status):  a0 := a0 & 1; goto spi_flash_set_erasing_flag
+#
+# Safety only. The callee (a tail call) writes `flash_erasing`, so this function names it
+# read-write too (unit U15b). The callee is proved in the same closed set.
+#: fn main_flash_op_status []
+#:   global flash_erasing rw
+#:   stack  0

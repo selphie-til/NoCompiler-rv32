@@ -1,0 +1,20 @@
+# Arbitrary initial checksum and byte count. The table contents and result are unspecified.
+#: partial fn crc32_le [p,n]
+#:   in a1: int(p), a2: int(n)
+#:   global crc32_le_table ro
+#:   borrow p ↦ bytes[n] ro
+#:   where 0 ≤ n < 4294967296
+#:   stack 0
+
+
+[at .Lcrc32_le_e]
+#: inv [i] a1: int(p + i), a2: int(n − i), a3: int(0x4003d6f4), a6: int(3) where 0 ≤ i ≤ n
+
+[at .Lcrc32_le_18]
+#: join [i] a1: int(p + i), a2: int(n − i) where 0 ≤ i ≤ n
+
+[at .Lcrc32_le_78]
+#: inv [i,j] a1: int(p + i), a2: int(n − i), a3: int(0x4003d6f4), a4: int(j) where 0 ≤ i ≤ n, 0 ≤ j < n − i
+
+[at .Lcrc32_le_92]
+#: join [i,j] a1: int(p + i), a2: int(n − i), a3: int(0x4003d6f4), a4: int(j) where 0 ≤ i ≤ n, 0 ≤ j ≤ n − i

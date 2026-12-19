@@ -1,0 +1,15 @@
+# Arbitrary byte array. Bounds only, no claim about the checksum.
+#: partial fn esp_crc8 [p,n]
+#:   in a0: int(p), a1: int(n)
+#:   borrow p ↦ bytes[n] ro
+#:   where 0 ≤ n < 4294967296
+#:   stack 0
+
+[at .Lesp_crc8_4]
+#: inv [i] a0: int(p + i), a1: int(p + n) where 0 ≤ i ≤ n
+
+[at .Lesp_crc8_16]
+#: inv [i] a0: int(p + i), a1: int(p + n) where 0 < i ≤ n
+
+[at .Lesp_crc8_26]
+#: join [i] a0: int(p + i), a1: int(p + n) where 0 < i ≤ n

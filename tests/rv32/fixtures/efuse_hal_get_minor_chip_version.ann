@@ -1,0 +1,13 @@
+# efuse_hal_get_minor_chip_version from esp32c61.elf (0x40800718, 14 bytes, IRAM): the minor chip
+# revision, 4 bits of an EFUSE register.
+#
+#   efuse_hal_get_minor_chip_version():  a5 := 0x600b4800 (lui, addi); a0 := *(uint32 *)(a5 + 76);
+#       a0 := a0 & 15; ret
+#
+# The `lw` reads the word at 0x600b484c (EFUSE0 + 0x4c), a word of the peripheral window (unit
+# U14b). The word read is any word; the mask keeps its low 4 bits, so the result is below 16.
+# Run by CI (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn efuse_hal_get_minor_chip_version []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r < 16
+#:   stack  0

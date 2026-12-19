@@ -1,0 +1,2 @@
+# Start outside the mapped flash window. No cache operation.
+#: fn cache_hal_invalidate_addr [p] in a0: int(p) where 0 ≤ p < 0x42000000 out a0: int(0) stack 0

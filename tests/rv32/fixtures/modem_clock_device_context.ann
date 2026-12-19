@@ -1,0 +1,15 @@
+# modem_clock_device_context from esp32c61.elf (0x40801510, 16 bytes, IRAM): the modem clock device,
+# with bit 0 of one of its 16-bit fields cleared.
+#
+#   modem_clock_device_context():  a0 := gp - 580 (`dev.1`); a5 := *(uint16 *)(a0 + 14);
+#       a5 := a5 & -2; *(uint16 *)(a0 + 14) := a5; ret
+#
+# Safety only. `dev.1` (0x408078c0, 60 bytes, `.dram0.data`) is addressed from gp. The `in gp` clause
+# (unit U15c) says gp holds `__global_pointer$` (0x40807b04, read from the ELF), which ESP-IDF sets
+# at start-up and never changes; it is a fact of the precondition, and gp is still given back
+# unchanged. A caller must say the same of its own gp (`MODEM_CLOCK_instance.ann`).
+#: fn modem_clock_device_context []
+#:   in     gp: int(__global_pointer$)
+#:   global dev.1 rw
+#:   out    a0: int
+#:   stack  0

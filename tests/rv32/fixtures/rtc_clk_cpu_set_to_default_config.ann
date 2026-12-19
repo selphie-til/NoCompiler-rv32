@@ -1,0 +1,14 @@
+# rtc_clk_cpu_set_to_default_config from esp32c61.elf (0x40800d96, 28 bytes, IRAM): switches the CPU
+# to the crystal at its frequency and forgets the PLL frequency.
+#
+#   rtc_clk_cpu_set_to_default_config():  rtc_clk_xtal_freq_get();
+#       rtc_clk_cpu_freq_to_xtal(40, 1);  s_cur_pll_freq := 0
+#
+# `rtc_clk_cpu_freq_to_xtal` is `partial` (it waits on PCR, unit U23b), so this function is `partial`
+# too (unit U23c). The theorem is `MeetsP` with the callees' stops (`abort`, `__assert_func`). Its
+# stack is its frame (16) and the callee's (32). `s_ticks_per_us` is `rw` because the callee's ROM
+# callee writes it. Safety only.
+#: partial fn rtc_clk_cpu_set_to_default_config []
+#:   global s_ticks_per_us rw
+#:   global s_cur_pll_freq rw
+#:   stack  48

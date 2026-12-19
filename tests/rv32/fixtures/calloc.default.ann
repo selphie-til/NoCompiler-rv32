@@ -1,0 +1,7 @@
+# Zero element size. The checker also considers the overflow exit because mulhu is imprecise.
+#: fn calloc [n] in a0: int(n), a1: int(0), gp: int(__global_pointer$)
+#:   global malloc_alwaysinternal_limit ro
+#:   out a0: int(0)
+#:   stack 160
+[at .Lcalloc_2a]
+#: join

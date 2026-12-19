@@ -1,0 +1,5 @@
+# A zero stack-size request reaches the port allocator, which returns NULL.
+# Use core 0 and return errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY.
+#: fn xTaskCreatePinnedToCore [] in a2: int(0), a6: int(0)
+#:   out a0: int(4294967295)
+#:   stack 176

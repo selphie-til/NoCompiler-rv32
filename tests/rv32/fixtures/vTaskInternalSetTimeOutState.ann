@@ -1,0 +1,15 @@
+# vTaskInternalSetTimeOutState from esp32c61.elf (0x4200c2c0, 22 bytes, flash): FreeRTOS's snapshot
+# of the tick count into a TimeOut_t.
+#
+#   vTaskInternalSetTimeOutState(p):  p[0] := xNumOfOverflows; p[1] := xTickCount; ret
+#
+# Safety only. `xNumOfOverflows` and `xTickCount` (0x40809010 and 0x40809024, 4 bytes each,
+# `.dram0.bss`) are written by the tick interrupt (unit U15a); the 8 bytes at `p` are lent by the
+# caller. Proved in unit U15d, from the coverage recount.
+#: fn vTaskInternalSetTimeOutState [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[8] rw
+#:   global xNumOfOverflows ro
+#:   global xTickCount ro
+#:   where  4 ∣ p
+#:   stack  0

@@ -1,0 +1,9 @@
+# ROM 0x4003341e. Unrestricted input words, including the low word
+# passed to __ashldi3. No floating-point conversion result is specified.
+#: fn __fixdfdi [lo, hi] in a0: int(lo), a1: int(hi) stack 16
+[at .L__fixdfdi_42]
+#: join
+[at .L__fixdfdi_44]
+#: join
+[at .L__fixdfdi_60]
+#: join

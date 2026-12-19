@@ -1,0 +1,13 @@
+# spi_flash_encryption_hal_enable_pseudo_rounds from esp32c61.elf (0x40801ee8, 72 bytes, IRAM): sets
+# the pseudo-rounds of XTS-AES.
+#
+#   spi_flash_encryption_hal_enable_pseudo_rounds(mode, base, inc, key):
+#       r := (r & -4) | (mode & 3), with r the word at 0x6000238C;
+#       if mode != 0: r := (r & ~0x1E0) | ((base << 5) & 0x1E0); r := (r & ~0x600) | ((inc << 9) & 0x600)
+#       else: clear both fields; ret
+#
+# Safety only. Five read-modify-writes of MSPI0 + 0x38C (XTS_PSEUDO_ROUND_CONF), a word unit U21a
+# cut out of the MSPI0 block of `ioDeny` (docs/rv32/u21-periph-rest-design.md, (a2)).
+#: fn spi_flash_encryption_hal_enable_pseudo_rounds [m, b, i, k]
+#:   in     a0: int(m), a1: int(b), a2: int(i), a3: int(k)
+#:   stack  0

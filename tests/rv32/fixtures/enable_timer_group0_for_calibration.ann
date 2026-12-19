@@ -1,0 +1,17 @@
+# enable_timer_group0_for_calibration from esp32c61.elf (0x40803f60, 72 bytes, IRAM): enables the clock of timer group 0 for the calibration.
+#
+#   enable_timer_group0_for_calibration():  count := periph_rcc_acquire_enter(0); if count == 0
+#       { set and reset bits of the PCR word 0x60096040, clear bits of the word 0x60008048 };
+#       periph_rcc_acquire_exit(0, count)   -- `j`, a tail call
+#
+# Safety only. The tail callee may stop at `__assert_func` (through vPortExitCritical, unit U20c),
+# so this function may too.
+#: fn enable_timer_group0_for_calibration []
+#:   in     gp: int(__global_pointer$)
+#:   global ref_counts rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  48
+
+[at .Lenable_timer_group0_for_calibration_3e]
+#: join

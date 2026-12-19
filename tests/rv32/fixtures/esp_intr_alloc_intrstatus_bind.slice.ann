@@ -1,0 +1,5 @@
+# Flags 0x300 set both bits tested by esp_intr_alloc_info at +0x26.
+# The invalid combination returns 258 before allocating an interrupt.
+#: fn esp_intr_alloc_intrstatus_bind [] in a1: int(768)
+#:   out a0: int(258)
+#:   stack 176

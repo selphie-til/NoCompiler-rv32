@@ -1,0 +1,16 @@
+# xPortCheckValidListMem from esp32c61.elf (0x420057a2, 26 bytes, flash): whether a list pointer is
+# in the byte-accessible range (FreeRTOS's port check).
+#
+#   xPortCheckValidListMem(p):  a5 := p + 0xbf800000 (lui, add); a4 := 0x50000 (lui);
+#       if a5 >=u a4 goto L; tail esp_ptr_byte_accessible(p)   -- `auipc t1` + `jalr x0`, IRAM
+#   L: a0 := 0; ret
+#
+# Safety only, and the result is 0 or 1: `esp_ptr_byte_accessible`'s, through the tail call, or 0.
+# The tail call hands the return to the callee (unit U12, docs/rv32/u12-tail.md): no frame, ra as
+# on entry, and the callee's `out a0` (0 or 1) gives this function's. The callee is in the closed
+# set (`--function esp_ptr_byte_accessible`).
+#: fn xPortCheckValidListMem [p]
+#:   in   a0: int(p)
+#:   out  a0: int(r)
+#:   where 0 ≤ r ≤ 1
+#:   stack 0

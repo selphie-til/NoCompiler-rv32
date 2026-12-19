@@ -1,0 +1,5 @@
+# Read only the driver slot, without assuming a particular driver.
+#: fn esp_flash_chip_driver_initialized [c] in a0: int(c)
+#:   borrow c + 4 ↦ bytes[4] ro
+#:   where 4 | c
+#:   stack 0

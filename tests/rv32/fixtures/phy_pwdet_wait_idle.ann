@@ -1,0 +1,9 @@
+# phy_pwdet_wait_idle from esp32c61_rev100_rom.elf (0x40004626, 20 bytes, mask ROM): waits until bits 14..16 of
+# the word at 0x600A080C are 7, then returns.
+# The loop reads a peripheral word that the model lets hold any value after every step: nothing says it ends, so
+# the function is `partial` and its `inv` has no `decreases` (unit U23d). The theorem is `MeetsP`. Safety only.
+#: partial fn phy_pwdet_wait_idle []
+#:   stack  0
+
+[at .Lphy_pwdet_wait_idle_6]
+#: inv [] a3: int(0x600a1000), a4: int(7)

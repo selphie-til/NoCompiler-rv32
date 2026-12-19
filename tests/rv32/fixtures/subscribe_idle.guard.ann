@@ -1,0 +1,8 @@
+# No idle core selected in the mask.
+#: fn subscribe_idle [] in a0: int(0) stack 16
+[at .Lsubscribe_idle_40]
+#: join
+[at .Lsubscribe_idle_4e]
+#: join
+[at .Lsubscribe_idle_58]
+#: join

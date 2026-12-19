@@ -1,0 +1,6 @@
+# Zero alignment returns NULL before invoking the allocator.
+#: fn heap_caps_aligned_alloc [] in a0: int(0) out a0: int(0) stack 16
+[at .Lheap_caps_aligned_alloc_18]
+#: join
+[at .Lheap_caps_aligned_alloc_1a]
+#: join

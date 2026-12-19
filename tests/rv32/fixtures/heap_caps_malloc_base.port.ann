@@ -1,0 +1,3 @@
+# Zero size, capability flags 0x804.
+#: fn heap_caps_malloc_base [] in a0: int(0), a1: int(2052) stack 96
+#:   out a0: int(0)

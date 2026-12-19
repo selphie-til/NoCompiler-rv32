@@ -1,0 +1,6 @@
+# Unsupported mode bit 1. Report ENOTSUP in the separate errno word.
+#: fn realtime_adjtime [p, t] in a0: int(p), tp: int(t)
+#:   borrow p ↦ bytes[4] ro {0: int(2)}, t ↦ bytes[4] rw
+#:   where 4 | p, 4 | t, p + 4 ≤ t ∨ t + 4 ≤ p
+#:   out a0: int(-1)
+#:   stack 32

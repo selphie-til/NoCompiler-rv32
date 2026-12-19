@@ -1,0 +1,9 @@
+# ROM 0x40025512. Channel 4 uses USB, 0..2 poll the serial FIFO.
+# The nested call needs another 16 bytes while the outer frame is live.
+#: partial fn uart_tx_flush [i]
+#:   in a0: int(i)
+#:   where 0 <= i <= 4294967295
+#:   stack 32
+
+[at .Luart_tx_flush_e]
+#: join

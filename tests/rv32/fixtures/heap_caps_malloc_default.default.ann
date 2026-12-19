@@ -1,0 +1,9 @@
+# Size zero. The global threshold can have any value.
+#: fn heap_caps_malloc_default [] in gp: int(__global_pointer$), a0: int(0)
+#:   global malloc_alwaysinternal_limit ro
+#:   out a0: int(0)
+#:   stack 128
+[at .Lheap_caps_malloc_default_26]
+#: join
+[at .Lheap_caps_malloc_default_46]
+#: join

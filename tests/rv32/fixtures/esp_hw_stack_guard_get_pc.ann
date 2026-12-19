@@ -1,0 +1,12 @@
+# esp_hw_stack_guard_get_pc from esp32c61.elf (0x420017e8, 8 bytes, flash): the pc that the hardware
+# stack guard recorded, read from BUS_MONITOR.
+#
+#   esp_hw_stack_guard_get_pc():  a5 := 0x600c2000 (lui); a0 := *(uint32 *)(a5 + 64); ret
+#
+# Safety only. The `lw` reads the word at 0x600c2040, a word of the peripheral window (unit U14b,
+# docs/rv32/u14-periph-design.md): BUS_MONITOR is a block no function may write (`ioDeny`), and any
+# function may read it. The word read is any word, so the signature claims nothing of it.
+# Run by CI (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn esp_hw_stack_guard_get_pc []
+#:   out    a0: int
+#:   stack  0

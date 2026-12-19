@@ -1,0 +1,5 @@
+# ESP32-C61 ROM 0x4001da58. The channel byte can change between reads.
+#: fn ets_get_printf_channel []
+#:   global ets_printf_uart ro
+#:   out a0: int
+#:   stack 0

@@ -1,0 +1,8 @@
+# wdt_hal_feed in esp32c61_rev100_rom.elf at 0x400206c6.
+# A readable context supplies the instance and register base (FIELD-1).
+# The base covers TIMG0 and TIMG1 via alignment and bounds. Safety only.
+#: fn wdt_hal_feed [h, i, d]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[8] ro {0: int(i), 4: int(d)}
+#:   where  4 ∣ h ∧ 1 ≤ i ∧ i ≤ 2 ∧ 0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 0x1000 ∣ d
+#:   stack  0

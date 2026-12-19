@@ -1,0 +1,4 @@
+# Zero size, capability flags 0x804.
+#: fn esp_heap_adjust_alignment_to_hw [c] in a2: int(c) stack 48
+#:   borrow c ↦ bytes[4] ro {0: int(2052)}
+#:   where 4 | c

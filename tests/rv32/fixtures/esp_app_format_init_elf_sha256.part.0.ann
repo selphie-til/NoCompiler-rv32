@@ -1,0 +1,24 @@
+# esp_app_format_init_elf_sha256.part.0 from esp32c61.elf (0x42000020, 84 bytes, flash): write the
+# first 5 bytes of the app's ELF SHA-256 as 10 hex digits and a NUL.
+#
+#   a5 := gp + 1436 (`app_elf_sha256_str`); for i in 0..5 { b := esp_app_desc.app_elf_sha256[i];
+#       a5[0] := hex(b >> 4); a5[1] := hex(b & 15); a5 += 2 }; app_elf_sha256_str[9] := 0; ret
+#
+# Safety only. `esp_app_desc` (0x42010020, 256 bytes, `.flash.appdesc`) is read-only and
+# `app_elf_sha256_str` (0x408080a0, 10 bytes, `.dram0.bss`) is addressed from gp (`in gp`, unit
+# U15c). Proved in unit U15d, from the coverage recount (the model counted it a pointer of unknown
+# origin before: an address plus an index).
+#: fn esp_app_format_init_elf_sha256.part.0 []
+#:   in     gp: int(__global_pointer$)
+#:   global esp_app_desc ro
+#:   global app_elf_sha256_str rw
+#:   stack  0
+
+[at .Lesp_app_format_init_elf_sha256.part.0_14]
+#: inv [i] a2: int(i), a5: int(1082163360 + 2i), a1: int(1107361968), a0: int(9), t1: int(5), a7: int(1082163360) where 0 ≤ i ∧ i ≤ 4 decreases 5 − i
+
+[at .Lesp_app_format_init_elf_sha256.part.0_2e]
+#: join where 0 ≤ i ∧ i ≤ 4
+
+[at .Lesp_app_format_init_elf_sha256.part.0_42]
+#: join where 0 ≤ i ∧ i ≤ 4

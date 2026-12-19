@@ -1,0 +1,8 @@
+# esp32c61.elf, 0x40801ede. Checks the alignment of an address using remu.
+# Both inputs are arbitrary words. The function returns a boolean word
+# using only registers.
+#: fn spi_flash_encryption_hal_check [addr, alignment]
+#:   in a0: int(addr), a1: int(alignment)
+#:   out a0: int(r)
+#:   where 0 ≤ r ≤ 1
+#:   stack 0

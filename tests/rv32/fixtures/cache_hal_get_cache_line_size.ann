@@ -1,0 +1,17 @@
+# cache_hal_get_cache_line_size from esp32c61.elf (0x408051dc, 30 bytes, IRAM): the line size of a
+# cache level, from the ROM (unit U17a).
+#
+#   cache_hal_get_cache_line_size(level, type):  if level > 1 (unsigned) { sp -= 16; save ra;
+#       abort() }   -- `jal ra`, does not return
+#   if level != 1 goto Z; tail Cache_Get_Line_Size(level)   -- `auipc t1` + `jalr zero`, the ROM's
+#       jump-table entry __call_Cache_Get_Line_Size (0x40000614)
+#   Z: a0 := 0; ret
+#
+# Safety only. `where 0 ≤ l ∧ l ≤ 1` makes the path to `abort` dead (units U11 and U13). The tail
+# call goes to the jump-table entry, which `--rom` adds to the set with the signature of
+# Cache_Get_Line_Size (`--function Cache_Get_Line_Size --ann Cache_Get_Line_Size.ann`).
+#: fn cache_hal_get_cache_line_size [l]
+#:   in     a0: int(l)
+#:   where  0 ≤ l ∧ l ≤ 1
+#:   out    a0: int
+#:   stack  0

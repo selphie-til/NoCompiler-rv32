@@ -1,0 +1,14 @@
+# vListInitialise from esp32c61.elf (0x4200b278, 20 bytes): FreeRTOS initialises a `List_t`.
+#
+#   vListInitialise(List_t *list):  a5 := list + 8; list[4] := a5; a4 := -1; list[8] := a4;
+#                                   list[12] := a5; list[16] := a5; list[0] := 0; ret
+#
+# Safety only. The five word stores are at bytes 4, 8, 12, 16 and 0; `bytes[20]` is the smallest
+# range that covers them (the size of `List_t` is read off the offsets, FreeRTOS's configuration
+# is not checked). The range is read-write and the pointer 4-aligned. No loop and no join: the
+# function is straight-line code.
+#: fn vListInitialise [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[20] rw
+#:   where  4 ∣ p
+#:   stack  0

@@ -1,0 +1,8 @@
+# p is the aligned top word, included in the exclusive stack buffer.
+# The first memset takes length zero at p. The second starts at p - 172.
+# Only memory safety, termination and the returned stack address are claimed.
+#: fn pxPortInitialiseStack [p] in a0: int(p)
+#:   borrow p − 176 ↦ bytes[180] rw, 0x42012f0c ↦ bytes[16] ro
+#:   where 16 | p, 180 ≤ p, p + 4 ≤ 0x42012f0c
+#:   out a0: int(p − 176)
+#:   stack 32

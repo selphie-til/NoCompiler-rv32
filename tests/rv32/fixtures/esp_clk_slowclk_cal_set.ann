@@ -1,0 +1,16 @@
+# esp_clk_slowclk_cal_set from esp32c61.elf (0x420021be, 198 bytes, flash): sets the slow clock calibration, keeping the RTC time.
+#
+#   esp_clk_slowclk_cal_set(cal):  vPortEnterCritical(); old := LP_AON word 0x600b1004;
+#       if old != 0 { the RTC time with the old and the new calibration, stored in the LP_AON words
+#       0x600b101c and 0x600b1000 }; vPortExitCritical(); LP_AON word 0x600b1004 := cal; ret
+#
+# Safety only. The window reads and writes are words outside ioDeny (unit U14). The last callee is
+# vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function may too (unit U20c).
+#: fn esp_clk_slowclk_cal_set [c]
+#:   in     a0: int(c)
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  32
+
+[at .Lesp_clk_slowclk_cal_set_ac]
+#: join

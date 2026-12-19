@@ -1,0 +1,13 @@
+# rtc_clk_8m_enable from esp32c61.elf (0x408036de, 44 bytes, IRAM): turns the 8 MHz (RC_FAST)
+# clock on or off in PMU (0x600b00ac).
+#
+#   rtc_clk_8m_enable(e):  r := *(uint32 *)0x600b00ac;
+#       if e then { *... := r | 1 << 30; ets_delay_us(50) }   -- `jr`, the ROM table
+#       else *... := r & ~(3 << 30)
+#
+# One path tail-calls the ROM's `ets_delay_us` (`partial`, unit U23c), so this function is `partial`;
+# the other returns. The theorem is `MeetsP`. Safety only.
+#: partial fn rtc_clk_8m_enable [e]
+#:   in     a0: int(e)
+#:   global s_ticks_per_us ro
+#:   stack  0

@@ -1,0 +1,9 @@
+# Caller supplies an explicit non-null chip pointer. The default is not read.
+#: fn check_chip_pointer_default [p,c] in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(c)}, c + 4 ↦ bytes[4] ro
+#:   where 4 | p, 4 | c, 0 < c < 4294967296
+#:   stack 16
+[at .Lcheck_chip_pointer_default_10]
+#: join a5: int(c)
+[at .Lcheck_chip_pointer_default_20]
+#: join

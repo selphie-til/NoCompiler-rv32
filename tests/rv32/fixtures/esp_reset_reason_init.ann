@@ -1,0 +1,40 @@
+# esp_reset_reason_init from esp32c61.elf (0x4200b194, 228 bytes, flash): keeps the reason of the
+# last reset in `s_reset_reason`, from the ROM's reset reason and the hint in LP_AON (unit U17a).
+#
+#   esp_reset_reason_init():  sp -= 16; save ra, s0; s0 := esp_reset_reason_get_hint()  -- `jal ra`
+#       a0 := rtc_get_reset_reason(0)   -- `auipc ra` + `jalr ra`, the ROM's jump-table entry
+#                                          __call_rtc_get_reset_reason (0x40000018)
+#       a5 := a mapping of a0 (a tree of comparisons with constants, no table)
+#       s_reset_reason := a5, or s0 for some reasons (`sw` at 0x40809000 + 168);
+#       if s0 != 0 { *(uint32 *)(0x600b1000 + 24) := 0 }   -- clears the hint, LP_AON
+#       restore; sp += 16; ret
+#
+# Safety only. `global s_reset_reason rw` borrows the 4 bytes the `sw` writes (unit U15a). The
+# `sw zero` writes a word of the peripheral window outside the blocks of `ioDeny` (unit U14c). a3
+# holds 0x40809000 (1082167296) at every join, the base of the store to s_reset_reason. Both callees
+# are in the set: esp_reset_reason_get_hint from the image, rtc_get_reset_reason from the ROM image
+# (`--rom`, which adds its jump-table entry with the same signature).
+#: fn esp_reset_reason_init []
+#:   global s_reset_reason rw
+#:   stack  16
+
+[at .Lesp_reset_reason_init_42]
+#: join a3: int(1082167296), a5: int
+
+[at .Lesp_reset_reason_init_48]
+#: join
+
+[at .Lesp_reset_reason_init_68]
+#: join a0: int, a3: int(1082167296)
+
+[at .Lesp_reset_reason_init_b0]
+#: join a3: int(1082167296)
+
+[at .Lesp_reset_reason_init_ca]
+#: join a3: int(1082167296)
+
+[at .Lesp_reset_reason_init_ce]
+#: join
+
+[at .Lesp_reset_reason_init_d8]
+#: join a3: int(1082167296)

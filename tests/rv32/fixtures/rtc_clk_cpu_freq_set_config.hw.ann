@@ -1,0 +1,18 @@
+# Switch to the undivided 40 MHz crystal with a stable RTC CPU frequency configuration.
+# The existing PLL can be powered down depending on the current clock and PLL policy.
+#: partial fn rtc_clk_cpu_freq_set_config [p]
+#:   in a0: int(p)
+#:   borrow p |-> bytes[16] ro {0: int(0), 8: int(1), 12: int(40)}
+#:   where 4 | p
+#:   where p + 16 ≤ 0x40808ff0 ∨ 0x40808ff8 ≤ p
+#:   where p + 16 ≤ 0x4084fb8c ∨ 0x4084fb90 ≤ p
+#:   global s_ticks_per_us rw
+#:   global s_cur_pll_freq rw
+#:   global s_bbpll_digi_consumers_ref_count ro
+#:   stack 48
+
+[at .Lrtc_clk_cpu_freq_set_config_38]
+#: join
+
+[at .Lrtc_clk_cpu_freq_set_config_18a]
+#: join

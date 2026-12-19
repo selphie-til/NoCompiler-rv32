@@ -1,0 +1,12 @@
+# xPortCheckValidTCBMem from esp32c61.elf (0x420057bc, 2 bytes, flash): the same check for a task
+# control block.
+#
+#   xPortCheckValidTCBMem(p):  tail xPortCheckValidListMem(p)   -- `c.j`
+#
+# A tail call and nothing else (unit U12, docs/rv32/u12-tail.md); the callee in turn tail-calls
+# `esp_ptr_byte_accessible`. The result is the callee's, 0 or 1.
+#: fn xPortCheckValidTCBMem [p]
+#:   in   a0: int(p)
+#:   out  a0: int(r)
+#:   where 0 ≤ r ≤ 1
+#:   stack 0

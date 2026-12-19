@@ -1,0 +1,18 @@
+# charge_pump_init from esp32c61.elf (0x40803362, 72 bytes, IRAM): turn on the PVT charge pump on
+# chips whose eFuse block version is at least 2, unless `pvt_pump_enable_flag` says it is on.
+#
+#   charge_pump_init():  sp -= 16; save ra; a0 := efuse_hal_blk_version();
+#       if 1 >= a0 (unsigned) goto L; if *(uint8 *)0x40808ff8 != 0 goto L;
+#       read, mask and write PVT registers at 0x60019000 + 44, + 20, + 40 (lw / sw, unit U14);
+#   L: restore ra; sp += 16; ret
+#
+# Safety only. `pvt_pump_enable_flag` (0x40808ff8, 1 byte, `.dram0.bss`) is a global (unit U15a):
+# its byte may change after every step, also while the callee runs (`VerifiedImg.call_widen`). The
+# callee, `efuse_hal_blk_version`, is proved in the same closed set (its own `.ann`).
+#: fn charge_pump_init []
+#:   global pvt_pump_enable_flag ro
+#:   out    a0: int
+#:   stack  16
+
+[at .Lcharge_pump_init_42]
+#: join

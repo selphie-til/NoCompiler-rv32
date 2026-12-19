@@ -1,0 +1,13 @@
+# esp_register_freertos_idle_hook_for_cpu from esp32c61.elf (0x4200aca8, 12 bytes, flash): registers a FreeRTOS idle hook for a CPU.
+#
+#   esp_register_freertos_idle_hook_for_cpu(f, cpu):  if cpu != 0 return 0x102;
+#       esp_register_freertos_idle_hook_for_cpu.part.0(f)   -- `j`, a tail call
+#
+# Safety only. The tail callee may stop at `__assert_func` (unit U20c), so this function may too.
+#: fn esp_register_freertos_idle_hook_for_cpu [f, c]
+#:   in     a0: int(f), a1: int(c)
+#:   global idle_cb rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out    a0: int
+#:   stack  48

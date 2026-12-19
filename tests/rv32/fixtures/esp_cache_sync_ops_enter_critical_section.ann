@@ -1,0 +1,10 @@
+# esp_cache_sync_ops_enter_critical_section from esp32c61.elf (0x4080438e, 2 bytes, IRAM): enters
+# the critical section of the cache's sync operations.
+#
+#   esp_cache_sync_ops_enter_critical_section():  tail vPortEnterCritical()   -- `c.j`
+#
+# Safety only. The callee's globals are named (unit U15b); it writes `mintthresh` (unit U19c).
+#: fn esp_cache_sync_ops_enter_critical_section []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  0

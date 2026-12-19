@@ -1,0 +1,11 @@
+# spi_flash_encryption_hal_enable from esp32c61.elf (0x40801e02, 28 bytes, IRAM): turns on manual
+# flash encryption.
+#
+#   spi_flash_encryption_hal_enable():  *(uint32 *)0x60095000 |= 9;
+#       *(uint32 *)0x60002344 &= -2; ret
+#
+# Safety only. Two read-modify-writes: HP_SYSTEM (not in `ioDeny`, unit U14c) and MSPI0 + 0x344
+# (XTS_DESTINATION, 0 for flash), a word unit U21a cut out of the MSPI0 block of `ioDeny`
+# (docs/rv32/u21-periph-rest-design.md, (a2)).
+#: fn spi_flash_encryption_hal_enable []
+#:   stack  0

@@ -1,0 +1,20 @@
+# spi_flash_hal_check_status from esp32c61.elf (0x40802aa2, 22 bytes, IRAM): whether the flash host
+# is idle and whether it reports a suspended operation, from two registers of the SPI host the HAL
+# context points to.
+#
+#   spi_flash_hal_check_status(host):  a5 := *(uint32 *)(host + 4); a0 := *(uint32 *)(a5 + 0);
+#       a5 := *(uint32 *)(a5 + 164); a0 := ((a0 & 15) == 0) | ((a5 & 1) << 1); ret
+#
+# The first `lw` reads `spi`, the word at offset 4 of `spi_flash_hal_context_t` (after the driver
+# pointer of `spi_flash_host_inst_t`): the field `{4: int(0x60003000)}` gives it the base of MSPI1
+# (unit U18b, a word field of a borrowed range; which SPI host the firmware passes was not read from
+# its initialization, docs/rv32/u18-loaded-ptr-design.md). The two other `lw` read words of MSPI1, a
+# block no function may write but any may read (unit U14b). The theorem assumes that no other task,
+# interrupt handler or DMA transfer writes the context while the function runs (docs/isa/trust.md,
+# the environment assumptions). Safety only.
+#: fn spi_flash_hal_check_status [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[8] ro {4: int(0x60003000)}
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  0

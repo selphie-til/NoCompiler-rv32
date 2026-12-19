@@ -1,0 +1,2 @@
+# The explicit NULL check returns EINVAL.
+#: fn pthread_mutex_lock [] in a0: int(0) out a0: int(22) stack 32

@@ -1,0 +1,8 @@
+#: fn memspi_host_read_data_slicer [arg3] in a3: int(arg3) stack 0
+#:   global s_spi_flash_hal_max_read_len ro
+#:   borrow arg3 ↦ bytes[4] rw
+#:   where 4 | (arg3)
+[at .Lmemspi_host_read_data_slicer_22]
+#: join
+[at .Lmemspi_host_read_data_slicer_36]
+#: join

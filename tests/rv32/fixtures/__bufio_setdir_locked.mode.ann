@@ -1,0 +1,6 @@
+# Already in write mode. Upper bytes of the direction word are zero.
+#: fn __bufio_setdir_locked [p] in a0: int(p), a1: int(2)
+#:   borrow p+40 ↦ bytes[4] ro {0: int(2)}
+#:   where 4 | p
+#:   out a0: int(0)
+#:   stack 32

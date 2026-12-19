@@ -1,0 +1,216 @@
+entry	function	in_u80_sweep_or_proof_set	root_contract
+0x40001af4	rom:phy_abs_temp	no	#: fn phy_abs_temp [] stack 0
+0x40001afe	rom:phy_set_chan_cal_interp	no	#: fn phy_set_chan_cal_interp [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[3] ro [at .Lphy_set_chan_cal_interp_20] #: join [at .Lphy_set_chan_cal_interp_24] #: join
+0x40001b7a	rom:phy_get_data_sat	no	#: fn phy_get_data_sat [] stack 0 [at .Lphy_get_data_sat_c] #: join
+0x40001b8a	rom:phy_byte_to_word	no	#: fn phy_byte_to_word [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[4] ro
+0x40001f4a	rom:phy_is_low_rate_enabled	no	#: fn phy_is_low_rate_enabled [] stack 0
+0x40002426	rom:phy_get_freq_mem_param	no	#: fn phy_get_freq_mem_param [] stack 0 [at .Lphy_get_freq_mem_param_8] #: join [at .Lphy_get_freq_mem_param_c] #: join
+0x40002464	rom:phy_get_freq_mem_addr	no	#: fn phy_get_freq_mem_addr [] stack 0
+0x40002d24	rom:phy_i2c_enter_critical_	no	#: fn phy_i2c_enter_critical_ [] stack 0
+0x40002d26	rom:phy_i2c_exit_critical_	no	#: fn phy_i2c_exit_critical_ [] stack 0
+0x400037cc	rom:phy_encode_i2c_master	no	#: fn phy_encode_i2c_master [] stack 0
+0x400039c6	rom:phy_i2c_master_mem_cfg	no	#: fn phy_i2c_master_mem_cfg [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[6] rw
+0x40003b2c	rom:phy_get_mac_addr	no	#: fn phy_get_mac_addr [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[8] rw
+0x40003b70	rom:phy_set_mac_data	no	#: fn phy_set_mac_data [arg0] in a0: int(arg0) stack 32 #: borrow arg0 ↦ bytes[12] rw [at .Lphy_set_mac_data_2a] #: inv [i] a5: int(i) where 0 <= i < 8 decreases 8 - i
+0x40005284	rom:phy_read_hw_noisefloor	no	#: fn phy_read_hw_noisefloor [] stack 0
+0x4000577e	rom:phy_bb_wdt_get_status	no	#: fn phy_bb_wdt_get_status [] stack 0
+0x40005788	rom:phy_mhz2ieee	no	#: fn phy_mhz2ieee [] stack 0 [at .Lphy_mhz2ieee_20] #: join
+0x400057c4	rom:phy_chan_to_freq	no	#: fn phy_chan_to_freq [] stack 0 [at .Lphy_chan_to_freq_24] #: join
+0x40005902	rom:phy_rfpll_set_freq	no	#: fn phy_rfpll_set_freq [arg3] in a3: int(arg3) stack 0 #: borrow arg3 ↦ bytes[5] rw [at .Lphy_rfpll_set_freq_24] #: join
+0x40005d36	rom:chip762_phyrom_version_num	no	#: fn chip762_phyrom_version_num [] stack 0
+0x400061ee	rom:phy_get_dco_comp	no	#: fn phy_get_dco_comp [] stack 16 [at .Lphy_get_dco_comp_28] #: join [at .Lphy_get_dco_comp_2e] #: join [at .Lphy_get_dco_comp_4e] #: join [at .Lphy_get_dco_comp_58] #: join
+0x400068a0	rom:phy_get_iq_value	no	#: fn phy_get_iq_value [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[2] rw [at .Lphy_get_iq_value_12] #: join [at .Lphy_get_iq_value_24] #: join
+0x40006f36	rom:phy_spur_cal	no	#: fn phy_spur_cal [] stack 0 [at .Lphy_spur_cal_4e] #: join
+0x400076a0	rom:phy_set_tsens_power_	no	#: fn phy_set_tsens_power_ [] stack 0
+0x400076f2	rom:phy_code_to_temp	no	#: fn phy_code_to_temp [] stack 0 [at .Lphy_code_to_temp_3e] #: join
+0x4000773c	rom:phy_tsens_dac_to_index	no	#: fn phy_tsens_dac_to_index [] stack 0 [at .Lphy_tsens_dac_to_index_28] #: join
+0x400077ee	rom:phy_tsens_code_read	no	#: fn phy_tsens_code_read [] stack 0
+0x4000788e	rom:phy_temp_to_power	no	#: fn phy_temp_to_power [] stack 0 [at .Lphy_temp_to_power_e] #: join [at .Lphy_temp_to_power_16] #: join
+0x40008b7e	rom:phy_txbbgain_to_index	no	#: fn phy_txbbgain_to_index [] stack 0 [at .Lphy_txbbgain_to_index_12] #: join [at .Lphy_txbbgain_to_index_18] #: join
+0x40008bd0	rom:phy_bt_index_to_bb	no	#: fn phy_bt_index_to_bb [] stack 0 [at .Lphy_bt_index_to_bb_12] #: join
+0x40008bec	rom:phy_bt_bb_to_index	no	#: fn phy_bt_bb_to_index [] stack 0 [at .Lphy_bt_bb_to_index_14] #: join
+0x400094c0	rom:pwr_hal_get_mac_modem_state_sleep_limit_exceeded_status	no	#: fn pwr_hal_get_mac_modem_state_sleep_limit_exceeded_status [] stack 0
+0x400098da	rom:pwr_hal_get_intr_raw_signal	no	#: fn pwr_hal_get_intr_raw_signal [] stack 0
+0x40009966	rom:pwr_hal_get_mac_modem_beacon_miss_limit_exceeded_status	no	#: fn pwr_hal_get_mac_modem_beacon_miss_limit_exceeded_status [] stack 0
+0x4000d82a	rom:ppCalFrameTimes	no	#: fn ppCalFrameTimes [] stack 0
+0x4000eb3a	rom:get_estimated_batime	no	#: fn get_estimated_batime [] stack 0 [at .Lget_estimated_batime_14] #: join
+0x4000eb52	rom:ppCalPreFecPaddingFactor	no	#: fn ppCalPreFecPaddingFactor [] stack 0
+0x4000fd4e	rom:pp_hdrsize	no	#: fn pp_hdrsize [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[2] ro [at .Lpp_hdrsize_10] #: join [at .Lpp_hdrsize_22] #: join
+0x400116ae	rom:GetAccess	no	#: fn GetAccess [] stack 0
+0x400116e4	rom:hal_now	no	#: fn hal_now [] stack 0
+0x40011a48	rom:is_use_muedca	no	#: fn is_use_muedca [] stack 0
+0x4001250c	rom:hal_he_get_bss_color	no	#: fn hal_he_get_bss_color [] stack 0 [at .Lhal_he_get_bss_color_12] #: join [at .Lhal_he_get_bss_color_18] #: join
+0x4001486a	rom:trc_isTxAmpduOperational	no	#: fn trc_isTxAmpduOperational [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 16 ↦ bytes[1] ro
+0x40014b0a	rom:rcUpdateAckSnr	no	#: fn rcUpdateAckSnr [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[2] rw [at .LrcUpdateAckSnr_18] #: join [at .LrcUpdateAckSnr_40] #: join
+0x40014b4c	rom:rcClearCurStat	no	#: fn rcClearCurStat [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 44 ↦ bytes[24] rw #: where 4 | (arg0)
+0x400152f6	rom:trc_SetTxAmpduState	no	#: fn trc_SetTxAmpduState [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 16 ↦ bytes[1] rw
+0x40015438	rom:rcSetTxAmpduLimit	no	#: fn rcSetTxAmpduLimit [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 124 ↦ bytes[6] rw #: where 2 | (arg0) [at .LrcSetTxAmpduLimit_c] #: join
+0x4001557a	rom:trc_calc_duration	no	#: fn trc_calc_duration [] stack 0 [at .Ltrc_calc_duration_a] #: join
+0x40015bfe	rom:rcGetDCMMaxRate	no	#: fn rcGetDCMMaxRate [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 12 ↦ bytes[40] rw #: where 4 | (arg0) [at .LrcGetDCMMaxRate_34] #: join [at .LrcGetDCMMaxRate_38] #: join
+0x40015d30	rom:hal_mac_rx_get_last_dscr	no	#: fn hal_mac_rx_get_last_dscr [] stack 0
+0x40015e32	rom:hal_mac_is_dma_enable	no	#: fn hal_mac_is_dma_enable [] stack 0
+0x400160dc	rom:hal_mac_rx_is_dscr_reload	no	#: fn hal_mac_rx_is_dscr_reload [] stack 0
+0x40016586	rom:wdev_csi_len_align	no	#: fn wdev_csi_len_align [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 38 ↦ bytes[2] ro
+0x40016598	rom:get_sublen_offset	no	#: fn get_sublen_offset [arg0, arg1, size1] in a0: int(arg0), a1: int(arg1) stack 32 #: borrow arg0 + 38 ↦ bytes[6] ro, arg1 ↦ bytes[size1] rw #: where (arg1 = 0 ∧ size1 = 0) ∨ (arg1 ≠ 0 ∧ size1 = 2 ∧ 2 | (arg1)) [at .Lget_sublen_offset_4c] #: join [at .Lget_sublen_offset_72] #: join [at .Lget_sublen_offset_7a] #: join
+0x40016622	rom:hal_he_get_aid	no	#: fn hal_he_get_aid [] stack 0
+0x400169b4	rom:wDev_IndicateAmpdu	no	#: fn wDev_IndicateAmpdu [] stack 0
+0x40019890	rom:ieee80211_is_tx_allowed	no	#: fn ieee80211_is_tx_allowed [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 36 ↦ bytes[1] ro [at .Lieee80211_is_tx_allowed_1a] #: join
+0x4001a2fc	rom:ieee80211_gettid	no	#: fn ieee80211_gettid [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[31] ro [at .Lieee80211_gettid_28] #: join [at .Lieee80211_gettid_2a] #: join
+0x4001bb62	rom:coex_core_ble_conn_dyn_prio_get	no	#: fn coex_core_ble_conn_dyn_prio_get [] stack 0
+0x4001bbec	rom:esp_coex_ble_conn_dynamic_prio_get	no	#: fn esp_coex_ble_conn_dynamic_prio_get [] stack 0
+0x4001bdfc	rom:esprv_intc_int_set_threshold	yes	#: fn esprv_intc_int_set_threshold [] stack 0
+0x4001ce8c	rom:ets_get_bootloader_offset	yes	#: fn ets_get_bootloader_offset [] stack 0 #: global g_offset_of_active_bootloader ro
+0x4001d9a0	rom:ets_install_lock	no	#: fn ets_install_lock [] stack 0 #: global ets_printf_lock rw #: global ets_printf_unlock rw
+0x4001d9b2	rom:ets_install_putc1	no	#: fn ets_install_putc1 [] stack 0 #: global _putc1 rw
+0x4001d9bc	rom:ets_install_putc2	no	#: fn ets_install_putc2 [] stack 0 #: global _putc2 rw
+0x4001d9c6	rom:ets_install_uart_printf	no	#: fn ets_install_uart_printf [] stack 0 #: global _putc1 rw
+0x4001d9d8	rom:ets_install_usb_printf	no	#: fn ets_install_usb_printf [] stack 0 #: global _putc2 rw
+0x4001da4e	rom:ets_set_printf_channel	yes	#: fn ets_set_printf_channel [] stack 0 #: global ets_printf_uart rw
+0x4001da58	rom:ets_get_printf_channel	yes	#: fn ets_get_printf_channel [] stack 0 #: global ets_printf_uart ro
+0x4001da62	rom:rtc_get_reset_reason	yes	#: fn rtc_get_reset_reason [] stack 0
+0x4001da6e	rom:rtc_get_wakeup_cause	no	#: fn rtc_get_wakeup_cause [] stack 0
+0x4001daac	rom:pmu_enable_unhold_pads	no	#: fn pmu_enable_unhold_pads [] stack 0
+0x4001e496	rom:ets_clk_get_xtal_freq	no	#: fn ets_clk_get_xtal_freq [] stack 0
+0x4001e4b6	rom:ets_clk_get_cpu_freq	no	#: fn ets_clk_get_cpu_freq [] stack 0 [at .Lets_clk_get_cpu_freq_32] #: join
+0x4001e530	rom:ets_clk_assist_debug_clock_enable	no	#: fn ets_clk_assist_debug_clock_enable [] stack 0
+0x4001ea38	rom:ets_loader_is_direct_boot_jump	no	#: fn ets_loader_is_direct_boot_jump [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[8] ro #: where 4 | (arg0)
+0x4001f4d0	rom:ets_efuse_jtag_disabled	no	#: fn ets_efuse_jtag_disabled [] stack 0 [at .Lets_efuse_jtag_disabled_1a] #: join
+0x4001f4ec	rom:ets_efuse_download_modes_disabled	no	#: fn ets_efuse_download_modes_disabled [] stack 0
+0x4001f4fa	rom:ets_efuse_direct_boot_mode_disabled	no	#: fn ets_efuse_direct_boot_mode_disabled [] stack 0
+0x4001f50a	rom:ets_efuse_get_uart_print_control	no	#: fn ets_efuse_get_uart_print_control [] stack 0
+0x4001f51a	rom:ets_efuse_usb_print_is_disabled	yes	#: fn ets_efuse_usb_print_is_disabled [] stack 0 [at .Lets_efuse_usb_print_is_disabled_18] #: join
+0x4001f534	rom:ets_efuse_usb_download_mode_disabled	no	#: fn ets_efuse_usb_download_mode_disabled [] stack 0 [at .Lets_efuse_usb_download_mode_disabled_1e] #: join [at .Lets_efuse_usb_download_mode_disabled_26] #: join
+0x4001f55c	rom:ets_efuse_usb_device_disabled	no	#: fn ets_efuse_usb_device_disabled [] stack 0
+0x4001f56c	rom:ets_efuse_force_send_resume	no	#: fn ets_efuse_force_send_resume [] stack 0
+0x4001f57c	rom:ets_efuse_security_download_modes_enabled	no	#: fn ets_efuse_security_download_modes_enabled [] stack 0 [at .Lets_efuse_security_download_modes_enabled_1a] #: join
+0x4001f598	rom:ets_efuse_secure_boot_enabled	no	#: fn ets_efuse_secure_boot_enabled [] stack 0
+0x4001f5a8	rom:ets_efuse_secure_boot_aggressive_revoke_enabled	no	#: fn ets_efuse_secure_boot_aggressive_revoke_enabled [] stack 0
+0x4001f5b8	rom:ets_efuse_secure_boot_key_revoked	no	#: fn ets_efuse_secure_boot_key_revoked [] stack 0 [at .Lets_efuse_secure_boot_key_revoked_1c] #: join [at .Lets_efuse_secure_boot_key_revoked_1e] #: join
+0x4001f5f6	rom:ets_efuse_cache_encryption_enabled	no	#: fn ets_efuse_cache_encryption_enabled [] stack 0
+0x4001f614	rom:ets_efuse_get_flash_delay_us	no	#: fn ets_efuse_get_flash_delay_us [] stack 0 [at .Lets_efuse_get_flash_delay_us_14] #: join
+0x4001f776	rom:spi_flash_encryption_hal_enable	no	#: fn spi_flash_encryption_hal_enable [] stack 0
+0x4001f78c	rom:spi_flash_encryption_hal_disable	no	#: fn spi_flash_encryption_hal_disable [] stack 0
+0x4001f7e6	rom:spi_flash_encryption_hal_destroy	no	#: fn spi_flash_encryption_hal_destroy [] stack 0
+0x4001f7f2	rom:spi_flash_encryption_hal_check	no	#: fn spi_flash_encryption_hal_check [] stack 0
+0x4001ff98	rom:systimer_hal_init	yes	#: fn systimer_hal_init [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[4] rw #: where 4 | (arg0)
+0x4001ffc8	rom:systimer_hal_set_tick_rate_ops	no	#: fn systimer_hal_set_tick_rate_ops [arg0, arg1] in a0: int(arg0), a1: int(arg1) stack 0 #: borrow arg0 + 4 ↦ bytes[8] rw, arg1 ↦ bytes[8] ro #: where 4 | (arg0), 4 | (arg1)
+0x400201cc	rom:systimer_hal_on_apb_freq_update	no	#: fn systimer_hal_on_apb_freq_update [] stack 0
+0x40021258	rom:MD5Init	no	#: fn MD5Init [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[24] rw #: where 4 | (arg0)
+0x40022852	rom:mz_free	no	#: fn mz_free [] stack 0
+0x400239be	rom:tinfl_decompress_mem_to_callback	no	#: fn tinfl_decompress_mem_to_callback [] stack 0
+0x400242ae	rom:tdefl_get_prev_return_status	no	#: fn tdefl_get_prev_return_status [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 108 ↦ bytes[4] ro #: where 4 | (arg0)
+0x400242b2	rom:tdefl_get_adler32	no	#: fn tdefl_get_adler32 [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 24 ↦ bytes[4] ro #: where 4 | (arg0)
+0x400242b6	rom:tdefl_compress_mem_to_output	no	#: fn tdefl_compress_mem_to_output [] stack 0
+0x400242ba	rom:tdefl_compress_mem_to_heap	no	#: fn tdefl_compress_mem_to_heap [arg2, size2] in a2: int(arg2) stack 16 #: borrow arg2 ↦ bytes[size2] rw #: where (arg2 = 0 ∧ size2 = 0) ∨ (arg2 ≠ 0 ∧ size2 = 4 ∧ 4 | (arg2)) [at .Ltdefl_compress_mem_to_heap_8] #: join
+0x400242c8	rom:tdefl_compress_mem_to_mem	no	#: fn tdefl_compress_mem_to_mem [] stack 0
+0x400242cc	rom:tdefl_write_image_to_png_file_in_memory_ex	no	#: fn tdefl_write_image_to_png_file_in_memory_ex [arg4] in a4: int(arg4) stack 0 #: borrow arg4 ↦ bytes[4] rw #: where 4 | (arg4)
+0x400242d4	rom:tdefl_write_image_to_png_file_in_memory	no	#: fn tdefl_write_image_to_png_file_in_memory [arg4] in a4: int(arg4) stack 0 #: borrow arg4 ↦ bytes[4] rw #: where 4 | (arg4)
+0x400242dc	rom:alloc_pool	no	#: fn alloc_pool [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 108 ↦ bytes[8] rw #: where 4 | (arg0)
+0x400250a2	rom:usb_serial_device_tx_flush	yes	#: fn usb_serial_device_tx_flush [] stack 0
+0x400250be	rom:usb_serial_device_rx_one_char	yes	#: fn usb_serial_device_rx_one_char [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[1] rw
+0x400250d6	rom:usb_serial_device_print_is_enabled	yes	#: fn usb_serial_device_print_is_enabled [] stack 16
+0x4002542c	rom:uart_tx_switch	yes	#: fn uart_tx_switch [] stack 16 #: global ets_printf_uart rw
+0x400258c6	rom:GetUartDevice	no	#: fn GetUartDevice [] stack 0
+0x400258d0	rom:gpio_set_output_level	no	#: fn gpio_set_output_level [] stack 0
+0x40025918	rom:gpio_get_input_level	no	#: fn gpio_get_input_level [] stack 0 [at .Lgpio_get_input_level_10] #: join
+0x400259b6	rom:gpio_output_enable	no	#: fn gpio_output_enable [] stack 0 [at .Lgpio_output_enable_2e] #: join
+0x400259e6	rom:gpio_output_disable	no	#: fn gpio_output_disable [] stack 0 [at .Lgpio_output_disable_2e] #: join
+0x40025acc	rom:gpio_pad_unhold	no	#: fn gpio_pad_unhold [] stack 0 [at .Lgpio_pad_unhold_1a] #: join
+0x40025ae8	rom:gpio_pad_hold	no	#: fn gpio_pad_hold [] stack 0 [at .Lgpio_pad_hold_16] #: join
+0x40025b26	rom:esp_rom_newlib_init_common_mutexes	no	#: fn esp_rom_newlib_init_common_mutexes [arg0, arg1] in a0: int(arg0), a1: int(arg1) stack 0 #: global __lock___arc4random_mutex rw #: global __lock___atexit_recursive_mutex rw #: borrow arg0 ↦ bytes[4] ro, arg1 ↦ bytes[4] ro #: where 4 | (arg0), 4 | (arg1)
+0x40025e34	rom:pthread_setcancelstate	no	#: fn pthread_setcancelstate [] stack 0
+0x4002617a	rom:ets_sha_disable	no	#: fn ets_sha_disable [] stack 0
+0x400261c8	rom:ets_sha_starts	no	#: fn ets_sha_starts [arg0, size0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[size0] rw #: where (arg0 = 0 ∧ size0 = 0) ∨ (arg0 ≠ 0 ∧ size0 = 1)
+0x4002699a	rom:MemDwnLdStartMsgProc	no	#: fn MemDwnLdStartMsgProc [arg0, arg1, arg2] in a0: int(arg0), a1: int(arg1), a2: int(arg2) stack 0 #: borrow arg0 + 2 ↦ bytes[22] ro, arg1 ↦ bytes[4] rw, arg2 ↦ bytes[24] rw #: where 4 | (arg0), 4 | (arg1), 4 | (arg2) [at .LMemDwnLdStartMsgProc_a] #: join
+0x40026a52	rom:MemDwnLdStopReqMsgProc	no	#: fn MemDwnLdStopReqMsgProc [arg0, arg1, arg2, arg3] in a0: int(arg0), a1: int(arg1), a2: int(arg2), a3: int(arg3) stack 0 #: borrow arg0 + 2 ↦ bytes[14] ro, arg1 ↦ bytes[4] rw, arg2 + 24 ↦ bytes[4] rw, arg3 ↦ bytes[4] rw #: where 4 | (arg0), 4 | (arg1), 4 | (arg2), 4 | (arg3)
+0x40026a78	rom:UartConnectProc	no	#: fn UartConnectProc [arg0, arg1, arg2] in a0: int(arg0), a1: int(arg1), a2: int(arg2) stack 0 #: borrow arg0 + 8 ↦ bytes[4] ro, arg1 ↦ bytes[4] rw, arg2 ↦ bytes[4] rw #: where 4 | (arg0), 4 | (arg1), 4 | (arg2)
+0x40026b80	rom:UartSetBaudProc	no	#: fn UartSetBaudProc [arg0, arg1, arg2] in a0: int(arg0), a1: int(arg1), a2: int(arg2) stack 0 #: borrow arg0 + 8 ↦ bytes[5] ro, arg1 ↦ bytes[4] rw, arg2 ↦ bytes[4] rw #: where 4 | (arg0), 4 | (arg1), 4 | (arg2) [at .LUartSetBaudProc_a] #: join
+0x400272ea	rom:esp_rom_spiflash_select_qio_pins	no	#: fn esp_rom_spiflash_select_qio_pins [] stack 0 [at .Lesp_rom_spiflash_select_qio_pins_16] #: join
+0x40028684	rom:spi_flash_cache_enabled	no	#: fn spi_flash_cache_enabled [] stack 0 [at .Lspi_flash_cache_enabled_16] #: join
+0x400286d6	rom:esp_rom_spiflash_write_encrypted_enable	no	#: fn esp_rom_spiflash_write_encrypted_enable [] stack 0
+0x400286e4	rom:esp_rom_spiflash_write_encrypted_disable	no	#: fn esp_rom_spiflash_write_encrypted_disable [] stack 0
+0x40028abe	rom:memspi_host_write_data_slicer	no	#: fn memspi_host_write_data_slicer [arg3] in a3: int(arg3) stack 0 #: borrow arg3 ↦ bytes[4] rw #: where 4 | (arg3) [at .Lmemspi_host_write_data_slicer_20] #: join [at .Lmemspi_host_write_data_slicer_34] #: join
+0x40028c94	rom:esp_flash_chip_driver_initialized	no	#: fn esp_flash_chip_driver_initialized [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 4 ↦ bytes[4] ro #: where 4 | (arg0)
+0x4002964a	rom:spi_flash_chip_gd_probe	no	#: fn spi_flash_chip_gd_probe [] stack 0 [at .Lspi_flash_chip_gd_probe_20] #: join
+0x4002979c	rom:spi_flash_chip_generic_probe	no	#: fn spi_flash_chip_generic_probe [] stack 0
+0x400297f6	rom:spi_flash_chip_generic_detect_size	no	#: fn spi_flash_chip_generic_detect_size [arg0, arg1] in a0: int(arg0), a1: int(arg1) stack 0 #: borrow arg0 + 24 ↦ bytes[4] ro, arg1 ↦ bytes[4] rw #: where 4 | (arg0), 4 | (arg1) [at .Lspi_flash_chip_generic_detect_size_c] #: join
+0x40029f84	rom:spi_flash_chip_generic_get_caps	no	#: fn spi_flash_chip_generic_get_caps [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 26 ↦ bytes[2] ro #: where 2 | (arg0)
+0x4002a0d0	rom:spi_flash_mmap_os_func_set	no	#: fn spi_flash_mmap_os_func_set [] stack 0 #: global flash_mmap_free_internal_cb rw #: global flash_mmap_malloc_internal_cb rw
+0x4002acbe	rom:esp_rom_opiflash_backup_reg	no	#: fn esp_rom_opiflash_backup_reg [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[16] rw #: where 4 | (arg0)
+0x4002ae14	rom:Cache_Get_Line_Size	yes	#: fn Cache_Get_Line_Size [] stack 0
+0x4002ae54	rom:MMU_Get_Page_Mode	no	#: fn MMU_Get_Page_Mode [] stack 0
+0x4002b222	rom:Cache_Preload_Done	no	#: fn Cache_Preload_Done [] stack 0
+0x4002b83c	rom:flash2spiram_instruction_offset	no	#: fn flash2spiram_instruction_offset [] stack 0 #: global instr_offset ro
+0x4002b846	rom:flash2spiram_rodata_offset	no	#: fn flash2spiram_rodata_offset [] stack 0 #: global rodata_offset ro
+0x4002b850	rom:flash_instr_rodata_start_page	no	#: fn flash_instr_rodata_start_page [] stack 0 #: global instr_start_page ro #: global rodata_start_page ro
+0x4002b866	rom:flash_instr_rodata_end_page	no	#: fn flash_instr_rodata_end_page [] stack 0 #: global instr_page_cnt ro #: global instr_start_page ro #: global rodata_page_cnt ro #: global rodata_start_page ro [at .Lflash_instr_rodata_end_page_12] #: join
+0x4002b890	rom:Cache_Set_IDROM_MMU_Info	no	#: fn Cache_Set_IDROM_MMU_Info [] stack 0 #: global instr_offset rw #: global instr_page_cnt rw #: global rodata_offset rw #: global rodata_page_cnt rw #: global rodata_reserved_end rw #: global rodata_reserved_start rw
+0x4002bd36	rom:multi_heap_get_info_tlsf	no	#: fn multi_heap_get_info_tlsf [arg3] in a3: int(arg3) stack 0 #: borrow arg3 + 8 ↦ bytes[20] rw #: where 4 | (arg3) [at .Lmulti_heap_get_info_tlsf_8] #: join
+0x4002bdc6	rom:multi_heap_get_block_address_impl	no	#: fn multi_heap_get_block_address_impl [] stack 0
+0x4002be48	rom:multi_heap_set_lock	no	#: fn multi_heap_set_lock [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[4] rw #: where 4 | (arg0)
+0x4002be4c	rom:multi_heap_os_funcs_init	yes	#: fn multi_heap_os_funcs_init [] stack 0 #: global s_multi_heap_os_funcs rw
+0x4002bf2a	rom:multi_heap_is_free	no	#: fn multi_heap_is_free [arg0] in a0: int(arg0) stack 0 #: borrow arg0 + 4 ↦ bytes[4] ro #: where 4 | (arg0)
+0x4002c1ba	rom:multi_heap_free_size_impl	no	#: fn multi_heap_free_size_impl [arg0, size0] in a0: int(arg0) stack 0 #: borrow arg0 + 4 ↦ bytes[size0] ro #: where (arg0 = 0 ∧ size0 = 0) ∨ (arg0 ≠ 0 ∧ size0 = 4 ∧ 4 | (arg0))
+0x4002c1c4	rom:multi_heap_minimum_free_size_impl	no	#: fn multi_heap_minimum_free_size_impl [arg0, size0] in a0: int(arg0) stack 0 #: borrow arg0 + 8 ↦ bytes[size0] ro #: where (arg0 = 0 ∧ size0 = 0) ∨ (arg0 ≠ 0 ∧ size0 = 4 ∧ 4 | (arg0))
+0x4002c24e	rom:tlsf_poison_fill_pfunc_set	no	#: fn tlsf_poison_fill_pfunc_set [] stack 0 #: global s_poison_fill_region rw
+0x4002c258	rom:tlsf_poison_check_pfunc_set	no	#: fn tlsf_poison_check_pfunc_set [] stack 0 #: global s_poison_check_region rw
+0x4002c2f0	rom:default_walker	no	#: fn default_walker [] stack 0
+0x4002c50c	rom:tlsf_size	no	#: fn tlsf_size [arg0, size0] in a0: int(arg0) stack 0 #: borrow arg0 + 20 ↦ bytes[size0] ro #: where (arg0 = 0 ∧ size0 = 0) ∨ (arg0 ≠ 0 ∧ size0 = 4 ∧ 4 | (arg0))
+0x4002c516	rom:tlsf_align_size	no	#: fn tlsf_align_size [] stack 0
+0x4002c51a	rom:tlsf_block_size_min	no	#: fn tlsf_block_size_min [] stack 0
+0x4002c51e	rom:tlsf_block_size_max	no	#: fn tlsf_block_size_max [arg0, size0] in a0: int(arg0) stack 0 #: borrow arg0 + 17 ↦ bytes[size0] ro #: where (arg0 = 0 ∧ size0 = 0) ∨ (arg0 ≠ 0 ∧ size0 = 1)
+0x4002c530	rom:tlsf_pool_overhead	no	#: fn tlsf_pool_overhead [] stack 0
+0x4002c534	rom:tlsf_alloc_overhead	no	#: fn tlsf_alloc_overhead [] stack 0
+0x4002c9ba	rom:tlsf_get_pool	no	#: fn tlsf_get_pool [arg0, size0] in a0: int(arg0) stack 0 #: borrow arg0 + 20 ↦ bytes[size0] ro #: where (arg0 = 0 ∧ size0 = 0) ∨ (arg0 ≠ 0 ∧ size0 = 4 ∧ 4 | (arg0)) [at .Ltlsf_get_pool_6] #: join
+0x4002e186	rom:roundup2	no	#: fn roundup2 [] stack 0
+0x4002e192	rom:multofup	no	#: fn multofup [] stack 0
+0x4002e460	rom:sip_download_begin	no	#: fn sip_download_begin [] stack 0 #: global g_sip ro
+0x4002e46e	rom:sip_get_state	no	#: fn sip_get_state [] stack 0 #: global g_sip ro
+0x4002ea3c	rom:sip_get_ptr	no	#: fn sip_get_ptr [] stack 0
+0x4002eab8	rom:sip_is_active	no	#: fn sip_is_active [] stack 16 #: global g_sip ro [at .Lsip_is_active_3e] #: join [at .Lsip_is_active_46] #: join
+0x4002ebfc	rom:slc_has_pkt_to_host	no	#: fn slc_has_pkt_to_host [] stack 0 [at .Lslc_has_pkt_to_host_30] #: join
+0x4002ecf2	rom:sdio_slave_mode_init	no	#: fn sdio_slave_mode_init [] stack 0
+0x4002ef46	rom:slc_set_host_io_max_window	no	#: fn slc_set_host_io_max_window [] stack 0
+0x4002f092	rom:slc_init_credit	no	#: fn slc_init_credit [] stack 0
+0x4002f0a2	rom:slc_add_credits	no	#: fn slc_add_credits [] stack 0
+0x4002f166	rom:__negdi2	no	#: fn __negdi2 [] stack 0
+0x4002f178	rom:__lshrdi3	yes	#: fn __lshrdi3 [] stack 0 [at .L__lshrdi3_16] #: join [at .L__lshrdi3_18] #: join
+0x4002f1a2	rom:__ashldi3	yes	#: fn __ashldi3 [] stack 0 [at .L__ashldi3_16] #: join [at .L__ashldi3_18] #: join
+0x4002f1cc	rom:__ashrdi3	no	#: fn __ashrdi3 [] stack 0 [at .L__ashrdi3_18] #: join [at .L__ashrdi3_1a] #: join
+0x4002f1f8	rom:__cmpdi2	no	#: fn __cmpdi2 [] stack 0 [at .L__cmpdi2_18] #: join
+0x4002f214	rom:__ucmpdi2	no	#: fn __ucmpdi2 [] stack 0 [at .L__ucmpdi2_18] #: join
+0x4002f230	rom:__clear_cache	no	#: fn __clear_cache [] stack 0
+0x4002f616	rom:__popcountsi2	no	#: fn __popcountsi2 [] stack 0
+0x4002f658	rom:__popcountdi2	no	#: fn __popcountdi2 [] stack 0
+0x4002f6b6	rom:__paritysi2	no	#: fn __paritysi2 [] stack 0
+0x400307be	rom:__bswapsi2	no	#: fn __bswapsi2 [] stack 0
+0x400307e2	rom:__bswapdi2	no	#: fn __bswapdi2 [] stack 0
+0x400308e2	rom:__gcc_bcmp	no	#: fn __gcc_bcmp [arg0, arg1, arg2] in a0: int(arg0), a1: int(arg1), a2: int(arg2) stack 0 #: borrow arg0 ↦ bytes[arg2] ro, arg1 ↦ bytes[arg2] ro #: where 0 <= arg2 < 2^32 [at .L__gcc_bcmp_2] #: inv [i] a4: int(i), a0: int(arg0) where 0 <= i <= arg2 decreases arg2 - i
+0x40031ac4	rom:__udiv_w_sdiv	no	#: fn __udiv_w_sdiv [] stack 0
+0x40032616	rom:__eqdf2	no	#: fn __eqdf2 [] stack 0 [at .L__eqdf2_3c] #: join [at .L__eqdf2_42] #: join [at .L__eqdf2_48] #: join
+0x40032680	rom:__gedf2	no	#: fn __gedf2 [] stack 0 [at .L__gedf2_34] #: join [at .L__gedf2_3c] #: join [at .L__gedf2_44] #: join [at .L__gedf2_52] #: join [at .L__gedf2_56] #: join [at .L__gedf2_58] #: join [at .L__gedf2_60] #: join [at .L__gedf2_62] #: join [at .L__gedf2_6c] #: join [at .L__gedf2_74] #: join [at .L__gedf2_88] #: join [at .L__gedf2_9e] #: join
+0x40032724	rom:__ledf2	no	#: fn __ledf2 [] stack 0 [at .L__ledf2_34] #: join [at .L__ledf2_3c] #: join [at .L__ledf2_44] #: join [at .L__ledf2_52] #: join [at .L__ledf2_56] #: join [at .L__ledf2_58] #: join [at .L__ledf2_60] #: join [at .L__ledf2_62] #: join [at .L__ledf2_6c] #: join [at .L__ledf2_74] #: join [at .L__ledf2_88] #: join [at .L__ledf2_9e] #: join
+0x40032c14	rom:__negdf2	no	#: fn __negdf2 [] stack 0
+0x4003323e	rom:__unorddf2	no	#: fn __unorddf2 [] stack 0 [at .L__unorddf2_26] #: join [at .L__unorddf2_36] #: join
+0x40033276	rom:__fixdfsi	no	#: fn __fixdfsi [] stack 0 [at .L__fixdfsi_4c] #: join [at .L__fixdfsi_62] #: join
+0x400332da	rom:__fixunsdfsi	no	#: fn __fixunsdfsi [] stack 0 [at .L__fixunsdfsi_2c] #: join
+0x4003341e	rom:__fixdfdi	no	#: fn __fixdfdi [] stack 16 [at .L__fixdfdi_42] #: join [at .L__fixdfdi_44] #: join [at .L__fixdfdi_60] #: join
+0x40033d3e	rom:__eqsf2	no	#: fn __eqsf2 [] stack 0 [at .L__eqsf2_30] #: join [at .L__eqsf2_3c] #: join [at .L__eqsf2_54] #: join
+0x40033d94	rom:__gesf2	no	#: fn __gesf2 [] stack 0 [at .L__gesf2_2a] #: join [at .L__gesf2_32] #: join [at .L__gesf2_34] #: join [at .L__gesf2_3a] #: join [at .L__gesf2_3c] #: join [at .L__gesf2_44] #: join [at .L__gesf2_46] #: join [at .L__gesf2_56] #: join [at .L__gesf2_58] #: join [at .L__gesf2_62] #: join [at .L__gesf2_72] #: join
+0x40033e0c	rom:__lesf2	no	#: fn __lesf2 [] stack 0 [at .L__lesf2_2a] #: join [at .L__lesf2_32] #: join [at .L__lesf2_34] #: join [at .L__lesf2_3a] #: join [at .L__lesf2_3c] #: join [at .L__lesf2_44] #: join [at .L__lesf2_46] #: join [at .L__lesf2_56] #: join [at .L__lesf2_58] #: join [at .L__lesf2_62] #: join [at .L__lesf2_72] #: join
+0x400340b4	rom:__negsf2	no	#: fn __negsf2 [] stack 0
+0x400343f4	rom:__unordsf2	no	#: fn __unordsf2 [] stack 0 [at .L__unordsf2_24] #: join [at .L__unordsf2_32] #: join
+0x40034428	rom:__fixsfsi	no	#: fn __fixsfsi [] stack 0 [at .L__fixsfsi_46] #: join [at .L__fixsfsi_5e] #: join
+0x40034488	rom:__fixunssfsi	no	#: fn __fixunssfsi [] stack 0 [at .L__fixunssfsi_2c] #: join
+0x40034662	rom:__fixsfdi	no	#: fn __fixsfdi [] stack 16 [at .L__fixsfdi_42] #: join [at .L__fixsfdi_44] #: join [at .L__fixsfdi_62] #: join
+0x400346ea	rom:__fixunssfdi	no	#: fn __fixunssfdi [] stack 16 [at .L__fixunssfdi_52] #: join [at .L__fixunssfdi_56] #: join
+0x40034b7c	rom:__truncdfsf2	no	#: fn __truncdfsf2 [] stack 0 [at .L__truncdfsf2_68] #: join [at .L__truncdfsf2_6a] #: join [at .L__truncdfsf2_8e] #: join [at .L__truncdfsf2_a8] #: join [at .L__truncdfsf2_ce] #: join [at .L__truncdfsf2_e8] #: join [at .L__truncdfsf2_fa] #: join [at .L__truncdfsf2_11e] #: join
+0x40035fb6	rom:abs	no	#: fn abs [] stack 0
+0x40035fe8	rom:div	no	#: fn div [] stack 16 [at .Ldiv_16] #: join
+0x40036384	rom:isascii	no	#: fn isascii [] stack 0
+0x40036492	rom:labs	no	#: fn labs [] stack 0
+0x4003649c	rom:ldiv	no	#: fn ldiv [] stack 16 [at .Lldiv_16] #: join
+0x4003746e	rom:rand_r	no	#: fn rand_r [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[4] rw #: where 4 | (arg0) [at .Lrand_r_c] #: join [at .Lrand_r_46] #: join
+0x400374c2	rom:setjmp	no	#: fn setjmp [arg0] in a0: int(arg0) stack 0 #: borrow arg0 ↦ bytes[56] rw #: where 4 | (arg0)
+0x40037ec8	rom:toascii	no	#: fn toascii [] stack 0
+0x400388f2	rom:uart_hal_clk_source_sel	no	#: fn uart_hal_clk_source_sel [] stack 0 [at .Luart_hal_clk_source_sel_3e] #: join

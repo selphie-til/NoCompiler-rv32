@@ -1,0 +1,12 @@
+# Empty writes to stdout or stderr return zero.
+#: fn _write_r [fd, b]
+#:   in a1: int(fd), a2: int(b), a3: int(0)
+#:   where 1 ≤ fd ≤ 2
+#:   out a0: int(0)
+#:   stack 32
+
+[at .L_write_r_32]
+#: join
+
+[at .L_write_r_48]
+#: join

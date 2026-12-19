@@ -1,0 +1,4 @@
+# An empty byte range needs no memory writes or call through the memset hook.
+#: fn mbedtls_platform_zeroize []
+#:   in a1: int(0)
+#:   stack 0

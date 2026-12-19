@@ -1,0 +1,6 @@
+# __errno (0x42005fdc) returns tp without accessing memory. Its caller
+# supplies the capability needed to dereference the returned pointer.
+#: fn __errno [p]
+#:   in tp: int(p)
+#:   out a0: int(p)
+#:   stack 0

@@ -20,6 +20,9 @@ pub fn tool(var: &str, names: &[&str]) -> Option<String> {
 
 pub struct Rng(u64);
 impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1)
+    }
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -211,4 +214,48 @@ pub fn lean_bytes(b: &[u8]) -> String {
 
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+// --- RV32 oracles ----------------------------------------------------------
+//
+// One rule for every RV32 test that needs a tool this machine may not have (lake with a built
+// `lean/`, ld.lld, qemu-riscv32, ...): with NOCOMPILER_REQUIRE_RV32_ORACLES=1 a missing tool
+// fails the test; without it the test prints `SKIPPED rv32 ...` and passes. CI sets the
+// variable where the tools are installed (the `core` job), so a green run there measured
+// something; the `test` job has no Lean and leaves it unset.
+
+pub fn rv32_oracles_required() -> bool {
+    std::env::var("NOCOMPILER_REQUIRE_RV32_ORACLES").is_ok_and(|v| v == "1")
+}
+
+/// A tool the test needs is missing: fail when oracles are required, else say so and let the
+/// caller return.
+pub fn rv32_missing(test: &str, what: &str) {
+    if rv32_oracles_required() {
+        panic!(
+            "{test}: {what} not found, and NOCOMPILER_REQUIRE_RV32_ORACLES=1 says this test must not skip"
+        );
+    }
+    eprintln!("SKIPPED rv32 {test}: needs {what}");
+}
+
+/// The `lake` command, if it works. `lake --version` fails outside `lean/` where elan has no
+/// default toolchain (CI), so the probe runs from there, as the tests do. LAKE overrides.
+pub fn lake() -> Option<String> {
+    let cmd = std::env::var("LAKE").unwrap_or_else(|_| "lake".to_string());
+    Command::new(&cmd)
+        .args(["env", "lean", "--version"])
+        .current_dir(root().join("lean"))
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then_some(cmd)
+}
+
+/// `lake`, or `None` after `rv32_missing` (which panics when oracles are required).
+pub fn lake_or_skip(test: &str) -> Option<String> {
+    let l = lake();
+    if l.is_none() {
+        rv32_missing(test, "lake (set LAKE) with the Lean toolchain");
+    }
+    l
 }

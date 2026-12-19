@@ -1,0 +1,7 @@
+# The FIFO-ready path stores one byte through a0 and returns 0. The empty path returns 1.
+#: fn usb_serial_device_rx_one_char [p]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[1] rw
+#:   out a0: int(r)
+#:   where r = 0 || r = 1
+#:   stack 0

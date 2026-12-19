@@ -1,0 +1,19 @@
+# spi_flash_hal_gpspi_poll_cmd_done from esp32c61.elf (0x40801fa0, 14 bytes, IRAM): waits until the
+# general-purpose SPI host the HAL context points to has finished its command.
+#
+#   spi_flash_hal_gpspi_poll_cmd_done(host):  a4 := *(uint32 *)(host + 4);
+#       L: a5 := *(uint32 *)(a4 + 0); if (a5 << 7) < 0 goto L; ret
+#
+# The first `lw` reads `spi`, the word at offset 4 of `spi_flash_hal_context_t`: the field
+# `{4: int(0x60081000)}` gives it the base of SPI2, as for `spi_flash_hal_gpspi_check_status` (unit
+# U18b; the value was not read from the firmware's initialization). The loop waits on bit 24 of a
+# word of SPI2, which may change at every step: the function is `partial` and its `inv` has no
+# `decreases` (unit U23b). The theorem is `MeetsP` (no termination). Safety only.
+#: partial fn spi_flash_hal_gpspi_poll_cmd_done [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[8] ro {4: int(0x60081000)}
+#:   where  4 ∣ p
+#:   stack  0
+
+[at .Lspi_flash_hal_gpspi_poll_cmd_done_2]
+#: inv [] a0: int(p), a4: int(0x60081000)

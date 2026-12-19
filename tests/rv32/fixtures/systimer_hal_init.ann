@@ -1,0 +1,19 @@
+# systimer_hal_init from esp32c61.elf (0x40803070, 34 bytes, IRAM): calls the ROM's function of the
+# same name, then sets a bit of the SYSTIMER's first register.
+#
+#   systimer_hal_init(hal):  sp -= 16; save ra; systimer_hal_init(hal)   -- `auipc ra` + `jalr ra`,
+#       the ROM's jump-table entry __call_systimer_hal_init (0x400003d0), whose implementation is
+#       the ROM's systimer_hal_init (0x4001ff98, `rom:systimer_hal_init`, systimer_hal_init.rom.ann)
+#       *0x6000a000 |= 2   -- SYSTIMER, `lw`/`sw` in the window (unit U14)
+#       restore ra; sp += 16; ret
+#
+# Safety only. The call lends the callee the 4 bytes of `hal` (unit U22a): the callee's range
+# `h ↦ bytes[4] rw`, with its `h` the caller's `h` in a0, lies inside this function's. Prove it with
+# the ROM function in the set: `--function rom:systimer_hal_init --ann systimer_hal_init.rom.ann
+# --rom esp32c61_rev100_rom.elf` (the firmware has a function of the same name, so the ROM's is
+# named `rom:`). An assumed callee is lent nothing, so `--assume` is refused.
+#: fn systimer_hal_init [h]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[4] rw
+#:   where  4 ∣ h
+#:   stack  16

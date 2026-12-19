@@ -1,0 +1,18 @@
+# pmu_hal_hp_set_modem_active_backup_disable from esp32c61.elf (0x40802e24, 16 bytes, IRAM): clears
+# bit 30 of the word at PMU + 0x1c, a register of the PMU (0x600b0000), through the HAL context
+# `pmu_hal_context_t *hal`.
+#
+#   pmu_hal_hp_set_modem_active_backup_disable(hal):  a3 := *(uint32 *)(a0 + 0);
+#       *(a3 + 28) &= ~0x40000000; ret
+#
+# The first `lw` reads `hal->dev`, the word at offset 0 of the context: the field
+# `{0: int(0x600B0000)}` gives it the PMU's base (unit U18b, a word field of a borrowed range,
+# docs/rv32/u18-loaded-ptr-design.md). The other accesses are words of the PMU block, which no entry
+# of `ioDeny` names (unit U14c). The theorem assumes that no other task, interrupt handler or DMA
+# transfer writes the context while the function runs (docs/isa/trust.md, the environment
+# assumptions). Safety only.
+#: fn pmu_hal_hp_set_modem_active_backup_disable [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0x600B0000)}
+#:   where  4 ∣ p
+#:   stack  0

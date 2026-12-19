@@ -1,0 +1,14 @@
+# pvt_auto_dbias_init in esp32c61.elf at 0x4080319c. The call through the ROM delay stub may loop. Safety only.
+#: partial fn pvt_auto_dbias_init []
+#:   global pvt_enable_flag ro
+#:   global s_ticks_per_us ro
+#:   stack  16
+
+[at .Lpvt_auto_dbias_init_156]
+#: join a5: int
+
+[at .Lpvt_auto_dbias_init_1a6]
+#: join
+
+[at .Lpvt_auto_dbias_init_1c0]
+#: join a4: int

@@ -1,0 +1,27 @@
+# mmu_ll_check_valid_paddr_region.isra.0 from esp32c61.elf (0x408051fa, 132 bytes, IRAM): whether
+# the physical region [a, a + n) fits in the flash the MMU page size allows.
+#
+#   check(a, n):  t := page size from (*(uint32 *)(0x60002000 + 900) >> 3) & 3; r := 0;
+#       if a >= t << 9 (unsigned) goto R; (the same read again) if n >= t << 9 goto R;
+#       (the same read again) r := (a + n - 1 < t << 9);  R: a0 := r; ret
+#
+# Three `lw` of the same MSPI0 register (unit U14b, 0x60002384, a block no function may write): each
+# is a fresh word, and each selects the page size anew. Joins after each selection (offsets 0x22,
+# 0x4c, 0x7a) and at R (offset 0x80). Measured after U14b; not run by CI.
+#: fn mmu_ll_check_valid_paddr_region.isra.0 [a, n]
+#:   in     a0: int(a), a1: int(n)
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 1
+#:   stack  0
+
+[at .Lmmu_ll_check_valid_paddr_region.isra.0_22]
+#: join a4: int
+
+[at .Lmmu_ll_check_valid_paddr_region.isra.0_4c]
+#: join a4: int
+
+[at .Lmmu_ll_check_valid_paddr_region.isra.0_7a]
+#: join a4: int
+
+[at .Lmmu_ll_check_valid_paddr_region.isra.0_80]
+#: join [v] a5: int(v) where 0 ≤ v ∧ v ≤ 1

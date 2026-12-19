@@ -1,0 +1,10 @@
+# nc_pixel_index from esp32c61.elf (0x40801888, 26 bytes): (x, y) -> 5y + x, or -1 when either
+# is 5 or more (unsigned). Two branches to one join, at offset 0x16 (`li a0, -1`).
+# Safety only: it touches no memory.
+#: fn nc_pixel_index [x, y]
+#:   in   a0: int(x), a1: int(y)
+#:   out  a0: int
+#:   stack 0
+
+[at .Lnc_pixel_index_16]
+#: join

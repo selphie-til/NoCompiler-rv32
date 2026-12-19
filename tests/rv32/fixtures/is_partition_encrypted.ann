@@ -1,0 +1,10 @@
+# esp32c61.elf, 0x42006684. Consults the eFuse and classifies the partition
+# using its encryption flag, type, and subtype. All three words are allowed.
+# The only data accesses in this function are to its 32-byte stack frame.
+#: partial fn is_partition_encrypted [flag, kind, subtype]
+#:   in a0: int(flag), a1: int(kind), a2: int(subtype)
+#:   out a0: int
+#:   stack 32
+
+[at .Lis_partition_encrypted_48]
+#: join a0: int

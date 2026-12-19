@@ -1,0 +1,9 @@
+# Revisit an already initialized lock slot under the critical section.
+#: fn lock_init_generic [p, h]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(h)}
+#:   where 4 | p, 0 < h < 4294967296
+#:   where p + 4 ≤ 0x4080904c ∨ 0x40809054 ≤ p
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack 48

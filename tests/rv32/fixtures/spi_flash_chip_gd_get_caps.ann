@@ -1,0 +1,14 @@
+# spi_flash_chip_gd_get_caps from esp32c61.elf (0x40806122, 20 bytes, IRAM): the capability flags
+# of a GD flash chip, from a byte of the chip structure.
+#
+#   get_caps(chip *c):  a0 := c->byte24 (lbu); a0 := (a0 <u 25); a0 := (a0 == 0) (sltiu);
+#       a0 := a0 << 1; a0 := a0 | 4 (ori); ret
+#
+# Safety only. One byte load at byte 24, so `bytes[25]` is the smallest range that covers it
+# (the structure's size is not read from the source), read-only. Unlocked by the U10 rules
+# (`sltiu` as 0 or 1, `ori`); proved by hand, not run by CI.
+#: fn spi_flash_chip_gd_get_caps [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[25] ro
+#:   out    a0: int
+#:   stack  0

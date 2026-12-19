@@ -1,0 +1,11 @@
+# esp32c61.elf at 0x420034da. Interrupt slots 16..47 of _mtvt_table
+# (0x40800040, 192 bytes) are read as data. No entry value is assumed.
+#: fn esp_cpu_intr_get_desc [n,p]
+#:   in a1: int(n), a2: int(p)
+#:   borrow p ↦ bytes[12] rw
+#:   borrow 1082130560 ↦ bytes[128] ro
+#:   where 0 ≤ n ≤ 31, 4 ∣ p
+#:   stack 0
+
+[at .Lesp_cpu_intr_get_desc_34]
+#: join a2: int(p), a5: int

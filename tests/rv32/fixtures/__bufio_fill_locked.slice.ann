@@ -1,0 +1,7 @@
+# Missing buffer and zero requested size. Allocation fails before any stream I/O.
+#: fn __bufio_fill_locked [p] in a0: int(p), gp: int(__global_pointer$)
+#:   borrow p ↦ bytes[56] rw {48: int(0), 52: int(0)} -> {}
+#:   where 4 | p, p + 56 ≤ 1082159908 ∨ 1082159912 ≤ p
+#:   global malloc_alwaysinternal_limit ro
+#:   out a0: int(-1)
+#:   stack 288

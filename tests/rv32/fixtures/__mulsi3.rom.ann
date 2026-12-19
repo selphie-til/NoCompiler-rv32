@@ -1,0 +1,6 @@
+# ROM 0x40034f54. All input words. No arithmetic result specified.
+#: partial fn __mulsi3 [] stack 0
+[at .L__mulsi3_4]
+#: inv []
+[at .L__mulsi3_c]
+#: join

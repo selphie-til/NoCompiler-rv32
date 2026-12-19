@@ -1,0 +1,20 @@
+# spi_flash_chip_generic_detect_size from esp32c61.elf (0x40806228, 50 bytes, IRAM): as `spi_flash_chip_gd_detect_size`, with an offset for IDs above
+# 25. The error path jumps back to the shared store and `ret`.
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn spi_flash_chip_generic_detect_size [c, s]
+#:   in     a0: int(c), a1: int(s)
+#:   borrow c ↦ bytes[28] ro
+#:   borrow s ↦ bytes[4] rw
+#:   where  4 ∣ c ∧ 4 ∣ s
+#:   out    a0: int
+#:   stack  0
+
+[at .Lspi_flash_chip_generic_detect_size_26]
+#: join a0: int
+
+[at .Lspi_flash_chip_generic_detect_size_1e]
+#: join
+
+[at .Lspi_flash_chip_generic_detect_size_2a]
+#: join

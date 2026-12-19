@@ -1,0 +1,11 @@
+# Console fstat success path for standard output and standard error.
+# The caller supplies an aligned writable struct stat.
+#: fn _fstat_r [fd, st]
+#:   in a1: int(fd), a2: int(st)
+#:   borrow st ↦ bytes[88] rw
+#:   where 1 ≤ fd ≤ 2, 16 | st, st + 88 < 4294967296
+#:   out a0: int(0)
+#:   stack 16
+
+[at .L_fstat_r_22]
+#: join a0: int(0)

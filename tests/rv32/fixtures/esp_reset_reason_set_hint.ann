@@ -1,0 +1,16 @@
+# esp_reset_reason_set_hint from esp32c61.elf (0x4080449c, 42 bytes, IRAM): keeps the reset reason
+# hint in an LP_AON register, with its low 15 bits repeated as check bits.
+#
+#   esp_reset_reason_set_hint(hint):  if hint < 0x8000 (unsigned) goto L; sp -= 16;
+#       a0 := a1 := a2 := a3 := 0; save ra; __assert_func(...)   -- `jal ra`, does not return
+#   L: *(uint32 *)(0x600b1000 + 24) := 0x80000000 | hint << 16 | hint; ret
+#
+# Safety only. `where 0 ≤ p ∧ p < 32768` makes the fall-through of the `bltu` dead (units U11 and
+# U13): its facts contradict the entry constraint, so the checker accepts the points of the path to
+# `__assert_func` without checking them, and the 16-byte frame of that path needs no `stack`. The
+# `sw` writes a word of the peripheral window (unit U14c, 0x600b1018, LP_AON: in no block of
+# `ioDeny`).
+#: fn esp_reset_reason_set_hint [p]
+#:   in     a0: int(p)
+#:   where  0 ≤ p ∧ p < 32768
+#:   stack  0

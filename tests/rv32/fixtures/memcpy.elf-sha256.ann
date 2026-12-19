@@ -1,0 +1,12 @@
+# Copy an unaligned short prefix of the firmware ELF hash string.
+#: fn memcpy [d, n]
+#:   in a0: int(d), a1: int(0x408080a0), a2: int(n)
+#:   borrow d ↦ bytes[n] rw
+#:   where 2 ≤ n ≤ 3, d + n < 4294967296
+#:   where d + n ≤ 0x408080a0 ∨ 0x408080a0 + 10 ≤ d
+#:   global app_elf_sha256_str ro
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemcpy_c0]
+#: inv [i] a1: int(0x408080a0 + i), a3: int(d + n), a5: int(d + i) where 0 ≤ i < n decreases n − i

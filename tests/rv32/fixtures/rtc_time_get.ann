@@ -1,0 +1,14 @@
+# rtc_time_get from esp32c61.elf (0x40803f38, 40 bytes, IRAM): the 48-bit RTC counter of LP_TIMER,
+# after setting the bit that latches it.
+#
+#   rtc_time_get():  t := 0x600b0c00;  *(t + 16) := *(t + 16) | 0x08000000;
+#       lo := *(t + 20);  hi := *(t + 24);  (both through a 16-byte frame)
+#       return lo in a0, hi & 0xffff in a1
+#
+# The `sw` to 0x600b0c10 writes a word of the peripheral window outside `ioDeny` (unit U14c); the
+# two counter words read are fresh words (unit U14b), so nothing ties them to each other. The high
+# half is below 2^16. Measured after U14c; not run by CI.
+#: fn rtc_time_get []
+#:   out    a0: int, a1: int(h)
+#:   where  0 ≤ h ∧ h < 65536
+#:   stack  16

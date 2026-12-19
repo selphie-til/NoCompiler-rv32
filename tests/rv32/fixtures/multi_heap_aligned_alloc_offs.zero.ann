@@ -1,0 +1,5 @@
+# A zero-byte allocation returns NULL before accessing the heap or acquiring its lock.
+#: fn multi_heap_aligned_alloc_offs [h] in a0: int(h), a1: int(0)
+#:   where 0 < h < 4294967296
+#:   out a0: int(0)
+#:   stack 32

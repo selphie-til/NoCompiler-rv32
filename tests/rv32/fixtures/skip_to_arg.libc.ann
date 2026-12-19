@@ -1,0 +1,7 @@
+# Position the variadic cursor at the first argument. It is already there.
+#: fn skip_to_arg []
+#:   in a2: int(1)
+#:   stack 0
+
+[at .Lskip_to_arg_8]
+#: join where false

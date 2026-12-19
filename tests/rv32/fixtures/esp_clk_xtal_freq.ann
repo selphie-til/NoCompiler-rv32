@@ -1,0 +1,13 @@
+# esp_clk_xtal_freq from esp32c61.elf (0x40800990, 24 bytes, IRAM): the crystal frequency in Hz.
+#
+#   esp_clk_xtal_freq():  sp -= 16; save ra; a0 := rtc_clk_xtal_freq_get()   -- `jal ra`;
+#       restore ra; a0 := a0 * 1000000; sp += 16; ret
+#
+# Safety, and the value: the callee returns 40 (its `out`), so a0 is 40000000. The callee may stop
+# at `__assert_func` (unit U20b), so this function may too: its stops hold its callee's (unit
+# U20c), and the theorem is `MeetsStop` with `__assert_func`. `stack 32`: this frame and the
+# callee's.
+#: fn esp_clk_xtal_freq []
+#:   out    a0: int(r)
+#:   where  r = 40000000
+#:   stack  32

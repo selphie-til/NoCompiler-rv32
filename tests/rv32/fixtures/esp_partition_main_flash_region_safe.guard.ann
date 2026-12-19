@@ -1,0 +1,2 @@
+# The entire low protected region, through offset 0x8c00. No partition lookup.
+#: fn esp_partition_main_flash_region_safe [p] in a0: int(p) where 0 ≤ p ≤ 35840 out a0: int(0) stack 0

@@ -1,0 +1,7 @@
+# The header selects the last entry of the offset table. Its value is not fixed.
+#: fn regdma_link_get_stats [p] in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0x10030001)}
+#:   where 4 | p, p + 4 ≤ 0x420126ec ∨ 0x4201270c ≤ p
+#:   global stats_offset.3 ro
+#:   out a0: int
+#:   stack 96

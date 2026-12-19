@@ -1,0 +1,5 @@
+# ROM 0x4003875e. Indices 0, 1 and 6 select UART0, UART1 and UART2. No device progress assumed.
+#: fn uart_hal_enable_glitch_filter [x]
+#:   in a0: int(x)
+#:   where (0 ≤ x ≤ 1) ∨ x = 6
+#:   stack 0

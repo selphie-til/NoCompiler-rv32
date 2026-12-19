@@ -1,0 +1,10 @@
+# xPortSetInterruptMaskFromISR from esp32c61.elf (0x40804862, 10 bytes, IRAM): raises the CLIC
+# interrupt threshold and returns the old one.
+#
+#   xPortSetInterruptMaskFromISR():  a0 := 0x7f; a0 := mintthresh, mintthresh := a0
+#       (`csrrw a0, 0x347, a0`); ret
+#
+# Safety only. A write of `mintthresh` (unit U19c); the value returned is an unknown word.
+#: fn xPortSetInterruptMaskFromISR []
+#:   out    a0: int
+#:   stack  0

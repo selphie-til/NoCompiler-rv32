@@ -1,0 +1,21 @@
+# wdt_hal_disable from esp32c61_rev100_rom.elf (0x40020682, 30 bytes, mask ROM): stops a watchdog.
+# Firmware calls it through the ROM's jump-table entry `__call_wdt_hal_disable` (0x400003bc).
+#
+#   wdt_hal_disable(hal):  if hal->inst == 0: *dev &= 0x7fffffff; else
+#       *(dev + 0x48) &= 0x7fffffff (TIMG_WDTCONFIG0, WDT_EN off); ret
+#
+# a0 is `wdt_hal_context_t *hal` (8 bytes): the word at + 0 is `inst` (0 for the RTC watchdog, 1
+# and 2 for the main-system watchdogs), the one at + 4 the watchdog's registers. The fields restrict
+# the context to a main-system watchdog whose registers are those of TIMG0 (0x60008000) or TIMG1
+# (0x60009000): `d` is a word-aligned address from the one to the other, so the path of the RTC
+# watchdog (LP_WDT, a block of `ioDeny`) is never taken. This is the form for a caller that lends both
+# timer groups' contexts (esp_panic_handler_disable_timg_wdts.ann, unit U22c); wdt_hal_*.ann without
+# `.timg` fix the registers at TIMG0 (unit U22b). With `d` an interval rather than
+# `0x60007000 + 4096i`, the closed set of the three `.timg` functions is decided in about 17 s
+# (docs/rv32/u22-callee-cap-design.md, "U22c の完了"). The theorem assumes that no other task,
+# interrupt handler or DMA transfer writes the context while the function runs (FIELD-1). Safety only.
+#: fn wdt_hal_disable [h, i, d]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[8] ro {0: int(i), 4: int(d)}
+#:   where  1 ≤ i ∧ i ≤ 2 ∧ 0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 4 ∣ d
+#:   stack  0

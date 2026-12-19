@@ -1,0 +1,12 @@
+# esp32c61.elf, 0x420038bc. A null module returns zero. Otherwise
+# the function reads bit 1 of the word at offset 20.
+#: fn module_runtime_attach [p, n]
+#:   in a0: int(p)
+#:   borrow p + 20 ↦ bytes[n] ro
+#:   where 4 ∣ p, (p = 0 ∧ n = 0) ∨ (p ≠ 0 ∧ n = 4)
+#:   out a0: int(r)
+#:   where 0 ≤ r ≤ 1
+#:   stack 0
+
+[at .Lmodule_runtime_attach_8]
+#: join [r] a0: int(r) where 0 ≤ r ≤ 1

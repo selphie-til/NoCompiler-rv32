@@ -1,0 +1,20 @@
+# vPortEnterCritical from esp32c61.elf (0x408047a2, 42 bytes, IRAM): FreeRTOS's critical section on
+# the ESP32-C61, by the CLIC interrupt threshold.
+#
+#   vPortEnterCritical():  a5 := 0x7f; a5 := mintthresh, mintthresh := a5 (`csrrw a5, 0x347, a5`);
+#       port_uxCriticalNesting += 1; if port_uxCriticalNesting == 1: port_uxOldInterruptState := a5;
+#       ret
+#
+# Safety only. The write of `mintthresh` (0x347, the one CSR of `csrWrite`) raises the threshold to
+# `0x7f` (unit U19c); the old value read is an unknown word. The theorem does not say that the
+# threshold stays raised, nor anything that holds only inside a critical section: interrupts may
+# still come between any two instructions in the model. `port_uxCriticalNesting` and
+# `port_uxOldInterruptState` (0x40809050, 0x4080904c, 4 bytes each, `.dram0.bss`) are globals
+# (unit U15a).
+#: fn vPortEnterCritical []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  0
+
+[at .LvPortEnterCritical_28]
+#: join

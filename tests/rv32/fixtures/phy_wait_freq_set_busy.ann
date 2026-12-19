@@ -1,0 +1,9 @@
+# phy_wait_freq_set_busy from esp32c61_rev100_rom.elf (0x40002c8c, 14 bytes, mask ROM): waits until bit 8 of the
+# word at 0x600A0028 is set, then returns.
+# The loop reads a peripheral word that the model lets hold any value after every step: nothing says it ends, so
+# the function is `partial` and its `inv` has no `decreases` (unit U23d). The theorem is `MeetsP`. Safety only.
+#: partial fn phy_wait_freq_set_busy []
+#:   stack  0
+
+[at .Lphy_wait_freq_set_busy_4]
+#: inv [] a4: int(0x600a0000)

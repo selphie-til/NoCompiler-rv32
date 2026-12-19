@@ -1,0 +1,9 @@
+# esp_cache_err_clear_active_err from esp32c61.elf (0x4200129e, 16 bytes, flash): clears the cache
+# access error interrupt.
+#
+#   esp_cache_err_clear_active_err():  *(uint32 *)0x600C816C := 0x1F; ret
+#
+# Safety only. The `sw` writes CACHE + 0x16C (L1_CACHE_ACS_FAIL_INT_CLR), a word unit U21a cut out
+# of the CACHE block of `ioDeny` (docs/rv32/u21-periph-rest-design.md, (a1)).
+#: fn esp_cache_err_clear_active_err []
+#:   stack  0

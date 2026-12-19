@@ -1,0 +1,11 @@
+# Release of an already unlocked mutex (full queue, no owner).
+#: fn __retarget_lock_release [q] in a0: int(q)
+#:   borrow q ↦ bytes[68] ro {0: int(0), 8: int(0), 56: int(1), 60: int(1), 64: int(0)}
+#:   where 4 | q, 0x4080905c <= q
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global port_xSchedulerRunning rw
+#:   global xPortSwitchFlag rw
+#:   stack 160

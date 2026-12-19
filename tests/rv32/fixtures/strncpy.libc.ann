@@ -1,0 +1,20 @@
+# A zero-length bounded copy leaves the destination unchanged.
+#: fn strncpy [d]
+#:   in a0: int(d), a2: int(0)
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lstrncpy_1a]
+#: inv [] where false decreases 0
+
+[at .Lstrncpy_3e]
+#: inv [] where false decreases 0
+
+[at .Lstrncpy_4e]
+#: join a5: int(0), t3: int(d)
+
+[at .Lstrncpy_54]
+#: join t3: int(d)
+
+[at .Lstrncpy_56]
+#: join t3: int(d)

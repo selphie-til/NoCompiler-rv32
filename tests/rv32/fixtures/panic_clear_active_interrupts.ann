@@ -1,0 +1,15 @@
+# panic_clear_active_interrupts from esp32c61.elf (0x42001740, 14 bytes, flash): clears the cache
+# error interrupt when the panic's cause is a cache error.
+#
+#   panic_clear_active_interrupts(frame):  if frame[34] != 25 goto R;
+#       esp_cache_err_clear_active_err()   -- `j`, a tail call
+#   R: ret
+#
+# A closed set with `esp_cache_err_clear_active_err` (unit U12, a tail call), which writes CACHE
+# + 0x16C (unit U21a). The signature borrows the 140 bytes of the frame up to the word at offset
+# 136, read-only and 4-aligned.
+#: fn panic_clear_active_interrupts [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[140] ro
+#:   where  4 ∣ p
+#:   stack  0

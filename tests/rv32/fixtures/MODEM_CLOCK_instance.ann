@@ -1,0 +1,34 @@
+# MODEM_CLOCK_instance from esp32c61.elf (0x40801204, 68 bytes, IRAM): the modem clock context,
+# filled in on the first call.
+#
+#   MODEM_CLOCK_instance():  sp -= 16; save s0, ra; s0 := gp - 636 (`modem_clock_context.0`);
+#       if *(s0 + 12) == 0: *(s0 + 12) := modem_clock_device_context();
+#       if *(s0 + 16) == 0: *(s0 + 16) := modem_clock_domain_icg_config();
+#       a5 := gp - 600 (`modem_clock_hal.1`);
+#       if *a5 == 0 or *(a5 + 4) == 0: *a5 := 0x600a9c00; *(a5 + 4) := 0x600af000;
+#       a0 := s0; restore ra, s0; sp += 16; ret
+#
+# Safety only. The two global variables it writes are addressed from gp, so it says what gp holds
+# (`in gp`, unit U15c), and so must it to call `modem_clock_device_context`, whose `in gp` the call
+# checks like any other `in` register. It also holds `dev.1` read-write, which that callee writes
+# (unit U15b). The callees are proved in the same closed set (their own `.ann`), or
+# `modem_clock_device_context` is assumed (`--assume`).
+#: fn MODEM_CLOCK_instance []
+#:   in     gp: int(__global_pointer$)
+#:   global modem_clock_context.0 rw
+#:   global modem_clock_hal.1 rw
+#:   global dev.1 rw
+#:   out    a0: int
+#:   stack  16
+
+[at .LMODEM_CLOCK_instance_12]
+#: join
+
+[at .LMODEM_CLOCK_instance_1a]
+#: join
+
+[at .LMODEM_CLOCK_instance_26]
+#: join
+
+[at .LMODEM_CLOCK_instance_3a]
+#: join

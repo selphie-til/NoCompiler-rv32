@@ -1,0 +1,14 @@
+# _multi_heap_lock from esp32c61.elf (0x408057fa, 20 bytes, IRAM): takes the heap's lock.
+#
+#   _multi_heap_lock(lock):  if lock == 0: ret
+#       sp -= 16; save ra; xPortInIsrContext(); restore ra; sp += 16; tail vPortEnterCritical()
+#
+# Safety only. The callees' globals are named too (a caller covers its callees' globals, unit U15b):
+# vPortEnterCritical's `port_uxCriticalNesting` and `port_uxOldInterruptState` (read-write) and
+# xPortInIsrContext's `port_uxInterruptNesting`. vPortEnterCritical writes `mintthresh` (unit U19c).
+#: fn _multi_heap_lock [l]
+#:   in     a0: int(l)
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global port_uxInterruptNesting ro
+#:   stack  16

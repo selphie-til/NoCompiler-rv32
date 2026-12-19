@@ -1,0 +1,12 @@
+# Reheapifies the firmware's 31-entry log cache from any valid starting index.
+# The index increases to one of its two children and remains within the array.
+#: fn heap_bubble_down [start]
+#:   in a0: int(start), gp: int(__global_pointer$)
+#:   global s_log_cache rw
+#:   where 0 <= start <= 30
+
+[at .Lheap_bubble_down_6]
+#: inv [i] a0: int(i) where 0 <= i <= 30 decreases 30 - i
+
+[at .Lheap_bubble_down_30]
+#: join [child] a5: int(child) where 0 <= i <= 14, 1 <= child <= 30, 2i + 1 <= child <= 2i + 2

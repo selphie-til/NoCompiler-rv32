@@ -1,0 +1,4 @@
+# ROM 0x40025a7c. All input words. No arithmetic result specified.
+#: fn gpio_pad_pulldown [x] in a0: int(x) where 0 ≤ x < 4294967296 stack 0
+[at .Lgpio_pad_pulldown_1e]
+#: join

@@ -1,0 +1,9 @@
+# Zero-sized item copy for a semaphore-style queue header.
+#: fn prvCopyDataToQueue [q]
+#:   in a0: int(q)
+#:   borrow q ↦ bytes[4] ro {0: int(q)}, q+56 ↦ bytes[4] rw, q+64 ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | q, q ≠ 0
+#:   out a0: int(0)
+#:   stack 16
+[at .LprvCopyDataToQueue_1a]
+#: join

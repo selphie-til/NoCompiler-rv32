@@ -1,0 +1,7 @@
+# The task has no thread-local deletion callback.
+# The caller keeps the TCB stable throughout cleanup.
+#: fn vPortTCBPreDeleteHook [t]
+#:   in a0: int(t)
+#:   borrow t ↦ bytes[88] ro {84: int(0)}
+#:   where 4 | t, 0 < t < 4294967296
+#:   stack 16

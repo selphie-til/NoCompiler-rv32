@@ -19,6 +19,7 @@ pub mod link;
 pub mod object;
 pub mod presburger;
 pub mod prove;
+pub mod rv32;
 pub mod sig;
 pub mod syntax;
 pub mod target;

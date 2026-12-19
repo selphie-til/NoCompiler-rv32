@@ -1,0 +1,16 @@
+# __atomic_fetch_or_8 from esp32c61.elf (0x408041c2, 60 bytes, IRAM): the 64-bit atomic OR of
+# ESP-IDF's libatomic, as a critical section.
+#
+#   __atomic_fetch_or_8(p, lo, hi):  sp -= 32; save ra, s0, s2, s3, a1, a2; s0 := p;
+#       m := xPortSetInterruptMaskFromISR(); s2 := p[0]; s3 := p[1]; p[0] := lo | s2; p[1] := hi | s3;
+#       vPortClearInterruptMaskFromISR(m); a0, a1 := s2, s3; restore; sp += 32; ret
+#
+# Safety only, not atomicity: the theorem lets interrupts come between any two instructions. The two
+# word loads and stores are at bytes 0 and 4 of `p`; `bytes[8]` covers them, read-write, and `p` is
+# 4-aligned (unit U19c: the callees write `mintthresh`).
+#: fn __atomic_fetch_or_8 [p, lo, hi]
+#:   in     a0: int(p), a1: int(lo), a2: int(hi)
+#:   borrow p ↦ bytes[8] rw
+#:   where  4 ∣ p
+#:   out    a0: int, a1: int
+#:   stack  32

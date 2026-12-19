@@ -1,0 +1,7 @@
+# Unnamed task, no output handle, 256-byte stack with one spare word.
+# The caller supplies an aligned TCB above the stack with a stable stack base.
+# No claim about the initial task contents or scheduler behavior.
+#: fn prvInitialiseNewTask.constprop.0 [t,s,priority] in a1: int(0), a2: int(256), a4: int(priority), a5: int(0), a6: int(t)
+#:   borrow t ↦ bytes[76] rw {48: int(s)}, s ↦ bytes[260] rw, 0x42012f0c ↦ bytes[16] ro
+#:   where 0 ≤ priority ≤ 24, 4 | t, 16 | s, 0x40800000 ≤ s, s + 260 ≤ t, t + 76 < 0x42012f0c
+#:   stack 64

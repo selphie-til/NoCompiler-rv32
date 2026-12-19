@@ -1,0 +1,5 @@
+# Close an empty handle via the slot at sp + 12 in the 32-byte frame.
+#: fn __retarget_lock_close_recursive [] in a0: int(0)
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack 64

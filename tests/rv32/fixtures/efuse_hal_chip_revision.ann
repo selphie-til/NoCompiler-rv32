@@ -1,0 +1,13 @@
+# efuse_hal_chip_revision from esp32c61.elf (0x4080069c, 30 bytes, IRAM): the chip revision,
+# major * 100 + minor.
+#
+#   efuse_hal_chip_revision():  sp -= 16; save ra and s0; s0 := efuse_hal_get_major_chip_version();
+#       a0 := efuse_hal_get_minor_chip_version(); a5 := s0 * 100; restore; a0 := a0 + a5; ret
+#
+# A closed set with its two callees (`jal ra`), each of which reads the same EFUSE register (unit
+# U14b): two reads, two fresh words. major < 4 and minor < 16, so the result is at most 315.
+# Measured after U14b; not run by CI.
+#: fn efuse_hal_chip_revision []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 315
+#:   stack  16

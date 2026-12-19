@@ -1,0 +1,13 @@
+# esp32c61.elf, 0x4200a5fe. Unrestricted input registers. Safety only.
+# The all-zero pair can repeat the loop. No claim about the returned count.
+#: partial fn __pow5Factor []
+#:   stack 0
+
+[at .L__pow5Factor_1c]
+#: inv []
+
+[at .L__pow5Factor_3c]
+#: join
+
+[at .L__pow5Factor_40]
+#: join

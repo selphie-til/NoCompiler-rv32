@@ -1,0 +1,9 @@
+# An empty shared-interrupt handler list. Enter and exit the critical section
+# with its shared state unconstrained.
+#: fn shared_intr_isr [p]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[12] ro {8: int(0)}
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   where 4 ∣ p, p + 12 ≤ 0x4080904c ∨ 0x40809054 ≤ p
+#:   stack 16

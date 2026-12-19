@@ -1,0 +1,11 @@
+# vPortYieldFromISR from esp32c61.elf (0x40804844, 20 bytes, IRAM): ask for a context switch on the
+# way out of an interrupt.
+#
+#   vPortYieldFromISR():  a5 := 1; *(uint32 *)(0x40809000 + 88) := a5; *(uint32 *)(0x40809000 + 72) := a5; ret
+#
+# Safety only (it returns nothing). Two `rw` globals of `.dram0.bss` (unit U15a): `port_xSchedulerRunning` (0x40809058)
+# and `xPortSwitchFlag` (0x40809048), 4 bytes each.
+#: fn vPortYieldFromISR []
+#:   global port_xSchedulerRunning rw
+#:   global xPortSwitchFlag rw
+#:   stack  0

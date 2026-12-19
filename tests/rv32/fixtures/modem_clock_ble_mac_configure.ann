@@ -1,0 +1,21 @@
+# modem_clock_ble_mac_configure from esp32c61.elf (0x40801282, 24 bytes, IRAM): writes MODEM_SYSCON
+# + 0x14 (CLK_CONF1) through the HAL context, clock registers of the modem blocks that a store may
+# write (unit U18c).
+#
+#   modem_clock_ble_mac_configure(ctx, a1):  a3 := *(*(ctx + 0)); bit 18 of *(a3 + 0x14) := a1 &
+#       1
+#
+# a0 is `modem_clock_context_t *ctx` (36 bytes, the size of `modem_clock_context.0`), whose
+# word at + 0 is the HAL context `h`; the word at + 0 of `h` is `syscon_dev` and the one at
+# + 4 `lpcon_dev`, the bases of MODEM_SYSCON (0x600a9c00) and MODEM_LPCON (0x600af000) that
+# `MODEM_CLOCK_instance` writes to `modem_clock_hal.1`. Two levels of word fields (unit U18b).
+# `ioDeny` denies the other registers of the modem blocks (docs/isa/trust.md, "The peripheral
+# window"). The theorem assumes that no other task, interrupt handler or DMA transfer writes
+# the contexts while the function runs (FIELD-1). Safety only.
+#: fn modem_clock_ble_mac_configure [c, h, e]
+#:   in     a0: int(c)
+#:   in     a1: int(e)
+#:   borrow c ↦ bytes[36] ro {0: int(h)}
+#:   borrow h ↦ bytes[8] ro {0: int(0x600A9C00), 4: int(0x600AF000)}
+#:   where  4 ∣ c ∧ 4 ∣ h
+#:   stack  0

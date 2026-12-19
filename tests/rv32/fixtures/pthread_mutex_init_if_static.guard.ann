@@ -1,0 +1,5 @@
+# Already initialized slot. Skip lazy construction.
+#: fn pthread_mutex_init_if_static [p,h] in a0: int(p)
+#: borrow p ↦ bytes[4] ro {0: int(h)}
+#: where 4 | p, 0 < h < 4294967295
+#: out a0: int(0) stack 32

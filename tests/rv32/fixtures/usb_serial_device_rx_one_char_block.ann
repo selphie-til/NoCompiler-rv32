@@ -1,0 +1,10 @@
+# usb_serial_device_rx_one_char_block from esp32c61_rev100_rom.elf (0x400250ac, 18 bytes, mask ROM): waits until
+# bit 2 of USB_SERIAL_JTAG + 0x4 is set, then returns the low byte of USB_SERIAL_JTAG + 0x0 (the FIFO; the read
+# pops a byte, which the safety theorem does not describe).
+# The loop reads a peripheral word that the model lets hold any value after every step: nothing says it ends, so
+# the function is `partial` and its `inv` has no `decreases` (unit U23d). The theorem is `MeetsP`. Safety only.
+#: partial fn usb_serial_device_rx_one_char_block []
+#:   stack  0
+
+[at .Lusb_serial_device_rx_one_char_block_4]
+#: inv [] a4: int(0x6000f000)

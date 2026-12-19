@@ -1,0 +1,17 @@
+# memspi_host_read_data_slicer from esp32c61.elf (0x40805f10, 50 bytes, IRAM): the length of the next read slice and the aligned address
+# (`*p`). A path that rounds the length jumps back to the shared store.
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn memspi_host_read_data_slicer [h, a, l, p, s]
+#:   in     a0: int(h), a1: int(a), a2: int(l), a3: int(p), a4: int(s)
+#:   borrow h ↦ bytes[40] ro
+#:   borrow p ↦ bytes[4] rw
+#:   where  4 ∣ h ∧ 4 ∣ p
+#:   out    a0: int
+#:   stack  0
+
+[at .Lmemspi_host_read_data_slicer_1c]
+#: join a1: int, a2: int
+
+[at .Lmemspi_host_read_data_slicer_2a]
+#: join a0: int

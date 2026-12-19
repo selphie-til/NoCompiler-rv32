@@ -1,0 +1,6 @@
+# Neutral direction word. No read or write callback is needed.
+#: fn __bufio_flush [p] in a0: int(p)
+#:   borrow p+40 ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p
+#:   out a0: int(0)
+#:   stack 32

@@ -1,0 +1,16 @@
+# A recursive mutex with no available token and zero wait. If the current
+# task already owns it, the function can increment the recursion count.
+#: fn xQueueTakeMutexRecursive [q] in a0: int(q), a1: int(0)
+#:   borrow q + 8 ↦ bytes[4] ro, q + 12 ↦ bytes[4] rw, q + 56 ↦ bytes[12] ro {0: int(0), 8: int(0)}
+#:   where 4 | q, 0x40809054 <= q
+#:   global pxCurrentTCBs ro
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out a0: int
+#:   stack 112
+[at .LxQueueTakeMutexRecursive_28]
+#: join
+[at .LxQueueTakeMutexRecursive_3a]
+#: join a0: int

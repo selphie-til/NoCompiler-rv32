@@ -1,0 +1,10 @@
+# esprv_intc_int_set_threshold from esp32c61_rev100_rom.elf (0x4001bdfc, 12 bytes, mask ROM): sets
+# the CLIC interrupt threshold to a level. Firmware calls it through the ROM's jump-table entry
+# `__call_esprv_intc_int_set_threshold` (0x4000072c).
+#
+#   esprv_intc_int_set_threshold(level):  a0 := (a0 << 5) | 0x1f; mintthresh := a0
+#       (`csrw 0x347, a0`); ret
+#
+# Safety only. Any value may be written to `mintthresh` (unit U19c), so a0 has no `in` clause.
+#: fn esprv_intc_int_set_threshold []
+#:   stack  0

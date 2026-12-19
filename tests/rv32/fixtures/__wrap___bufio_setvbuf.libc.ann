@@ -1,0 +1,10 @@
+# Fully or line buffered mode with a caller-provided buffer.
+#: fn __wrap___bufio_setvbuf [f, b, m, n]
+#:   in a0: int(f), a1: int(b), a2: int(m), a3: int(n)
+#:   borrow f ↦ bytes[56] rw
+#:   where 4 | f, 0 ≤ m ≤ 1
+#:   out a0: int
+#:   stack 32
+
+[at .L__wrap___bufio_setvbuf_4c]
+#: join a0: int

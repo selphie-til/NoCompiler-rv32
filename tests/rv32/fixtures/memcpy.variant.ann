@@ -1,0 +1,25 @@
+# ESP32-C61 firmware memcpy with both buffers 4-byte aligned.
+#: fn memcpy [d, s, n]
+#:   in a0: int(d), a1: int(s), a2: int(n)
+#:   borrow d ↦ bytes[n] rw, s ↦ bytes[n] ro
+#:   where 4 | d, 4 | s, 0 ≤ n < 2147483648, d + n < 4294967296, s + n < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemcpy_3a]
+#: inv [i, r] a1: int(s + i), a2: int(32), a3: int(d + n), a4: int(d + n − r), a5: int(d + i) where 0 ≤ r < 4, 4 | n − r, 4 | i, 0 ≤ i, i + 36 ≤ n − r decreases n − i
+
+[at .Lmemcpy_22]
+#: join [i, r] a1: int(s + i), a3: int(d + n), a4: int(d + n − r), a5: int(d + i) where 0 ≤ r < 4, 4 | n − r, 4 | i, 0 ≤ i ≤ n − r
+
+[at .Lmemcpy_26]
+#: inv [i, r] a1: int(s + i), a3: int(d + n), a4: int(d + n − r), a5: int(d + i) where 0 ≤ r < 4, 4 | n − r, 4 | i, 0 ≤ i, i + 4 ≤ n − r decreases n − i
+
+[at .Lmemcpy_34]
+#: join [i] a1: int(s + i), a3: int(d + n), a5: int(d + i) where 0 ≤ i ≤ n
+
+[at .Lmemcpy_38]
+#: join a0: int(d)
+
+[at .Lmemcpy_c0]
+#: inv [i] a1: int(s + i), a3: int(d + n), a5: int(d + i) where 0 ≤ i < n decreases n − i

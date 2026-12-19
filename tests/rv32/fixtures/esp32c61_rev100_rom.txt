@@ -1,0 +1,10 @@
+== provenance ==
+file: esp32c61_rev100_rom.elf (452980 bytes)
+sha256: c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e
+what: the ELF of the ESP32-C61 chip revision v1.0 mask ROM, as Espressif publishes it
+archive: https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz
+archive sha256: caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54fe46
+pinned by: ESP-IDF v6.1.1 tools/tools.json, tool esp-rom-elfs, version 20260528 (the archive's sha256 above is the value there)
+license: Apache-2.0 (the license of the espressif/esp-rom-elfs repository; whether the ELF itself carries other terms was not read)
+fetched and verified: 2026-12-06
+used by: nocompiler safe check|prove --rom (unit U17a, docs/rv32/u17-rom-design.md); the tool pins the sha256 above and refuses any other file

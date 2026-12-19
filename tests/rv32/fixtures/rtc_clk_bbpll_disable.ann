@@ -1,0 +1,9 @@
+# rtc_clk_bbpll_disable from esp32c61.elf (0x4080351a, 34 bytes, IRAM): powers the BBPLL down in PMU
+# (0x600b00cc) and forgets the PLL frequency.
+#
+#   rtc_clk_bbpll_disable():  *(uint32 *)0x600b00cc |= 1;  *... |= 0x30;  s_cur_pll_freq := 0
+#
+# A leaf with no loop: total. Safety only.
+#: fn rtc_clk_bbpll_disable []
+#:   global s_cur_pll_freq rw
+#:   stack  0

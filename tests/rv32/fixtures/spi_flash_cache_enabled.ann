@@ -1,0 +1,13 @@
+# spi_flash_cache_enabled from esp32c61.elf (0x408003ec, 8 bytes, IRAM): whether the flash cache is
+# enabled.
+#
+#   spi_flash_cache_enabled():  a1 := 2 (CACHE_TYPE_ALL); a0 := 1 (CACHE_LL_LEVEL_EXT_MEM);
+#       goto cache_hal_is_cache_enabled   -- `jal zero`, a tail call
+#
+# Safety only. Three tail calls deep: cache_hal_is_cache_enabled jumps to s_get_cache_state, which
+# reads `ctx`. Each caller names `ctx` read-only (unit U15b). The callees are proved in the same
+# closed set.
+#: fn spi_flash_cache_enabled []
+#:   global ctx ro
+#:   out    a0: int
+#:   stack  0

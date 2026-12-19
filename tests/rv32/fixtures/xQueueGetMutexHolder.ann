@@ -1,0 +1,19 @@
+# xQueueGetMutexHolder from esp32c61.elf (0x4200b7d2, 60 bytes, flash): the task that holds a mutex.
+#
+#   xQueueGetMutexHolder(q):  sp -= 32; if q == 0 __assert_func(...)   -- a stop;
+#       vPortEnterCritical(); a0 := q->pcHead == 0 ? q->xMutexHolder : 0; vPortExitCritical();
+#       ret
+#
+# Safety only. `q` may be 0, so its own call to `__assert_func` is on a live path (unit U20b); the
+# second callee is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b) (unit U20c). The queue is borrowed read-only, 12 bytes, 4-aligned.
+#: fn xQueueGetMutexHolder [q]
+#:   in     a0: int(q)
+#:   borrow q ↦ bytes[12] ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   where  4 ∣ q
+#:   out    a0: int
+#:   stack  48
+
+[at .LxQueueGetMutexHolder_28]
+#: join

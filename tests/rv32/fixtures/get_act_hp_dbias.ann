@@ -1,0 +1,19 @@
+# get_act_hp_dbias from esp32c61.elf (0x4200376c, 60 bytes, flash): the active HP regulator bias,
+# from the eFuse block version and two EFUSE fields.
+#
+#   get_act_hp_dbias():  sp -= 16; save ra; a0 := efuse_hal_blk_version()   -- `auipc ra` + `jalr ra`
+#       a4 := 26; if a0 == 0 goto L;
+#       a5 := ((*(0x600b4800 + 80) & 1) << 3) | (*(0x600b4800 + 76) >> 29); a4 := 26;
+#       if a5 == 0 goto L; a4 := a5 + 19; if 31 >= a4 (unsigned) goto L; a4 := 31;
+#   L: restore ra; a0 := a4; sp += 16; ret
+#
+# Safety only: the `or` makes a5 any word, so `a5 + 19` may wrap and the `bgeu` gives no bound. Two
+# `lw` read the peripheral window (unit U14b). A closed set with `efuse_hal_blk_version`. Three edges
+# reach L (offset 0x34). Measured after U14b. Run by CI with the callee assumed (`proved_assuming`)
+# and as the closed set (`safe_prove_assumes_a_callee_that_reads_the_peripheral_window`, unit U14d).
+#: fn get_act_hp_dbias []
+#:   out    a0: int
+#:   stack  16
+
+[at .Lget_act_hp_dbias_34]
+#: join a4: int

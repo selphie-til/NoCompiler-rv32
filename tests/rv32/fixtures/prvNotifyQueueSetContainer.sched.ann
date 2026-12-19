@@ -1,0 +1,15 @@
+# A queue-set container with no waiting receivers and zero-sized items.
+#: partial fn prvNotifyQueueSetContainer [q, s]
+#:   in a0: int(q)
+#:   borrow q+72 ↦ bytes[4] ro {0: int(s)}, s ↦ bytes[4] ro {0: int(s)}, s+36 ↦ bytes[4] ro {0: int(0)}, s+56 ↦ bytes[4] rw, s+60 ↦ bytes[8] ro {0: int(1), 4: int(0)}, s+69 ↦ bytes[1] rw
+#:   where 4 | q, 4 | s
+#:   where s+70 ≤ 0x40809028 ∨ 0x4080902c ≤ s
+#:   where q+76 ≤ 0x40809028 ∨ 0x4080902c ≤ q+72
+#:   where q+76 ≤ s ∨ s+70 ≤ q+72
+#:   global uxCurrentNumberOfTasks ro
+#:   out a0: int
+#:   stack 48
+[at .LprvNotifyQueueSetContainer_10]
+#: inv []
+[at .LprvNotifyQueueSetContainer_50]
+#: join

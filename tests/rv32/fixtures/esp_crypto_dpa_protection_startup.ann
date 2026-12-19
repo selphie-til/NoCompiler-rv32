@@ -1,0 +1,10 @@
+# esp_crypto_dpa_protection_startup from esp32c61.elf (0x4200043c, 24 bytes, flash): enables the
+# crypto DPA protection, two read-modify-writes of one HP_SYSTEM register.
+#
+#   esp_crypto_dpa_protection_startup():  r := 0x60095000 + 8;  *r := *r | 4;
+#       *r := (*r & ~3) | 1;  ret
+#
+# Safety only. The `sw` writes a word of the peripheral window outside `ioDeny` (unit U14c,
+# 0x60095008). Measured after U14c; not run by CI.
+#: fn esp_crypto_dpa_protection_startup []
+#:   stack  0

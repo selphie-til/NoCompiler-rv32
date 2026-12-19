@@ -1,0 +1,38 @@
+# ESP32-C61 rev 1.0 memset, zero fill for the two pxPortInitialiseStack calls.
+# The linked prefix writes 12 bytes, then eight blocks and four trailing bytes.
+# Allow four spare bytes because all final jump targets share one range proof.
+#: fn memset [d,n] in a0: int(d), a1: int(0), a2: int(n)
+#:   borrow d ↦ bytes[n + 4] rw
+#:   where (n = 0 ∧ 16 | d) ∨ (n = 144 ∧ 16 | d − 4), 4 ≤ d, d + 148 < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemset_8a]
+#: join a0: int(d), a1: int(0), a2: int(144), a4: int(d), a5: int(4), t1: int(15) where n = 144
+
+[at .Lmemset_e]
+#: join a0: int(d), a1: int(0), a2: int(132), a4: int(d + 12), t1: int(15) where n = 144
+
+[at .Lmemset_18]
+#: inv [i] a0: int(d), a1: int(0), a2: int(4), a3: int(d + 140), a4: int(d + i), t1: int(15) where n = 144, 16 | i − 12, 12 ≤ i, i + 16 ≤ 140 decreases 140 − i
+
+[at .Lmemset_2a]
+#: join [m] a0: int(d), a2: int(m), a4: int(d + n − m), t1: int(15) where 0 ≤ m ≤ 4, m ≤ n
+
+[at .Lmemset_3a]
+#: join a0: int(d), a4: int(d) where false
+
+[at .Lmemset_66]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_6a]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_6e]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_72]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n
+
+[at .Lmemset_76]
+#: join [j] a0: int(d), a4: int(d + j) where 0 ≤ j ≤ n

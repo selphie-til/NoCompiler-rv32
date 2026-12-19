@@ -1,0 +1,16 @@
+# efuse_hal_blk_version from esp32c61.elf (0x408006ba, 32 bytes, IRAM): the eFuse block version,
+# major * 100 + minor, from two fields of one EFUSE register.
+#
+#   efuse_hal_blk_version():  a4 := 0x600b4800 (lui, addi); a5 := *(uint32 *)(a4 + 76);
+#       a0 := *(uint32 *)(a4 + 76); a4 := 100; a5 := (a5 >> 11) & 3; a5 := a5 * a4;
+#       a0 := (a0 >> 8) & 7; a0 := a0 + a5; ret
+#
+# The two `lw` read the same register (0x600b484c, EFUSE0 + 0x4c, unit U14b). Each read is a fresh
+# unknown word: the model does not say that the two agree, and nothing here needs them to. The result
+# is at most 3 * 100 + 7. Called by `get_act_lp_dbias` (a closed set); run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`). Also the assumed callee of `get_act_hp_dbias`
+# (`--assume`, unit U14d).
+#: fn efuse_hal_blk_version []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 307
+#:   stack  0

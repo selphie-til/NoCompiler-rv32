@@ -1,0 +1,8 @@
+# esp32c61.elf, 0x40806dbc. Calculates capabilities from the byte at offset
+# 24 of the chip descriptor. That byte is the entire read-only borrow.
+# The byte load accepts every byte alignment. The return word is unrestricted.
+#: fn spi_flash_chip_winbond_get_caps [p]
+#:   in a0: int(p)
+#:   borrow p + 24 ↦ bytes[1] ro
+#:   out a0: int
+#:   stack 0

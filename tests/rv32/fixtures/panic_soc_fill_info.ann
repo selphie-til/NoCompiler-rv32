@@ -1,0 +1,21 @@
+# panic_soc_fill_info from esp32c61.elf (0x420015c6, 128 bytes, flash): fill the panic info for the cache-error, stack-guard and
+# other exception causes. Two tails: the epilogue, and `sw a5, 16(s0); j epilogue` before it, into
+# which the stack-guard path jumps back (`tails := [[41, 42, 43, 44], [27, 28, 41, 42, 43, 44]]`).
+# Proved with its callees `esp_cache_err_get_cpuid` and `esp_hw_stack_guard_get_fired_cpu`.
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn panic_soc_fill_info [f, i]
+#:   in     a0: int(f), a1: int(i)
+#:   borrow f ↦ bytes[140] ro
+#:   borrow i ↦ bytes[28] rw
+#:   where  4 ∣ f ∧ 4 ∣ i
+#:   stack  16
+
+[at .Lpanic_soc_fill_info_36]
+#: join
+
+[at .Lpanic_soc_fill_info_52]
+#: join
+
+[at .Lpanic_soc_fill_info_6a]
+#: join a0: int

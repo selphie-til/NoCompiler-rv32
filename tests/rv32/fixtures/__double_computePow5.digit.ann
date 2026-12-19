@@ -1,0 +1,7 @@
+# Exponent 26 selects the second 16-byte entry of DOUBLE_POW5_SPLIT2.
+# The proof bounds the accesses, without specifying the output digits.
+#: fn __double_computePow5 [p] in a0: int(26), a1: int(p)
+#:   borrow p ↦ bytes[16] rw
+#:   where 4 | p, p + 16 ≤ 0x42012b18 ∨ 0x42012be8 ≤ p
+#:   global DOUBLE_POW5_SPLIT2 ro
+#:   stack 80

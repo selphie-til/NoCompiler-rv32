@@ -1,0 +1,2 @@
+#: fn xTaskGetCurrentTaskHandle [] out a0: int stack 0
+#:   global pxCurrentTCBs ro

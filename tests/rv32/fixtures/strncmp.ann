@@ -1,0 +1,15 @@
+# ESP32-C61 rev v1.0 mask ROM, 0x400379e6, 44 bytes.
+# Both byte ranges may overlap. When n is positive, a2 holds n − 1,
+# and a4 indexes the bytes being compared.
+#: fn strncmp [p, q, n]
+#:   in a0: int(p), a1: int(q), a2: int(n)
+#:   borrow p ↦ bytes[n] ro, q ↦ bytes[n] ro
+#:   where n < 4294967296
+#:   out a0: int
+#:   stack 0
+
+[at .Lstrncmp_6]
+#: inv [i] a4: int(i) where 0 ≤ i < n decreases n − i
+
+[at .Lstrncmp_22]
+#: join a5: int, a3: int

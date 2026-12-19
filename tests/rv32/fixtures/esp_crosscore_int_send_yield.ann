@@ -1,0 +1,14 @@
+# esp_crosscore_int_send_yield from esp32c61.elf (0x40801ccc, 4 bytes, IRAM): asks a core to yield.
+#
+#   esp_crosscore_int_send_yield(core):  esp_crosscore_int_send(core, REASON_YIELD = 1)   -- `j`
+#
+# A tail call (unit U12) into the closed set of `esp_crosscore_int_send`, with its callees; the
+# theorem is `MeetsStop` with `__assert_func`, by `vPortExitCritical` (unit U20c). The signature is
+# the callee's but for `m`, which the caller sets to 1.
+#: fn esp_crosscore_int_send_yield [c]
+#:   in     a0: int(c)
+#:   where  c = 0
+#:   global reason rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  48

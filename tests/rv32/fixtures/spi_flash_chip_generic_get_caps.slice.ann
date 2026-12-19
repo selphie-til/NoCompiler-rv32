@@ -1,0 +1,9 @@
+# ID 0xc22018 matches neither linked vendor probe. The halfword at +26 skips the command path.
+#: fn spi_flash_chip_generic_get_caps [c] in a0: int(c)
+#:   borrow c+24 ↦ bytes[4] ro {0: int(0xc22018)}
+#:   where 4 | c
+#:   stack 48
+[at .Lspi_flash_chip_generic_get_caps_6a]
+#: join a0: int(0)
+[at .Lspi_flash_chip_generic_get_caps_7a]
+#: join

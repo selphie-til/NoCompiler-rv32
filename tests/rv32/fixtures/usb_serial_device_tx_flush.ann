@@ -1,0 +1,3 @@
+# ESP32-C61 ROM 0x400250a2. Writes 1 to USB_SERIAL_JTAG at 0x6000f004.
+#: fn usb_serial_device_tx_flush []
+#:   stack 0

@@ -1,0 +1,3 @@
+# Zero size, capability flags 0x1800.
+#: fn heap_caps_aligned_alloc_base [al] in a0: int(al), a1: int(0), a2: int(6144) stack 96
+#:   out a0: int(0)

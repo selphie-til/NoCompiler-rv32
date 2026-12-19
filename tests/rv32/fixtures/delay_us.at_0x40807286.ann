@@ -1,0 +1,7 @@
+# Firmware wrapper at 0x40807286. Pass any a1 to ROM ets_delay_us.
+# mcycle polling may continue indefinitely. On return a0 is zero.
+#: partial fn delay_us.at_0x40807286 [u]
+#:   in a1: int(u)
+#:   global s_ticks_per_us ro
+#:   stack 16
+#:   out a0: int(0)

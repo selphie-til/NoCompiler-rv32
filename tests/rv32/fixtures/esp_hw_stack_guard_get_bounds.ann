@@ -1,0 +1,23 @@
+# esp_hw_stack_guard_get_bounds from esp32c61.elf (0x420017be, 22 bytes, flash): the stack bounds the
+# hardware stack guard monitors, stored through two out-pointers that may be NULL.
+#
+#   esp_hw_stack_guard_get_bounds(cpu, lo, hi):  if lo != 0 { *lo := *(uint32 *)(0x600c2000 + 56) };
+#       if hi != 0 { *hi := *(uint32 *)(0x600c2000 + 60) }; ret
+#
+# Two `lw` of the peripheral window (unit U14b, BUS_MONITOR + 0x38 and + 0x3c). The signature borrows
+# 4 bytes at each out-pointer, read-write, 4-aligned and apart from each other (`Separated`), so the
+# theorem is about callers that pass two distinct buffers; it says nothing of a NULL argument, which
+# the function tests and skips. Two edges reach the second test (offset 0xa) and the `ret` (0x14).
+# Measured after U14b; not run by CI.
+#: fn esp_hw_stack_guard_get_bounds [c, lo, hi]
+#:   in     a0: int(c), a1: int(lo), a2: int(hi)
+#:   borrow lo ↦ bytes[4] rw
+#:   borrow hi ↦ bytes[4] rw
+#:   where  4 ∣ lo ∧ 4 ∣ hi
+#:   stack  0
+
+[at .Lesp_hw_stack_guard_get_bounds_a]
+#: join
+
+[at .Lesp_hw_stack_guard_get_bounds_14]
+#: join

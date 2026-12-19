@@ -1,0 +1,15 @@
+# wdt_hal_write_protect_enable from esp32c61_rev100_rom.elf (0x40020648, 18 bytes, mask ROM), for
+# TIMG0 and TIMG1: wdt_hal_write_protect_enable.ann (unit U22b) with the registers `d` a
+# word-aligned address from TIMG0's (0x60008000) to TIMG1's (0x60009000), as wdt_hal_disable.timg.ann
+# says. Firmware calls it through `__call_wdt_hal_write_protect_enable` (0x400003b4).
+#
+#   wdt_hal_write_protect_enable(hal):  if hal->inst == 0: *(dev + 0x18) := 0; else
+#       *(dev + 0x64) := 0 (TIMG_WDTWPROTECT, any other value than the key); ret
+#
+# The theorem assumes that no other task, interrupt handler or DMA transfer writes the context while
+# the function runs (FIELD-1). Safety only.
+#: fn wdt_hal_write_protect_enable [h, i, d]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[8] ro {0: int(i), 4: int(d)}
+#:   where  1 ≤ i ∧ i ≤ 2 ∧ 0x60008000 ≤ d ∧ d ≤ 0x60009000 ∧ 4 ∣ d
+#:   stack  0

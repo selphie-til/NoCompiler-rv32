@@ -1,0 +1,13 @@
+# __umoddi3 from esp32c61_rev100_rom.elf (0x40031394, 850 bytes, mask ROM): libgcc's unsigned 64-bit
+# remainder, (hi:lo) % (dhi:dlo). Firmware calls it through the ROM's jump-table entry
+# `__call___umoddi3` (0x40000980). Unit U17c.
+#
+# U17 assumption-only regression. For the U87 body with the variable shift
+# invariant, use __umoddi3.rom.ann instead.
+#
+# Safety only. A caller names `global __clz_tab ro` too (unit U15b).
+#: fn __umoddi3 [lo, hi, dlo, dhi]
+#:   in     a0: int(lo), a1: int(hi), a2: int(dlo), a3: int(dhi)
+#:   global __clz_tab ro
+#:   out    a0: int, a1: int
+#:   stack  0

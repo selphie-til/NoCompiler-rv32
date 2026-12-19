@@ -358,6 +358,8 @@ dependencies = [
  "nocompiler-types",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -498,7 +500,9 @@ dependencies = [
  "libc",
  "nocompiler-arch",
  "nocompiler-core",
+ "nocompiler-rv",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

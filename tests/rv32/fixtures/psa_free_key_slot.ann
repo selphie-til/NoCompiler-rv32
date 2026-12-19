@@ -1,0 +1,22 @@
+# psa_free_key_slot in esp32c61.elf at 0x42008c6a. Reconstructed from the firmware and the U15 notes. The writable
+# global_data at 0x40808eb0 has a namesake, so the contract uses its address.
+# Index 22 returns zero directly. The error path for indices above 22 is outside this contract.
+#: fn psa_free_key_slot [n, p]
+#:   in     a0: int(n), a1: int(p)
+#:   borrow p ↦ bytes[36] rw
+#:   borrow 1082166960 ↦ bytes[184] rw
+#:   where  0 ≤ n ∧ n ≤ 22 ∧ 4 ∣ p
+#:   out    a0: int
+#:   stack  0
+
+[at .Lpsa_free_key_slot_5c]
+#: join a1: int(p), a2: int(1082166960), a3: int, a4: int(n + 20), a5: int where 0 ≤ n ∧ n ≤ 21
+
+[at .Lpsa_free_key_slot_68]
+#: join
+
+[at .Lpsa_free_key_slot_6c]
+#: join
+
+[at .Lpsa_free_key_slot_70]
+#: join a0: int

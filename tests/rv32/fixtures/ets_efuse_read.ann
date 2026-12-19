@@ -1,0 +1,12 @@
+# ets_efuse_read from esp32c61_rev100_rom.elf (0x4001f0fa, 64 bytes, mask ROM): writes the read opcode to
+# EFUSE + 0x1CC, sets bit 0 of EFUSE + 0x1D4, waits twice until that bit clears, then returns 0.
+# The loop reads a peripheral word that the model lets hold any value after every step: nothing says it ends, so
+# the function is `partial` and its `inv` has no `decreases` (unit U23d). The theorem is `MeetsP`. Safety only.
+#: partial fn ets_efuse_read []
+#:   stack  0
+
+[at .Lets_efuse_read_2c]
+#: inv [] a5: int(0x600b4800)
+
+[at .Lets_efuse_read_34]
+#: inv [] a5: int(0x600b4800)

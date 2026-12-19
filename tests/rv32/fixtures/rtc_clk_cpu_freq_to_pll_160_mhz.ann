@@ -1,0 +1,14 @@
+# rtc_clk_cpu_freq_to_pll_160_mhz in esp32c61.elf at 0x4080359a. The loop at +0xa0 and the PVT calls may run indefinitely.
+# The contract also permits stops at abort and __assert_func.
+#: partial fn rtc_clk_cpu_freq_to_pll_160_mhz [f]
+#:   in     a0: int(f)
+#:   global s_ticks_per_us rw
+#:   global pvt_enable_flag rw
+#:   global pvt_pump_enable_flag rw
+#:   stack  48
+
+[at .Lrtc_clk_cpu_freq_to_pll_160_mhz_a0]
+#: inv [] a5: int(0x60096000)
+
+[at .Lrtc_clk_cpu_freq_to_pll_160_mhz_5e]
+#: join a5: int(0x60096000)

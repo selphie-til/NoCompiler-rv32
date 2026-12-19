@@ -1,0 +1,2 @@
+entry	function	result	root	root_contract
+0x40801876	__retarget_lock_release_recursive	proved_may_stop	__retarget_lock_release_recursive.depth	"""# Recursive mutex held twice. The owner may decrement the depth before returning.\n#: fn __retarget_lock_release_recursive [q] in a0: int(q)\n#:   borrow q + 8 ↦ bytes[4] ro, q + 12 ↦ bytes[4] rw {0: int(2)} -> {}\n#:   where 16 | q + 8, 0x40809100 <= q\n#:   global pxCurrentTCBs ro\n#:   global xSchedulerRunning ro\n#:   global uxSchedulerSuspended ro\n#:   stack 80\n"""

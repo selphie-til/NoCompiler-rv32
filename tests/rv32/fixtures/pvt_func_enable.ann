@@ -1,0 +1,9 @@
+# pvt_func_enable in esp32c61.elf at 0x40800ed4. The call through the ROM delay stub may loop. Safety only.
+#: partial fn pvt_func_enable [e]
+#:   in     a0: int(e)
+#:   global pvt_enable_flag rw
+#:   global s_ticks_per_us ro
+#:   stack  16
+
+[at .Lpvt_func_enable_9c]
+#: join

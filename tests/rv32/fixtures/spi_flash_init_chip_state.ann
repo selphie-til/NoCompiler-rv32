@@ -1,0 +1,7 @@
+# spi_flash_init_chip_state from esp32c61.elf (0x408004b6, 4 bytes, IRAM): nothing to initialise on
+# this chip.
+#
+#   spi_flash_init_chip_state():  a0 := 0; ret
+#: fn spi_flash_init_chip_state []
+#:   out  a0: int(0)
+#:   stack 0

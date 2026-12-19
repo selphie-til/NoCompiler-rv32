@@ -1,0 +1,11 @@
+# The mutex holder still owns multiple mutexes. FreeRTOS leaves its
+# priority and list membership alone when a waiter times out in this case.
+# The caller protects the TCB from concurrent mutation.
+#: fn vTaskPriorityDisinheritAfterTimeout [t, n]
+#:   in a0: int(t)
+#:   borrow t ↦ bytes[80] ro {76: int(n)}
+#:   where 4 | t, t ≠ 0, 2 ≤ n < 4294967296
+#:   stack 16
+
+[at .LvTaskPriorityDisinheritAfterTimeout_2a]
+#: join [p] a4: int(p)

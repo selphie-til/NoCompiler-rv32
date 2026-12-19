@@ -1,0 +1,8 @@
+# Recursive mutex held twice. The owner may decrement the depth before returning.
+#: fn __retarget_lock_release_recursive [q] in a0: int(q)
+#:   borrow q + 8 ↦ bytes[4] ro, q + 12 ↦ bytes[4] rw {0: int(2)} -> {}
+#:   where 16 | q + 8, 0x40809100 <= q
+#:   global pxCurrentTCBs ro
+#:   global xSchedulerRunning ro
+#:   global uxSchedulerSuspended ro
+#:   stack 80

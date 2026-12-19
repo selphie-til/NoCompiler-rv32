@@ -1,0 +1,19 @@
+# __bufio_setvbuf from esp32c61.elf (0x42009120, 62 bytes, flash): set the buffering mode of a buffered stream (newlib). Two paths jump back
+# to the shared stores of the buffer and its size.
+#
+# Backward edges into a shared tail: unit U16 (docs/rv32/u16-back-tail.md). Safety only.
+#: fn __bufio_setvbuf [f, b, m, n]
+#:   in     a0: int(f), a1: int(b), a2: int(m), a3: int(n)
+#:   borrow f ↦ bytes[56] rw
+#:   where  4 ∣ f
+#:   out    a0: int
+#:   stack  0
+
+[at .L__bufio_setvbuf_24]
+#: join a1: int, a3: int
+
+[at .L__bufio_setvbuf_28]
+#: join
+
+[at .L__bufio_setvbuf_2a]
+#: join a0: int

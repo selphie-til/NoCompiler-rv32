@@ -1,0 +1,13 @@
+# multi_heap_in_rom_init from esp32c61.elf (0x4080582a, 12 bytes, IRAM): hand the ROM's heap the
+# firmware's OS functions.
+#
+#   multi_heap_in_rom_init():  a0 := gp - 2008 (`multi_heap_os_funcs`, 0x4080732c);
+#       tail call multi_heap_os_funcs_init   -- `auipc t1` + `jalr zero`, the ROM's jump-table entry
+#                                               __call_multi_heap_os_funcs_init (0x40000474)
+#
+# Safety only. The callee writes `s_multi_heap_os_funcs`, an object of the ROM image at or above
+# dram0_rtos_reserved_start (unit U17b), which this function names `rw` for the tail call (U15b).
+#: fn multi_heap_in_rom_init []
+#:   in     gp: int(__global_pointer$)
+#:   global s_multi_heap_os_funcs rw
+#:   stack  0

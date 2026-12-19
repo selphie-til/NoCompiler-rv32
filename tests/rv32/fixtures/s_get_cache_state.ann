@@ -1,0 +1,17 @@
+# s_get_cache_state from esp32c61.elf (0x408050dc, 58 bytes, IRAM): whether the caches are enabled.
+#
+#   s_get_cache_state(cache_level c, cache_type t):  if c != 1 then abort-like call (frame, `jal`);
+#       a5 := &ctx (0x40808fa0); if t == c return ctx.byte[2];
+#       if t == 0 return ctx.byte[3]; if t != 2 goto the call;
+#       return ctx.byte[2] & ctx.byte[3]
+#
+# Safety only. Reads two bytes of `ctx` (0x40808fa0, 8 bytes, `.dram0.bss`), a global variable
+# (unit U15a). The entry constraint `c = 1 ∧ 0 ≤ t ∧ t ≤ 2` kills the path to the call (unit U11),
+# so no frame is ever made.
+#: fn s_get_cache_state [c, t]
+#:   in     a0: int(c)
+#:   in     a1: int(t)
+#:   global ctx ro
+#:   where  c = 1 ∧ 0 ≤ t ∧ t ≤ 2
+#:   out    a0: int
+#:   stack  0

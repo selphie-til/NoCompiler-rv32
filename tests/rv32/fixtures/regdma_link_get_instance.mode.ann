@@ -1,0 +1,6 @@
+# Header 0x10030001 selects the last of eight local slots (4 | 3).
+#: fn regdma_link_get_instance [p] in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0x10030001)}
+#:   where 4 | p
+#:   out a0: int(p - 4)
+#:   stack 64

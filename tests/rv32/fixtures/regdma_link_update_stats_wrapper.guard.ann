@@ -1,0 +1,2 @@
+# The empty-chain case only. No live link is traversed.
+#: fn regdma_link_update_stats_wrapper [] in a0: int(0) stack 0

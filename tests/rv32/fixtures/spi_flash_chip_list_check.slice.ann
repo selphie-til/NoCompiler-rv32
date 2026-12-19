@@ -1,0 +1,4 @@
+# JEDEC ID 0xc84018 takes the unlisted-manufacturer return path.
+#: fn spi_flash_chip_list_check [p] in a0: int(p), a1: int(0xc84018)
+#:   out a0: int(p)
+#:   stack 16

@@ -1,0 +1,9 @@
+# ESP32-C61 rev 1.0 ROM. Indices 0, 1 and 6 select UART0, UART1 and UART2.
+# uart_tx_flush can also pass 2, which reads MSPI0. The loop need not terminate.
+#: partial fn uart_serial_tx_flush [i]
+#:   in a0: int(i)
+#:   where (0 ≤ i ≤ 2) ∨ i = 6
+#:   stack 16
+
+[at .Luart_serial_tx_flush_6]
+#: inv []

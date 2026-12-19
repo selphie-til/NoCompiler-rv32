@@ -1,0 +1,5 @@
+# esp32c61.elf, 0x408018a2. Tail-calls efuse_hal_flash_encryption_enabled,
+# which is proved in the same set.
+#: partial fn esp_efuse_is_flash_encryption_enabled []
+#:   out a0: int
+#:   stack 0

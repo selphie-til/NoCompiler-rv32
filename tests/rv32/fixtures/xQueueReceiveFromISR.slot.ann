@@ -1,0 +1,6 @@
+# Zero-sized semaphore item, no token. The optional wake flag is untouched.
+#: fn xQueueReceiveFromISR [q] in a0: int(q), a1: int(0)
+#:   borrow q ↦ bytes[68] ro {56: int(0), 64: int(0)}
+#:   where 4 | q, 0x40809054 <= q
+#:   out a0: int(0)
+#:   stack 48

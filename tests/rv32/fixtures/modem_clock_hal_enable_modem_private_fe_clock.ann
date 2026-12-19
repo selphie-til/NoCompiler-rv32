@@ -1,0 +1,24 @@
+# modem_clock_hal_enable_modem_private_fe_clock from esp32c61.elf (0x40801dd6, 44 bytes, IRAM):
+# writes MODEM_SYSCON + 0x14 (CLK_CONF1) through the HAL context, clock registers of the modem
+# blocks that a store may write (unit U18c).
+#
+#   modem_clock_hal_enable_modem_private_fe_clock(hal, a1):  if a1 != 0: a5 := *(hal + 0); *(a5
+#       + 0x14) |= 0x4000, 0x100000,
+#       0x200000, 0x80000 in turn
+#
+# a0 is `modem_clock_hal_context_t *hal` (8 bytes): the word at + 0 is `syscon_dev`, the one
+# at + 4 `lpcon_dev`. The fields give them the bases of MODEM_SYSCON (0x600a9c00) and
+# MODEM_LPCON (0x600af000), the values `MODEM_CLOCK_instance` writes to `modem_clock_hal.1`
+# (unit U18b, word fields of a borrowed range).
+# `ioDeny` denies the other registers of the modem blocks (docs/isa/trust.md, "The peripheral
+# window"). The theorem assumes that no other task, interrupt handler or DMA transfer writes
+# the contexts while the function runs (FIELD-1). Safety only.
+#: fn modem_clock_hal_enable_modem_private_fe_clock [h, e]
+#:   in     a0: int(h)
+#:   in     a1: int(e)
+#:   borrow h ↦ bytes[8] ro {0: int(0x600A9C00), 4: int(0x600AF000)}
+#:   where  4 ∣ h
+#:   stack  0
+
+[at .Lmodem_clock_hal_enable_modem_private_fe_clock_2a]
+#: join

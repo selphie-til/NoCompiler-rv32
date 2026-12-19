@@ -1,0 +1,20 @@
+# __lshrdi3 from esp32c61_rev100_rom.elf (0x4002f178, 42 bytes, mask ROM): libgcc's 64-bit logical
+# right shift, (hi:lo) >> n, in registers only. Firmware calls it through the ROM's jump-table
+# entry `__call___lshrdi3` (0x40000910), which `--rom` adds to the set with this signature (unit
+# U17a).
+#
+#   __lshrdi3(lo, hi, n):  if n == 0 goto R; a5 := 32 - n; if 0 < a5 goto S;
+#       a0 := hi >> (n - 32); a4 := 0;  J: a1 := a4;  R: ret
+#   S: a4 := hi >> n; a0 := lo >> n | hi << a5; goto J
+#
+# Safety only: no memory is touched. Two edges reach J (offset 0x16) and two reach R (0x18).
+#: fn __lshrdi3 [lo, hi, n]
+#:   in     a0: int(lo), a1: int(hi), a2: int(n)
+#:   out    a0: int, a1: int
+#:   stack  0
+
+[at .L__lshrdi3_16]
+#: join a0: int, a4: int
+
+[at .L__lshrdi3_18]
+#: join a0: int, a1: int

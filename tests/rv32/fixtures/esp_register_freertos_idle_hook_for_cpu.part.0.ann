@@ -1,0 +1,21 @@
+# esp_register_freertos_idle_hook_for_cpu.part.0 from esp32c61.elf (0x4200abc6, 78 bytes, flash): registers a FreeRTOS idle hook in the first free of eight slots.
+#
+#   esp_register_freertos_idle_hook_for_cpu.part.0(f):  vPortEnterCritical(); i := 0;
+#   L: if idle_cb[i] == 0 { idle_cb[i] := f; vPortExitCritical(); return 0 }; i += 1;
+#       if i != 8 goto L; vPortExitCritical(); return 0x101
+#
+# Safety only. `idle_cb` (32 bytes, `.dram0.bss`) is addressed by `lui` + `addi`, so the loop's
+# pointer is a number. Both calls to vPortExitCritical may stop at `__assert_func` (unit U20c).
+#: fn esp_register_freertos_idle_hook_for_cpu.part.0 [f]
+#:   in     a0: int(f)
+#:   global idle_cb rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out    a0: int
+#:   stack  48
+
+[at .Lesp_register_freertos_idle_hook_for_cpu.part.0_1e]
+#: inv [i] a5: int(i), a4: int(1082166904 + 4i) where 0 ≤ i ∧ i ≤ 7 decreases 8 − i
+
+[at .Lesp_register_freertos_idle_hook_for_cpu.part.0_32]
+#: join a0: int

@@ -1,0 +1,15 @@
+# periph_rcc_acquire_exit from esp32c61.elf (0x40803154, 16 bytes, IRAM): stores a peripheral's new reference count and leaves the critical section.
+#
+#   periph_rcc_acquire_exit(periph, count):  ref_counts[periph] := count + 1 (`addi a5, gp, 0x728`;
+#       `add a5, a5, a0`; `sb`); vPortExitCritical()   -- `j`, a tail call
+#
+# Safety only. `ref_counts` (13 bytes) is addressed from gp (unit U15c); the index is below 13. The
+# tail callee is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function may too (unit U20c).
+#: fn periph_rcc_acquire_exit [i, n]
+#:   in     a0: int(i), a1: int(n)
+#:   in     gp: int(__global_pointer$)
+#:   global ref_counts rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState ro
+#:   where  0 ≤ i ∧ i < 13
+#:   stack  16

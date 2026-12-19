@@ -1,0 +1,11 @@
+# One empty queue slot at q+84, cursor at the head, enqueue to the back.
+# Both cursor stores derive from q. The item source may be a stack loan.
+#: fn prvCopyDataToQueue [q, src]
+#:   in a0: int(q), a1: int(src), a2: int(0)
+#:   borrow q ↦ bytes[16] rw {0: int(q + 84), 4: int(q + 84)} -> {}, q + 56 ↦ bytes[4] rw {0: int(0)} -> {}, q + 64 ↦ bytes[4] ro {0: int(4)} -> {}, q + 84 ↦ bytes[4] rw, src ↦ bytes[4] ro
+#:   where 4 | q, 4 | src, q + 88 < 4294967296, src + 4 < 4294967296
+#:   where src + 4 ≤ q ∨ q + 88 ≤ src
+#:   out a0: int(0)
+#:   stack 16
+[at .LprvCopyDataToQueue_18]
+#: join

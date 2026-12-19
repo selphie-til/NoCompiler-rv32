@@ -1,0 +1,18 @@
+# Release one mutex from a task whose effective priority already equals
+# its base priority. The mutex-held count is decremented without moving
+# the task between ready lists. The caller protects the TCB. The safety
+# theorem also covers the assertion stop if the holder checks fail.
+#: partial fn xTaskPriorityDisinherit [t, p]
+#:   in a0: int(t)
+#:   borrow t ↦ bytes[80] rw {44: int(p), 72: int(p)}
+#:   where 4 | t, 0 < t < 4294967296, 0 ≤ p < 25
+#:   where t + 80 ≤ 0x40809038 ∨ 0x4080903c ≤ t
+#:   global pxCurrentTCBs ro
+#:   out a0: int(0)
+#:   stack 16
+
+[at .LxTaskPriorityDisinherit_6]
+#: join
+
+[at .LxTaskPriorityDisinherit_28]
+#: inv []

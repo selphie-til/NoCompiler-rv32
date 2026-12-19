@@ -1,0 +1,20 @@
+# esp_flash_app_enable_os_functions from esp32c61.elf (0x4200c8e8, 42 bytes, flash): give the main
+# flash chip the operating system's functions.
+#
+#   esp_flash_app_enable_os_functions(chip):  a4 := *(uint32 *)0x4201231c
+#       (`g_spi_lock_main_flash_dev`); a5 := gp - 1152 (`main_flash_arg`);
+#       *(a5 + 0) := a4; *(a5 + 4) := 0; *(a5 + 8) := 0; *(a5 + 12) := 0; *(a5 + 16) := 0;
+#       *(chip + 8) := gp - 1192 (`esp_flash_spi1_default_os_functions`); *(chip + 12) := a5; return 0
+#
+# Safety only. `main_flash_arg` (0x40807684, 20 bytes, `.dram0.data`) is addressed from gp (`in gp`,
+# unit U15c); `g_spi_lock_main_flash_dev` (0x4201231c, 4 bytes, `.flash.rodata`) from a constant. The
+# chip is an argument buffer of which the function writes the words at 8 and 12; the precondition
+# keeps it apart from `main_flash_arg` (`Separated`).
+#: fn esp_flash_app_enable_os_functions [p]
+#:   in     a0: int(p), gp: int(__global_pointer$)
+#:   borrow p ↦ bytes[16] rw
+#:   global g_spi_lock_main_flash_dev ro
+#:   global main_flash_arg rw
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  0

@@ -1,0 +1,20 @@
+# rtc_clk_cpu_freq_mhz_to_config from esp32c61.elf (0x40803800, 96 bytes, IRAM): fills a CPU clock configuration for a frequency in MHz.
+#
+#   rtc_clk_cpu_freq_mhz_to_config(mhz, out):  xtal := rtc_clk_xtal_freq_get()   -- `jal ra`;
+#       if mhz <= xtal and mhz != 0 and the divider divides evenly, or mhz is 80 or 160:
+#       out[0..3] := source, source frequency, divider, mhz; return 1; otherwise return 0
+#
+# Safety only. `out` is 16 bytes, read-write, 4-aligned. The callee may stop at `__assert_func`
+# (unit U20b), so this function may too (unit U20c).
+#: fn rtc_clk_cpu_freq_mhz_to_config [m, p]
+#:   in     a0: int(m), a1: int(p)
+#:   borrow p ↦ bytes[16] rw
+#:   where  4 ∣ p
+#:   out    a0: int
+#:   stack  48
+
+[at .Lrtc_clk_cpu_freq_mhz_to_config_30]
+#: join
+
+[at .Lrtc_clk_cpu_freq_mhz_to_config_3a]
+#: join a0: int

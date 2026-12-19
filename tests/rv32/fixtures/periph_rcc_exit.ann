@@ -1,0 +1,10 @@
+# periph_rcc_exit from esp32c61.elf (0x40803168, 4 bytes, IRAM): leaves the critical section of the peripherals' clock control.
+#
+#   periph_rcc_exit():  vPortExitCritical()   -- `j`, a tail call
+#
+# Safety only. The tail callee is vPortExitCritical, which may call `__assert_func` (a stop, unit U20b), so this function may too (unit U20c): the theorem is
+# `MeetsStop` with `__assert_func`. The callee's globals are named, and its `stack 16`.
+#: fn periph_rcc_exit []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState ro
+#:   stack  16

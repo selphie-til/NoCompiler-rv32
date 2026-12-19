@@ -1,0 +1,3 @@
+# 0x420053d6. NULL link: spill a2-a7 and return without accessing a descriptor.
+# Integer-register path only. No variadic ABI or argument decoding claim.
+#: fn regdma_link_update_next in a0: int(0) stack 80

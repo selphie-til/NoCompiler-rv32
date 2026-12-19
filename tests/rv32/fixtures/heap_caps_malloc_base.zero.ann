@@ -1,0 +1,3 @@
+# Zero byte size and no capability flags. No heap traversal or allocation.
+#: fn heap_caps_malloc_base [] in a0: int(0), a1: int(0) stack 96
+#:   out a0: int(0)

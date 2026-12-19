@@ -1,0 +1,6 @@
+# The empty-chain case only. No live link is traversed.
+#: fn regdma_link_recursive_impl [] in a0: int(0) stack 32
+[at .Lregdma_link_recursive_impl_22]
+#: join
+[at .Lregdma_link_recursive_impl_42]
+#: join

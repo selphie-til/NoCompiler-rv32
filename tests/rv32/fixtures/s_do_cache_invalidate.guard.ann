@@ -1,0 +1,7 @@
+# Enter and leave the critical section for a start below the flash mapping.
+# The inner guard skips cache operations. The exit may assert.
+#: fn s_do_cache_invalidate [p] in a0: int(p)
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   where 0 ≤ p < 0x42000000
+#:   stack 32

@@ -1,0 +1,5 @@
+# Receive an ordinary semaphore token. A zero item size requires no payload copy.
+#: fn prvCopyDataFromQueue [q]
+#:   in a0: int(q)
+#:   borrow q ↦ bytes[68] ro {64: int(0)}
+#:   where 4 | q

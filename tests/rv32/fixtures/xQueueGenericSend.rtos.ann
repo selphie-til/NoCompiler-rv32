@@ -1,0 +1,22 @@
+# A nonblocking send to the front or back of a full queue. The caller
+# protects the queue header from concurrent mutation. No payload is read.
+#: fn xQueueGenericSend [q, n, p, mode]
+#:   in a0: int(q), a1: int(p), a2: int(0), a3: int(mode)
+#:   borrow q ↦ bytes[68] ro {56: int(n), 60: int(n)}
+#:   where 4 | q, 0 < q < 4294967296, 0 < p < 4294967296, 0 < n < 4294967296, 0 ≤ mode ≤ 1
+#:   where q + 68 ≤ 0x40809000 ∨ 0x40809054 ≤ q
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   global uxSchedulerSuspended ro
+#:   global xSchedulerRunning ro
+#:   out a0: int(0)
+#:   stack 80
+
+[at .LxQueueGenericSend_16]
+#: inv [] where false decreases 0
+
+[at .LxQueueGenericSend_32]
+#: join
+
+[at .LxQueueGenericSend_4a]
+#: join

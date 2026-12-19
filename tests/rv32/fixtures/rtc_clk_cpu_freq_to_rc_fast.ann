@@ -1,0 +1,17 @@
+# rtc_clk_cpu_freq_to_rc_fast from esp32c61.elf (0x4080353c, 94 bytes, IRAM): switches the CPU clock
+# to the fast RC oscillator and tells the ROM the new frequency, 20 MHz.
+#
+#   rtc_clk_cpu_freq_to_rc_fast():  set the dividers and the clock source in PCR
+#       (0x60096000 + 0xf0, 0xf4, 0xe8, 0x120);
+#       L: if *(uint32 *)0x60096120 & 1 goto L;           -- wait for the PCR to take the change
+#       ets_update_cpu_frequency(20)                       -- `j`, the ROM function (unit U17a)
+#
+# The loop waits on a bit of PCR, which may change at every step: the function is `partial` and its
+# `inv` has no `decreases` (unit U23b). The theorem is `MeetsP` (no termination). Proved with
+# `--rom` and `ets_update_cpu_frequency` in the closed set. Safety only.
+#: partial fn rtc_clk_cpu_freq_to_rc_fast []
+#:   global s_ticks_per_us rw
+#:   stack  16
+
+[at .Lrtc_clk_cpu_freq_to_rc_fast_4a]
+#: inv [] a4: int(0x60096000)

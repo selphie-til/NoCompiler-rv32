@@ -24,6 +24,8 @@ mod print;
 mod progress;
 mod projects;
 mod repl;
+mod rv32;
+mod safe_batch;
 mod shell;
 mod skeleton;
 mod work;
@@ -704,6 +706,8 @@ impl AnalysisCommand {
 
 #[derive(Subcommand)]
 pub enum SafeCommand {
+    /// Plan, check or prove RV32 firmware functions in closed batches.
+    Batch(safe_batch::Args),
     /// Check the contracts of a typed assembly file.
     Check(nocompiler_typed::cli::CheckArgs),
     /// Check the contracts of a group of RV64 typed assembly files.
@@ -713,18 +717,21 @@ pub enum SafeCommand {
     Skeleton(skeleton::cli::SkeletonArgs),
     Annotate(skeleton::cli::AnnotateArgs),
     VerifyText(skeleton::cli::VerifyArgs),
+    Disasm(rv32::DisasmArgs),
 }
 
 impl SafeCommand {
     fn run(self) -> ExitCode {
         use skeleton::cli;
         ExitCode::from(match self {
+            Self::Batch(args) => return safe_batch::run(args),
             Self::Check(args) => return nocompiler_typed::cli::check_file(args),
             Self::Link(args) => return nocompiler_typed::cli::link(args),
             Self::Prove(args) => return args.run(),
             Self::Skeleton(args) => cli::report("skeleton", cli::skeleton(args)),
             Self::Annotate(args) => cli::report("annotate", cli::annotate(args)),
             Self::VerifyText(args) => cli::report("verify-text", cli::verify_text(args)),
+            Self::Disasm(args) => cli::report("disasm", rv32::disasm(args)),
         })
     }
 }

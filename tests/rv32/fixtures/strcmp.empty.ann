@@ -1,0 +1,8 @@
+# Empty first string with a readable aligned word on each side.
+#: fn strcmp [p, q] in a0: int(p), a1: int(q)
+#:   borrow p ↦ bytes[4] ro {0: int(0)}, q ↦ bytes[4] ro
+#:   where 4 | p, 4 | q
+#:   out a0: int
+#:   stack 0
+[at .Lstrcmp_e0]
+#: join a2: int, a3: int

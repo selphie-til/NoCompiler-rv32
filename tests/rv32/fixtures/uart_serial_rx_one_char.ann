@@ -1,0 +1,13 @@
+# ROM 0x400253ac. With data available, store one byte and return 0.
+# The empty path returns 1. The contract covers both return values.
+# The ROM caller excludes only 4 from UartDev[24]. It does not establish this port set.
+#: fn uart_serial_rx_one_char [i, p]
+#:   in a0: int(i), a1: int(p)
+#:   borrow p ↦ bytes[1] rw
+#:   where (0 ≤ i ≤ 2) ∨ i = 6
+#:   out a0: int(r)
+#:   where r = 0 ∨ r = 1
+#:   stack 16
+
+[at .Luart_serial_rx_one_char_1a]
+#: join [r] a0: int(r) where r = 0 ∨ r = 1

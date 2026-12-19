@@ -1,0 +1,50 @@
+# ESP32-C61 rev 1.0 ROM memset on 16-byte-aligned buffers.
+# The final indirect jump is checked against every byte-store landing point.
+# Reserve through the end of that store range, including for a short fill.
+#: fn memset [d, n, r]
+#:   in a0: int(d), a2: int(n)
+#:   borrow d ↦ bytes[n − r + 15] rw
+#:   where 16 | d, 0 ≤ n, 0 ≤ r < 16, r ≤ n, 16 | n − r, d + n − r + 15 < 4294967296
+#:   out a0: int(d)
+#:   stack 0
+
+[at .Lmemset_10]
+#: join a0: int(d), a2: int(n), a4: int(d), t1: int(15) where 16 ≤ n
+
+[at .Lmemset_18]
+#: inv [i, j, m] a0: int(d), a2: int(j), a3: int(d + m), a4: int(d + i), t1: int(15) where j = r, m = n − r, 16 | i, 0 ≤ i, i + 16 ≤ n − r decreases n − i
+
+[at .Lmemset_2a]
+#: join [j, i] a0: int(d), a2: int(j), a4: int(d + i), t1: int(15) where i = n − r, 0 ≤ j ≤ 15
+[at .Lmemset_3a]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_3e]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_42]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_46]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_4a]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_4e]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_52]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_56]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_5a]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_5e]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_62]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_66]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_6a]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_6e]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_72]
+#: join a4: int(d + n − r), a0: int(d)
+[at .Lmemset_76]
+#: join a4: int(d + n − r), a0: int(d)

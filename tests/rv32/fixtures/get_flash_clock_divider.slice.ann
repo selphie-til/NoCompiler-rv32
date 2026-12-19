@@ -1,0 +1,6 @@
+# 80 MHz source, 40 MHz requested. The ratio is exact so no log call is needed.
+#: fn get_flash_clock_divider [p] in a0: int(p)
+#:   borrow p+44 ↦ bytes[8] ro {0: int(40000000), 4: int(80000000)}
+#:   where 4 | p
+#:   out a0: int(2)
+#:   stack 48

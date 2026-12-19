@@ -1,0 +1,8 @@
+# The GPIO table is read only when the index passes the firmware bounds check.
+# Out-of-range indices reach __assert_func.
+#: fn esp_mspi_get_io [i]
+#:   in a0: int(i)
+#:   global s_mspi_io_num_default ro
+#:   where 0 ≤ i < 4294967296
+#:   out a0: int
+#:   stack 16

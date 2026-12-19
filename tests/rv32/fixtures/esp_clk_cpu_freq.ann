@@ -1,0 +1,13 @@
+# esp_clk_cpu_freq from esp32c61.elf (0x4080096e, 30 bytes, IRAM): the CPU frequency in Hz.
+#
+#   esp_clk_cpu_freq():  sp -= 16; save ra; a0 := ets_get_cpu_frequency()   -- `auipc ra` + `jalr ra`,
+#       the ROM's jump-table entry __call_ets_get_cpu_frequency (0x40000040)
+#       restore ra; a0 := a0 * 1000000; sp += 16; ret
+#
+# Safety only. The callee reads `s_ticks_per_us`, an object of the ROM image (unit U17b), which this
+# function names too (unit U15b: a caller covers its callee's globals). The firmware has no symbol of
+# that name, so `global` finds it in the ROM image (`--rom`).
+#: fn esp_clk_cpu_freq []
+#:   global s_ticks_per_us ro
+#:   out    a0: int
+#:   stack  16

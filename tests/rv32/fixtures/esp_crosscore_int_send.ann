@@ -1,0 +1,22 @@
+# esp_crosscore_int_send from esp32c61.elf (0x40801c86, 70 bytes, IRAM): records a reason for the
+# other side of a cross-core interrupt and raises it.
+#
+#   esp_crosscore_int_send(core, mask):  sp -= 32; save ra;
+#       if core > 0: __assert_func(...)   -- `jal ra`, a stop
+#       vPortEnterCritical(); reason[core] |= mask; vPortExitCritical();
+#       restore ra; *(uint32 *)0x600C5090 := 1; sp += 32; ret
+#
+# A closed set with `vPortEnterCritical`, `vPortExitCritical` and its tail callee
+# `vPortClearInterruptMaskFromISR`. `where c = 0` makes the call to `__assert_func` dead (the one
+# core), but `vPortExitCritical` may stop (unit U20c), so the theorem is `MeetsStop` with
+# `__assert_func`. `reason` (0x40809094, 4 bytes, `.dram0.bss`) is a global (unit U15a). The last
+# `sw` writes INTPRI + 0x90 (CPU_INTR_FROM_CPU_0), a word unit U21a cut out of the INTPRI block of
+# `ioDeny`; the interrupt it raises runs `esp_crosscore_isr`, and that the handler returns is the
+# assumption IO-4 of docs/isa/trust.md. The stack is the 32-byte frame and vPortExitCritical's 16.
+#: fn esp_crosscore_int_send [c, m]
+#:   in     a0: int(c), a1: int(m)
+#:   where  c = 0
+#:   global reason rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  48

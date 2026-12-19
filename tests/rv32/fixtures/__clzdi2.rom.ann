@@ -1,0 +1,12 @@
+# ROM 0x4002f546. Two unrestricted words. Bound the lookup, without specifying its result.
+#: fn __clzdi2 [x,y]
+#:   in a0: int(x), a1: int(y)
+#:   global __clz_tab ro
+#:   where 0 ≤ x < 4294967296 ∧ 0 ≤ y < 4294967296
+#:   stack 0
+
+[at .L__clzdi2_4]
+#: join [z] a1: int(z) where 0 ≤ z < 4294967296
+
+[at .L__clzdi2_14]
+#: join [d,k] a1: int(d), a5: int(k) where (k = 0 ∧ 0 ≤ d ∧ d < 256) ∨ (k = 8 ∧ 0 ≤ d ∧ d < 65536) ∨ (k = 16 ∧ 0 ≤ d ∧ d < 16777216) ∨ (k = 24 ∧ 0 ≤ d ∧ d < 4294967296)

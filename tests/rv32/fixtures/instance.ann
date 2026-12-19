@@ -1,0 +1,14 @@
+# instance from esp32c61.elf (0x420038c6, 26 bytes, flash): the retention entry of module n.
+#
+#   instance(n):  if n > 31 (unsigned) return 0; a5 := gp - 520 (`s_retention`);
+#       return *(uint32 *)(a5 + 4 * (n + 100) + 8)
+#
+# Safety only. `s_retention` (0x408078fc, 536 bytes, `.dram0.data`) is addressed from gp (`in gp`,
+# unit U15c). The word read is at `s_retention + 408 + 4n`, inside the object for n ≤ 31, the fact
+# of the `bltu` (unit U13) on the word n.
+#: fn instance [n]
+#:   in     a0: int(n), gp: int(__global_pointer$)
+#:   global s_retention ro
+#:   where  0 ≤ n ∧ n < 4294967296
+#:   out    a0: int
+#:   stack  0

@@ -1,0 +1,8 @@
+# Give to an already-full semaphore in an ISR. The header uses the self-referencing pcHead of the
+# ordinary non-mutex semaphore path. The caller lends a queue header protected from concurrent mutation.
+#: fn xQueueGiveFromISR [q, n]
+#:   in a0: int(q)
+#:   borrow q ↦ bytes[68] ro {0: int(q), 56: int(n), 60: int(n), 64: int(0)}
+#:   where 4 ∣ q, q ≠ 0
+#:   where 1 ≤ n < 4294967296
+#:   stack 32

@@ -1,0 +1,9 @@
+# Memory safety for every file descriptor when the caller provides an
+# aligned struct stat buffer and the calling thread's writable errno word.
+# The ROM memset contract requires the struct buffer to be 16-byte aligned.
+#: fn fstat [st, p]
+#:   in a1: int(st), tp: int(p)
+#:   borrow st |-> bytes[88] rw, p |-> bytes[4] rw
+#:   where 16 | st, 4 | p, st + 88 < 4294967296, (st + 88 <= p ∨ p + 4 <= st)
+#:   stack 16
+#:   out a0: int

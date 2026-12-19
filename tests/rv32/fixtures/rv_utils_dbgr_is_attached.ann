@@ -1,0 +1,11 @@
+# rv_utils_dbgr_is_attached from esp32c61.elf (0x40805a02, 12 bytes, IRAM): whether a debugger is
+# attached, one bit of a BUS_MONITOR register.
+#
+#   rv_utils_dbgr_is_attached():  a0 := (*(uint32 *)(0x600c2000 + 116) >> 1) & 1; ret
+#
+# The `lw` reads a word of the peripheral window (unit U14b, 0x600c2074); the mask keeps one bit.
+# Measured after U14b (docs/rv32/coverage.md, "U14b の後"); not run by CI.
+#: fn rv_utils_dbgr_is_attached []
+#:   out    a0: int(r)
+#:   where  0 ≤ r ∧ r ≤ 1
+#:   stack  0

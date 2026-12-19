@@ -1,0 +1,17 @@
+# Read the vector descriptor and both tables without assuming any table values.
+#: fn is_vect_desc_usable.constprop.0 [p] in a0: int(p)
+#:   borrow p ↦ bytes[16] ro
+#:   borrow 1082130560 ↦ bytes[128] ro
+#:   global s_intr_handlers ro
+#:   where 4 | p
+#:   stack 48
+[at .Lis_vect_desc_usable.constprop.0_5c]
+#: join [n] a1: int(n) where 0 ≤ n ≤ 31
+[at .Lis_vect_desc_usable.constprop.0_ca]
+#: join
+[at .Lis_vect_desc_usable.constprop.0_be]
+#: join
+[at .Lis_vect_desc_usable.constprop.0_70]
+#: join
+[at .Lis_vect_desc_usable.constprop.0_ba]
+#: join

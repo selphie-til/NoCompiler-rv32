@@ -1,0 +1,10 @@
+# Block IDs from 110 upward take the default branch. A status check may stop first.
+#: fn regi2c_enable_block [x] in a0: int(x) where 110 ≤ x < 4294967296 stack 16
+[at .Lregi2c_enable_block_18]
+#: join
+[at .Lregi2c_enable_block_34]
+#: join
+[at .Lregi2c_enable_block_36]
+#: join
+[at .Lregi2c_enable_block_7c]
+#: join

@@ -1,0 +1,14 @@
+# intr_handler_set from esp32c61.elf (0x4200c89e, 36 bytes, flash): set the handler and its argument
+# of an interrupt.
+#
+#   intr_handler_set(n, h, arg):  if n > 31 (signed) { call a failing assertion path };
+#       *(uint32 *)(0x40808d28 + 8n) := h; *(uint32 *)(0x40808d28 + 8n + 4) := arg; ret
+#
+# Safety only. `s_intr_handlers` (0x40808d28, 256 bytes, `.dram0.bss`) is a global (unit U15a);
+# `0 ≤ n ≤ 31` keeps both words inside it and makes the call a dead point (unit U11). Proved in unit
+# U15d, from the coverage recount.
+#: fn intr_handler_set [n]
+#:   in     a0: int(n)
+#:   global s_intr_handlers rw
+#:   where  0 ≤ n ∧ n ≤ 31
+#:   stack  0

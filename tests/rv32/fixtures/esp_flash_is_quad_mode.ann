@@ -1,0 +1,6 @@
+# Explicit flash-chip handle. The mode word may have any value.
+#: fn esp_flash_is_quad_mode [p]
+#:   in a0: int(p)
+#:   borrow p ↦ bytes[20] ro
+#:   where 4 ∣ p, p ≠ 0
+#:   stack 0

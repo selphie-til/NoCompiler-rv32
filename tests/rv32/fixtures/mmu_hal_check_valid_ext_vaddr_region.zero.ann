@@ -1,0 +1,4 @@
+# Check the external virtual address window. No memory access or output value claim.
+#: fn mmu_hal_check_valid_ext_vaddr_region out a0: int stack 0
+[at .Lmmu_hal_check_valid_ext_vaddr_region_1e]
+#: join a0: int

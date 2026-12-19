@@ -1,0 +1,12 @@
+# rtc_dig_clk8m_enable from esp32c61.elf (0x40803b10, 28 bytes, IRAM): sets a bit of LP_CLKRST
+# (0x600b0420) and waits 5 µs.
+#
+#   rtc_dig_clk8m_enable():  *(uint32 *)0x600b0420 |= 1 << 31;  ets_delay_us(5)  -- `jr`, the ROM table
+#
+# The tail call goes to the ROM's `ets_delay_us`, `partial` (it waits on `mcycle`), through its jump
+# table entry `__call_ets_delay_us`, which takes the same signature: this function is `partial` too
+# (unit U23c). The theorem is `MeetsP`. Proved with `--rom` and `ets_delay_us` in the closed set, or
+# with it assumed. `ets_delay_us` reads `s_ticks_per_us`, which this function covers. Safety only.
+#: partial fn rtc_dig_clk8m_enable []
+#:   global s_ticks_per_us ro
+#:   stack  0

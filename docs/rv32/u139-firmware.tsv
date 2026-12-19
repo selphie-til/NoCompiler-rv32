@@ -1,0 +1,2 @@
+entry	function	result	root	root_contract
+0x408053c0	mmu_hal_map_region	proved_may_stop	mmu_hal_map_region.zero	"""# Empty map request. The page table and reset path are unreachable.\n# The byte count still needs writable storage. Range or alignment checks may abort.\n#: fn mmu_hal_map_region [v,p,o,i] in a0: int(i), a2: int(v), a3: int(p), a4: int(0), a5: int(o)\n#:   borrow o ↦ bytes[4] rw\n#:   where 4 ∣ o\n#:   stack 96\n[at .Lmmu_hal_map_region_34]\n#: join\n[at .Lmmu_hal_map_region_8e]\n#: join a4: int\n"""

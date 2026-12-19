@@ -1,0 +1,8 @@
+# For any shift selected on normal return, one page gives a nonzero word.
+# The same entry is also called for the computed (zero) page count.
+#: fn mmu_hal_pages_to_bytes [pages] in a1: int(pages)
+#:   out a0: int(r)
+#:   where (pages ≠ 1 ∨ 1 ≤ r) ∧ 0 ≤ r < 4294967296
+#:   stack 16
+[at .Lmmu_hal_pages_to_bytes_26]
+#: join a0: int

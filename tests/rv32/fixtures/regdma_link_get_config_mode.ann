@@ -1,0 +1,18 @@
+# regdma_link_get_config_mode from esp32c61.elf (0x42005670, 28 bytes, flash): the mode field of a
+# regdma link's header word, after an `assert` on the link.
+#
+#   regdma_link_get_config_mode(link):  if link != 0 goto L; sp -= 16; a1 := a2 := a3 := 0;
+#       save ra; __assert_func(...)   -- `auipc ra` + `jalr ra`, does not return
+#   L: a0 := *(uint32 *) link; a0 := (a0 >> 16) & 15; ret
+#
+# The function borrows 4 bytes at `link`, read-only and 4-aligned, and returns a value below 16.
+# `p ≠ 0` is enough here: the borrowed range gives 0 ≤ p and p + 4 ≤ 2^32, so the fall-through of
+# the `bne` (2^32 ∣ p) contradicts it and the path to `__assert_func` is dead (unit U11,
+# docs/rv32/u11-noreturn.md). Found by `scripts/rv32/coverage.py` after U11.
+#: fn regdma_link_get_config_mode [p]
+#:   in     a0: int(p)
+#:   borrow p ↦ bytes[4] ro
+#:   where  4 ∣ p ∧ p ≠ 0
+#:   out    a0: int(r)
+#:   where  0 ≤ r ≤ 15
+#:   stack  0

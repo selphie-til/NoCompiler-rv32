@@ -1,0 +1,16 @@
+# ets_delay_us from esp32c61_rev100_rom.elf (0x4001bf70, 28 bytes, mask ROM): busy-waits `u`
+# microseconds on the cycle counter. Firmware calls it through `__call_ets_delay_us` (0x4000003c).
+#
+#   ets_delay_us(u):  t0 := mcycle; n := u * s_ticks_per_us;
+#       L: if mcycle - t0 < n goto L;  ret
+#
+# The loop reads `mcycle` (0xb00, in the CSR read table since unit U23c), which the model lets hold
+# any value after every step: nothing says the loop ends, so the function is `partial` and its `inv`
+# has no `decreases`. The theorem is `MeetsP` (no termination). Safety only.
+#: partial fn ets_delay_us [u]
+#:   in     a0: int(u)
+#:   global s_ticks_per_us ro
+#:   stack  0
+
+[at .Lets_delay_us_10]
+#: inv []

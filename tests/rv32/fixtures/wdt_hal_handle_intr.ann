@@ -1,0 +1,19 @@
+# wdt_hal_handle_intr from esp32c61_rev100_rom.elf (0x400206a0, 38 bytes, mask ROM): feeds a
+# watchdog and clears its interrupt. Firmware calls it through the ROM's jump-table entry
+# `__call_wdt_hal_handle_intr` (0x400003c0).
+#
+#   wdt_hal_handle_intr(hal):  if hal->inst == 0: *(dev + 0x14) |= 1 << 31; *(dev + 0x30) |=
+#       1 << 31; else *(dev + 0x60) := 1 (TIMG_WDTFEED); *(dev + 0x7c) |= 4 (TIMG_INT_CLR); ret
+#
+# a0 is `wdt_hal_context_t *hal` (8 bytes): the word at + 0 is `inst` (0 for the RTC watchdog, 1
+# and 2 for the main-system watchdogs), the one at + 4 the watchdog's registers. The fields restrict
+# the context to a main-system watchdog of TIMG0 (0x60008000, MWDT0, the task watchdog's), so the path of
+# the RTC watchdog (LP_WDT, a block of `ioDeny`) is never taken. The callers lend the 8 bytes with
+# their fields, read-only (unit U22b, esp_task_wdt_impl_*.ann). The theorem assumes that no other
+# task, interrupt handler or DMA transfer writes the context while the function runs (FIELD-1).
+# Safety only.
+#: fn wdt_hal_handle_intr [h, i]
+#:   in     a0: int(h)
+#:   borrow h ↦ bytes[8] ro {0: int(i), 4: int(0x60008000)}
+#:   where  4 ∣ h ∧ 1 ≤ i ∧ i ≤ 2
+#:   stack  0

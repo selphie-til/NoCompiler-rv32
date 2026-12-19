@@ -1,0 +1,11 @@
+# vTaskSuspendAll from esp32c61.elf (0x4200c09c, 16 bytes, flash): suspend the scheduler.
+#
+#   vTaskSuspendAll():  a4 := 0x40809000 (lui); a5 := *(uint32 *)a4; a5 := a5 + 1;
+#       *(uint32 *)a4 := a5; ret
+#
+# Safety only (it returns nothing). Reads and writes `uxSchedulerSuspended` (0x40809000, 4 bytes, `.dram0.bss`), named by a
+# `global ... rw` line (unit U15a): its bytes may change after every step, so the theorem says
+# nothing of the value left there, only that the function touches nothing else.
+#: fn vTaskSuspendAll []
+#:   global uxSchedulerSuspended rw
+#:   stack  0

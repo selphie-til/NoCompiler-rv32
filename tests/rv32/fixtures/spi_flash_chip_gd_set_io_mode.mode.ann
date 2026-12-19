@@ -1,0 +1,10 @@
+# Non-quad mode 0. No device callback or status register update is needed.
+#: fn spi_flash_chip_gd_set_io_mode [p] in a0: int(p)
+#:   borrow p ↦ bytes[28] ro {16: int(0)}
+#:   where 4 | p, p ≠ 0
+#:   out a0: int(0)
+#:   stack 48
+[at .Lspi_flash_chip_gd_set_io_mode_1e]
+#: join
+[at .Lspi_flash_chip_gd_set_io_mode_34]
+#: join

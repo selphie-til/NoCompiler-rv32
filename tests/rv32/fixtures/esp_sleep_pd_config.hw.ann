@@ -1,0 +1,12 @@
+# Set the power-domain policy to AUTO for any valid domain.
+#: fn esp_sleep_pd_config [domain]
+#:   in a0: int(domain), a1: int(2)
+#:   where 0 ≤ domain < 9
+#:   global s_config rw
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   out a0: int
+#:   stack 48
+
+[at .Lesp_sleep_pd_config_e]
+#: join

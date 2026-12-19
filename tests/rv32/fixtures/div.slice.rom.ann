@@ -1,0 +1,6 @@
+# ESP32-C61 ROM div for a positive exact 2:1 frequency ratio.
+#: fn div [] in a0: int(80000000), a1: int(40000000)
+#:   out a0: int(2), a1: int(0)
+#:   stack 16
+[at .Ldiv_16]
+#: join a4: int(2), a5: int(0)

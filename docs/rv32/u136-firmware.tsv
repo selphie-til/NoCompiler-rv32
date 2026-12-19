@@ -1,0 +1,2 @@
+entry	function	result	root	root_contract
+0x40805676	mmu_hal_unmap_region	proved_may_stop	mmu_hal_unmap_region.zero	"""# Zero length only. The page count is zero for every normally returned page size.\n# Bad alignment or an invalid range may stop at abort. No page is unmapped.\n#: fn mmu_hal_unmap_region [v] in a1: int(v), a2: int(0) stack 48\n[at .Lmmu_hal_unmap_region_1e]\n#: join\n"""

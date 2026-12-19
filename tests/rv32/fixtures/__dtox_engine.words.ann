@@ -1,0 +1,9 @@
+# RV32 integer registers only. No floating-point ABI or formatting claim.
+# The low word is arbitrary. Both paths store only at offset 4 of the output.
+#: fn __dtox_engine [lo, p] in a0: int(lo), a1: int(0x7ff00000), a2: int(p)
+#:   borrow p + 4 ↦ bytes[1] rw
+#:   where 0 ≤ lo < 4294967296
+#:   stack 48
+
+[at .L__dtox_engine_4e]
+#: join a2: int(p), a5: int

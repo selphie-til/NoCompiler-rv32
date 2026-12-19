@@ -1,0 +1,13 @@
+# UART0, UART1 and UART2 contexts and a source buffer of at least 65535 bytes. The hardware count can change between instructions.
+#: fn uart_hal_write_txfifo [p, d, s, w, n]
+#:   in a0: int(p), a1: int(s), a2: int(n), a3: int(w)
+#:   borrow p ↦ bytes[4] ro {0: int(d)}, s ↦ bytes[65535] ro, w ↦ bytes[4] rw
+#:   where 4 ∣ p, 4 ∣ w, d = 0x60000000 ∨ d = 0x60001000 ∨ d = 0x60006000
+#:   where 0 ≤ n < 4294967296, s + 65535 < 4294967296
+#:   stack 16
+
+[at .Luart_hal_write_txfifo_20]
+#: join [k] a0: int(d), a1: int(s), a2: int(k), a3: int(w) where 0 ≤ k ≤ 65535
+
+[at .Luart_hal_write_txfifo_24]
+#: inv [i, k] a0: int(d), a1: int(s), a2: int(k), a5: int(i) where 0 ≤ i ≤ k ∧ k ≤ 65535 decreases k − i

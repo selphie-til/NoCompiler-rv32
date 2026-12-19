@@ -1,0 +1,7 @@
+# Flush a stream with the no-lock sentinel and no flush callback.
+#: fn fflush [f]
+#:   in a0: int(f)
+#:   borrow f ↦ bytes[24] ro {16: int(0), 20: int(1)}
+#:   where 4 | f
+#:   out a0: int(0)
+#:   stack 16

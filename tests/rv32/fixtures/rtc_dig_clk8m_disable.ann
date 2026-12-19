@@ -1,0 +1,6 @@
+# rtc_dig_clk8m_disable from esp32c61.elf (0x40803b2c, 26 bytes, IRAM): clears the bit that
+# rtc_dig_clk8m_enable sets in LP_CLKRST (0x600b0420) and waits 5 µs, by a tail call to the ROM's
+# `ets_delay_us` (`partial`, unit U23c). The theorem is `MeetsP`. Safety only.
+#: partial fn rtc_dig_clk8m_disable []
+#:   global s_ticks_per_us ro
+#:   stack  0

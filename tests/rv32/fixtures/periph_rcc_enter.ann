@@ -1,0 +1,10 @@
+# periph_rcc_enter from esp32c61.elf (0x40803164, 4 bytes, IRAM): enters the critical section of
+# the reset and clock control of the peripherals.
+#
+#   periph_rcc_enter():  tail vPortEnterCritical()   -- `j vPortEnterCritical`
+#
+# Safety only. The callee's globals are named (unit U15b); it writes `mintthresh` (unit U19c).
+#: fn periph_rcc_enter []
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   stack  0

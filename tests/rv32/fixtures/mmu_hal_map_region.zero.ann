@@ -1,0 +1,10 @@
+# Empty map request. The page table and reset path are unreachable.
+# The byte count still needs writable storage. Range or alignment checks may abort.
+#: fn mmu_hal_map_region [v,p,o,i] in a0: int(i), a2: int(v), a3: int(p), a4: int(0), a5: int(o)
+#:   borrow o ↦ bytes[4] rw
+#:   where 4 ∣ o
+#:   stack 96
+[at .Lmmu_hal_map_region_34]
+#: join
+[at .Lmmu_hal_map_region_8e]
+#: join a4: int

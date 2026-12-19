@@ -1,0 +1,16 @@
+# __esp_sys_init_fn_init_bootloader_offset from esp32c61.elf (0x42000df2, 24 bytes, flash): the
+# start-up step that reads the bootloader offset once, so that later calls find it cached.
+#
+#   __esp_sys_init_fn_init_bootloader_offset():  sp -= 32; save ra;
+#       esp_rom_get_bootloader_offset()   -- `auipc ra` + `jalr ra`, a function of the image
+#       restore ra; keep a0 in a stack slot; a0 := 0; sp += 32; ret
+#
+# Safety only. It names the globals of its callee (unit U15b): the firmware's cache and the ROM
+# image's `g_offset_of_active_bootloader`, `ro` only (unit U17b). `stack 48`: its 32 bytes and the
+# callee's 16.
+#: fn __esp_sys_init_fn_init_bootloader_offset []
+#:   in     gp: int(__global_pointer$)
+#:   global offset_of_active_bootloader.0 rw
+#:   global g_offset_of_active_bootloader ro
+#:   out    a0: int
+#:   stack  48

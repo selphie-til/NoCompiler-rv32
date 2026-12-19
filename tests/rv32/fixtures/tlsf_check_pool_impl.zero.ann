@@ -1,0 +1,5 @@
+# The first header is the terminal marker. No integrity callback runs.
+#: fn tlsf_check_pool_impl [p] in a0: int(p)
+#:   borrow p ↦ bytes[4] ro {0: int(0)}
+#:   where 4 | p, 4 < p
+#:   stack 64

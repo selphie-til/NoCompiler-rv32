@@ -1,0 +1,4 @@
+# ESP32-C61 ROM 0x4001da4e. Any a0 is allowed, only the low byte is stored.
+#: fn ets_set_printf_channel []
+#:   global ets_printf_uart rw
+#:   stack 0

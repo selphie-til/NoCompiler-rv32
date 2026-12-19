@@ -1,0 +1,10 @@
+# dispatch in callbacks.c. The caller lends one aligned word for reading.
+#: fn dispatch [p]
+#:   in a0: int(p), a1: int(0x42000000), a2: int(0x42000040)
+#:   borrow p ↦ bytes[4] ro
+#:   where 4 ∣ p
+#:   out a0: int
+#:   stack 16
+
+[at dispatch]
+#: target increment

@@ -1,0 +1,7 @@
+# esp_cache_err_get_cpuid from esp32c61.elf (0x42001314, 4 bytes, flash): the CPU of a cache error: always 0 (`li a0, 0; ret`). A callee
+# of `panic_soc_fill_info`.
+#
+# Safety only.
+#: fn esp_cache_err_get_cpuid []
+#:   out    a0: int
+#:   stack  0

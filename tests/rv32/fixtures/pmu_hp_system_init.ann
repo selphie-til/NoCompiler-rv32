@@ -1,0 +1,20 @@
+# pmu_hp_system_init in esp32c61.elf at 0x42002e22, modes 0..2. The five read-only slices cover one element each of
+# hp_power, hp_clock, hp_digital, hp_analog and hp_retention. FIELD-1 keeps the
+# pointer fields stable. Execution can stop at abort or __assert_func.
+#: fn pmu_hp_system_init [c, h, m, p, q0, q1, q2, q3, q4]
+#:   in     a0: int(c)
+#:   in     a1: int(m)
+#:   in     a2: int(p)
+#:   borrow c ↦ bytes[4] ro {0: int(h)}
+#:   borrow h ↦ bytes[4] ro {0: int(0x600B0000)}
+#:   borrow p ↦ bytes[20] ro {0: int(q0), 4: int(q1), 8: int(q2), 12: int(q3), 16: int(q4)}
+#:   borrow q0 ↦ bytes[12] ro
+#:   borrow q1 ↦ bytes[16] ro
+#:   borrow q2 ↦ bytes[4] ro
+#:   borrow q3 ↦ bytes[12] ro
+#:   borrow q4 ↦ bytes[8] ro
+#:   where  4 ∣ c ∧ 4 ∣ h ∧ 4 ∣ p ∧ 4 ∣ q0 ∧ 4 ∣ q1 ∧ 4 ∣ q2 ∧ 4 ∣ q3 ∧ 4 ∣ q4 ∧ 0 ≤ m ∧ m ≤ 2
+#:   stack  16
+
+[at .Lpmu_hp_system_init_1e4]
+#: join

@@ -1,0 +1,5 @@
+# The zero-sized request does not traverse the heap.
+#: fn malloc [] in gp: int(__global_pointer$), a0: int(0)
+#:   global malloc_alwaysinternal_limit ro
+#:   out a0: int(0)
+#:   stack 128

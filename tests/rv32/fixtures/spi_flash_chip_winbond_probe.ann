@@ -1,0 +1,15 @@
+# spi_flash_chip_winbond_probe from esp32c61.elf (0x40806daa, 18 bytes, IRAM): compares the
+# manufacturer byte of a JEDEC id with 0xef.
+#
+#   probe(x, id):  a1 := id >> 16; a5 := 0xef; a0 := 261; if a1 != a5 goto L; a0 := 0; L: ret
+#
+# Safety only: it touches no memory. One join, at the `ret` (offset 0x10), where a0 is any word.
+# Found by `scripts/rv32/coverage.py`; run by CI
+# (`safe_prove_proves_the_surveyed_firmware_functions`).
+#: fn spi_flash_chip_winbond_probe [x, id]
+#:   in   a0: int(x), a1: int(id)
+#:   out  a0: int
+#:   stack 0
+
+[at .Lspi_flash_chip_winbond_probe_10]
+#: join a0: int

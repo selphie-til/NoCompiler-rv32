@@ -1,0 +1,20 @@
+# periph_rcc_acquire_enter from esp32c61.elf (0x40803138, 28 bytes, IRAM): enters the critical
+# section of the peripherals' clock control and returns the reference count of one peripheral.
+#
+#   periph_rcc_acquire_enter(periph):  sp -= 32; save ra, a0; vPortEnterCritical(); restore a0, ra;
+#       a0 := ref_counts[periph] (`addi a5, gp, 0x728`; `add a5, a5, a0`; `lbu a0, 0(a5)`); sp += 32;
+#       ret
+#
+# Safety only. `ref_counts` (0x4080822c = `__global_pointer$` + 0x728, 13 bytes, `.dram0.bss`) is
+# addressed from gp (unit U15c); the index is below 13, the number of peripherals of the enum
+# (`periph_module_t`, read off the object's size). The callee's globals are named (unit U15b); it
+# writes `mintthresh` (unit U19c).
+#: fn periph_rcc_acquire_enter [i]
+#:   in     a0: int(i)
+#:   in     gp: int(__global_pointer$)
+#:   global ref_counts ro
+#:   global port_uxCriticalNesting rw
+#:   global port_uxOldInterruptState rw
+#:   where  0 ≤ i ∧ i < 13
+#:   out    a0: int
+#:   stack  32

@@ -1,0 +1,7 @@
+# One page converts to a nonzero byte count or stops at abort on a reserved encoding.
+#: fn mmu_hal_pages_to_bytes in a1: int(1)
+#:   out a0: int(r)
+#:   where 1 ≤ r < 4294967296
+#:   stack 16
+[at .Lmmu_hal_pages_to_bytes_26]
+#: join a0: int

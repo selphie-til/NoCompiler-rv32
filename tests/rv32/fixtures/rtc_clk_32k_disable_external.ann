@@ -1,0 +1,10 @@
+# rtc_clk_32k_disable_external from esp32c61.elf (0x408036ae, 48 bytes, IRAM): turns off the
+# external 32 kHz clock input, read-modify-writes of IO_MUX, LP_AON and PMU registers.
+#
+#   rtc_clk_32k_disable_external():  *(uint32 *)0x60090000 &= ~0x200;
+#       *(uint32 *)0x600b102c &= ~1;  *(uint32 *)0x600b00ac &= 0xefffffff;  ret
+#
+# Safety only. Every `lw` reads a word of the peripheral window (unit U14b) and every `sw` writes
+# one outside `ioDeny` (unit U14c). Measured after U14c; not run by CI.
+#: fn rtc_clk_32k_disable_external []
+#:   stack  0

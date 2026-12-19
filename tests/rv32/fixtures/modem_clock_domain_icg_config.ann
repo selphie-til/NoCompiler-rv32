@@ -1,0 +1,10 @@
+# modem_clock_domain_icg_config from esp32c61.elf (0x40801520, 6 bytes, IRAM): the address of the
+# default clock-gating table.
+#
+#   modem_clock_domain_icg_config():  a0 := gp - 592 (`icg_config_default.0`); ret
+#
+# Safety only. It touches no memory, so it says nothing of gp: its result is some word. The callee of
+# `MODEM_CLOCK_instance` (a closed set).
+#: fn modem_clock_domain_icg_config []
+#:   out    a0: int
+#:   stack  0

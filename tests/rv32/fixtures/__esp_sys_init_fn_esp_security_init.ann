@@ -1,0 +1,13 @@
+# __esp_sys_init_fn_esp_security_init from esp32c61.elf (0x42000416, 36 bytes, flash): a startup
+# hook that sets the clock of the security peripherals in PCR and calls
+# esp_crypto_dpa_protection_startup.
+#
+#   __esp_sys_init_fn_esp_security_init():  sp -= 16; save ra;  r := 0x60096000 + 280;
+#       *r := (*r & ~3) | 2;  esp_crypto_dpa_protection_startup();  restore ra; sp += 16;
+#       return 0
+#
+# A closed set with esp_crypto_dpa_protection_startup (`jal ra`). The `sw` writes a word of PCR,
+# outside `ioDeny` (unit U14c, 0x60096118). Measured after U14c; not run by CI.
+#: fn __esp_sys_init_fn_esp_security_init []
+#:   out    a0: int(0)
+#:   stack  16

@@ -1,0 +1,9 @@
+# Cache_Get_Line_Size from esp32c61_rev100_rom.elf (0x4002ae14, 6 bytes, mask ROM): the cache line
+# size, 32. Firmware calls it through the ROM's jump-table entry `__call_Cache_Get_Line_Size`
+# (0x40000614), which `--rom` adds to the set with this signature (unit U17a).
+#
+#   Cache_Get_Line_Size(cache):  a0 := 32; ret
+#: fn Cache_Get_Line_Size [t]
+#:   in     a0: int(t)
+#:   out    a0: int(32)
+#:   stack  0

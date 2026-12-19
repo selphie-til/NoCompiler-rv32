@@ -1,0 +1,16 @@
+# spi_flash_brownout_need_reset from esp32c61.elf (0x40805e0c, 20 bytes, IRAM): whether a brownout
+# hit an erase in progress.
+#
+#   spi_flash_brownout_need_reset():  a0 := *(uint8 *)0x40808f79; if a0 != 0 a0 := *(uint8 *)0x40808f78;
+#       ret
+#
+# Safety only. `flash_brownout_needs_reset` and `flash_erasing` (0x40808f79 and 0x40808f78, 1 byte
+# each, `.dram0.bss`) are globals (unit U15a). Proved in unit U15d, from the coverage recount.
+#: fn spi_flash_brownout_need_reset []
+#:   global flash_erasing ro
+#:   global flash_brownout_needs_reset ro
+#:   out    a0: int
+#:   stack  0
+
+[at .Lspi_flash_brownout_need_reset_12]
+#: join a0: int

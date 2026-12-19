@@ -1,0 +1,4 @@
+# GPIO mask shifted by zero bits.
+#: fn __lshrdi3 [] in a0: int(1073741823), a1: int(0), a2: int(0) out a0: int(1073741823) stack 0
+[at .L__lshrdi3_18]
+#: join a0: int(1073741823)

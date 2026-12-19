@@ -1,0 +1,7 @@
+# esp_efuse_utility_check_errors from esp32c61.elf (0x420002bc, 4 bytes, flash): the eFuse error
+# check, which has nothing to check on this chip.
+#
+#   esp_efuse_utility_check_errors():  a0 := 0; ret
+#: fn esp_efuse_utility_check_errors []
+#:   out  a0: int(0)
+#:   stack 0

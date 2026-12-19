@@ -1,0 +1,4 @@
+# Free a null pointer through the libc entry point.
+#: fn cfree []
+#:   in a0: int(0)
+#:   stack 0

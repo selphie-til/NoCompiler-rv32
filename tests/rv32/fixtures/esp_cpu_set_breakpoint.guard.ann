@@ -1,0 +1,2 @@
+# All unsigned indices greater than two. No breakpoint is programmed.
+#: fn esp_cpu_set_breakpoint [i] in a0: int(i) where 3 ≤ i < 4294967296 out a0: int(258) stack 0

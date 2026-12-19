@@ -1,0 +1,17 @@
+# The actual API permits unaligned char buffers. Here it emits one or two
+# hexadecimal characters plus the trailing NUL, with lazy initialization.
+#: fn esp_app_get_elf_sha256 [d, n]
+#:   in a0: int(d), a1: int(n), gp: int(__global_pointer$)
+#:   borrow d ↦ bytes[n] rw
+#:   where 2 ≤ n ≤ 3, 0 < d, d + n < 4294967296
+#:   where d + n ≤ 1082163360 ∨ 1082163370 ≤ d
+#:   where d + n ≤ 1107361824 ∨ 1107362080 ≤ d
+#:   stack 32
+#:   global app_elf_sha256_str rw
+#:   global esp_app_desc ro
+
+[at .Lesp_app_get_elf_sha256_20]
+#: join a2: int(n)
+
+[at .Lesp_app_get_elf_sha256_28]
+#: join a2: int(n)

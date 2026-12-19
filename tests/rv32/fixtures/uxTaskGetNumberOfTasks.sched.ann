@@ -1,0 +1,3 @@
+#: fn uxTaskGetNumberOfTasks []
+#:   global uxCurrentNumberOfTasks ro
+#:   out a0: int

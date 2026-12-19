@@ -1,0 +1,4 @@
+# A mutex with no holder cannot inherit a priority. A null holder is valid.
+#: fn xTaskPriorityInherit []
+#:   in a0: int(0)
+#:   out a0: int(0)

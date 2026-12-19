@@ -1,0 +1,16 @@
+# rtc_clk_fast_src_set from esp32c61.elf (0x408037bc, 66 bytes, IRAM): selects the fast clock source
+# in LP_CLKRST (0x600b0400) and waits 3 µs.
+#
+#   rtc_clk_fast_src_set(s):  bits := s = 0 ? 0 : s = 1 ? 4 : s = 2 ? 8 : abort();
+#       *(uint32 *)0x600b0400 := (*... & ~0xc) | bits;  ets_delay_us(3)   -- `jr`, the ROM table
+#
+# The three cases meet at the store (+0x1a, a `join`). A source other than 0, 1, 2 calls `abort`, a
+# stop (unit U20b); the tail call to the ROM's `ets_delay_us` (`partial`, unit U23c) makes this
+# function `partial`. The theorem is `MeetsP` with the stop `abort`. Safety only.
+#: partial fn rtc_clk_fast_src_set [s]
+#:   in     a0: int(s)
+#:   global s_ticks_per_us ro
+#:   stack  16
+
+[at .Lrtc_clk_fast_src_set_1a]
+#: join a4: int, a5: int(0x600B0400)

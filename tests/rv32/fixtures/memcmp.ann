@@ -1,0 +1,31 @@
+# esp32c61.elf, 0x408040ae, 60 bytes.
+# The model requires aligned word loads. The code does not check alignment.
+# Unaligned inputs with n >= 4 are outside this proof.
+# Both ranges are read-only. The result is unconstrained.
+# The byte loop's forward join does not retain its previous iteration's
+# index for a termination proof. This contract proves safety with MeetsP.
+#: partial fn memcmp [p,q,n]
+#:   in a0: int(p), a1: int(q), a2: int(n)
+#:   borrow p ↦ bytes[n] ro
+#:   borrow q ↦ bytes[n] ro
+#:   where n < 4294967296, (4 ≤ n ⇒ (4 ∣ p ∧ 4 ∣ q))
+#:   out a0: int
+#:   stack 0
+
+[at .Lmemcmp_6]
+#: inv [i] a0: int(p + i), a1: int(q + i), a2: int(n − i), a3: int(3) where 0 ≤ i ∧ i + 4 ≤ n ∧ 4 ∣ i
+
+[at .Lmemcmp_18]
+#: join [i] a0: int(p + i), a1: int(q + i), a2: int(n − i) where 0 ≤ i ≤ n
+
+[at .Lmemcmp_1a]
+#: join [i] a0: int(p + i), a1: int(q + i), a2: int(n − i) where 0 ≤ i < n
+
+[at .Lmemcmp_1e]
+#: inv [i] a0: int(p + i), a1: int(q + i), a2: int(p + n) where 0 ≤ i ≤ n
+
+[at .Lmemcmp_22]
+#: join [i] a0: int(p + i), a1: int(q + i), a2: int(p + n) where 0 ≤ i < n
+
+[at .Lmemcmp_38]
+#: join []

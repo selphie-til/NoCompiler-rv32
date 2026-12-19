@@ -1,0 +1,11 @@
+# ROM 0x40025394. Waiting for a nonempty FIFO need not terminate.
+# The ROM caller excludes only 4 from UartDev[24]. It does not establish this port set.
+#: partial fn uart_serial_rx_one_char_block [i]
+#:   in a0: int(i)
+#:   where (0 ≤ i ≤ 2) ∨ i = 6
+#:   out a0: int(r)
+#:   where 0 ≤ r ≤ 255
+#:   stack 16
+
+[at .Luart_serial_rx_one_char_block_6]
+#: inv []

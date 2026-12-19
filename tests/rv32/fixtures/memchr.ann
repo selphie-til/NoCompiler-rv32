@@ -1,0 +1,15 @@
+# ESP32-C61 rev v1.0 mask ROM, 0x40036600, 26 bytes.
+# The ROM masks c to a byte and scans up to n bytes from p.
+#: fn memchr [p, c, n]
+#:   in a0: int(p), a1: int(c), a2: int(n)
+#:   borrow p ↦ bytes[n] ro
+#:   where n < 4294967296
+#:   out a0: int(r)
+#:   where r = 0 ∨ (p ≤ r ∧ r < p + n)
+#:   stack 0
+
+[at .Lmemchr_6]
+#: inv [i] a0: int(p + i) where 0 ≤ i ≤ n decreases n − i
+
+[at .Lmemchr_c]
+#: join [r] a0: int(r) where r = 0 ∨ (p ≤ r ∧ r < p + n)

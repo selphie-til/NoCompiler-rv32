@@ -1,0 +1,10 @@
+# flash_init_state from esp32c61.elf (0x40800554, 14 bytes, IRAM): the flash state at start-up.
+#
+#   flash_init_state():  sp -= 16; save ra; spi_flash_init_chip_state()   -- `c.jal`
+#       restore ra; sp += 16; tail mspi_timing_flash_tuning()   -- `jal x0`
+#
+# A call and then a tail call (unit U12, docs/rv32/u12-tail.md). The frame is torn down before the
+# jump: ra is loaded back from its slot and sp is the entry sp, so the callee returns to this
+# function's caller. Safety only; `stack 16` holds the frame, and the callees use none.
+#: fn flash_init_state []
+#:   stack 16

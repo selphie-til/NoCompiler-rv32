@@ -1,0 +1,4 @@
+# Release an optional flash scratch buffer when none was allocated.
+#: fn release_buffer_malloc []
+#:   in a1: int(0)
+#:   stack 0
