@@ -244,7 +244,7 @@ theorem point_step {f : Fn} {c : Code} {D : Dom} (hst : f.structOk = true)
     cases hd : f.dead S
     · rfl
     · exact (h.not_dead hd).elim
-  dsimp only at hi0
+  dsimp only [Fn.instrAt] at hi0
   rw [hdd, Bool.or_false] at hi0
   cases hf : c.fetch (f.pcOf k) with
   | none => rw [hf] at hi0; cases hi0
@@ -402,7 +402,13 @@ theorem Fn.check_start {f : Fn} {c : Code} {T : TokEnv} {D : Dom} (h : f.check c
     intro k _
     cases ht : f.tyAt k with
     | none => simp [Fn.instr, ht]
-    | some S => exact hinstr (k, S) (Typed.lookup_mem ht)
+    | some S =>
+      have hp : f.checkPoint c k S = true := hinstr (k, S) (Typed.lookup_mem ht)
+      simp only [Fn.instr, ht]
+      simp only [Fn.checkPoint, Bool.or_eq_true, Bool.and_eq_true] at hp
+      rcases hp with hd | ok
+      · simp [Fn.instrAt, hd.2]
+      · exact ok
   have h0 := init_holds hst hpre
   obtain ⟨hs, -, hn, -⟩ := structOk_spec hst
   have hfc := fields_clear hs hfo hpre (h0.glob0 (globFacts_vars hs))

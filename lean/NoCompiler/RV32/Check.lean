@@ -1774,15 +1774,22 @@ def ruleAt (k : Nat) (S : Ty) (d : Decoded) : Bool :=
     (`tailOk`, U12), or a call or jump to a stop (`stopOk`, U20b). A point whose type is `dead` is
     never reached, and its instruction is accepted whatever it is (U11: a call to a function that
     does not return, behind a branch that the facts rule out). -/
-def instr (c : Code) (k : Nat) : Bool :=
-  match f.tyAt k with
-  | none => true
-  | some S =>
+def instrAt (c : Code) (k : Nat) (S : Ty) : Bool :=
     (match c.fetch (f.pcOf k) with
      | some d => (match f.fillSucc k S d with
           | some (j, U) => f.edge (some k) U j
           | none => f.ruleAt k S d) || f.tailOk k S d.instr || f.stopOk k S d.instr
      | none => false) || f.dead S
+
+def instr (c : Code) (k : Nat) : Bool :=
+  match f.tyAt k with
+  | none => true
+  | some S => f.instrAt c k S
+
+/-- Check each stored type directly. For the canonical dead type, try the same
+    contradiction check before evaluating the instruction and its successors. -/
+def checkPoint (c : Code) (k : Nat) (S : Ty) : Bool :=
+  (S.facts == [.ff] && f.dead S) || f.instrAt c k S
 
 /-! ### Structure -/
 
@@ -1893,7 +1900,7 @@ def pointsOk (c : Code) : Bool :=
 /-- The whole function. -/
 def check (c : Code) : Bool :=
   f.structOk && f.fieldsOk && f.pointsOk c && f.edge none f.initTy f.start &&
-    f.types.all (fun p => f.instr c p.1)
+    f.types.all (fun p => f.checkPoint c p.1 p.2)
 
 end Fn
 
