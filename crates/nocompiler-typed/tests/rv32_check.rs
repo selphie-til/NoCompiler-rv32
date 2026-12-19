@@ -4922,3 +4922,23 @@ fn linked_memset_preserves_the_physical_domain_and_requires_exact_bytes() {
         }
     }
 }
+
+#[test]
+fn read_only_stream_rejects_output_before_formatting() {
+    let text = ann("__d_vfprintf.guard");
+    assert!(run("__d_vfprintf", &text).unwrap().outcome.accepted());
+    for (from, to, rule, offset) in [
+        ("4: int(1)", "4: int(3)", Rule::Call, 0x98),
+        ("20: int(1)", "20: int(0)", Rule::Call, 0x2a),
+        ("stack 128", "stack 112", Rule::Sp, 0x2),
+        ("int(-1)", "int(0)", Rule::Ret, 0x7a),
+    ] {
+        let bad = mutate(&text, from, to);
+        let rejects = match run("__d_vfprintf", &bad) {
+            Ok(c) => c.outcome.rejects,
+            Err(Failure::Record { rejects, .. }) => rejects,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert_eq!((rejects[0].rule, rejects[0].offset), (rule, Some(offset)));
+    }
+}

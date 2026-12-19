@@ -1,0 +1,24 @@
+# Read-only stream, no-lock sentinel. Reject output before inspecting the format.
+#: fn __d_vfprintf [f] in a0: int(f)
+#:   borrow f ↦ bytes[24] ro {4: int(1), 20: int(1)}
+#:   where 4 | f
+#:   out a0: int(-1)
+#:   stack 128
+
+[at .L__d_vfprintf_11e]
+#: join where false
+
+[at .L__d_vfprintf_72e]
+#: join where false
+
+[at .L__d_vfprintf_792]
+#: join where false
+
+[at .L__d_vfprintf_862]
+#: join where false
+
+[at .L__d_vfprintf_8ae]
+#: join where false
+
+[at .L__d_vfprintf_8f0]
+#: join where false

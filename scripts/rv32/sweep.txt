@@ -575,3 +575,4 @@ pxPortInitialiseStack.tls proved memcpy.tls rom:memset.tls.rom __call_memset
 rom:memset.tls.rom proved
 rom:memset.task.rom proved
 prvInitialiseNewTask.constprop.0.task proved vListInitialiseItem pxPortInitialiseStack.tls memcpy.tls rom:memset.task.rom __call_memset
+__d_vfprintf.guard proved
